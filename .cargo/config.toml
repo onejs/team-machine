@@ -1,0 +1,8 @@
+[build]
+# direct Cargo calls stay conservative. the normal path is scripts/build/cargo.ts,
+# which selects jobs from sampled CPU idle over the last ten minutes.
+jobs = 2
+# this redirect must be removed during the served-binary migration's final
+# verification in docs/served-binary-migration.md. Leaving it in place means
+# the original live-binary overwrite hazard has not been demonstrated dead.
+target-dir = "build"

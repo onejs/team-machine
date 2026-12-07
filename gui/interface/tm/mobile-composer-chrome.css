@@ -1,0 +1,484 @@
+.tm-composer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.tm-composer-content {
+  padding: 6px 10px 0;
+  pointer-events: none;
+}
+
+.tm-composer-content[data-glass] {
+  position: relative;
+  padding: 0;
+  margin: 0 10px;
+}
+
+.tm-composer-card {
+  position: relative;
+  border-radius: 28px;
+  z-index: 2;
+  pointer-events: auto;
+  box-shadow: 0 3px 17px rgba(0, 0, 0, 0.12);
+}
+
+.tm-composer-card[data-glass] {
+  box-shadow: none;
+}
+
+.tm-composer-background {
+  position: absolute;
+  inset: 0;
+  border-radius: 28px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tm-composer-background[data-glass] {
+  border: 0.33px solid rgba(128, 128, 128, 0.28);
+}
+
+/* the web's glass draws its own hairline rim, and floats on the desktop composer's soft shadow */
+.tm-composer-background[data-glass]:has(.tm-glass) {
+  border: 0;
+}
+
+.tm-composer-card[data-glass]:has(.tm-glass) {
+  box-shadow: 0 4px 18px -2px light-dark(rgba(15, 18, 28, 0.12), rgba(0, 0, 0, 0.44));
+}
+
+/* the pill keeps round corners: a squircle glass rim would poke out of the card's round clip */
+.tm-composer-background > .tm-glass {
+  corner-shape: round;
+}
+
+.tm-composer-fill {
+  position: absolute;
+  inset: 0;
+}
+
+/* the corner slots hang off the card's top edge, mostly above it */
+.tm-composer-corners {
+  position: absolute;
+  top: -27px;
+  left: 10px;
+  right: 10px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 4;
+  pointer-events: none;
+  user-select: none;
+}
+
+.tm-composer-corners > * {
+  pointer-events: auto;
+}
+
+.tm-composer-corner-center {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  display: flex;
+  align-items: center;
+}
+
+.tm-composer-row {
+  display: flex;
+  align-items: center;
+}
+
+.tm-composer-pill {
+  position: relative;
+  height: 30px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  padding: 0 2px;
+}
+
+.tm-composer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px;
+}
+
+.tm-composer-input-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-height: 38px;
+}
+
+.tm-composer-input-shell {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  display: flex;
+}
+
+/* the glass field keeps its own height; the shell settles to it and clips it */
+.tm-composer-input-shell[data-glass] {
+  position: relative;
+}
+
+.tm-composer-input-shell[data-glass] > .tm-composer-input-field {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.tm-composer-input-field {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  display: flex;
+  flex-direction: row;
+  padding: 0 12px;
+  border-radius: 7px;
+}
+
+.tm-composer-glass-body {
+  position: relative;
+  padding: 0 6px;
+}
+
+.tm-composer-glass-controls {
+  position: absolute;
+  /* centers the 34px row in the 48px resting card */
+  bottom: 7px;
+  left: 10px;
+  right: 10px;
+  height: 34px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  z-index: 3;
+  pointer-events: none;
+  user-select: none;
+}
+
+.tm-composer-glass-controls > * {
+  flex: 0 0 auto;
+  pointer-events: auto;
+}
+
+.tm-composer-glass-controls .tm-composer-row {
+  gap: 2px;
+}
+
+.tm-composer-glass-controls > .tm-composer-spacer {
+  flex: 1;
+  pointer-events: none;
+}
+
+.tm-composer-card[data-retro-reply] .tm-composer-body {
+  padding-inline: 12px;
+}
+
+/* six points around every row: bar, field and tools */
+.tm-composer-card[data-retro-reply] .tm-composer-glass-body {
+  padding: 6px 0 0;
+}
+
+.tm-composer-retro-header,
+.tm-composer-retro-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tm-composer-retro-header {
+  padding-bottom: 6px;
+}
+
+.tm-composer-glass-controls[data-retro-reply] {
+  left: 12px;
+  right: 12px;
+  height: 36px;
+  bottom: 6px;
+}
+
+.tm-composer-glass-controls[data-retro-reply] .tm-composer-icon-button,
+.tm-composer-glass-controls[data-retro-reply] .tm-composer-voice-button {
+  width: 36px;
+  height: 36px;
+  background-color: transparent;
+  background-image: none;
+  border-width: 0;
+  box-shadow: none;
+}
+
+.tm-composer-icon-button,
+.tm-composer-voice-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  user-select: none;
+}
+
+.tm-composer-icon-button:active {
+  opacity: 0.5;
+}
+
+.tm-composer-icon-button:disabled {
+  opacity: 0.48;
+}
+
+/* Gestures.longPress claims touches on the mic button, which can strand
+   native :active on release; keep the voice button off the :active dim rule
+   and only dim when genuinely disabled while inactive. */
+.tm-composer-voice-button:disabled {
+  opacity: 0.48;
+}
+
+.tm-composer-send-slot {
+  width: 34px;
+  height: 34px;
+  margin-left: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tm-composer-send {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  --one-hit-slop-top: 8px;
+  --one-hit-slop-right: 14px;
+  --one-hit-slop-bottom: 10px;
+  --one-hit-slop-left: 8px;
+}
+
+.tm-composer-send[data-active]:active {
+  opacity: 0.82;
+}
+
+.tm-composer-mic {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tm-composer-mic-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--red10);
+}
+
+.tm-composer-cancel-icon {
+  display: flex;
+  transform: rotate(45deg);
+  animation: tm-composer-cancel-in 180ms ease-in-out;
+}
+
+@keyframes tm-composer-cancel-in {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(45deg);
+  }
+}
+
+.tm-composer-badge {
+  position: absolute;
+  top: 5px;
+  right: 3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: var(--color11);
+  color: var(--color1);
+  font: 700 10px/12px var(--f-family);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.tm-composer-notice {
+  /* above the composer's glass, as the command rows are */
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 7px;
+  font: 12px/18px var(--f-family);
+}
+
+.tm-composer-notice > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tm-composer-text-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: 700 12px/18px var(--f-family);
+  user-select: none;
+}
+
+.tm-composer-target-chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  max-width: 100%;
+  align-self: flex-start;
+  border-radius: 34px;
+  background: var(--color3);
+  user-select: none;
+}
+
+.tm-composer-target-chip > button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+}
+
+.tm-composer-target-chip > button:active {
+  opacity: 0.6;
+}
+
+.tm-composer-target-chip > span,
+.tm-composer-target-chip > button > span {
+  font: 800 13px/20px var(--f-family);
+  color: var(--color12);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tm-composer-mentions {
+  position: relative;
+  z-index: 1;
+  height: 0;
+  margin-bottom: -4px;
+  transition: height 140ms ease-in-out;
+}
+
+.tm-composer-mentions[data-open] {
+  height: 44px;
+  margin-bottom: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tm-composer-mentions {
+    transition: none;
+  }
+}
+
+.tm-composer-textarea {
+  font-family: var(--f-family);
+  outline: none;
+}
+
+.tm-composer-textarea::placeholder {
+  color: var(--tm-placeholder);
+}
+
+.tm-composer-undo {
+  width: auto;
+  height: 26px;
+  padding: 0 10px;
+  gap: 4px;
+  border-radius: 999px;
+  background: var(--color3);
+  user-select: none;
+}
+
+.tm-composer-undo-label {
+  font: 600 12px/16px var(--f-family);
+}
+
+.tm-composer-voice-target {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 215px;
+  padding: 0 4px 0 10px;
+  border-radius: 999px;
+  background: var(--color3);
+  user-select: none;
+}
+
+.tm-composer-voice-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--red10);
+}
+
+.tm-composer-voice-prefix {
+  flex-shrink: 0;
+  font: 500 12px/16px var(--f-family);
+  color: var(--color9);
+}
+
+.tm-composer-voice-label {
+  min-width: 0;
+  flex-shrink: 1;
+  font: 600 12px/16px var(--f-family);
+  color: var(--color12);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tm-composer-voice-exit {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  flex-shrink: 0;
+  --one-hit-slop: 8;
+}
+
+.tm-composer-voice-exit:active {
+  opacity: 0.5;
+}

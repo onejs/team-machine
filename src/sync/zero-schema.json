@@ -1,0 +1,2858 @@
+{
+  "clientFingerprint": "zsf1-8dbbdbec-lb9",
+  "publicationTables": [
+    "cloud_command",
+    "cloud_machine_route",
+    "cloud_source_cursor",
+    "fleet_loop",
+    "fleet_task",
+    "inbox_item",
+    "local_server",
+    "machine",
+    "machine_account",
+    "machine_agent",
+    "machine_config_catalog",
+    "machine_dashboard",
+    "machine_resource_history",
+    "machine_storage",
+    "machine_task_slots",
+    "message",
+    "mutation_receipt",
+    "project",
+    "project_git_overview",
+    "session",
+    "session_roster",
+    "session_wait",
+    "share_item",
+    "site",
+    "summary_chunk",
+    "task",
+    "task_assignment",
+    "transcript_part",
+    "turn",
+    "worktree"
+  ],
+  "cloudColumns": {
+    "session": {
+      "encrypted": [
+        "command",
+        "launch_account",
+        "cwd",
+        "scope",
+        "title",
+        "slug",
+        "model",
+        "effort",
+        "lifecycle_cause",
+        "lifecycle_events",
+        "pending_question",
+        "latest_summary_headline",
+        "latest_summary_slug",
+        "latest_summary_body",
+        "latest_summary_delta_title",
+        "latest_summary_suggested_replies",
+        "latest_summary_status",
+        "skills",
+        "runner_options",
+        "execution_target",
+        "runner_schema",
+        "agent_commands",
+        "launch_receipt",
+        "workflow"
+      ],
+      "clear": [
+        "id",
+        "machine_id",
+        "project_id",
+        "worktree_id",
+        "pid",
+        "harness",
+        "kind",
+        "headless",
+        "agent",
+        "permissions",
+        "runner",
+        "runner_mode",
+        "config_revision",
+        "parent_id",
+        "successor_id",
+        "state",
+        "live",
+        "awaiting_answer",
+        "awaiting_answer_has_options",
+        "summarize_available",
+        "summarizer_status",
+        "started_at_ms",
+        "exited_at_ms",
+        "last_state_change_ms",
+        "latest_summary_seq",
+        "latest_summary_ts_ms",
+        "latest_summary_status_confidence",
+        "roster_hidden",
+        "paused",
+        "held_mail",
+        "chat_controls"
+      ],
+      "local": [
+        "activity_status",
+        "last_action",
+        "last_action_ts_ms",
+        "last_agent_message_ts_ms",
+        "latest_summary_waiting_on"
+      ],
+      "defaulted": [
+        "runner_options",
+        "runner_schema",
+        "agent_commands",
+        "launch_receipt",
+        "workflow",
+        "lifecycle_cause",
+        "lifecycle_events",
+        "pending_question",
+        "execution_target",
+        "skills"
+      ],
+      "retired": [
+        "role",
+        "group"
+      ]
+    },
+    "session_roster": {
+      "encrypted": [
+        "metadata"
+      ],
+      "clear": [
+        "id",
+        "machine_id",
+        "state",
+        "kind",
+        "agent",
+        "last_state_change_ms"
+      ],
+      "local": []
+    },
+    "message": {
+      "encrypted": [
+        "title",
+        "body",
+        "options",
+        "sender"
+      ],
+      "clear": [
+        "id",
+        "session_id",
+        "seq",
+        "kind",
+        "status",
+        "ts_ms"
+      ],
+      "local": [],
+      "defaulted": [
+        "sender"
+      ]
+    },
+    "transcript_part": {
+      "encrypted": [],
+      "clear": [],
+      "local": [
+        "id",
+        "session_id",
+        "seq",
+        "source_first_seq",
+        "source_last_seq",
+        "ts_ms",
+        "turn_id",
+        "kind",
+        "preview",
+        "detail_kind",
+        "detail_bytes",
+        "options",
+        "activity_count",
+        "activity_summary",
+        "activity_items",
+        "truncated",
+        "content_digest"
+      ]
+    },
+    "turn": {
+      "encrypted": [
+        "summary_json"
+      ],
+      "clear": [
+        "id",
+        "session_id",
+        "seq",
+        "ts_ms"
+      ],
+      "local": []
+    },
+    "summary_chunk": {
+      "encrypted": [
+        "chunk"
+      ],
+      "clear": [
+        "id",
+        "session_id",
+        "seq",
+        "ts_ms"
+      ],
+      "local": []
+    },
+    "project": {
+      "encrypted": [
+        "name",
+        "cwd",
+        "git_root",
+        "root_commit",
+        "branch",
+        "head",
+        "scope"
+      ],
+      "clear": [
+        "project_id",
+        "color_slot",
+        "machine_id"
+      ],
+      "local": []
+    },
+    "project_git_overview": {
+      "encrypted": [
+        "repo_id",
+        "branch",
+        "head",
+        "commits",
+        "pace"
+      ],
+      "clear": [
+        "project_id",
+        "machine_id",
+        "checked_at_ms"
+      ],
+      "local": []
+    },
+    "machine": {
+      "encrypted": [
+        "label",
+        "retention_last_error",
+        "speech_config",
+        "messenger_overview"
+      ],
+      "clear": [
+        "machine_id",
+        "online",
+        "last_seen_ms",
+        "role",
+        "load_1m",
+        "cores",
+        "battery_percent",
+        "memory_pressure",
+        "cpu_idle_percent",
+        "gpu_busy_percent",
+        "memory_available_bytes",
+        "disk_free_bytes",
+        "home_disk_free_bytes",
+        "windows",
+        "live_sessions",
+        "sampled_at_ms",
+        "retention_armed",
+        "retention_over_budget_bytes",
+        "retention_planned_reclaim_bytes",
+        "retention_planned_victim_count",
+        "coordinator_enabled",
+        "coordinator_session_id",
+        "coordinator_agent_id",
+        "task_counts",
+        "launch_admission"
+      ],
+      "local": [],
+      "defaulted": [
+        "speech_config",
+        "messenger_overview"
+      ],
+      "retired": [
+        "context_status"
+      ]
+    },
+    "machine_storage": {
+      "encrypted": [
+        "volumes"
+      ],
+      "clear": [
+        "machine_id"
+      ],
+      "local": []
+    },
+    "machine_resource_history": {
+      "encrypted": [
+        "points"
+      ],
+      "clear": [
+        "machine_id"
+      ],
+      "local": []
+    },
+    "machine_account": {
+      "encrypted": [
+        "providers",
+        "harness_versions"
+      ],
+      "clear": [
+        "machine_id"
+      ],
+      "local": [],
+      "defaulted": [
+        "harness_versions"
+      ]
+    },
+    "machine_task_slots": {
+      "encrypted": [
+        "lanes"
+      ],
+      "clear": [
+        "machine_id"
+      ],
+      "local": []
+    },
+    "session_wait": {
+      "encrypted": [
+        "label"
+      ],
+      "clear": [
+        "id",
+        "machine_id",
+        "session_id",
+        "started_at_ms"
+      ],
+      "local": []
+    },
+    "machine_dashboard": {
+      "encrypted": [
+        "metrics"
+      ],
+      "clear": [
+        "machine_id",
+        "updated_at_ms"
+      ],
+      "local": []
+    },
+    "machine_agent": {
+      "encrypted": [],
+      "clear": [
+        "machine_agent_id",
+        "machine_id",
+        "project_id",
+        "agent_key",
+        "label",
+        "adapter",
+        "runners",
+        "available",
+        "config_revision"
+      ],
+      "local": [],
+      "retired": [
+        "harness",
+        "default_model",
+        "default_effort",
+        "active_account",
+        "default_account",
+        "account_ids"
+      ]
+    },
+    "machine_config_catalog": {
+      "encrypted": [
+        "agent_catalog",
+        "workflow_catalog",
+        "fleet_configuration"
+      ],
+      "clear": [
+        "machine_config_catalog_id",
+        "machine_id",
+        "project_id"
+      ],
+      "local": [],
+      "defaulted": [
+        "fleet_configuration"
+      ]
+    },
+    "site": {
+      "encrypted": [
+        "name",
+        "url",
+        "origin"
+      ],
+      "clear": [
+        "site_id",
+        "session_id",
+        "machine_id",
+        "status",
+        "created_at_ms"
+      ],
+      "local": []
+    },
+    "share_item": {
+      "encrypted": [
+        "title",
+        "subtitle",
+        "path",
+        "url",
+        "mime_type",
+        "image_dimensions"
+      ],
+      "defaulted": [
+        "image_dimensions"
+      ],
+      "clear": [
+        "share_id",
+        "machine_id",
+        "kind",
+        "project_id",
+        "session_id",
+        "auto_open",
+        "created_at_ms"
+      ],
+      "local": []
+    },
+    "inbox_item": {
+      "encrypted": [
+        "thread_key",
+        "thread_title",
+        "title",
+        "body",
+        "answer",
+        "answer_data",
+        "payload"
+      ],
+      "defaulted": [
+        "answer_data"
+      ],
+      "clear": [
+        "item_id",
+        "kind",
+        "session_id",
+        "machine_id",
+        "project_id",
+        "severity",
+        "created_at_ms",
+        "read_at_ms",
+        "answered_at_ms",
+        "muted",
+        "repeat_count",
+        "last_repeat_ms"
+      ],
+      "local": []
+    },
+    "worktree": {
+      "encrypted": [
+        "path",
+        "git_root",
+        "branch",
+        "target_branch",
+        "head",
+        "locked_by",
+        "last_owner_session_id"
+      ],
+      "clear": [
+        "worktree_id",
+        "project_id",
+        "machine_id",
+        "kind",
+        "state",
+        "hidden",
+        "worktree_deleted",
+        "created_at_ms",
+        "last_active_ms",
+        "managed",
+        "remove_after_ms"
+      ],
+      "local": [],
+      "defaulted": [
+        "locked_by",
+        "last_owner_session_id"
+      ]
+    },
+    "local_server": {
+      "encrypted": [
+        "cwd",
+        "host",
+        "framework",
+        "name",
+        "url",
+        "bundle_url",
+        "hmr_url"
+      ],
+      "clear": [
+        "server_id",
+        "machine_id",
+        "project_id",
+        "pid",
+        "scheme",
+        "port",
+        "last_seen_ms"
+      ],
+      "local": []
+    },
+    "task_assignment": {
+      "encrypted": [
+        "title",
+        "parent_id",
+        "assignees",
+        "sessions",
+        "labels",
+        "blocked_by",
+        "extra"
+      ],
+      "defaulted": [
+        "labels",
+        "blocked_by",
+        "extra"
+      ],
+      "clear": [
+        "id",
+        "machine_id",
+        "status",
+        "claimed_by",
+        "updated_at",
+        "active_ancestor",
+        "hot",
+        "project",
+        "priority",
+        "created_at"
+      ],
+      "local": []
+    },
+    "task": {
+      "encrypted": [
+        "title",
+        "body",
+        "active_form",
+        "assignees",
+        "labels",
+        "parent_id",
+        "blocked_by",
+        "placement",
+        "backend",
+        "sessions",
+        "commits",
+        "recovery_ref",
+        "evidence",
+        "links",
+        "extra"
+      ],
+      "clear": [
+        "id",
+        "machine_id",
+        "project",
+        "status",
+        "priority",
+        "claimed_by",
+        "claimed_at",
+        "created_at",
+        "updated_at"
+      ],
+      "local": []
+    },
+    "cloud_source_cursor": {
+      "encrypted": [],
+      "clear": [
+        "source_id",
+        "through_seq",
+        "sequence_epoch"
+      ],
+      "local": []
+    },
+    "cloud_command": {
+      "encrypted": [],
+      "clear": [
+        "command_id",
+        "machine_id",
+        "session_id",
+        "kind",
+        "requesting_device_id",
+        "state",
+        "created_at_ms",
+        "acknowledged_at_ms",
+        "envelope",
+        "acknowledgement"
+      ],
+      "local": []
+    },
+    "cloud_machine_route": {
+      "encrypted": [],
+      "clear": [
+        "machine_id",
+        "tunnel_origin",
+        "tailscale_origins",
+        "machine_public_key",
+        "encryption_key_fingerprint",
+        "online_until_ms",
+        "updated_at_ms",
+        "interval_ms",
+        "source_head_seq",
+        "source_sequence_epoch",
+        "daemon_state"
+      ],
+      "local": [],
+      "retired": [
+        "lan_origins"
+      ]
+    },
+    "fleet_loop": {
+      "encrypted": [],
+      "clear": [
+        "loop_id",
+        "revision",
+        "title",
+        "definition",
+        "enabled",
+        "interval_ms",
+        "retry_delay_ms",
+        "timeout_ms",
+        "lease_ms",
+        "alert_after_failures",
+        "state",
+        "next_run_at_ms",
+        "lease_owner_machine_id",
+        "lease_token",
+        "lease_expires_at_ms",
+        "run_number",
+        "consecutive_failures",
+        "last_started_at_ms",
+        "last_finished_at_ms",
+        "last_machine_id",
+        "last_session_id",
+        "last_task_id",
+        "last_error",
+        "updated_at_ms"
+      ],
+      "local": []
+    },
+    "fleet_task": {
+      "encrypted": [],
+      "clear": [
+        "id",
+        "project",
+        "version",
+        "status",
+        "claimed_by",
+        "updated_at",
+        "record"
+      ],
+      "local": []
+    }
+  },
+  "sqliteIndexes": {
+    "session": [
+      [
+        "state",
+        "exited_at_ms",
+        "id"
+      ],
+      [
+        "machine_id",
+        "exited_at_ms",
+        "id"
+      ],
+      [
+        "state",
+        "last_state_change_ms",
+        "id"
+      ],
+      [
+        "agent",
+        "last_state_change_ms",
+        "id"
+      ]
+    ],
+    "session_roster": [
+      [
+        "state",
+        "last_state_change_ms",
+        "id"
+      ]
+    ],
+    "session_wait": [
+      [
+        "session_id",
+        "started_at_ms",
+        "id"
+      ]
+    ],
+    "message": [
+      [
+        "session_id",
+        "seq",
+        "id"
+      ]
+    ],
+    "transcript_part": [
+      [
+        "session_id",
+        "seq",
+        "id"
+      ]
+    ],
+    "turn": [
+      [
+        "session_id",
+        "seq",
+        "id"
+      ]
+    ],
+    "summary_chunk": [
+      [
+        "session_id",
+        "seq",
+        "id"
+      ]
+    ],
+    "task_assignment": [
+      [
+        "updated_at",
+        "id"
+      ],
+      [
+        "status",
+        "updated_at",
+        "id"
+      ],
+      [
+        "active_ancestor",
+        "updated_at",
+        "id"
+      ],
+      [
+        "hot",
+        "updated_at",
+        "id"
+      ]
+    ],
+    "task": [
+      [
+        "updated_at",
+        "id"
+      ],
+      [
+        "status",
+        "updated_at",
+        "id"
+      ],
+      [
+        "project",
+        "updated_at",
+        "id"
+      ],
+      [
+        "claimed_by",
+        "updated_at",
+        "id"
+      ]
+    ],
+    "fleet_task": [
+      [
+        "updated_at",
+        "id"
+      ],
+      [
+        "project",
+        "updated_at",
+        "id"
+      ]
+    ],
+    "share_item": [
+      [
+        "session_id",
+        "created_at_ms",
+        "share_id"
+      ],
+      [
+        "created_at_ms",
+        "share_id"
+      ],
+      [
+        "machine_id",
+        "created_at_ms",
+        "share_id"
+      ],
+      [
+        "kind",
+        "created_at_ms",
+        "share_id"
+      ]
+    ],
+    "inbox_item": [
+      [
+        "last_repeat_ms",
+        "item_id"
+      ],
+      [
+        "kind",
+        "last_repeat_ms",
+        "item_id"
+      ],
+      [
+        "kind",
+        "read_at_ms",
+        "last_repeat_ms",
+        "item_id"
+      ],
+      [
+        "session_id",
+        "last_repeat_ms",
+        "item_id"
+      ]
+    ],
+    "worktree": [
+      [
+        "worktree_deleted",
+        "last_active_ms",
+        "worktree_id"
+      ],
+      [
+        "project_id",
+        "worktree_deleted",
+        "last_active_ms",
+        "worktree_id"
+      ],
+      [
+        "last_active_ms",
+        "worktree_id"
+      ]
+    ],
+    "site": [
+      [
+        "created_at_ms",
+        "site_id"
+      ],
+      [
+        "session_id",
+        "created_at_ms",
+        "site_id"
+      ]
+    ],
+    "cloud_command": [
+      [
+        "machine_id",
+        "state",
+        "created_at_ms",
+        "command_id"
+      ]
+    ]
+  },
+  "tables": {
+    "session": {
+      "name": "session",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "worktree_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "pid": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "command": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "launch_account": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "cwd": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "scope": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "harness": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "headless": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "agent": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "permissions": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "runner": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "execution_target": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "runner_mode": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "runner_options": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "runner_schema": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "agent_commands": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "launch_receipt": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "config_revision": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "parent_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "successor_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "workflow": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "state": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "live": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "awaiting_answer": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "awaiting_answer_has_options": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "pending_question": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "summarize_available": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "summarizer_status": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "paused": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "held_mail": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "chat_controls": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "slug": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "model": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "effort": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "activity_status": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_action": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "lifecycle_cause": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "lifecycle_events": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "last_action_ts_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "last_agent_message_ts_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "started_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "exited_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "last_state_change_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_headline": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_slug": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_body": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_seq": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_ts_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_delta_title": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_suggested_replies": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_status": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_status_confidence": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "latest_summary_waiting_on": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "skills": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "roster_hidden": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "session_roster": {
+      "name": "session_roster",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "state": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "agent": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_state_change_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "metadata": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "session_wait": {
+      "name": "session_wait",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "label": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "started_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "message": {
+      "name": "message",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "body": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "sender": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "status": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "options": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "ts_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "transcript_part": {
+      "name": "transcript_part",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "source_first_seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "source_last_seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "ts_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "turn_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "preview": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "detail_kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "detail_bytes": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "options": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "activity_count": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "activity_summary": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "activity_items": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "truncated": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "content_digest": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "turn": {
+      "name": "turn",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "summary_json": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "ts_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "summary_chunk": {
+      "name": "summary_chunk",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "ts_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "chunk": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "project": {
+      "name": "project",
+      "columns": {
+        "project_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "color_slot": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "name": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "cwd": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "git_root": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "root_commit": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "branch": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "head": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "scope": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "project_id"
+      ]
+    },
+    "project_git_overview": {
+      "name": "project_git_overview",
+      "columns": {
+        "project_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "repo_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "branch": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "head": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "checked_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "commits": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "pace": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "project_id"
+      ]
+    },
+    "machine": {
+      "name": "machine",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "label": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "online": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "last_seen_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "role": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "load_1m": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "cores": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "battery_percent": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "memory_pressure": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "cpu_idle_percent": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "gpu_busy_percent": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "memory_available_bytes": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "disk_free_bytes": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "home_disk_free_bytes": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "windows": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "live_sessions": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "sampled_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "retention_armed": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "retention_over_budget_bytes": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "retention_planned_reclaim_bytes": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "retention_planned_victim_count": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "retention_last_error": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "coordinator_enabled": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "coordinator_session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "coordinator_agent_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "speech_config": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "messenger_overview": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "task_counts": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "launch_admission": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "machine_storage": {
+      "name": "machine_storage",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "volumes": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "machine_resource_history": {
+      "name": "machine_resource_history",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "points": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "machine_dashboard": {
+      "name": "machine_dashboard",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "updated_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "metrics": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "machine_account": {
+      "name": "machine_account",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "providers": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "harness_versions": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "mutation_receipt": {
+      "name": "mutation_receipt",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "state": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "error": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "result": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "machine_task_slots": {
+      "name": "machine_task_slots",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "lanes": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "machine_agent": {
+      "name": "machine_agent",
+      "columns": {
+        "machine_agent_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "agent_key": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "label": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "adapter": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "runners": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "available": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "config_revision": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_agent_id"
+      ]
+    },
+    "machine_config_catalog": {
+      "name": "machine_config_catalog",
+      "columns": {
+        "machine_config_catalog_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "agent_catalog": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "workflow_catalog": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "fleet_configuration": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_config_catalog_id"
+      ]
+    },
+    "site": {
+      "name": "site",
+      "columns": {
+        "site_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "name": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "url": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "origin": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "status": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "created_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "site_id"
+      ]
+    },
+    "share_item": {
+      "name": "share_item",
+      "columns": {
+        "share_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "subtitle": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "path": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "url": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "mime_type": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "image_dimensions": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "auto_open": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "created_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "share_id"
+      ]
+    },
+    "inbox_item": {
+      "name": "inbox_item",
+      "columns": {
+        "item_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "thread_key": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "thread_title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "body": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "severity": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "payload": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "created_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "read_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "answered_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "answer": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "answer_data": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "muted": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "repeat_count": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "last_repeat_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "item_id"
+      ]
+    },
+    "worktree": {
+      "name": "worktree",
+      "columns": {
+        "worktree_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "state": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "path": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "git_root": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "branch": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "target_branch": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "head": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "hidden": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "worktree_deleted": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "created_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "last_active_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "managed": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "locked_by": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_owner_session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "remove_after_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "worktree_id"
+      ]
+    },
+    "local_server": {
+      "name": "local_server",
+      "columns": {
+        "server_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "project_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "pid": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "cwd": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "scheme": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "host": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "port": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "framework": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "name": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "url": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "bundle_url": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "hmr_url": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_seen_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "server_id"
+      ]
+    },
+    "task": {
+      "name": "task",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "project": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "status": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "body": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "active_form": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "assignees": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "labels": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "priority": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "parent_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "blocked_by": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "placement": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "backend": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "claimed_by": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "claimed_at": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "sessions": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "commits": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "recovery_ref": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "evidence": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "links": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "extra": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "created_at": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "updated_at": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "task_assignment": {
+      "name": "task_assignment",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "project": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "status": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "priority": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "parent_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "active_ancestor": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "hot": {
+          "type": "boolean",
+          "optional": true,
+          "customType": null
+        },
+        "claimed_by": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "assignees": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "labels": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "blocked_by": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "sessions": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "extra": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "created_at": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "updated_at": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    },
+    "cloud_source_cursor": {
+      "name": "cloud_source_cursor",
+      "columns": {
+        "source_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "through_seq": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "sequence_epoch": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "source_id"
+      ]
+    },
+    "cloud_command": {
+      "name": "cloud_command",
+      "columns": {
+        "command_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "kind": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "requesting_device_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "state": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "created_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "acknowledged_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "envelope": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "acknowledgement": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "command_id"
+      ]
+    },
+    "cloud_machine_route": {
+      "name": "cloud_machine_route",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "tunnel_origin": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "tailscale_origins": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "machine_public_key": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "encryption_key_fingerprint": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "online_until_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "updated_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "interval_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "source_head_seq": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "source_sequence_epoch": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "daemon_state": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
+      ]
+    },
+    "fleet_loop": {
+      "name": "fleet_loop",
+      "columns": {
+        "loop_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "revision": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "title": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "definition": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "enabled": {
+          "type": "boolean",
+          "optional": false,
+          "customType": null
+        },
+        "interval_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "retry_delay_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "timeout_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "lease_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "alert_after_failures": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "state": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "next_run_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "lease_owner_machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "lease_token": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "lease_expires_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "run_number": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "consecutive_failures": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "last_started_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "last_finished_at_ms": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
+        "last_machine_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_session_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_task_id": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "last_error": {
+          "type": "json",
+          "optional": true,
+          "customType": null
+        },
+        "updated_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "loop_id"
+      ]
+    },
+    "fleet_task": {
+      "name": "fleet_task",
+      "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "project": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "version": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "status": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "claimed_by": {
+          "type": "string",
+          "optional": true,
+          "customType": null
+        },
+        "updated_at": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "record": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "id"
+      ]
+    }
+  }
+}

@@ -1,0 +1,28 @@
+/* the accessory crossfades between the recent chats and the selection: the
+   old row fades out, then the new one fades in */
+.tm-shell-accessory {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  user-select: none;
+  transition: opacity 140ms ease-in-out, display 140ms allow-discrete;
+}
+
+.tm-shell-accessory:not([data-open]) {
+  display: none;
+  opacity: 0;
+}
+
+.tm-shell-accessory[data-open] {
+  transition-delay: 140ms;
+}
+
+@starting-style {
+  .tm-shell-accessory[data-open] {
+    opacity: 0;
+  }
+}
+

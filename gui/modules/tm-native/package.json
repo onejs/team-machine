@@ -1,0 +1,11 @@
+{
+  "name": "tm-native",
+  "version": "0.0.1",
+  "description": "Team Machine native terminal and screen sharing.",
+  "main": "src/index",
+  "license": "MIT",
+  "author": "Team Machine",
+  "homepage": "https://github.com/ghostty-org/ghostty",
+  "private": true,
+  "types": "src/index.ios.tsx"
+}

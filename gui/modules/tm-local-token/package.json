@@ -1,0 +1,10 @@
+{
+  "name": "tm-local-token",
+  "version": "0.0.1",
+  "description": "Team Machine local daemon credentials.",
+  "main": "src/index",
+  "types": "src/index.ts",
+  "license": "MIT",
+  "author": "Team Machine",
+  "private": true
+}

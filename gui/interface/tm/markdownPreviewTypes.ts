@@ -1,0 +1,13 @@
+import type { MarkdownProps } from 'one/markdown'
+import type { RestoredScroll } from './restoredScroll'
+
+export type MarkdownPreviewProps = {
+  source: string
+  topInset?: number
+  bottomInset?: number
+  transparent?: boolean
+  fitContent?: boolean
+  renderBlock?: MarkdownProps['renderBlock']
+  // where the preview's own scroller restores to; unused with fitContent, whose caller scrolls.
+  scroll?: RestoredScroll
+}

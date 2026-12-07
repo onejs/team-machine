@@ -1,0 +1,56 @@
+HTTP/1.1 200 OK
+X-Content-Type-Options: nosniff
+Surrogate-Control: no-store
+Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate
+Pragma: no-cache
+Expires: 0
+X-Metro-Files-Changed-Count: 0
+X-Metro-Delta-ID: b3c902a772ffffde
+Content-Location: http://localhost:8088/index.bundle//&platform=ios&dev=true
+Content-Type: application/javascript; charset=UTF-8
+Last-Modified: Fri, 22 May 2026 21:21:41 GMT
+Content-Length: 44980727
+Vary: Accept-Encoding
+Date: Fri, 22 May 2026 23:42:16 GMT
+Connection: keep-alive
+Keep-Alive: timeout=30
+
+var __BUNDLE_START_TIME__=globalThis.nativePerformanceNow?nativePerformanceNow():Date.now(),__DEV__=true,process=globalThis.process||{},__METRO_GLOBAL_PREFIX__='',__requireCycleIgnorePatterns=[/(^|\/|\\)node_modules($|\/|\\)/];process.env=process.env||{};process.env.NODE_ENV=process.env.NODE_ENV||"development";
+/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {});
+(function (global) {
+  "use strict";
+
+  global.__r = metroRequire;
+  global[`${__METRO_GLOBAL_PREFIX__}__d`] = define;
+  global.__c = clear;
+  global.__registerSegment = registerSegment;
+  var modules = clear();
+  var EMPTY = {};
+  var CYCLE_DETECTED = {};
+  var _ref = {},
+    hasOwnProperty = _ref.hasOwnProperty;
+  if (__DEV__) {
+    global.$RefreshReg$ = function () {};
+    global.$RefreshSig$ = function () {
+      return function (type) {
+        return type;
+      };
+    };
+  }
+  function clear() {
+    modules = new Map();
+    return modules;
+  }
+  if (__DEV__) {
+    var verboseNamesToModuleIds = new Map();
+    var getModuleIdForVerboseName = function getModuleIdForVerboseName(verboseName) {
+      var moduleId = verboseNamesToModuleIds.get(verboseName);
+      if (moduleId == null) {
+        throw new Error(`Unknown named module: "${verboseName}"`);
+      }
+      return moduleId;
+    };
+    var initializingModuleIds = [];
+  }
+  function define(factory, moduleId, dependencyMap) {
+    if (modules.has(moduleId)) {

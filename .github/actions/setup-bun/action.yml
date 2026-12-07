@@ -1,0 +1,13 @@
+name: Setup Bun
+description: Install the repository Bun version into a job-local home
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      env:
+        # replacing a previously executed signed binary in the shared user home
+        # leaves macOS with a stale attached signature and the kernel kills Bun.
+        HOME: ${{ runner.temp }}/team-machine-bun-home
+      with:
+        bun-version-file: gui/package.json

@@ -1,0 +1,32 @@
+[package]
+name = "tm-machine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+test-support = ["dep:tempfile"]
+
+[dependencies]
+anyhow = "1.0.102"
+base64 = "0.22.1"
+aws-lc-rs = { version = "1.18.2", default-features = false, features = ["non-fips"] }
+core-foundation = "0.10.1"
+libc = "0.2.186"
+rand = "0.9"
+schemars = "1.2.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_ignored = "0.1"
+serde_path_to_error = "0.1"
+serde_json = "1.0.149"
+tempfile = { version = "3.27.0", optional = true }
+tracing = "0.1"
+utoipa = "5.5.0"
+zeroize = "1"
+
+[dev-dependencies]
+x25519-dalek = "2.0.1"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

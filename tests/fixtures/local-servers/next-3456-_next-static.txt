@@ -1,0 +1,9 @@
+HTTP/1.1 308 Permanent Redirect
+location: /_next/static
+Refresh: 0;url=/_next/static
+Date: Fri, 22 May 2026 23:45:03 GMT
+Connection: keep-alive
+Keep-Alive: timeout=5
+Transfer-Encoding: chunked
+
+/_next/static

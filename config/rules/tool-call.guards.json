@@ -1,0 +1,67 @@
+[
+  {
+    "id": "detached-builds",
+    "match": "/(?x)(?:^|[\\n;&|()])\\s*(?:\\S*\\/)?(?:\n    (?:\\S*\\/)?tm\\s+(?:exec\\b|run\\s[^\\n;&|]*?--(?:wait|window)\\b)[^\\n;&|]*?\\s--\\s+(?:\\S*\\/)?(?:cargo|cargo\\.sh)\\s+(?:build|check|clippy|nextest|test)\\b\n    |(?:\\S*\\/)?tm\\s+(?:exec\\b|run\\s[^\\n;&|]*?--(?:wait|window)\\b)[^\\n;&|]*?\\s--\\s+(?:\\S*\\/)?(?:bun|npm|pnpm|yarn)\\s+(?:run\\s+)?(?:build(?::[\\w:-]+)?|test(?::[\\w:-]+)?)\\s*(?:$|[\\n;&|])\n    |(?:\\S*\\/)?tm\\s+(?:exec\\b|run\\s[^\\n;&|]*?--(?:wait|window)\\b)[^\\n;&|]*?\\s--\\s+(?:\\S*\\/)?(?:ctest|pytest|vitest)\\s*(?:$|[\\n;&|])\n    |(?:\\S*\\/)?tm\\s+(?:exec\\b|run\\s[^\\n;&|]*?--(?:wait|window)\\b)[^\\n;&|]*?\\s--\\s+(?:\\S*\\/)?(?:cmake\\s+--build|ninja|xcodebuild\\s+[^\\n;&|]*\\b(?:build|test|archive))\\b\n    |tm\\s+window\\s+run\\s+(?:heavy|quiet)\\b\n    |tm\\s+run\\b[^\\n;&|]*?\\s--window(?:\\s+|=)(?:heavy|quiet)\\b\n)/",
+    "shell_aware": true,
+    "detached_ok": true,
+    "say": "A blocking build ties up the tool turn. Run `tm wait --exec '<command>' --timeout <duration>` from the same directory to wake on its exit."
+  },
+  {
+    "id": "detached-timeouts",
+    "match": "/(?x)\\A\\s*(?:\n        \\S+[^\\n]*?\\s--timeout\n        |(?:\\S*/)?tm\\s+(?:run|r)\\b[^\\n]*?\\s--wait-timeout\n    )(?:=|\\s+)0*(?:\n        (?:[2-9]|[1-9][0-9]+)(?:m(?:in|ins)?)\n        |(?:[1-9][0-9]*)(?:h(?:r|rs)?|d(?:ay|ays)?|w(?:k|ks)?)\n        |(?:1[2-9][0-9]|[2-9][0-9]{2}|[1-9][0-9]{3,})(?:s(?:ec|ecs)?)?\n    )(?:[0-9]+[a-z]+)*(?:\\s|$)/",
+    "unless": "/\\A[^\\n;&|]*?(?:^|\\s)(?:\\S*\\/)?tm\\s+wait\\b/",
+    "shell_aware": true,
+    "detached_ok": true,
+    "per_command": true,
+    "say": "A long timeout holds the tool turn open. Run `tm wait --exec '<command>' --timeout <duration>` with a wait deadline longer than the command deadline."
+  },
+  {
+    "id": "git-reset",
+    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:sudo\\s+|env\\s+\\S+\\s+)*git\\s+(?:-C\\s+\\S+\\s+)?reset\\b/",
+    "shell_aware": true,
+    "say": "Git reset can discard working-tree changes. Run `git restore -- <file>` for the specific file you intend to restore."
+  },
+  {
+    "id": "recursive-deletion",
+    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:(?:sudo|doas|command|nohup|nice|timeout|exec)\\s+|env(?:\\s+\\S+=\\S+|\\s+-[a-zA-Z0-9]+)*\\s+)*(?:(?:\\S*/)?rm\\s+(?:--[a-zA-Z0-9_-]+\\s+|-[a-zA-Z0-9]+\\s+)*-[a-zA-Z0-9]*[rR][a-zA-Z0-9]*\\b|(?:\\S*/)?rm\\s+(?:--[a-zA-Z0-9_-]+\\s+|-[a-zA-Z0-9]+\\s+)*--recursive\\b|(?:\\S*/)?find\\b[^\\n;|&`]*?\\s-(?:delete|(?:exec|execdir|ok|okdir)\\s+(?:\\S*/)?rm\\b)|(?:\\S*/)?xargs\\b[^\\n;|&`]*?\\s(?:\\S*/)?rm\\b)/",
+    "shell_aware": true,
+    "allow_inside_cwd": true,
+    "protected_roots": [
+      "/tmp",
+      "/private/tmp",
+      "/var/folders",
+      "/private/var/folders"
+    ],
+    "say": "Recursive deletion is limited to the working directory to protect other projects and shared scratch. For a directory you own, run `cd /absolute/parent && rm -rf child` with a parent under your home and an exact child name."
+  },
+  {
+    "id": "force-push",
+    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:sudo\\s+|env\\s+\\S+\\s+)*git\\s+(?:-C\\s+\\S+\\s+)?push\\b[^\\n;|&]*(?:--force\\b|\\s-f\\b)/",
+    "shell_aware": true,
+    "say": "Force-pushing can erase commits others pushed. Run `git pull --no-rebase`, then `git push`."
+  },
+  {
+    "id": "unbounded-home-walk",
+    "match": "/(?m)(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:(?:sudo|command)\\s+|env\\s+\\S+\\s+)*(?:\\S*\\/)?(?:find|fd|rg|grep|egrep|fgrep|du)\\b[^\\n;&|]*(?:^|\\s)(?:(?:\\/(?:Users|home)(?:\\/[^\\s\\/;&|]+)?|\\/System\\/Volumes\\/Data|~|\\$HOME|\\$\\{HOME\\})\\/?|\\/)(?:\\s|$)/",
+    "shell_aware": true,
+    "say": "This search would walk unrelated projects and dependency trees. Run `rg <pattern> <project-directory>` to scope it."
+  },
+  {
+    "id": "pkill-pattern",
+    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:sudo\\s+)?pkill\\s+(?:-[a-zA-Z]+\\s+)*-[a-zA-Z]*f\\b/",
+    "shell_aware": true,
+    "say": "Matching a full command line can kill unrelated processes. Run `ps -eo pid,args` to find the process, then `kill <pid>`."
+  },
+  {
+    "id": "whole-worktree-restore",
+    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*git\\s+(?:-C\\s+\\S+\\s+)?(?:checkout|restore)\\s+(?:HEAD\\s+)?(?:--\\S*\\s+|-\\S+\\s+)*\\.(?:\\s|$)/",
+    "shell_aware": true,
+    "say": "Restoring the entire checkout discards uncommitted changes across the repository. Run `git restore -- <file>` for the file you intend to restore."
+  },
+  {
+    "id": "git-clean",
+    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*git\\s+(?:-C\\s+\\S+\\s+)?clean\\b[^\\n;|&]*\\s-[a-zA-Z]*f/",
+    "shell_aware": true,
+    "say": "Git clean can permanently delete untracked work. Run `git clean -nd` to preview, then remove named files with `rm -- <file>`."
+  }
+]

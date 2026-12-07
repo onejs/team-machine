@@ -1,0 +1,4 @@
+export const MOBILE_BACK_CHIP_SIZE = 34
+export const MOBILE_BACK_CARET_SIZE = 17
+export const MOBILE_CONNECTION_DOT_SIZE = 8
+

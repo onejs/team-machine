@@ -1,0 +1,684 @@
+//! Cadence and durable last-run stamps for scheduled hooks.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tm_policy::hooks::{Hook, HookEvent, HookOptions};
+
+use crate::hooks::{HookEnvelope, events, runner};
+use crate::scripts::standing;
+
+/// how often the loop re-reads the schedule and checks what is due.
+const POLL_SECS: u64 = 60;
+/// default run timeout when an entry names none.
+const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// last lines of each output stream kept in a failure mail.
+const TAIL_LINES: usize = 40;
+const FAILURE_SIGNATURE_LINES: usize = 3;
+/// sender recorded on every scheduled-command mail.
+const MAIL_FROM: &str = "scheduled-command";
+pub(crate) const COMMAND_ID_ENV: &str = "TM_SCHEDULED_COMMAND_ID";
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ScheduledCommand {
+    pub id: String,
+    #[serde(default)]
+    pub machines: Vec<String>,
+    pub cwd: String,
+    pub command: Vec<String>,
+    pub every_secs: u64,
+    pub recipient: String,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default, rename = "background")]
+    _background: bool,
+}
+
+pub(crate) fn parse_schedule(text: &str) -> Result<Vec<ScheduledCommand>> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        commands: Vec<ScheduledCommand>,
+    }
+    let file: File = serde_json::from_str(text).context("decode scheduled-commands schedule")?;
+    let mut seen = HashSet::new();
+    for (index, entry) in file.commands.iter().enumerate() {
+        anyhow::ensure!(
+            !entry.id.trim().is_empty(),
+            "scheduled command #{index} has no id"
+        );
+        anyhow::ensure!(
+            seen.insert(entry.id.clone()),
+            "duplicate scheduled command id `{}`",
+            entry.id
+        );
+        anyhow::ensure!(
+            !entry.command.is_empty(),
+            "scheduled command `{}` names no command",
+            entry.id
+        );
+        anyhow::ensure!(
+            !entry.cwd.trim().is_empty(),
+            "scheduled command `{}` names no cwd",
+            entry.id
+        );
+        anyhow::ensure!(
+            !entry.recipient.trim().is_empty(),
+            "scheduled command `{}` names no recipient",
+            entry.id
+        );
+        anyhow::ensure!(
+            entry.every_secs > 0,
+            "scheduled command `{}` has every_secs 0; remove the entry to disable it",
+            entry.id
+        );
+        anyhow::ensure!(
+            !entry.machines.is_empty(),
+            "scheduled command `{}` names no machines",
+            entry.id
+        );
+    }
+    Ok(file.commands)
+}
+
+pub(crate) struct ScheduleEntry {
+    pub hook: Hook,
+    pub base: PathBuf,
+    pub(crate) key: String,
+}
+
+impl ScheduleEntry {
+    pub(crate) fn options(&self) -> &HookOptions {
+        runner::options(&self.hook).expect("schedule entries have an executable operation")
+    }
+}
+
+pub(crate) fn load_schedule(home: &Path) -> Result<Vec<ScheduleEntry>> {
+    load_entries(home, false)
+}
+
+fn load_entries(home: &Path, standing: bool) -> Result<Vec<ScheduleEntry>> {
+    let snapshot = crate::config_engine::runtime_global_snapshot()?;
+    let entries: Vec<_> = snapshot
+        .hooks
+        .iter()
+        .filter(|entry| {
+            entry.value.event == HookEvent::Schedule
+                || (standing && entry.value.event == HookEvent::Standing)
+        })
+        .map(|entry| ScheduleEntry {
+            hook: entry.value.clone(),
+            key: entry.id.clone(),
+            base: home.to_path_buf(),
+        })
+        .collect();
+    Ok(entries)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleDefinition {
+    id: String,
+    every_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cron: Option<String>,
+    in_scope: bool,
+    recipient: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ScheduleStatus {
+    #[serde(flatten)]
+    definition: ScheduleDefinition,
+    last_run_ms: Option<u64>,
+    next_fire_ms: Option<u64>,
+}
+
+fn schedule_definition(entry: &ScheduleEntry, label: &str, machine_id: &str) -> ScheduleDefinition {
+    let options = entry.options();
+    ScheduleDefinition {
+        id: entry.hook.id.clone(),
+        every_secs: options.every.map_or(0, |every| every.0.as_secs()),
+        cron: options.cron.as_ref().map(|cron| cron.pattern.to_string()),
+        in_scope: runner::machine_matches(options, machine_id, label),
+        recipient: options.notify.clone().unwrap_or_default(),
+    }
+}
+
+pub(crate) fn schedule_definitions(
+    label: &str,
+    machine_id: &str,
+) -> Result<Option<Vec<ScheduleDefinition>>> {
+    let home = crate::paths::login_home_dir()?;
+    let entries = load_schedule(&home)?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        entries
+            .iter()
+            .map(|entry| schedule_definition(entry, label, machine_id))
+            .collect(),
+    ))
+}
+
+pub(crate) fn schedule_status_for_entries(
+    schedule: Vec<ScheduleEntry>,
+    label: &str,
+    machine_id: &str,
+) -> Result<Vec<ScheduleStatus>> {
+    let store = LastRunStore::open(&last_run_path()?);
+    let now = crate::events::now_ms();
+    Ok(schedule
+        .into_iter()
+        .map(|entry| {
+            let last = store.last(&entry.key);
+            ScheduleStatus {
+                definition: schedule_definition(&entry, label, machine_id),
+                last_run_ms: last,
+                next_fire_ms: next_fire_ms(&entry, last, now),
+            }
+        })
+        .collect())
+}
+
+fn tail_lines(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.len().saturating_sub(TAIL_LINES);
+    lines[start..].join("\n")
+}
+
+fn failure_signature(result: &runner::Run, reason: &str) -> Result<String> {
+    let mut first_lines = Vec::new();
+    let lines = || {
+        result
+            .stderr
+            .lines()
+            .chain(result.stdout.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(crate::mailbox::strip_terminal_controls)
+    };
+    first_lines.extend(
+        lines()
+            .filter(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("error:") || lower.contains("fatal:") || lower.starts_with("error ")
+            })
+            .take(FAILURE_SIGNATURE_LINES),
+    );
+    if first_lines.is_empty() {
+        first_lines.extend(lines().take(FAILURE_SIGNATURE_LINES));
+    }
+    Ok(crate::federation::sha256_hex(&serde_json::to_vec(&(
+        reason,
+        first_lines,
+    ))?))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LastRunFile {
+    #[serde(default)]
+    runs: HashMap<String, u64>,
+}
+
+pub(crate) fn last_run_path() -> Result<PathBuf> {
+    Ok(crate::paths::state_dir()?
+        .join("scheduled-commands")
+        .join("last-run.json"))
+}
+
+pub(crate) struct LastRunStore {
+    path: PathBuf,
+    runs: HashMap<String, u64>,
+}
+
+impl LastRunStore {
+    /// an unreadable stamp file reads as never-ran (and the next record
+    /// overwrites it), so corrupt state delays one cadence instead of
+    /// stopping the schedule.
+    pub(crate) fn open(path: &Path) -> Self {
+        let runs = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LastRunFile>(&bytes).ok())
+            .map(|file| file.runs)
+            .unwrap_or_default();
+        Self {
+            path: path.to_path_buf(),
+            runs,
+        }
+    }
+
+    pub(crate) fn last(&self, id: &str) -> Option<u64> {
+        self.runs.get(id).copied()
+    }
+
+    pub(crate) fn record(&mut self, id: &str, now_ms: u64) -> Result<()> {
+        // the shared lock spans re-read, merge and replace, so a stale open
+        // recording one entry keeps a concurrent entry's stamp instead of
+        // replacing the whole file from memory. the lock spans only this
+        // call, never the command the fire runs afterward.
+        let _guard = crate::session_id::FileLock::acquire(&self.path.with_extension("lock"))
+            .with_context(|| format!("locking {}", self.path.display()))?;
+        let mut fresh = Self::open(&self.path);
+        fresh.runs.insert(id.to_string(), now_ms);
+        let bytes = serde_json::to_vec_pretty(&LastRunFile {
+            runs: fresh.runs.clone(),
+        })
+        .context("serialize scheduled-commands last-run")?;
+        crate::paths::atomic_write_private(&self.path, &bytes)
+            .context("write scheduled-commands last-run")?;
+        self.runs = fresh.runs;
+        Ok(())
+    }
+}
+
+fn due(entry: &ScheduleEntry, last_ms: Option<u64>, now_ms: u64) -> bool {
+    next_fire_ms(entry, last_ms, now_ms).is_some_and(|next| next <= now_ms)
+}
+
+pub(crate) fn next_fire_ms(
+    entry: &ScheduleEntry,
+    last_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    let options = entry.options();
+    if let Some(every) = options.every {
+        return Some(last_ms.map_or(now_ms, |last| {
+            last.saturating_add(every.0.as_millis() as u64)
+        }));
+    }
+    let cron = options.cron.as_ref()?;
+    if !cron.has_possible_date() {
+        return None;
+    }
+    // a new cron entry can run in its current minute. an existing one catches
+    // up once when a daemon restart or a quiet window delayed its next slot.
+    use chrono::{Datelike, Timelike};
+    let after = last_ms.unwrap_or(now_ms);
+    let mut candidate = after - after % 60_000;
+    if last_ms.is_some() {
+        candidate = candidate.checked_add(60_000)?;
+    }
+    let end = candidate.checked_add(8 * 366 * 24 * 60 * 60_000)?;
+    while candidate < end {
+        let local = chrono::DateTime::from_timestamp_millis(candidate.try_into().ok()?)?
+            .with_timezone(&chrono::Local);
+        let weekday = local.weekday().num_days_from_sunday();
+        if cron.matches(
+            local.minute(),
+            local.hour(),
+            local.day(),
+            local.month(),
+            weekday,
+        ) {
+            return Some(candidate);
+        }
+        let minutes = if cron.matches_hour(local.hour(), local.day(), local.month(), weekday) {
+            1
+        } else {
+            60 - local.minute()
+        };
+        candidate = candidate.checked_add(u64::from(minutes) * 60_000)?;
+    }
+    None
+}
+
+pub(crate) struct FireReport {
+    pub mailed: bool,
+    pub detail: String,
+}
+
+pub(crate) fn fire_entry(
+    entry: &ScheduleEntry,
+    machine_label: &str,
+    machine_id: &str,
+    store: &mut LastRunStore,
+    force: bool,
+) -> Result<FireReport> {
+    let id = &entry.hook.id;
+    let options = entry.options();
+    let failure_path = store
+        .path
+        .with_file_name("failures")
+        .join(crate::federation::sha256_hex(entry.key.as_bytes()));
+    let Some(_fire_lock) =
+        crate::session_id::FileLock::try_acquire(&failure_path.with_extension("lock"))?
+    else {
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{}` is already running", id),
+        });
+    };
+    let now = crate::events::now_ms();
+    *store = LastRunStore::open(&store.path);
+    if !force && !due(entry, store.last(&entry.key), now) {
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{id}` is not due"),
+        });
+    }
+    let Some(window) = crate::windows::BackgroundWindow::try_acquire_launch("scheduled command")?
+    else {
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{}` deferred for quiet window", id),
+        });
+    };
+    let started_ms = crate::events::now_ms();
+    let event = HookEnvelope::new(
+        HookEvent::Schedule,
+        started_ms,
+        None,
+        events::Schedule {
+            machine: machine_id.into(),
+        },
+    )?;
+    store.record(&entry.key, started_ms)?;
+    let result = runner::execute(&entry.hook, event, &entry.base, Some(window), false);
+    let observed_path = failure_path.with_extension("observed");
+    let mailed_path = failure_path.with_extension("mailed");
+    let reason = if result.receipt.exit == Some(75) {
+        None
+    } else {
+        result.receipt.error.as_deref()
+    };
+    let Some(reason) = reason else {
+        clear_failure_stamp(&observed_path)?;
+        if result.receipt.exit == Some(0) {
+            clear_failure_stamp(&mailed_path)?;
+            if let Some(recipient) = options.notify.as_deref().filter(|_| options.notify_success) {
+                send_notice(id, machine_label, recipient, started_ms, "succeeded")?;
+                return Ok(FireReport {
+                    mailed: true,
+                    detail: format!("`{id}` succeeded and mailed `{recipient}`"),
+                });
+            }
+        }
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{id}` ran silent"),
+        });
+    };
+    let Some(recipient) = options.notify.as_deref() else {
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{id}` failed: {reason}"),
+        });
+    };
+    let last_failure = match std::fs::read_to_string(&mailed_path) {
+        Ok(signature) => signature,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", mailed_path.display())),
+    };
+    let signature = failure_signature(&result, reason)?;
+    let mut body = reason.to_owned();
+    if !result.stdout.is_empty() || !result.stderr.is_empty() {
+        // keep one complete failure per entry: a warning-heavy tail is not
+        // enough to diagnose the command, and successful retries retain it.
+        let log_path = failure_path.with_extension("log");
+        let diagnostics = format!(
+            "[scheduled command {} on {machine_label}, started {started_ms}]\n\nstdout:\n{}\n\nstderr:\n{}",
+            id, result.stdout, result.stderr
+        );
+        let receipt = match crate::paths::atomic_write_private(&log_path, diagnostics.as_bytes()) {
+            Ok(()) => format!(
+                "Full failure output on {machine_label}: {}",
+                log_path.display()
+            ),
+            Err(error) => format!("Could not retain full failure output: {error:#}"),
+        };
+        for (name, output) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
+            let tail = tail_lines(output);
+            if !tail.trim().is_empty() {
+                body.push_str(&format!("\n\n{name}:\n{tail}"));
+            }
+        }
+        body.insert_str(0, &format!("{receipt}\n\n"));
+    }
+    let previous = match std::fs::read_to_string(&observed_path) {
+        Ok(signature) => signature,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", observed_path.display()));
+        }
+    };
+    if previous != signature {
+        crate::paths::atomic_write_private(&observed_path, signature.as_bytes())?;
+    }
+    if signature == last_failure {
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{}` repeated its last mailed failure", id),
+        });
+    }
+    if previous != signature {
+        return Ok(FireReport {
+            mailed: false,
+            detail: format!("`{}` is awaiting a repeat of its failure", id),
+        });
+    }
+    send_notice(id, machine_label, recipient, started_ms, &body)?;
+    crate::paths::atomic_write_private(&mailed_path, signature.as_bytes())?;
+    Ok(FireReport {
+        mailed: true,
+        detail: format!("`{id}` mailed to `{recipient}`"),
+    })
+}
+
+fn send_notice(
+    id: &str,
+    machine_label: &str,
+    recipient: &str,
+    started_ms: u64,
+    body: &str,
+) -> Result<()> {
+    let session_id = crate::session::resolve_id(recipient)
+        .with_context(|| format!("resolve scheduled hook recipient `{recipient}`"))?;
+    let session_id = crate::succession::current(&session_id)?;
+    let target = crate::commands::handoff::resolve_recipient(&session_id)?;
+    crate::commands::handoff::deliver_notice(
+        &target,
+        MAIL_FROM,
+        &format!("[scheduled hook {id} on {machine_label}] {body}"),
+        Some(&format!("scheduled-command:{id}:{started_ms}")),
+        crate::mailbox::NoticeDelivery::Routine,
+    )?;
+    Ok(())
+}
+
+fn clear_failure_stamp(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+pub(crate) async fn scheduled_commands_loop(
+    isolated: bool,
+    runtime: standing::Runtime,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    tracing::info!("scheduled-commands loop active");
+    if isolated {
+        tracing::info!("scheduled-commands idle: isolated daemons never run fleet schedules");
+        return;
+    }
+    let machine = match crate::machine::Machine::load_or_init() {
+        Ok(machine) => machine,
+        Err(error) => {
+            tracing::warn!("scheduled-commands disabled: machine identity unavailable: {error:#}");
+            return;
+        }
+    };
+    let label = machine.label().to_string();
+    let id = machine.id().to_string();
+    drop(machine);
+    let home = match crate::paths::login_home_dir() {
+        Ok(home) => home,
+        Err(error) => {
+            tracing::warn!("scheduled-commands disabled: cannot resolve home: {error:#}");
+            return;
+        }
+    };
+    let stamps = match last_run_path() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!("scheduled-commands disabled: no state dir: {error:#}");
+            return;
+        }
+    };
+    // the first tick runs at once, so a fresh deploy fires what is already
+    // due instead of waiting out a poll; later ticks wait the full poll.
+    let mut tick_secs = 0;
+    let mut config_warned = false;
+    let running: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let runtime = Arc::new(runtime);
+    let mut standing = standing::Running::default();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(tick_secs)) => {}
+            _ = shutdown.changed() => return,
+        }
+        tick_secs = POLL_SECS;
+        // re-read every tick: a context deploy changes the schedule with no
+        // daemon restart.
+        let schedule = match load_entries(&home, true) {
+            Ok(schedule) => {
+                config_warned = false;
+                schedule
+            }
+            Err(error) => {
+                if !config_warned {
+                    config_warned = true;
+                    tracing::warn!("scheduled hooks idle: {error:#}");
+                }
+                continue;
+            }
+        };
+        let (scripts, schedule): (Vec<_>, Vec<_>) = schedule
+            .into_iter()
+            .filter(|entry| runner::machine_matches(entry.options(), &id, &label))
+            .partition(|entry| entry.hook.event == HookEvent::Standing);
+        standing.reconcile(&scripts, &runtime);
+        // re-open every tick so a manual `tm workflow schedules run` between
+        // ticks delays the loop's next fire for that entry.
+        let store = LastRunStore::open(&stamps);
+        let now_ms = crate::events::now_ms();
+        for entry in schedule {
+            {
+                let mut lock = running.lock().unwrap();
+                if lock.contains(&entry.key) {
+                    continue;
+                }
+                lock.insert(entry.key.clone());
+            }
+            if !due(&entry, store.last(&entry.key), now_ms) {
+                running.lock().unwrap().remove(&entry.key);
+                continue;
+            }
+            let fire_label = label.clone();
+            let fire_id = id.clone();
+            let fire_stamps = stamps.clone();
+            let fire_running = running.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut store = LastRunStore::open(&fire_stamps);
+                match fire_entry(&entry, &fire_label, &fire_id, &mut store, false) {
+                    Ok(report) => tracing::info!(
+                        entry = %entry.key,
+                        mailed = report.mailed,
+                        detail = %report.detail,
+                        "scheduled command fired"
+                    ),
+                    Err(error) => tracing::warn!(
+                        entry = %entry.key,
+                        "scheduled command fire failed: {error:#}"
+                    ),
+                }
+                fire_running.lock().unwrap().remove(&entry.key);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_policy::hooks::{HookDuration, HookOperation};
+
+    fn entry() -> ScheduleEntry {
+        ScheduleEntry {
+            hook: Hook {
+                id: "fire-a".into(),
+                event: HookEvent::Schedule,
+                operation: HookOperation::Run {
+                    run: vec!["true".into()],
+                    options: HookOptions {
+                        every: Some(HookDuration(Duration::from_secs(28_800))),
+                        ..HookOptions::default()
+                    },
+                },
+            },
+            key: "fire-a".into(),
+            base: PathBuf::from("/"),
+        }
+    }
+
+    #[test]
+    fn scheduler_preserves_run_stamps_and_refuses_an_invalid_schedule() {
+        {
+            let parsed = parse_schedule(
+                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp",
+                "command": ["true"], "every_secs": 60, "recipient": "r",
+                "future": true}]}"#,
+            )
+            .unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].timeout_secs, DEFAULT_TIMEOUT_SECS);
+            assert!(parse_schedule(r#"{"commands": []}"#).unwrap().is_empty());
+            for bad in [
+                // zero cadence and empty scope read as disabled; both must be loud.
+                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 0, "recipient": "r"}]}"#,
+                r#"{"commands": [{"id": "a", "machines": [], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"}]}"#,
+                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp", "command": [], "every_secs": 60, "recipient": "r"}]}"#,
+                r#"{"commands": [{"id": "", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"}]}"#,
+                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": ""}]}"#,
+                r#"{"commands": [
+                {"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"},
+                {"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"}]}"#,
+                "{",
+            ] {
+                assert!(parse_schedule(bad).is_err(), "accepted: {bad}");
+            }
+        }
+
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("last-run.json");
+            let mut a = LastRunStore::open(&path);
+            let mut b = LastRunStore::open(&path);
+            a.record("fire-a", 1000).unwrap();
+            b.record("fire-b", 2000).unwrap();
+            let reopened = LastRunStore::open(&path);
+            assert_eq!(reopened.last("fire-a"), Some(1000));
+            assert_eq!(reopened.last("fire-b"), Some(2000));
+            let entry = entry();
+            assert_eq!(
+                next_fire_ms(&entry, reopened.last("fire-a"), 2000),
+                Some(28_801_000)
+            );
+        }
+    }
+
+    // scope: the locked read-merge-replace union within one process. the
+    // cross-process flock half was proven by a private two-process probe
+    // (evidence in t-mvr1tcw7-gi20), not by this test.
+}

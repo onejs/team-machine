@@ -1,0 +1,26 @@
+[package]
+name = "tm-policy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0.102"
+libc = "0.2"
+regex = "1.12.3"
+regex-syntax = "0.8.10"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+serde_yaml = "0.9"
+schemars = "1.2.1"
+tm-machine = { path = "../tm-machine" }
+toml = "0.8"
+tracing = "0.1"
+utoipa = "5.5.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tm-machine = { path = "../tm-machine", features = ["test-support"] }
+
+[lints]
+workspace = true

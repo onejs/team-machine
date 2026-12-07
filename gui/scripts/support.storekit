@@ -1,0 +1,49 @@
+{
+  "identifier" : "6A1D3C52-5E0B-4E36-9C8A-7D1F0B5E2A49",
+  "nonRenewingSubscriptions" : [],
+  "products" : [],
+  "settings" : {
+    "_applicationInternalID" : "6778793243",
+    "_developerTeamID" : "399WY8X9HY",
+    "_failTransactionsEnabled" : false,
+    "_lastSynchronizedDate" : 0,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : []
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "22652510",
+      "localizations" : [],
+      "name" : "Support",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "49.00",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "6841789071",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Back Team Machine and unlock skins, the setup repo and priority reports.",
+              "displayName" : "Support",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "dev.tamagui.agentbus.supporter.annual",
+          "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "Support Annual",
+          "subscriptionGroupID" : "22652510",
+          "type" : "RecurringSubscription",
+          "winbackOffers" : []
+        }
+      ]
+    }
+  ],
+  "version" : {
+    "major" : 4,
+    "minor" : 0
+  }
+}

@@ -1,0 +1,5614 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Config",
+  "type": "object",
+  "properties": {
+    "daemon": {
+      "$ref": "#/$defs/DaemonConfig",
+      "default": {
+        "enabled": false
+      }
+    },
+    "artifacts": {
+      "$ref": "#/$defs/ArtifactsConfig",
+      "default": {
+        "capture": {
+          "terminal": true,
+          "provider_raw": false,
+          "summaries": true
+        },
+        "sync": {
+          "enabled": false,
+          "default_destination": "",
+          "transformed": "off",
+          "terminal": "off",
+          "provider_raw": "off",
+          "summaries": "off",
+          "required": false,
+          "debounce_ms": 0,
+          "max_parallel": 0,
+          "rclone": "",
+          "destinations": {}
+        },
+        "profiles": {}
+      }
+    },
+    "resume": {
+      "$ref": "#/$defs/ResumeConfig",
+      "default": {}
+    },
+    "speech": {
+      "$ref": "#/$defs/SpeechConfig",
+      "default": {
+        "stt_engine": "",
+        "parakeet_api_url": "",
+        "whisper_model_size": ""
+      }
+    },
+    "session": {
+      "$ref": "#/$defs/SessionConfig",
+      "default": {
+        "idle_reap_minutes": 0,
+        "idle_compact_minutes": 0,
+        "idle_nudge_minutes": 0,
+        "terminal_close_grace": "indefinite",
+        "agent_nice": 0
+      }
+    },
+    "worktree": {
+      "$ref": "#/$defs/WorktreeConfig",
+      "default": {
+        "setup": [],
+        "cleanup_batch_size": 32,
+        "default_for_run": false,
+        "evidence_globs": []
+      }
+    },
+    "inbox": {
+      "$ref": "#/$defs/InboxConfig",
+      "default": {
+        "max_items": 500,
+        "rules": [],
+        "auto_open_max_age_ms": null,
+        "share_read_grace_ms": null
+      }
+    },
+    "sites": {
+      "$ref": "#/$defs/SitesConfig",
+      "default": {
+        "auto_expose_ports": []
+      }
+    },
+    "terminal": {
+      "$ref": "#/$defs/TerminalConfig",
+      "default": {
+        "session_log_retention_days": 0,
+        "ended_delivery_log_retention_days": 0,
+        "retention_days": 0,
+        "disk_budget_mb": 0,
+        "unused_log_grace_ms": 0,
+        "auto_reap": false
+      }
+    },
+    "tasks": {
+      "$ref": "#/$defs/TasksConfig",
+      "default": {
+        "mirror_closed_days": 0
+      }
+    },
+    "tunnel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TunnelConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "remote_shell": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RemoteShellConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ci_runners": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CiRunnersConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "EngineFile": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "projects": {
+          "$ref": "#/$defs/ProjectsSettings",
+          "default": {
+            "roots": []
+          }
+        },
+        "runner_groups": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RunnerGroupValue"
+          },
+          "default": {}
+        },
+        "lane_profile": {
+          "description": "Default profile instructions for a launch with an inferred lane and no explicit profile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contributor_repos": {
+          "description": "repositories whose origin clears contributor models; every other\nrepository is private. See specs/model-selection.md.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContributorRepo"
+          }
+        },
+        "group_permissions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "model_permission_groups": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "model_permission_floor_groups": {
+          "description": "Groups whose model permission can raise a launch's selected permission set.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "effort_levels": {
+          "description": "General effort levels mapped per model (`model -> level -> raw effort`).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "accounts": {
+          "$ref": "#/$defs/AccountsSettings",
+          "default": {
+            "reserve_percent": null,
+            "default_strategy": null,
+            "providers": {}
+          }
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkSettings",
+          "default": {
+            "peer_labels": {}
+          }
+        },
+        "terminal": {
+          "$ref": "#/$defs/TerminalSettings",
+          "default": {
+            "history_page_kb": null,
+            "scrollback_mb": null,
+            "pty_log_max_mb": null
+          }
+        },
+        "session": {
+          "$ref": "#/$defs/SessionSettings"
+        },
+        "search": {
+          "$ref": "#/$defs/SearchSettings",
+          "default": {
+            "retention_days": null
+          }
+        },
+        "authorization": {
+          "$ref": "#/$defs/AuthorizationSettings",
+          "default": {
+            "session_actor_ttl_ms": null
+          }
+        },
+        "presentation": {
+          "$ref": "#/$defs/PresentationSettings",
+          "default": {
+            "profiles": [],
+            "runners": [],
+            "groups": []
+          }
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/DiagnosticsSettings"
+        },
+        "load_governor": {
+          "$ref": "#/$defs/LoadGovernorSettings"
+        },
+        "placement": {
+          "$ref": "#/$defs/PlacementSettings"
+        },
+        "launch": {
+          "$ref": "#/$defs/LaunchSettings"
+        },
+        "machine_pools": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/MachinePolicyOverride"
+          }
+        },
+        "machines": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/MachinePolicyOverride"
+          }
+        },
+        "windows": {
+          "$ref": "#/$defs/WindowsSettings"
+        },
+        "disk": {
+          "$ref": "#/$defs/DiskSettings"
+        },
+        "worktree": {
+          "$ref": "#/$defs/WorktreeSettings"
+        },
+        "coordinator": {
+          "description": "Retain the configured inbox destination for deployments with the old\ncoordinator setting. The profile owns its own workspace and lifecycle.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LegacyInboxProfile"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution": {
+          "$ref": "#/$defs/ExecutionSettings"
+        },
+        "execution_targets": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ExecutionTarget"
+          }
+        },
+        "tasks": {
+          "$ref": "#/$defs/TasksSettings"
+        }
+      },
+      "required": [
+        "schema"
+      ]
+    },
+    "ProjectsSettings": {
+      "type": "object",
+      "properties": {
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "trusted": {
+          "description": "repositories whose own `.team-machine/` tree loads, by name and root\ncommit; that tree runs the repository's code, so any other loads none",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RunnerGroupValue": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "$ref": "#/$defs/RunnerGroupConfig"
+        }
+      ]
+    },
+    "RunnerGroupConfig": {
+      "type": "object",
+      "properties": {
+        "who": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/LaunchSelector"
+          }
+        },
+        "keep": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tiers": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "strategy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runners": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "LaunchSelector": {
+      "type": "string"
+    },
+    "ContributorRepo": {
+      "description": "A repository whose origin clears contributor models.",
+      "type": "object",
+      "properties": {
+        "origin": {
+          "description": "normalized origin, `host/owner/name`",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/ContributorScope"
+        }
+      },
+      "required": [
+        "origin",
+        "scope"
+      ]
+    },
+    "ContributorScope": {
+      "oneOf": [
+        {
+          "description": "contributor models may run in this repository.",
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "description": "they run here only when the launch passes `--contributor`.",
+          "type": "string",
+          "const": "on_request"
+        }
+      ]
+    },
+    "AccountsSettings": {
+      "type": "object",
+      "properties": {
+        "reserve_percent": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "default_strategy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountRoutingStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health_refresh_machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage_refresh_minutes": {
+          "description": "minutes between scheduled usage probes. Omit to disable scheduled probing.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usage_freshness_grace_ms": {
+          "description": "Additional age allowed for a usage reading after the next probe is due.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usage_bias": {
+          "description": "Use measured quota to adjust account selection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountUsageBiasSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quota_refusal_ttl_ms": {
+          "description": "milliseconds to honor a quota refusal that gives no reset; zero or unset disables the hold.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "installed_credential_refusal_ttl_ms": {
+          "description": "milliseconds to honor a reset-less refusal with installed-credential evidence.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "providers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ProviderAccountsSettings"
+          },
+          "default": {}
+        }
+      }
+    },
+    "AccountRoutingStrategy": {
+      "type": "string",
+      "enum": [
+        "fixed",
+        "preferred_then_fallback",
+        "round_robin",
+        "least_used",
+        "manual"
+      ]
+    },
+    "AccountUsageBiasSettings": {
+      "type": "object",
+      "properties": {
+        "short_full_percent": {
+          "description": "Short-window availability at which the account stops being throttled.",
+          "type": "number",
+          "format": "double",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "max_round_robin_weight": {
+          "description": "Maximum relative weight in round-robin selection.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "weekly_weight_percent": {
+          "description": "Percentage of the unthrottled usage score based on weekly quota.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "short_full_percent",
+        "max_round_robin_weight",
+        "weekly_weight_percent"
+      ]
+    },
+    "ProviderAccountsSettings": {
+      "type": "object",
+      "properties": {
+        "usage_credits_enabled": {
+          "description": "explicit operator approval to use measured positive credits.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "active_account_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sign_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerSignIn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounts": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AccountSettings"
+          },
+          "default": {}
+        }
+      }
+    },
+    "RunnerSignIn": {
+      "description": "Sign-in declaration for a runner or account, specifying what credential\nfiles must exist on this machine and what command fixes it if missing.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "AccountSettings": {
+      "type": "object",
+      "properties": {
+        "home": {
+          "type": "string"
+        },
+        "display_email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sign_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerSignIn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "home"
+      ]
+    },
+    "NetworkSettings": {
+      "type": "object",
+      "properties": {
+        "peer_labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "heartbeat_ms": {
+          "description": "time between participant heartbeats, capped by the peer liveness protocol.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "disconnected_share_retention_ms": {
+          "description": "Retention for the last share snapshot from a disconnected peer.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "token_rotate_ms": {
+          "description": "age at which a peer's bearer rotates, up to the maximum credential lifetime.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        }
+      }
+    },
+    "TerminalSettings": {
+      "type": "object",
+      "properties": {
+        "history_page_kb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "scrollback_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pty_log_max_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionSettings": {
+      "type": "object",
+      "properties": {
+        "finish_grace_ms": {
+          "description": "Wait after a finish mark before closing; absent leaves closure to an explicit grace.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "finish_backstop_idle_ms": {
+          "description": "Idle time before finishing a consenting child; zero or absent disables the ordinary backstop.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "finish_notify_retry_ms": {
+          "description": "Wait before retrying a finish notice the CLI did not send; absent disables retries.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "restart_death_window_ms": {
+          "description": "Time window for attributing a session death to a shutdown; absent disables time-based attribution.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cold_delivery_idle_ms": {
+          "description": "Idle age at which an agent send requires explicit permission to wake a cold session.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "SearchSettings": {
+      "description": "How long the derived search index keeps conversation events. Session\nheaders, titles and summaries outlive the window, so an older session stays\nfindable by what it was about; only its per-event text ages out. Unset\nkeeps the compiled maximum so the index is always bounded.",
+      "type": "object",
+      "properties": {
+        "retention_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "AuthorizationSettings": {
+      "description": "Session permissions and the claims the daemon mints to authorize a caller.",
+      "type": "object",
+      "properties": {
+        "session_actor_ttl_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "default_permissions": {
+          "description": "global permission set used when a launch has no explicit or group permission.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "PresentationSettings": {
+      "description": "The order surfaces offer profiles, runners and groups in. Anything a list does\nnot name keeps its existing relative order behind the named entries, so a\npartial list is a promotion rather than a whitelist.\n\nOrder IS the default: a surface takes the first entry it can use. That is one\nmechanism rather than two, so a separately configured default can never drift\nout of step with the list it is supposed to head. Everything here was\npreviously implicit and alphabetical — `BTreeMap` iteration is what made\n`coordinator` the default agent purely because `c` sorts before `g` and `r`.",
+      "type": "object",
+      "properties": {
+        "profiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "runners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "groups": {
+          "description": "The groups offered as sizes in the launch sheet, in display order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "dock": {
+          "description": "The app's dock, in order. Empty leaves each app on its own built-in bar.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DockItem"
+          }
+        }
+      }
+    },
+    "DockItem": {
+      "description": "One dock entry: an app view or a configured profile's live session, drawn as\n`symbol` (an SF Symbol name on iOS). View ids belong to the app, so the\nengine passes them through and an app skips one it does not have.",
+      "type": "object",
+      "properties": {
+        "view": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "DiagnosticsSettings": {
+      "type": "object",
+      "properties": {
+        "log_filter": {
+          "description": "tracing directives for daemon and launch-executor logs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verbose": {
+          "description": "print detailed CLI and worker diagnostics.",
+          "type": "boolean"
+        },
+        "federation_trace": {
+          "description": "print daemon HTTP request and response timing on stderr.",
+          "type": "boolean"
+        }
+      }
+    },
+    "LoadGovernorSettings": {
+      "type": "object",
+      "properties": {
+        "tick_ms": {
+          "description": "interval between load governor samples.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "heavy_classes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "shared_lock_dirs": {
+          "description": "directories of generation-numbered shared locks (`NNN.owner`,\n`NNN.child.*`, `NNN.released`). a job holding one is never paused.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "protect": {
+          "description": "commands that stay runnable, with their ancestors and descendants\n(a capture that must keep its timing, an interactive host).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProcessRule"
+          }
+        },
+        "pass_through": {
+          "description": "commands that stay runnable while the work beneath them remains\ngovernable (a CI runner, a transport carrier, an editor).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProcessRule"
+          }
+        }
+      }
+    },
+    "ProcessRule": {
+      "description": "one process match: every regex given must hold. `command` matches the\nlowercased executable basename, `args` the whole command line, and\n`unless_command` excludes basenames.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "args": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unless_command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlacementSettings": {
+      "type": "object",
+      "properties": {
+        "strategy": {
+          "$ref": "#/$defs/PlacementStrategy",
+          "default": "capacity"
+        },
+        "active_window_ms": {
+          "description": "elapsed time an idle agent continues to weigh on placement; zero disables it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "minimum_free_disk_gib": {
+          "description": "refuse a machine with less free disk than this (GiB). 0 turns it off.\na machine that reports no disk sample (an older binary) is not refused.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "machine_runner_exclusions": {
+          "description": "runner adapters a machine never runs. the machine itself enforces it:\nits catalog reports the runner unavailable, so placement looks\nelsewhere, and its launches skip or refuse the runner.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MachineRunnerExclusion"
+          }
+        },
+        "startup_failure_block_ms": {
+          "description": "how long one observed startup failure excludes a peer from automatic\nplacement (ms). zero disables the block. staged fleet value 600000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "PlacementStrategy": {
+      "type": "string",
+      "enum": [
+        "capacity",
+        "local"
+      ]
+    },
+    "MachineRunnerExclusion": {
+      "type": "object",
+      "properties": {
+        "machines": {
+          "description": "machine ids or labels",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "adapters": {
+          "description": "runner adapters, e.g. `agy`",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machines",
+        "adapters",
+        "reason"
+      ]
+    },
+    "LaunchSettings": {
+      "type": "object",
+      "properties": {
+        "prepare_timeout_secs": {
+          "description": "upper bound on launch preparation before a session record exists.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "runner_decide_providers": {
+          "description": "account providers whose launches ask the `runner-select` rule.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "MachinePolicyOverride": {
+      "type": "object",
+      "properties": {
+        "pool": {
+          "description": "Named machine pool whose policy this machine inherits before its own overrides.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "groups": {
+          "description": "Named groups that can receive placed task-slot workers.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_accounts": {
+          "description": "allowed account providers and names; absent means unrestricted.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MachinePlacement"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "minimum_free_disk_gib": {
+          "description": "below this free disk (GiB) the machine takes no placed work or new\nworktree. 0 turns it off.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "minimum_home_free_disk_gib": {
+          "description": "independent HOME volume floor for state that stays on the internal disk.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "admission_by_role": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/LaunchAdmissionRule"
+          }
+        },
+        "minimum_available_memory_mib": {
+          "description": "available memory (MiB) to retain before admitting more work; absent disables it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "maintenance_free_disk_gib": {
+          "description": "pressure and automatic-pass threshold, independent of admission floors.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "heavy_windows": {
+          "description": "zero disables heavy windows; positive values enable core-sized admission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "heavy_limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeavyLimits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quiet_exclusive_drain_secs": {
+          "description": "default quiet admission wait in seconds, including time draining heavy\nwork. zero leaves the wait unbounded when the caller supplies no timeout.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "quiet_max_ms": {
+          "description": "quiet lease for jobs whose profile gives no max; zero leaves them unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "quiet_lending": {
+          "description": "lend the host to bounded heavy commands after its quiet queue empties.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuietLending"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exec_window": {
+          "description": "window used for commands explicitly executed on this machine.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WindowKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exec_profile": {
+          "description": "`windows.profiles` entry the exec window is taken under, so a host\nshared with CI can cap ad hoc commands with a profile's niceness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "simulators": {
+          "description": "concurrent simulators; 0 means this machine runs none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "emulator_idle_minutes": {
+          "description": "a claimed android emulator whose console and adb ports carried no\ntraffic this long is stopped, even while its owner is live; absent\nnever stops one (`crate::emulators`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "emulator_heavy_slots": {
+          "description": "heavy windows claimed running emulators occupy, one each up to this\nmany and never the last slot; absent occupies none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "heavy_memory_mib": {
+          "description": "memory (MiB) heavy grants may reserve together; absent never gates.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "browser_admission": {
+          "description": "a heavy request whose command matches waits while this many browser\ntickets are live, so it is not granted a slot it cannot use.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserAdmission"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority_aging_secs": {
+          "description": "seconds a waiting heavy request waits per priority step; zero or\nabsent keeps arrival order within a priority.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "heavy_backfill_secs": {
+          "description": "seconds a larger heavy request that does not fit can be passed by\nsmaller ones that do; absent is 600, zero keeps strict arrival order.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "quiet_patience_secs": {
+          "description": "Seconds a quiet drain may hold a later heavy request before declining.\nAbsent or zero keeps the ordinary quiet admission deadline.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "quiet_noise_hold_secs": {
+          "description": "maximum queue age in seconds for a quiet request blocked only by\noutside noise or timing thresholds. once reached, a still-noisy\nrequest is refused and removed. absent or zero disables this limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "quiet_admits_narrow": {
+          "description": "lets a narrow or policy-sized probe run while a quiet window is held,\nfor a machine whose owner accepts light background work during its\nmeasurements. absent keeps every heavy request out of a held quiet window.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "quiet_background_jobs": {
+          "description": "use reversible background priority for owned jobs during a quiet grant.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "quiet_blocks_simulators": {
+          "description": "refuses a new simulator claim while a quiet window is held by another\nsession, for a measurement host where a booted simulator's load would\ndistort or starve the window. absent admits claims beside quiet windows.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "heavy_tier": {
+          "description": "placement tier for movable heavy work: after the caller's own machine,\nlower tiers fill first, so a nearby machine takes work before a\ndedicated builder. absent is tier zero, which ranks every machine alike.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "priority_aging_step": {
+          "description": "priority gained per aging period; absent is one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "priority_aging_ceiling": {
+          "description": "aging lifts a request no higher than this; absent is unbounded. a\nrequest whose own or boosted priority is already above is unchanged.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "heavy_data_dir": {
+          "description": "where heavy windows keep their data (an external disk).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "storage_mounts": {
+          "description": "mount roots required only for destinations beneath them.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "worktree_root": {
+          "description": "where managed worktrees live on this machine, when not `~/.worktrees`\n(a machine whose root disk is small keeps them on an external one).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "storage_fallback_root": {
+          "description": "internal directory that takes new worktrees (`<root>/worktrees`) and heavy\njob data (`<root>`) while the configured external paths fail their stall\nprobe. absent keeps a stalled host out of placement.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cloud_writer": {
+          "description": "whether this machine runs the cloud writer sidecar; absent runs it.\na build host set to false publishes nothing to the cloud and is\nwatched through federation alone.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cloud_route": {
+          "description": "with the writer off, still publish this machine's route lease and\nserve cloud commands and capability fetches, so peers can reach it\nwithout any outbox replication; absent publishes nothing.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "MachinePlacement": {
+      "oneOf": [
+        {
+          "description": "takes placed work by measured capacity.",
+          "type": "string",
+          "const": "pool"
+        },
+        {
+          "description": "placed only when no pool machine is eligible.",
+          "type": "string",
+          "const": "last_resort"
+        },
+        {
+          "description": "takes runner work only when its machine is explicitly named.",
+          "type": "string",
+          "const": "explicit"
+        },
+        {
+          "description": "never takes placed work.",
+          "type": "string",
+          "const": "excluded"
+        }
+      ]
+    },
+    "LaunchAdmissionRule": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/LaunchAdmissionMode"
+        },
+        "minimum_free_disk_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "minimum_home_free_disk_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "minimum_cpu_idle_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "max_memory_pressure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryPressureLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "LaunchAdmissionMode": {
+      "oneOf": [
+        {
+          "description": "enforce only the floors specified by the role.",
+          "type": "string",
+          "const": "allow"
+        },
+        {
+          "description": "enforce the role's floors and warn when a machine floor is crossed.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "enforce the machine floors with any overrides from the role.",
+          "type": "string",
+          "const": "deny"
+        }
+      ]
+    },
+    "MemoryPressureLevel": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "warning",
+        "critical"
+      ]
+    },
+    "HeavyLimits": {
+      "type": "object",
+      "properties": {
+        "max_jobs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_live_agents": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_jobs",
+        "max_live_agents"
+      ]
+    },
+    "QuietLending": {
+      "type": "object",
+      "properties": {
+        "idle_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "idle_ms",
+        "max_ms"
+      ]
+    },
+    "WindowKind": {
+      "type": "string",
+      "enum": [
+        "heavy",
+        "quiet"
+      ]
+    },
+    "BrowserAdmission": {
+      "description": "a host-wide queue of browser launch tickets named `<pid>-<start>-<random>`,\none file per live launcher; the first `limit` live tickets hold lanes.",
+      "type": "object",
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "limit": {
+          "description": "absent is the launcher's own `max(2, cpus / 3)`, so one policy fits\nhosts of every size.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "command_regex": {
+          "description": "commands that launch a browser and so need a lane.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "dir",
+        "command_regex"
+      ]
+    },
+    "WindowsSettings": {
+      "description": "Resource window policy (plans/fleet-policy.md §3): the quiet bound, the\nidle-heavy lending preference, and the generic dispatcher path mac work\nroutes through. Portable work goes to automatic execution (`execution`).\nEmpty is neutral: no dispatcher means no forced routing, and the bounds\nbelow are the minute-scale admission limits, not owner checkout paths. The\ndispatcher path resolves against HOME when relative.",
+      "type": "object",
+      "properties": {
+        "quiet_max_ms": {
+          "description": "fleet ceiling for quiet and borrowed-quiet leases, and the default\nquiet lease without machine or profile terms. zero disables the ceiling.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "idle_heavy_lend_ms": {
+          "description": "how long a held heavy job must stay idle before its slot is lent.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "idle_heavy_light_cores": {
+          "description": "cores a held heavy job may average and still lend its reservation to\nheavy requests (never to quiet windows) after the lend period. 0\nlends only jobs idle by the fixed idle-work threshold.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "idle_heavy_sample_ms": {
+          "description": "how often a waiting heavy request samples held grants' jobs.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "quiet_foreign_cores": {
+          "description": "cores of CPU one outside-tree process may use in a one second sample\nbefore quiet admission waits for it, and before a running quiet window\nreports it as possible interference.",
+          "type": "number",
+          "format": "double",
+          "default": 0.05
+        },
+        "quiet_system_cores": {
+          "description": "cores of CPU one launchd-rooted (ppid 0 or 1) outside-tree process\nmay use in a one second sample before it counts the same way.\nresident-service baseline never blocks a grant; an indexing,\nsyncing or wedged daemon holds half a core or more.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "quiet_pause_processes": {
+          "description": "executable names of user-owned processes stopped while a quiet window is\nheld or waiting and continued when none remains (SIP keeps Apple's\nanalysis daemons from being unloaded). empty stops nothing.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mac_dispatcher": {
+          "description": "where mac builds route (relative resolves against HOME). absent means\nmac builds stay on this machine: no forced routing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_heavy_environment": {
+          "description": "environment added only to heavy jobs explicitly staying on this host.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "heavy_no_cpu_pause": {
+          "description": "verified model/effort pairs allowed to request a local job without CPU pauses.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelEffortRule"
+          }
+        },
+        "heavy_idle_confirm_ms": {
+          "description": "how long a cpu-idle-only heavy wait is confirmed over before it\nrefuses (ms). zero refuses at once. staged fleet value 3000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "narrow_grants_per_slot": {
+          "description": "how many narrow grants share one heavy slot. one means no sharing.\nstaged fleet value 2.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "profiles": {
+          "description": "named grant terms a caller selects with `--profile`: purpose\npriority, memory reservation, resource scopes, cores and CPU niceness.\nexplicit flags override the profile.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/WindowProfile"
+          }
+        },
+        "ancestor_probes": {
+          "description": "named probes for a parent that holds capacity outside this gate (a CI\nlane slot, a Linux cgroup scope). `tm machine grant show` runs each with\n`TM_ANCESTOR_PID` set to the asking process; exit 0 means the probe\nverified that pid's ancestry itself. a marker variable is never enough.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ModelEffortRule": {
+      "type": "object",
+      "properties": {
+        "model_regex": {
+          "type": "string"
+        },
+        "effort_regex": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "model_regex"
+      ]
+    },
+    "WindowProfile": {
+      "description": "one named set of grant terms (`windows.profiles.<name>`).",
+      "type": "object",
+      "properties": {
+        "window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WindowKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_ms": {
+          "description": "default and maximum lease for this profile, in milliseconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "prepare": {
+          "description": "shell command run under narrow admission before the main window queues.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "priority": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "memory_mib": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memory_exempt": {
+          "description": "reserve no memory and skip the memory-pressure gate, for work that\ncompiles nothing, such as promoting a verified artifact.",
+          "type": "boolean"
+        },
+        "allow_when_heavy_disabled": {
+          "description": "allow local admission regardless of ordinary heavy windows and job limits.",
+          "type": "boolean"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cores": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "nice": {
+          "description": "scheduling niceness for the command; negative needs privilege and a\nrefusal to apply it fails the start rather than running at default.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "minimum_free_disk_gib": {
+          "description": "free GiB this profile's windows need on the job volume and on HOME, in\nplace of both build scratch floors (`minimum_free_disk_gib` and\n`minimum_home_free_disk_gib`), for work that compiles nothing, such as\npromoting a verified artifact.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "narrow": {
+          "description": "declare the window a bounded step, not a suite (`--narrow`): it passes\nthe governor-recovery barrier instead of queueing behind paused jobs.",
+          "type": "boolean"
+        },
+        "launcher": {
+          "description": "argv prefix the command starts under after admission, for CPU or QoS\nclasses the platform sets by launcher (`systemd-run --scope -p\nCPUWeight=...`, `taskpolicy -c ...`). the grant, process group and\ncleanup are unchanged.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "DiskSettings": {
+      "description": "Disk inventory roots behind `tm machine disk report`, as HOME-relative paths (an\nabsolute path is used as-is). Empty is neutral: only worktree registry,\ntrash, sidecar and temporary roots are inventoried.",
+      "type": "object",
+      "properties": {
+        "cache_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "inventory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskInventorySettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cleanup_minimum_idle_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "refresh_rest_secs": {
+          "description": "seconds a paused inventory pass waits before the next continuation\npass starts. Absent rests 120 seconds; explicit refreshes bypass rest.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "maintenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskMaintenanceSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "DiskInventorySettings": {
+      "description": "Installing this policy enables periodic inventory. Without it, only\nan explicit refresh scans, with the engine's bounded pass limits.",
+      "type": "object",
+      "properties": {
+        "freshness_secs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "scan_secs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "preparation_secs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "large_root_secs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "temporary_root_secs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "discover_child_directories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "freshness_secs",
+        "scan_secs",
+        "preparation_secs",
+        "large_root_secs",
+        "temporary_root_secs"
+      ]
+    },
+    "DiskMaintenanceSettings": {
+      "description": "owner-selected cleanup; omission starts no command or pressure alerts.",
+      "type": "object",
+      "properties": {
+        "machines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "automatic_passes": {
+          "description": "sampling and alerts do not authorize command execution or trash retirement.",
+          "type": "boolean",
+          "default": false
+        },
+        "sample_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "every_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "trigger_free_gib": {
+          "type": "number",
+          "format": "double"
+        },
+        "trigger_cooldown_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "working_directory": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "preview_command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "retire_worktree_trash": {
+          "type": "boolean"
+        },
+        "pressure_alert": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskPressureAlertSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "machines",
+        "sample_secs",
+        "every_secs",
+        "trigger_free_gib",
+        "trigger_cooldown_secs",
+        "timeout_secs",
+        "working_directory",
+        "command",
+        "preview_command",
+        "retire_worktree_trash"
+      ]
+    },
+    "DiskPressureAlertSettings": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/AlertTier"
+        },
+        "severity": {
+          "$ref": "#/$defs/AlertSeverity"
+        }
+      },
+      "required": [
+        "title",
+        "message",
+        "tier",
+        "severity"
+      ]
+    },
+    "AlertTier": {
+      "type": "string",
+      "enum": [
+        "subtle",
+        "strong"
+      ]
+    },
+    "AlertSeverity": {
+      "description": "How bad the thing is, and therefore who acts. Deliberately a different axis\nfrom [`AlertTier`], which only picks a rendering channel: an alert can be\nloud and unimportant (a build finished) or quiet and serious (a lane that is\nknown to be chatty). Policy matches on this; the app still renders on tier.\n\nOrdered, because the interesting questions are thresholds: what forwards to\nthe coordinator, what a batch collects, what dispatches immediately.",
+      "oneOf": [
+        {
+          "description": "A thing happened and it is fine. Recorded, never acted on.",
+          "type": "string",
+          "const": "info"
+        },
+        {
+          "description": "Something is wrong and an agent should look. Collected into a batch.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Production is down or the owner must act now. Handed off immediately.",
+          "type": "string",
+          "const": "critical"
+        }
+      ]
+    },
+    "WorktreeSettings": {
+      "type": "object",
+      "properties": {
+        "fetch_timeout_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "git_timeout_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "setup_timeout_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "lock_timeout_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "share_budget_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "creator_exit_grace_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "exit_idle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "archive_expire_hours": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "trash_expire_hours": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_per_lane": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "lane_roots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "lane_root_parents": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "delete_command": {
+          "description": "executable that deletes trashed worktrees and install caches; absent\nuses the built-in delete.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "LegacyInboxProfile": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile",
+        "workspace"
+      ]
+    },
+    "ExecutionSettings": {
+      "description": "Automatic `tm run` job routing. Empty is neutral: no dispatcher is invoked\nand automatic execution stays on this machine under local admission.\nA staged file names one executable; every routing and job decision\nbehind it lives in that executable and its own configuration, never in\nthis engine.",
+      "type": "object",
+      "properties": {
+        "local_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receipts": {
+          "$ref": "#/$defs/Settings"
+        },
+        "dispatcher": {
+          "description": "executable automatic `tm run` hands the request to (relative\nresolves against HOME). absent means no dispatcher.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shell_hook": {
+          "description": "executable registered as an extra shell `PreToolUse` hook in every\nClaude and Codex launch (relative resolves against HOME). it may\nanswer with a rewritten command. absent means no hook.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linux_shell_slice": {
+          "description": "Memory-capped systemd user slice for headless shells launched by the daemon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "landing_checks": {
+          "description": "receiver-owned landing recipes, keyed by the exact authority project id.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "prune_admission_command": {
+          "description": "argv a builder runs exec workspace pruning under (read by the exec\nbackend's builder-prune script); empty prunes directly.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Settings": {
+      "type": "object",
+      "properties": {
+        "acknowledgement_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 60
+        },
+        "heartbeat_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 5
+        },
+        "stale_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30
+        },
+        "retention_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 1209600
+        }
+      }
+    },
+    "Binding": {
+      "type": "object",
+      "properties": {
+        "machine_id": {
+          "type": "string"
+        },
+        "source_machine_id": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "repository_project_id": {
+          "description": "receiver-owned Git identity, independent of the grant's project resource.",
+          "type": "string"
+        },
+        "source_repository": {
+          "description": "a receiver-configured git fetch URL, never a request field.",
+          "type": "string"
+        },
+        "transport_config": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine_id",
+        "source_machine_id",
+        "repository",
+        "repository_project_id",
+        "source_repository",
+        "transport_config"
+      ]
+    },
+    "ExecutionTarget": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "adapter": {
+          "type": "string"
+        },
+        "config": {
+          "default": null
+        },
+        "auto": {
+          "description": "repositories eligible for the shell pressure offer.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutionTargetAuto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "label",
+        "adapter"
+      ]
+    },
+    "ExecutionTargetAuto": {
+      "type": "object",
+      "properties": {
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "repos"
+      ]
+    },
+    "TasksSettings": {
+      "description": "Task storage authority. New lanes use machine-local files by default.",
+      "type": "object",
+      "properties": {
+        "global": {
+          "description": "the one Git authority holding fleet global tasks.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlobalTaskSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "slots_workflow": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slot_workers_finish": {
+          "description": "`tm finish` from a slot worker ends it even when its lane has ready\nwork, instead of handing it that work.",
+          "type": "boolean"
+        },
+        "store": {
+          "description": "task authority for repository lanes. Empty keeps existing boards and starts new ones locally.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskStoreKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cloud_lanes": {
+          "description": "repository lane keys whose authority is the cloud store while the rest stay on Git.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "read_only_lanes": {
+          "description": "lane keys with writes paused while their authority moves.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "body_max_bytes": {
+          "description": "largest task body in bytes. Empty sets no limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "idle_worker_ms": {
+          "description": "Idle age for surfacing a worker in the task board's idle digest.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unpublished_warning_ms": {
+          "description": "Age after which a still-unpublished task ref warns even after one sync failure.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "GlobalTaskSettings": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "description": "checkout whose Git common directory carries the global refs; `~`\nexpands against each host's own home.",
+          "type": "string"
+        },
+        "remote": {
+          "description": "explicitly named remote of that checkout. Never inferred.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository",
+        "remote"
+      ]
+    },
+    "TaskStoreKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "git"
+          ]
+        },
+        {
+          "description": "the fleet's cloud task rows, written by compare-and-set through the sidecar.",
+          "type": "string",
+          "const": "cloud"
+        },
+        {
+          "description": "fleet task records are held by the coordinator; zero mirrors follow cloud policy.",
+          "type": "string",
+          "const": "zero"
+        }
+      ]
+    },
+    "ProviderDefinition": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "adapter": {
+          "$ref": "#/$defs/ProviderAdapter"
+        },
+        "credential_owner": {
+          "$ref": "#/$defs/ProviderCredentialOwner",
+          "default": {
+            "kind": "local"
+          }
+        },
+        "account_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_environment": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "presentation": {
+          "$ref": "#/$defs/ProviderPresentation"
+        }
+      },
+      "required": [
+        "schema",
+        "adapter",
+        "presentation"
+      ]
+    },
+    "ProviderAdapter": {
+      "type": "string",
+      "enum": [
+        "codex_subscription",
+        "grok_subscription",
+        "vercel_gateway",
+        "openai_compatible",
+        "anthropic"
+      ]
+    },
+    "ProviderCredentialOwner": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "local"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "machine": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "machine"
+            }
+          },
+          "required": [
+            "kind",
+            "machine"
+          ]
+        }
+      ]
+    },
+    "ProviderPresentation": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ]
+    },
+    "RunnerDefinition": {
+      "type": "object",
+      "properties": {
+        "compact_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "adapter": {
+          "type": "string"
+        },
+        "harnesses": {
+          "description": "Optional alternate process harnesses for this same provider route. The\ntop-level adapter and command remain the default, so existing runners\nkeep one unambiguous execution path.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RunnerHarnessDefinition"
+          },
+          "default": {}
+        },
+        "execution": {
+          "$ref": "#/$defs/RunnerExecution",
+          "default": {
+            "kind": "process"
+          }
+        },
+        "provider": {
+          "description": "Named global provider route used by embedded harnesses. Process-backed\nrunners continue to own their transport inside the launched program.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/RunnerMode"
+        },
+        "capture_provider_raw": {
+          "type": "boolean"
+        },
+        "sidecars": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "account_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_environment": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "options": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RunnerOptionSchema"
+          },
+          "default": {}
+        },
+        "defaults": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/OptionValue"
+          },
+          "default": {}
+        },
+        "request_body": true,
+        "presentation": {
+          "$ref": "#/$defs/RunnerPresentation"
+        },
+        "compaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerCompactionSetting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "idle_finish": {
+          "description": "how long a child session of this runner may sit idle after its turn\nbefore the finish backstop takes it (`10m`), for harnesses that cost\nthe machine while idle. unset: the backstop's usual window.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sign_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerSignIn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cpu_clamp": {
+          "description": "the macOS QoS ceiling the harness and every process it starts run\nunder (`taskpolicy -c`). `background` keeps a harness that burns CPU\neven at rest on the efficiency cores, so one session can never take\nthe machine's performance cores. unset: no ceiling.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuClamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "adapter",
+        "command",
+        "mode",
+        "capture_provider_raw",
+        "presentation"
+      ]
+    },
+    "RunnerHarnessDefinition": {
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "account_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_environment": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "sign_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerSignIn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "adapter",
+        "command"
+      ]
+    },
+    "RunnerExecution": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "process"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "engine": {
+              "$ref": "#/$defs/EmbeddedEngine"
+            },
+            "kind": {
+              "type": "string",
+              "const": "embedded"
+            }
+          },
+          "required": [
+            "kind",
+            "engine"
+          ]
+        }
+      ]
+    },
+    "EmbeddedEngine": {
+      "type": "string",
+      "enum": [
+        "fx",
+        "grok",
+        "acp"
+      ]
+    },
+    "RunnerMode": {
+      "type": "string",
+      "enum": [
+        "control",
+        "terminal"
+      ]
+    },
+    "RunnerOptionSchema": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "$ref": "#/$defs/RunnerOptionKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunnerOptionChoice"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "type",
+        "label"
+      ]
+    },
+    "RunnerOptionKind": {
+      "type": "string",
+      "enum": [
+        "enum",
+        "string",
+        "boolean"
+      ]
+    },
+    "RunnerOptionChoice": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/OptionValue"
+        },
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compact_at": {
+          "description": "the most context this choice may hold before compacting; a `model`\nentry with a small effective window (haiku) caps every configured\nthreshold, so a group or agent launch cannot outgrow it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "compatible_with": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/OptionValue"
+            }
+          },
+          "default": {}
+        },
+        "contributor": {
+          "description": "the provider may train on what this model sees, so it runs only in a\nrepository the engine's `contributor_repos` clears.",
+          "type": "boolean"
+        },
+        "tags": {
+          "description": "free labels a launch can filter on (`--avoid slow`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "value",
+        "label"
+      ]
+    },
+    "OptionValue": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "RunnerPresentation": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "create_session": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "label"
+      ]
+    },
+    "RunnerCompactionSetting": {
+      "type": "object",
+      "properties": {
+        "context_window": {
+          "description": "the model's maximum context capacity in tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "compact_at": {
+          "description": "the token window this runner compacts at. claude holds back a fixed\nbuffer below it, while codex takes it as the exact limit.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "context_window",
+        "compact_at"
+      ]
+    },
+    "CpuClamp": {
+      "type": "string",
+      "enum": [
+        "utility",
+        "background"
+      ]
+    },
+    "PermissionSetDefinition": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delegable_to_repository": {
+          "type": "boolean",
+          "default": false
+        },
+        "extends": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PermissionGrant"
+          }
+        },
+        "spawn_parenting": {
+          "description": "Whether a session holding this set, and launched without a profile\ndefinition, leaves what it spawns at top level. An agent definition's\nown `spawn_parenting` wins. Lets an ad hoc coordinator (an admin\nsession started without the coordinator agent) launch independent\nlanes, while its helpers still take `--parent-id` explicitly.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpawnParenting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "grants"
+      ]
+    },
+    "PermissionGrant": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/PermissionScope"
+        }
+      },
+      "required": [
+        "action",
+        "scope"
+      ]
+    },
+    "PermissionScope": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RelationshipScope"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/ExplicitResourceKind"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "resource"
+          ]
+        }
+      ]
+    },
+    "RelationshipScope": {
+      "type": "string",
+      "enum": [
+        "self",
+        "parent",
+        "children",
+        "team",
+        "project",
+        "machine",
+        "network"
+      ]
+    },
+    "ExplicitResourceKind": {
+      "type": "string",
+      "enum": [
+        "machine",
+        "project",
+        "worktree",
+        "task",
+        "session",
+        "spawn_target"
+      ]
+    },
+    "SpawnParenting": {
+      "type": "string",
+      "enum": [
+        "owned",
+        "independent"
+      ]
+    },
+    "PrincipalDefinition": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "kind": {
+          "$ref": "#/$defs/PrincipalKind"
+        },
+        "subject": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "permissions"
+      ]
+    },
+    "PrincipalKind": {
+      "type": "string",
+      "enum": [
+        "local_cli",
+        "human_device",
+        "service"
+      ]
+    },
+    "AgentDefinition": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "type": "string"
+        },
+        "who": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LaunchSelector"
+          }
+        },
+        "runner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "group": {
+          "description": "with runner/runners, the operator-selected fallback after all preferences are unavailable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort_level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/OptionValue"
+          },
+          "default": {}
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "account_strategy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountRoutingStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "account_pool": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "sidecars": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "inbox": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInbox"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isolation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentIsolation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spawn_parenting": {
+          "$ref": "#/$defs/SpawnParenting"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/AgentLifecycle"
+        },
+        "workspace": {
+          "$ref": "#/$defs/AgentWorkspace"
+        },
+        "presentation": {
+          "$ref": "#/$defs/AgentPresentation"
+        }
+      },
+      "required": [
+        "schema",
+        "permissions",
+        "spawn_parenting",
+        "lifecycle",
+        "workspace",
+        "presentation"
+      ]
+    },
+    "AgentInbox": {
+      "type": "object",
+      "properties": {
+        "interval": {
+          "type": "string"
+        },
+        "release": {
+          "$ref": "#/$defs/InboxRelease",
+          "default": "interval"
+        },
+        "task": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "InboxRelease": {
+      "type": "string",
+      "enum": [
+        "interval",
+        "next_wake"
+      ]
+    },
+    "AgentIsolation": {
+      "type": "string",
+      "enum": [
+        "read-only"
+      ]
+    },
+    "AgentLifecycle": {
+      "type": "object",
+      "properties": {
+        "activation": {
+          "$ref": "#/$defs/AgentActivation"
+        },
+        "placement": {
+          "$ref": "#/$defs/Placement"
+        },
+        "restart": {
+          "$ref": "#/$defs/RestartPolicy"
+        },
+        "idle-restart": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "auto_reap": {
+          "type": "boolean"
+        },
+        "project_activity": {
+          "type": "boolean"
+        },
+        "start": {
+          "description": "What starts a managed agent's first turn. An on-demand agent waits for\nmail; a proactive launch delivers the startup instruction once, then\nthe agent keeps its own timer.",
+          "$ref": "#/$defs/AgentStart",
+          "default": "on-demand"
+        }
+      },
+      "required": [
+        "activation",
+        "placement",
+        "restart",
+        "auto_reap",
+        "project_activity"
+      ]
+    },
+    "AgentActivation": {
+      "type": "string",
+      "enum": [
+        "manual",
+        "always",
+        "project-active"
+      ]
+    },
+    "Placement": {
+      "type": "string",
+      "enum": [
+        "project",
+        "machine",
+        "network"
+      ]
+    },
+    "RestartPolicy": {
+      "type": "string",
+      "enum": [
+        "never",
+        "on-failure",
+        "always"
+      ]
+    },
+    "AgentStart": {
+      "type": "string",
+      "enum": [
+        "on-demand",
+        "proactive"
+      ]
+    },
+    "AgentWorkspace": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/AgentWorkspaceKind"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "AgentWorkspaceKind": {
+      "type": "string",
+      "enum": [
+        "project",
+        "state",
+        "path"
+      ]
+    },
+    "AgentPresentation": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "create_session": {
+          "type": "boolean",
+          "default": false
+        },
+        "pinned": {
+          "description": "Keeps the profile at the top of the session list.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "parked": {
+          "description": "Keeps the agent's latest session on the board, dimmed with resume,\nafter it ends instead of dropping it into recently closed.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "label"
+      ]
+    },
+    "WorkflowDefinition": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "title": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "menu": {
+          "$ref": "#/$defs/WorkflowMenu",
+          "default": {
+            "surfaces": [],
+            "order": 0
+          }
+        },
+        "context": {
+          "$ref": "#/$defs/WorkflowContext",
+          "default": {
+            "session": "none",
+            "summary": "none",
+            "recent_output_lines": 0,
+            "composer_text": "none"
+          }
+        },
+        "arguments": true,
+        "limits": {
+          "$ref": "#/$defs/WorkflowLimits"
+        },
+        "allowed_worker_selectors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkflowWorkerSelector"
+          },
+          "default": []
+        },
+        "host_calls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "schema",
+        "title",
+        "limits"
+      ]
+    },
+    "WorkflowTrigger": {
+      "type": "object",
+      "properties": {
+        "interval_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope"
+      ]
+    },
+    "WorkflowMenu": {
+      "type": "object",
+      "properties": {
+        "surfaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "order": {
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        }
+      }
+    },
+    "WorkflowContext": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string",
+          "default": "none"
+        },
+        "summary": {
+          "type": "string",
+          "default": "none"
+        },
+        "recent_output_lines": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "composer_text": {
+          "type": "string",
+          "default": "none"
+        }
+      }
+    },
+    "WorkflowLimits": {
+      "type": "object",
+      "properties": {
+        "max_concurrent_agents": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "max_total_agents": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "exclusive": {
+          "type": "string",
+          "default": "none"
+        }
+      },
+      "required": [
+        "timeout_seconds"
+      ]
+    },
+    "WorkflowWorkerSelector": {
+      "type": "object",
+      "properties": {
+        "who": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LaunchSelector"
+          }
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "HookFile": {
+      "description": "The TOML document shape: `[[rule]]` tables.",
+      "type": "object",
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hook"
+          }
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runner": {
+          "$ref": "#/$defs/RunnerPolicy"
+        },
+        "heavy_commands": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeavyCommandsPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "privilege": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivilegePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "measurement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeasurementPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "models": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "command_placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandPlacementLayer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_prices": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ModelPrice"
+          },
+          "default": null
+        },
+        "mail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MailPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "owner_updates": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerUpdatesPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "context_notice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextNoticePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "hooks"
+      ]
+    },
+    "Hook": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "on": {
+          "$ref": "#/$defs/HookEvent"
+        }
+      },
+      "required": [
+        "id",
+        "on"
+      ],
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RuleFields"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "machines": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {}
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "every": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HookDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cron": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HookDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "notify": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "notify_success": {
+              "type": "boolean",
+              "default": false
+            },
+            "required": {
+              "type": "boolean",
+              "default": false
+            },
+            "background": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "required": [
+            "run"
+          ]
+        },
+        {
+          "description": "a tree file (`schedules/`, `events/`, `rules/`) whose default export runs",
+          "type": "object",
+          "properties": {
+            "module": {
+              "type": "string"
+            },
+            "machines": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {}
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "every": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HookDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cron": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HookDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "notify": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "notify_success": {
+              "type": "boolean",
+              "default": false
+            },
+            "required": {
+              "type": "boolean",
+              "default": false
+            },
+            "background": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "required": [
+            "module"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "workflow": {
+              "type": "string"
+            },
+            "machines": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {}
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "every": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HookDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cron": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HookDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "notify": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "notify_success": {
+              "type": "boolean",
+              "default": false
+            },
+            "required": {
+              "type": "boolean",
+              "default": false
+            },
+            "background": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "required": [
+            "workflow"
+          ]
+        }
+      ]
+    },
+    "HookEvent": {
+      "type": "string",
+      "enum": [
+        "tool.before",
+        "tool.after",
+        "prompt.submit",
+        "turn.stop",
+        "session.start",
+        "session.end",
+        "notification",
+        "session.started",
+        "session.ended",
+        "session.state",
+        "session.finished",
+        "turn.started",
+        "turn.ended",
+        "question.asked",
+        "message.sent",
+        "session.action",
+        "share.created",
+        "inbox.answered",
+        "task.create.before",
+        "task.update.before",
+        "task.slots.before",
+        "session.resume.before",
+        "task.updated",
+        "account.limited",
+        "machine.pressure",
+        "process.sampled",
+        "schedule",
+        "standing"
+      ]
+    },
+    "RuleFields": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "description": "Substring, or `/regex/` (slash-delimited), matched against the tool\ncommand / input text.",
+          "type": "string"
+        },
+        "tools": {
+          "description": "Optional tool/harness filter (case-insensitive). Empty = every tool.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "shell_aware": {
+          "description": "Shell-aware matching: the rule applies only to shell-command tools\n(unless `tools` says otherwise), and quoted spans are blanked before\nmatching so a commit message or doc text that merely MENTIONS a\nguarded command doesn't trip it. executed strings handed to a shell,\nssh, or another command carrier are decoded and matched recursively.",
+          "type": "boolean",
+          "default": false
+        },
+        "cwd": {
+          "description": "Optional working-directory filter (same substring-or-`/regex/` syntax\nas `match`), tested against the session/tool cwd. Lets a repo policy\nscope a rule to the primary checkout while leaving worktrees free. A\nrule with a `cwd` filter never matches an input whose cwd is unknown.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "primary_checkout_only": {
+          "description": "match only when git reports this checkout uses the repository's common\ngit directory. linked worktrees have a separate git directory.",
+          "type": "boolean",
+          "default": false
+        },
+        "allow_cd_outside_cwd": {
+          "description": "exempt a command after a proven `cd <outside> &&` from a cwd-scoped rule.",
+          "type": "boolean",
+          "default": false
+        },
+        "unless": {
+          "description": "Optional exception pattern (same syntax as `match`): when it also\nmatches, the rule does not fire. This is how a rule expresses \"block\nX except form Y\" — the regex engine has no lookahead, so allowed\nforms are named here instead of contorted into the match pattern.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "allow_leased_ref_deletions": {
+          "description": "opt-in structural exception for exact-tip leased deletions only. the\nregex must match each full ref; updates and implicit leases stay guarded.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "allow_inside_cwd": {
+          "description": "Opt-in path-aware exemption for a destructive-path shell rule (`rm\n-rf`): when every recursive+force `rm` in the command provably targets\na path strictly inside the command's working directory, the rule does\nnot fire. See the `rm_targets_confined` docs in this module for\nexactly what is walked and what still fails closed (`~`, variables,\nglobs, `sudo`, a `cd` that widens scope, a working directory that is\n`/` or above the login home).",
+          "type": "boolean",
+          "default": false
+        },
+        "unless_large_model": {
+          "description": "the rule does not fire for a session whose daemon-written record model\nand effort match `[privilege].allowed_models`, the one configured\ndefinition of a large model. an unknown or small model keeps the rule.",
+          "type": "boolean",
+          "default": false
+        },
+        "detached_ok": {
+          "description": "the rule guards the agent's own turn (a foreground wait or loop), so it\ndoes not fire inside a script `tm wait --exec` runs detached.",
+          "type": "boolean",
+          "default": false
+        },
+        "per_command": {
+          "description": "Apply a shell-aware match and its exception to each command in a\ncompound shell line separately.",
+          "type": "boolean",
+          "default": false
+        },
+        "allow_named_rm_for_large_model": {
+          "description": "like `allow_inside_cwd`, but a large model (see `unless_large_model`)\nmay also delete literal paths anywhere that are not protected roots,\nancestors of them, tracked primary-checkout content or the working\ndirectory's own chain. `sudo`, globs, variables and `find`/`xargs`\ndeletions outside the working directory stay refused.",
+          "type": "boolean",
+          "default": false
+        },
+        "protected_roots": {
+          "description": "Additional protected roots (e.g. `[\"/tmp\", \"/var/folders\"]`).\nDeletions targeting these roots or commands unable to prove containment outside them fail closed.\nDefault system and login home roots are always protected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "scratch_roots": {
+          "description": "with `allow_inside_cwd`, a delete whose every operand resolves strictly\nbelow one of these roots (`~/` expands to the login home) passes from\nany working directory. the roots themselves stay protected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "say": {
+          "description": "Human-readable reason, surfaced to the agent on deny / in the notice.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "to": {
+          "description": "For `action = \"message\"`: a canonical agent id or session reference\nthat the caller resolves to a live session.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "match",
+        "action"
+      ]
+    },
+    "Action": {
+      "description": "What a matched rule decides. Ordered by severity — when several rules\nmatch one input, the strongest action wins.",
+      "type": "string",
+      "enum": [
+        "allow",
+        "log",
+        "message",
+        "warn",
+        "interrupt",
+        "block"
+      ]
+    },
+    "HookDuration": {
+      "type": "string"
+    },
+    "BudgetPolicy": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionBudget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SessionBudget"
+          },
+          "default": {}
+        },
+        "groups": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SessionBudget"
+          },
+          "default": {}
+        },
+        "exempt_agents": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SessionBudget": {
+      "type": "object",
+      "properties": {
+        "session_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "on_limit": {
+          "$ref": "#/$defs/BudgetAction"
+        }
+      },
+      "required": [
+        "session_tokens",
+        "on_limit"
+      ]
+    },
+    "BudgetAction": {
+      "type": "string",
+      "enum": [
+        "notify"
+      ]
+    },
+    "RunnerPolicy": {
+      "type": "object",
+      "properties": {
+        "blocked_models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlockedModelRule"
+          },
+          "default": []
+        },
+        "withheld_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WithheldActionRule"
+          },
+          "default": []
+        },
+        "tier_rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TierRule"
+          },
+          "default": []
+        },
+        "group_exclusions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupModelRule"
+          },
+          "default": []
+        }
+      }
+    },
+    "BlockedModelRule": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model_regex": {
+          "type": "string"
+        },
+        "use_instead": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "except_human": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "model_regex",
+        "use_instead"
+      ]
+    },
+    "WithheldActionRule": {
+      "description": "Authorization actions a session never holds while its model matches, even\nwhen its permission set grants them (contributor models whose provider may\ntrain on what they see, say, never get `computer.use`).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model_regex": {
+          "type": "string"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "model_regex",
+        "actions"
+      ]
+    },
+    "TierRule": {
+      "description": "configurable admission for a model and optional effort pattern.\nnamed-agent and documented-authority exceptions are explicit policy choices.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model_regex": {
+          "type": "string"
+        },
+        "effort_regex": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "use_instead": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "except_human": {
+          "type": "boolean"
+        },
+        "allow_named_agent": {
+          "type": "boolean"
+        },
+        "allow_documented_authority": {
+          "description": "allow a recorded owner quote or approved plan to authorize this tier.",
+          "type": "boolean"
+        },
+        "agent_caller_except_regex": {
+          "description": "when set, the rule binds only launches made by an agent session, and\nnot one whose agent id matches this regex (the brains, the\ncoordinator). people, services and daemon restarts are unaffected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unless_large_caller": {
+          "description": "when true, an agent session whose own recorded model and effort match\n`[privilege].allowed_models` (the configured definition of large) is not\nbound: an agent may launch models of its own size and below.",
+          "type": "boolean"
+        },
+        "authority_sizes_above_caller": {
+          "description": "when set, documented authority bypasses this rule only for a target at\nmost this many `[[models.sizes]]` rungs above the caller agent\nsession's own size. absent keeps documented authority uncapped. only\nbinds agent-session callers on their home machine.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "required": [
+        "name",
+        "model_regex",
+        "use_instead"
+      ]
+    },
+    "GroupModelRule": {
+      "description": "optional exclusions from configured groups; an empty group list means all groups.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model_regex": {
+          "type": "string"
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "model_regex",
+        "reason"
+      ]
+    },
+    "HeavyCommandsPolicy": {
+      "type": "object",
+      "properties": {
+        "patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "exclude_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "require_window": {
+          "description": "block a heavy command (other than a simulator claim or boot, which\n`scripts/sim-claim.sh` admits) unless it runs through\n`tm window run heavy`, so every agent's heavy work takes a window\n(plans/fleet-policy.md §3).",
+          "type": "boolean"
+        }
+      }
+    },
+    "PrivilegePolicy": {
+      "description": "privileged-command restrictions are opt-in, with no compiled model ladder.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "allowed_models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelEffortRule"
+          },
+          "default": []
+        },
+        "confirm_window_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "shim_confirm_runners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "MeasurementPolicy": {
+      "description": "commands that measure the machine they run on, judged where the `xcrun`\nguard sends `xcrun xctrace`: a recording ingests every process on a busy\nMac, starving its co-tenants and spoiling its own numbers, so it runs only\ninside a window held above it; analysis runs anywhere at a clamped priority.",
+      "type": "object",
+      "properties": {
+        "record": {
+          "description": "regexes over the shell-quoted command (`xcrun xctrace record ...`) that\nrecord a measurement. an agent runs one only inside a quiet or heavy\nwindow held by a process above it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "use_instead": {
+          "description": "the form a refused recording should take; `{command}` is replaced by\nthe refused command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "analysis": {
+          "description": "regexes over the same text for trace analysis, which runs anywhere\nunder `taskpolicy -c <analysis_clamp>`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "analysis_clamp": {
+          "description": "the `taskpolicy -c` clamp for analysis: utility, background or maintenance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ModelSettings": {
+      "description": "model metadata chosen by the operator, reloaded for each command.",
+      "type": "object",
+      "properties": {
+        "ranks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelRank"
+          }
+        },
+        "sizes": {
+          "description": "ascending size ladder: rows sharing a name form one rung and carry the\nmodel and effort patterns that run at it. a pair matching several rows\ntakes the last match, so narrower rows follow broader ones. `None`\nmeans this layer did not specify a ladder, so layering keeps an\nearlier one; an explicitly empty ladder clears it.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ModelSize"
+          }
+        }
+      },
+      "required": [
+        "ranks"
+      ]
+    },
+    "ModelRank": {
+      "type": "object",
+      "properties": {
+        "model_regex": {
+          "type": "string"
+        },
+        "rank": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "required": [
+        "model_regex",
+        "rank"
+      ]
+    },
+    "ModelSize": {
+      "description": "one rung of the configured size ladder (`[[models.sizes]]`).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model_regex": {
+          "type": "string"
+        },
+        "effort_regex": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "name",
+        "model_regex"
+      ]
+    },
+    "CommandPlacementLayer": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/CommandPlacementRule"
+          }
+        },
+        "route_mac_builds": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "CommandPlacementRule": {
+      "type": "object",
+      "properties": {
+        "command_regex": {
+          "type": "string"
+        },
+        "unless_regex": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "placement": {
+          "$ref": "#/$defs/WindowCommandPlacement"
+        }
+      },
+      "required": [
+        "command_regex",
+        "placement"
+      ]
+    },
+    "WindowCommandPlacement": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "local",
+            "remote",
+            "portable"
+          ]
+        },
+        {
+          "description": "a configured probe goes to automatic execution for heavy admission\nand stays local for quiet timing measurement.",
+          "type": "string",
+          "const": "probe"
+        },
+        {
+          "description": "needs macOS developer tools and builds from the checkout alone, so any\neligible Mac can run it from a copy of the checkout.",
+          "type": "string",
+          "const": "mac"
+        },
+        {
+          "description": "a narrow probe (one tiny bounded command): runs here under\nresource-sized admission, beside full heavy slots, instead of\nqueueing like a full build.",
+          "type": "string",
+          "const": "narrow"
+        },
+        {
+          "description": "a bounded utility (copy, mkdir, a status read): runs in place with no\nwindow, so it never queues behind held quiet or heavy work.",
+          "type": "string",
+          "const": "exempt"
+        }
+      ]
+    },
+    "ModelPrice": {
+      "type": "object",
+      "properties": {
+        "model_regex": {
+          "type": "string"
+        },
+        "input_per_million": {
+          "type": "number",
+          "format": "double"
+        },
+        "output_per_million": {
+          "type": "number",
+          "format": "double"
+        },
+        "cache_read_per_million": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "model_regex",
+        "input_per_million",
+        "output_per_million",
+        "cache_read_per_million"
+      ]
+    },
+    "MailPolicy": {
+      "description": "agent-mail delivery choices, both off unless the operator sets them.\n`throttle_interval_ms` coalesces inbound agent mail per recipient;\n`reply_window_ms` lets a recipient that itself sent mail to a sender hear\nback from that sender immediately for that long.",
+      "type": "object",
+      "properties": {
+        "throttle_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "reply_window_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      }
+    },
+    "OwnerUpdatesPolicy": {
+      "description": "which sessions send the last assistant message of each completed turn to\nthe owner when their own switch is unset, by the kind of actor that launched\nthem (`local_cli`, `human_device`, `agent_session`, `service`). empty sends\nnone.",
+      "type": "object",
+      "properties": {
+        "final_messages_for": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "ContextNoticePolicy": {
+      "description": "a note queued for live agents when a context deploy changes a managed file.\noff unless `enabled` and not `paused`. `kinds` limits which managed kinds\n(such as `prompts`) are reported; empty reports every kind. `max_diff_lines`\ncaps inline diffs before falling back to a summary-only pointer, and\n`context_words` bounds surrounding words on edited lines.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "paused": {
+          "type": "boolean",
+          "default": false
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "max_diff_lines": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "context_words": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        }
+      }
+    },
+    "MachineAlertPolicy": {
+      "type": "object",
+      "properties": {
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MachineAlertRule"
+          }
+        },
+        "idle_excluded_machines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "MachineAlertRule": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "session"
+      ]
+    },
+    "DaemonConfig": {
+      "type": "object",
+      "properties": {
+        "app_feedback_notify": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "external_launchd": {
+          "description": "an operator-owned launchd job, independent of the GUI login domain.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalLaunchdConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ExternalLaunchdConfig": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "definition": {
+          "type": "string"
+        },
+        "program_prefix": {
+          "description": "explicit wrapper argv before the installed `tm daemon serve` command.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "target",
+        "definition"
+      ]
+    },
+    "ArtifactsConfig": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capture": {
+          "$ref": "#/$defs/ArtifactCaptureConfig",
+          "default": {
+            "terminal": true,
+            "provider_raw": false,
+            "summaries": true
+          }
+        },
+        "sync": {
+          "$ref": "#/$defs/ArtifactSyncConfig",
+          "default": {
+            "enabled": false,
+            "default_destination": "",
+            "transformed": "off",
+            "terminal": "off",
+            "provider_raw": "off",
+            "summaries": "off",
+            "required": false,
+            "debounce_ms": 0,
+            "max_parallel": 0,
+            "rclone": "",
+            "destinations": {}
+          }
+        },
+        "profiles": {
+          "description": "Profile bodies are intentionally left as JSON patches so profiles can\nstay partial: `{ \"sync\": { \"default_destination\": \"client-r2\" } }`.",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        }
+      }
+    },
+    "ArtifactCaptureConfig": {
+      "type": "object",
+      "properties": {
+        "terminal": {
+          "description": "Register and optionally sync the raw PTY terminal lens.",
+          "type": "boolean",
+          "default": true
+        },
+        "provider_raw": {
+          "description": "Register and optionally sync provider-native raw session files.",
+          "type": "boolean",
+          "default": false
+        },
+        "summaries": {
+          "description": "Register and optionally sync summary chunks/markdown.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "ArtifactSyncConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "default_destination": {
+          "type": "string",
+          "default": ""
+        },
+        "transformed": {
+          "description": "Sync mode for transformed Team Machine `events.jsonl`. The transformed\nevent log is always written locally; this only controls remote sync.",
+          "$ref": "#/$defs/ArtifactSyncMode",
+          "default": "off"
+        },
+        "terminal": {
+          "$ref": "#/$defs/ArtifactSyncMode",
+          "default": "off"
+        },
+        "provider_raw": {
+          "$ref": "#/$defs/ArtifactSyncMode",
+          "default": "off"
+        },
+        "summaries": {
+          "$ref": "#/$defs/ArtifactSyncMode",
+          "default": "off"
+        },
+        "required": {
+          "type": "boolean",
+          "default": false
+        },
+        "debounce_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "max_parallel": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "rclone": {
+          "type": "string",
+          "default": ""
+        },
+        "destinations": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RcloneDestination"
+          },
+          "default": {}
+        }
+      }
+    },
+    "ArtifactSyncMode": {
+      "type": "string",
+      "enum": [
+        "off",
+        "final",
+        "debounced"
+      ]
+    },
+    "RcloneDestination": {
+      "type": "object",
+      "properties": {
+        "remote": {
+          "type": "string",
+          "default": ""
+        },
+        "prefix": {
+          "type": "string",
+          "default": ""
+        },
+        "extra_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "max_bytes": {
+          "description": "Optional byte ceiling for this destination's remote namespace.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "ResumeConfig": {
+      "description": "Configuration for the `resume` session-matcher. `resume` asks a small,\nfast model which existing session matches a free-text query; this picks\nthat model. It intentionally has its *own* knob so you can point it at a\ncheap/fast model (e.g. deepseek-v4 via pi).",
+      "type": "object",
+      "properties": {
+        "confirm_after_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model": {
+          "description": "Model URI for the matcher:\n  \"sidecar:<cli>[/<model>]\" | \"api://<provider>/<model>\".\n`sidecar:pi/deepseek/deepseek-v4` runs `pi -p` headless against\ndeepseek-v4. Unset turns the matcher off.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "Executable and arguments before the model-specific matcher flags.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Extra environment handed to the spawned matcher CLI. The common case is\nselecting a specific account: a custom `claude` setup uses\n`CLAUDE_CONFIG_DIR` (work vs personal); codex uses `CODEX_HOME`; an\n`api://` model reads `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / etc.\nWithout this, resume runs the bare CLI under whatever config is the\ndefault, which may have stale/absent credentials. Values expand a\nleading `~` and `$HOME`. Merged over the inherited environment.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SpeechConfig": {
+      "type": "object",
+      "properties": {
+        "stt_engine": {
+          "type": "string",
+          "default": ""
+        },
+        "parakeet_api_url": {
+          "type": "string",
+          "default": ""
+        },
+        "whisper_model_size": {
+          "type": "string",
+          "default": ""
+        },
+        "transcription_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "whisper_model_base_url": {
+          "description": "HTTP(S) directory for uncached whisper.cpp model files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "custom_dictionary": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SessionConfig": {
+      "type": "object",
+      "properties": {
+        "idle_reap_minutes": {
+          "description": "All three idle knobs default to `0` (disabled): a fresh machine\nnever reaps, compacts, or nudges idle sessions unless its operator\nopts in explicitly (a fleet sets them in `~/.team-machine/config/defaults.yaml`).\nEvery consumer treats `0` as off.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "idle_compact_minutes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "idle_nudge_minutes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "finish_refused_idle_ms": {
+          "description": "Idle time before telling a session that its finish was refused. Omit to skip the reminder.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "idle_refusal_limit": {
+          "description": "Refused attempts allowed per idle action and activity epoch. Omit for a single attempt.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1
+        },
+        "terminal_close_grace": {
+          "type": "string",
+          "default": "indefinite"
+        },
+        "agent_nice": {
+          "description": "Nice value every session on this machine starts at (0 leaves it\nalone). Set on a hub whose daemon serves the phone and the fleet\nlinks, so agent builds there lose the CPU to the daemon instead of\nstalling it. Unprivileged, so it can only lower priority.",
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        }
+      }
+    },
+    "WorktreeConfig": {
+      "description": "Session-lifecycle knobs. Today: when a *headless* agent (spawned with no\ncontrolling TTY, e.g. via `tm _session`) finishes its one-shot prompt it\nsits at an idle agent prompt forever — nothing reaps it, so `list`/the GUI\nkeep reporting it \"active\" for days. `idle_reap_minutes` ends such an agent\nonce it has been continuously idle (not awaiting an answer) for that long.\nUnread mail gets the same grace window so the idle nudge can wake the agent,\nbut stale unread mail does not keep the agent alive forever. `0` disables\nthe reaper. Only headless, non-admin **agent** sessions are affected —\ninteractive sessions and parked admin/coordinator sessions are never reaped.\n\n`terminal_close_grace` controls interactive terminal-window recovery.\nclosing the launching terminal detaches the agent. active work and prompts\nawaiting an answer stay alive; the configured duration begins only after\nthe agent becomes idle, and new activity resets it. It accepts a compact\nduration (`\"30s\"`, `\"2m\"`, `\"4h\"`, `\"1d\"`) or `\"indefinite\"`. Ctrl-C, a\nnormal harness exit, and explicit stop/SIGTERM do not enter this grace.",
+      "type": "object",
+      "properties": {
+        "setup": {
+          "description": "Shell commands run in a new worktree after hydration.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "exit_idle": {
+          "description": "grace after the last session exits before automatic removal.\nabsent leaves exit cleanup immediate.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clean_idle": {
+          "description": "Idle grace before a clean published managed tree is removed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty_idle": {
+          "description": "Idle grace before a dirty or unpublished managed tree is snapshotted and removed.\nThe sweep also expires session and task claims on managed trees after this interval.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recovery_expire_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "archive_expire_hours": {
+          "description": "Hours a released tree's edits, untracked work and ignored evidence stay\nin `~/.worktrees/.archive` before the sweep purges them. Regenerable\nignored output is staged at retirement for background deletion.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "trash_expire_hours": {
+          "description": "Hours retired source stays in `~/.worktrees/.trash` before the sweep\ndrains it. Regenerable ignored output is staged for background deletion.\n`0` drains at once.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cleanup_batch_size": {
+          "description": "Maximum background deletion commands per sweep, including strip batches.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 32
+        },
+        "default_for_run": {
+          "description": "When true, `tm run` creates a worktree unless `--in-place` is set.",
+          "type": "boolean",
+          "default": false
+        },
+        "evidence_globs": {
+          "description": "Path patterns of ignored files (e.g. proof files) that force retention\nunder `.archive` rather than being treated as purgeable caches in `.trash`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "max_per_lane": {
+          "description": "Most live managed trees one lane (the spawn tree under a root session)\nmay hold in a project on this machine. A launch past it is refused and\ntold which lane trees to join. Detached review trees do not count.\nAbsent imposes no cap.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "lane_roots": {
+          "description": "explicit lane boundaries, matched by session id or slug while walking parents.\nwithout parent boundaries, absent or empty retains the complete spawn-tree root.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "lane_root_parents": {
+          "description": "parents whose direct children start independent lanes, matched by id or slug.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "InboxConfig": {
+      "description": "Configured repository paths are the authoritative project inventory.\nSession history, running dev servers, temporary clones, and linked\nworktrees do not create project rows. They remain addressable through their\nown session, server, and worktree APIs.\n\nEvery entry in `paths` names one exact repository. `~` and `$HOME` expand.\nNothing walks above or below those paths. A background daemon must never\ninfer that the whole user home is a workspace root: even a shallow\nenumeration is expensive on a development machine and can trigger macOS\nprivacy prompts.\nHow the inbox behaves for THIS user. The sender of an inbox item states\nwhat it is (kind, thread, a severity hint); everything about how loudly it\narrives is decided here, by the person who has to read it.\n\nThat split is the fix for alert noise. An agent asking for `strong` is a\ndescription of what it saw, never a claim on the user's attention, so a lane\nthat is known to be chatty can be turned down without touching the agent\nthat reports it.",
+      "type": "object",
+      "properties": {
+        "max_items": {
+          "description": "How many items the inbox keeps before evicting the oldest. This is what\nmakes it affordable to replicate item bodies for offline reading, so it\nis a real bound rather than a hint: at the 8 KB body cap the worst case\nis `max_items * 8 KB` of text. `0` disables eviction.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 500
+        },
+        "rules": {
+          "description": "First match wins. An item matching no rule is delivered silently, which\nmakes silence the default and a push something a rule has to ask for.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InboxRule"
+          },
+          "default": []
+        },
+        "auto_open_max_age_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "share_read_grace_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "standing_mail_alert_after_ms": {
+          "description": "Unread age for alerting about mail to a standing agent with no live session.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "completed_share_retention_ms": {
+          "description": "Retention for completed file shares and abandoned attachment drafts.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "InboxRule": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "$ref": "#/$defs/InboxMatch",
+          "default": {}
+        },
+        "notify": {
+          "$ref": "#/$defs/InboxNotify",
+          "default": "silent"
+        },
+        "escalate": {
+          "description": "When set, this rule may hand the item to an agent. This is the ONLY way\nan inbox item reaches an agent automatically, and it is what the old\nalways-on `tm app alert` delivery to the lane manager became.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InboxEscalate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "InboxMatch": {
+      "description": "An empty match matches everything, so a bare rule is a catch-all.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "InboxNotify": {
+      "oneOf": [
+        {
+          "description": "Lands in the inbox and raises the badge. Nothing sounds.",
+          "type": "string",
+          "const": "silent"
+        },
+        {
+          "description": "Sounds a notification on the user's devices.",
+          "type": "string",
+          "const": "push"
+        }
+      ]
+    },
+    "InboxEscalate": {
+      "type": "object",
+      "properties": {
+        "after_repeats": {
+          "description": "Hand off once an item has collapsed this many identical repeats. This\nreads the same `repeat_count` the app shows as `×14`, so the user can\nsee a rule approaching before it fires.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "or_unresolved_minutes": {
+          "description": "Hand off once the item has gone this long unread. \"Nobody has looked at\nthis in twenty minutes\" is the other honest reason to wake an agent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "to": {
+          "description": "Who gets it. `lane_manager` resolves through the same routing an alert\nalready used, so there is one implementation of \"who owns this lane\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to"
+      ]
+    },
+    "SitesConfig": {
+      "description": "Auto-dev-server-discovery site settings. When a process on the machine\nstarts listening on a port in `auto_expose_ports`, the daemon\nautomatically publishes it as a browsable Team Machine site — no manual\n`tm share <port>` needed. Empty by default (no auto-expose); a fleet\nsets its dev-server ports in `~/.team-machine/config/defaults.yaml`.",
+      "type": "object",
+      "properties": {
+        "auto_expose_ports": {
+          "description": "Ports to watch for auto-expose. Empty disables the scan.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "default": []
+        }
+      }
+    },
+    "TerminalConfig": {
+      "description": "Transitional ended-session retention values. Live terminal bounds are\ncanonical `engine.yaml` settings; Phase 4 moves these remaining lifecycle\nvalues into the session-retention service.",
+      "type": "object",
+      "properties": {
+        "session_log_retention_days": {
+          "description": "ended-session event and run log age; zero keeps local logs indefinitely.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "ended_delivery_log_retention_days": {
+          "description": "Ended-session delivery log retention. Zero keeps these logs.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "retention_days": {
+          "description": "Local raw PTY logs older than this many days are deleted for non-live\nsessions. `0` disables age-based retention.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "disk_budget_mb": {
+          "description": "Reapable (ended) pty.log budget, in MiB. Live-session logs are excluded\nbecause they cannot be reaped while in use. A zero budget retains every\nlog that passes the configured age limit.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "unused_log_grace_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "auto_reap": {
+          "description": "Arm the background reaper directly from config, with no reviewed\n`retention apply` handshake. When true the daemon's 5-minute sweep\nenforces the age/budget policy automatically. Deletion only ever touches\nended, non-fresh logs and is re-validated per victim before removal.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "TasksConfig": {
+      "type": "object",
+      "properties": {
+        "mirror_closed_days": {
+          "description": "days a closed task stays in the daemon's Zero and cloud task rows after\nits last update. `0` mirrors every task.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      }
+    },
+    "TunnelConfig": {
+      "description": "Cloudflare tunnel integration (`tm daemon tunnel`). When configured\nwith a PIN, the daemon can be reached from a phone via a\n`*.trycloudflare.com` URL without Tailscale.",
+      "type": "object",
+      "properties": {
+        "pin_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "auto_start": {
+          "description": "Auto-start the tunnel when the daemon starts. Defaults to true: a user\nwho set a pin opted in to \"make this reachable from my phone\"; the\nsupervisor handles cloudflared crashes via backoff, so leaving\nauto_start off just produces silent away-from-home outages — exactly\nwhat hit us when a stale config wrote `auto_start: false`.",
+          "type": "boolean",
+          "default": true
+        },
+        "cloudflare": {
+          "description": "Cloudflare-specific settings.",
+          "$ref": "#/$defs/CloudflareConfig",
+          "default": {
+            "type": "quick"
+          }
+        },
+        "public_url": {
+          "description": "A stable public HTTPS endpoint for this daemon, advertised by\n`tm app connect` in preference to whatever ephemeral tunnel is running.\nSet this when the tunnel is managed outside Team Machine (a named Cloudflare\ntunnel under launchd, say): Team Machine has no `tunnel.info` for those, so\nwithout it `connect` emits only LAN/tailnet candidates and the QR is\nuseless away from home.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direct_carrier_port": {
+          "description": "Fixed port for the direct carrier, the auth proxy that serves the\nLAN/tailnet route. It is deliberately stable: the port is published to\nthe fleet as a route candidate, and a random port silently invalidates\nevery peer's cached candidate each time it is rebound.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 57798
+        }
+      }
+    },
+    "CloudflareConfig": {
+      "description": "Cloudflare-specific tunnel configuration. Two modes:\n- \"quick\" (default): no account, ephemeral `*.trycloudflare.com` URL.\n- \"named\": requires API provisioning, then runs by tunnel UUID + credentials.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "\"quick\" = no-account ephemeral; \"named\" = stable tunnel.",
+          "type": "string"
+        },
+        "tunnel_name": {
+          "description": "User-friendly Cloudflare tunnel name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tunnel_id": {
+          "description": "Cloudflare tunnel UUID. Named tunnels run by UUID so cert.pem is not required.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentials_file": {
+          "description": "Locally written cloudflared credentials JSON path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostname": {
+          "description": "Hostname for the named tunnel (optional).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "RemoteShellConfig": {
+      "type": "object",
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "max_load_per_core": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "min_free_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "lease_idle_hours": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "nice": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "return_max_mib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "return_skip": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "local": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "repos": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RemoteShellRepoConfig"
+          },
+          "default": {}
+        },
+        "local_load_per_core": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "RemoteShellRepoConfig": {
+      "type": "object",
+      "properties": {
+        "route": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "local": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "return_skip": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "prepare": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RemoteShellPrepareStep"
+          }
+        },
+        "mac": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sync_include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sync_exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RemoteShellPrepareStep": {
+      "type": "object",
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "run": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "CiRunnersConfig": {
+      "type": "object",
+      "properties": {
+        "machines": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/CiRunnerMachineConfig"
+          },
+          "default": {}
+        }
+      }
+    },
+    "CiRunnerMachineConfig": {
+      "type": "object",
+      "properties": {
+        "volume": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "marker": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lock_dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runners": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "watchdog_ssh": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,39 @@
+target/
+/build
+node_modules/
+# swiftpm outputs and directories retired by build-cache pruning.
+.build/
+.build.pruning-*/
+# upstream sources scripts/build/build-native-libs.ts fetches for an archive rebuild.
+/vendor/*/source/
+# the installed binary launchd execs (paths::INSTALL_DIR_NAME). deliberately
+# outside both cargo output dirs so a build cannot overwrite the running daemon.
+/.deploy
+# a session launched with --cwd <subdir> gets its own .claude/skills symlinks
+# materialised there, so this has to match at any depth, not just the root.
+.claude/
+/.agents
+/feedback
+/.team-machine/tasks/
+# byte cache from importing a scripts/*.py module (a probe's own tests do this)
+__pycache__/
+
+# never commit credentials
+.env
+.env.*
+*.p8
+*.pem
+# Generated from the pinned Ghostty fork by
+# gui/scripts/build-ghosttykit-ios.sh. Never commit the 200+ MB local product.
+gui/modules/tm-native/ios/Frameworks/GhosttyKit.xcframework/
+
+# agent scratch; untracked files here would refuse every daemon deploy
+scripts/tmp/
+
+# generated command receipts from portable validation.
+/.remote-deliveries/
+
+# generated native-shell caches
+/gui/native-shell/.gpui/
+/gui/native-shell/.gpui-hermes/
+/gui/native-shell/.reanimated-prebuilt/

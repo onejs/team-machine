@@ -1,0 +1,11 @@
+{
+  "harness": "shell",
+  "harness_version": "synthetic-0.1",
+  "captured_at": "2026-05-20",
+  "cols": 80,
+  "rows": 24,
+  "model": "none",
+  "scenario": "01_idle",
+  "drove_via": "replay",
+  "notes": "synthetic smoke fixture for fake_agent_bin integration"
+}

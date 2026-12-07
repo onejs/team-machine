@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["features/tm/data", "*.d.ts"]
+}

@@ -1,0 +1,14 @@
+# Cloudflare Worker that serves the mobile app's One.Updates OTA (plans/hot-updates.md).
+# keep workers.dev for installed builds with the old host embedded.
+name = "agentbus-ota"
+main = "worker.ts"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[[routes]]
+pattern = "ota.teammachine.sh"
+custom_domain = true
+
+[[r2_buckets]]
+binding = "OTA_BUCKET"
+bucket_name = "team-machine-ota"

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+base="$(dirname "$(readlink -f "$0")")/../lib/team-machine"
+# gtk draws the shell separately from the app's vulkan surface.
+GSK_RENDERER="${GSK_RENDERER-gl}" exec "$base/one-linux-host" dev.teammachine.TeamMachine 'Team Machine' "$@"

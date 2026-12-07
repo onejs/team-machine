@@ -1,0 +1,37 @@
+diff --git a/src/acp/prompt.zig b/src/acp/prompt.zig
+index b10bf1e..4940a59 100644
+--- a/src/acp/prompt.zig
++++ b/src/acp/prompt.zig
+@@ -1701,6 +1701,7 @@ fn refreshProjectContext(
+ 
+     const gathered = state.cfg.context_registry.gatherDefaultSnapshot(alloc, .{
+         .workspace_root = state.workspace_root,
++        .home_override = state.cfg.home_override,
+         .access_scope = state.workspace_access.scope(state.workspace_root),
+         .context_limits = state.context_limits,
+     }) catch |err| {
+diff --git a/src/builtins/context.zig b/src/builtins/context.zig
+index 8c9e049..a99afb8 100644
+--- a/src/builtins/context.zig
++++ b/src/builtins/context.zig
+@@ -229,7 +229,7 @@ const SelectionScratch = struct {
+ 
+ fn gatherProjectContext(alloc: Allocator, input: InitialContextInput) context_contract.ProviderError!ProviderContext {
+     const home: ?[]const u8 = switch (input.instruction_files) {
+-        .filesystem => io_mod.homeDir(),
++        .filesystem => input.home_override orelse io_mod.homeDir(),
+         .host => |host_files| host_files.home,
+         .host_unreadable, .none => null,
+     };
+diff --git a/src/core/workspace/context_contract.zig b/src/core/workspace/context_contract.zig
+index e734a77..28072c1 100644
+--- a/src/core/workspace/context_contract.zig
++++ b/src/core/workspace/context_contract.zig
+@@ -227,6 +227,7 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
+ /// (`AttachedFiles`).
+ pub const InitialContextInput = struct {
+     workspace_root: []const u8,
++    home_override: ?[]const u8 = null,
+     access_scope: ?workspace_access.AccessScope = null,
+     context_limits: context_limits.Values = .{},
+     /// Assigned by `Registry` from its composition when routed through it.

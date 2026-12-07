@@ -1,0 +1,460 @@
+/* one card of the floating PiP deck. web semantics: pointer-events inherit, so
+   a layer that passes touches through sets none and its live children set auto. */
+.tm-pip-host {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tm-pip-backdrop {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  background: #000;
+  pointer-events: none;
+}
+
+.tm-pip-dismiss {
+  position: absolute;
+  z-index: 2;
+}
+
+.tm-pip-viewport {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+  perspective: 1100px;
+}
+
+.tm-pip-card {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 3;
+}
+
+.tm-pip-entry,
+.tm-pip-fill {
+  position: absolute;
+  inset: 0;
+}
+
+.tm-pip-fill {
+  display: flex;
+  flex-direction: column;
+  transform-origin: top center;
+}
+
+.tm-pip-sheet {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 0;
+  transform-origin: top center;
+  pointer-events: none;
+}
+
+.tm-pip-shadow {
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.18);
+}
+
+.tm-pip-shadow-inline {
+  box-shadow: 0 2px 6px light-dark(rgba(0, 0, 0, 0.08), rgba(0, 0, 0, 0.22));
+}
+
+.tm-pip-sheet-header {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  display: flex;
+}
+
+.tm-pip-title-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tm-pip-content-surface,
+.tm-pip-clip {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+
+.tm-pip-content-surface {
+  z-index: 2;
+  background: var(--pipBg);
+  box-shadow:
+    0 -5px 18px light-dark(rgba(0, 0, 0, 0.11), rgba(0, 0, 0, 0.40)),
+    0 9px 23px light-dark(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.52));
+  pointer-events: none;
+}
+
+.tm-pip-clip {
+  z-index: 3;
+  overflow: hidden;
+}
+
+.tm-pip-body {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+  background: var(--pipBg);
+}
+
+.tm-pip-content {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.tm-pip-content-controls {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 120px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* box-none for react native children: the wrapper never takes a hit itself,
+   and its children inherit the pointer-events it sets */
+.tm-pip-pass {
+  display: contents;
+}
+
+.tm-pip-throw-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tm-pip-edge,
+.tm-pip-corner {
+  position: absolute;
+  bottom: 0;
+}
+
+.tm-pip-scrim {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  background: #000;
+  pointer-events: none;
+}
+
+.tm-pip-chip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+.tm-pip-sheet-footer,
+.tm-pip-dock-gesture {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+
+.tm-pip-sheet-footer {
+  z-index: 1;
+}
+
+.tm-pip-dock-gesture {
+  top: 0;
+  z-index: 6;
+}
+
+.tm-pip-dock-actions {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: row;
+  user-select: none;
+}
+
+.tm-pip-dock-action {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.tm-pip-dock-divider {
+  align-self: center;
+  width: 2px;
+  height: 55%;
+  background: var(--color8);
+  pointer-events: none;
+}
+
+.tm-pip-dock-action:active {
+  opacity: 0.55;
+}
+
+.tm-pip-badges {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* each badge sits on the side the card is moving away from, so it stays on
+   screen while the card travels. */
+.tm-pip-badge {
+  position: absolute;
+}
+
+.tm-pip-badge-left {
+  left: 24px;
+  top: 40%;
+}
+
+.tm-pip-badge-right {
+  right: 24px;
+  top: 40%;
+}
+
+.tm-pip-badge-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.tm-pip-badge-circle {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 32px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.55);
+  border: 2px solid rgba(255, 255, 255, 0.85);
+}
+
+.tm-pip-badge-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: 32px;
+  background: #1c1c1e;
+}
+
+.tm-pip-badge-icon {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tm-pip-badge-label {
+  font-family: var(--f-family);
+  font-size: 13px;
+  font-weight: 700;
+  color: white;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.tm-pip-deck-header {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 18px;
+  min-width: 0;
+}
+
+.tm-pip-deck-header-compact {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tm-pip-deck-title,
+.tm-pip-deck-title-compact {
+  font-family: var(--f-family);
+  font-weight: 600;
+  color: var(--color12);
+}
+
+/* wrapped titles use a smaller font so the header leaves more room for the body. */
+.tm-pip-deck-title {
+  font-size: 20px;
+  line-height: 24px;
+}
+
+.tm-pip-deck-title-one {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-pip-deck-title-wrap {
+  font-size: 16px;
+  line-height: 20px;
+  overflow: hidden;
+}
+
+.tm-pip-deck-title-compact {
+  font-size: 15px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.tm-pip-deck-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tm-pip-deck-detail {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--f-family);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--color11);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-pip-column {
+  display: flex;
+  flex-direction: column;
+}
+
+/* the session terminal/chat card */
+.tm-session-host {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.tm-session-pane,
+.tm-session-pane-shadow,
+.tm-session-pane-title,
+.tm-session-pane-target {
+  position: absolute;
+  inset: 0;
+}
+
+.tm-session-pane-card {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-style: solid;
+}
+
+.tm-session-pane-content {
+  position: absolute;
+  inset: 0;
+}
+
+.tm-session-pane-chat-scale {
+  display: flex;
+  flex-direction: column;
+  transform-origin: left top;
+}
+
+.tm-session-pane-terminal {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1;
+  width: 100%;
+  overflow: hidden;
+}
+
+.tm-session-pane-band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 12;
+}
+
+.tm-session-pane-mini-band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
+  border-bottom-left-radius: 22px;
+  border-bottom-right-radius: 22px;
+  z-index: 12;
+}
+
+.tm-session-voice {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+}
+
+.tm-pip-deck-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tm-pip-deck-layer[data-hidden] {
+  display: none;
+}
+
+.tm-pip-deck-band {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* the pip's own reply composer, faded with the deck's morph */
+.tm-placed-composer {
+  position: absolute;
+  inset: 0;
+  /* keep a native backing view while the reply field is first responder. */
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tm-pip-poof {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  overflow: hidden;
+  pointer-events: none;
+}

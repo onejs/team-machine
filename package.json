@@ -1,0 +1,9 @@
+{
+  "name": "team-machine-root",
+  "private": true,
+  "description": "Thin JS shim at the Rust repo root so Bun commands can delegate to the gui app, which holds the tamagui/one snapshot pins. The product is the Rust crate (Cargo.toml) + the One/Tamagui app in gui/.",
+  "scripts": {
+    "up": "cd gui && bun scripts/up.ts",
+    "dev:gui": "cd gui && bun run dev"
+  }
+}

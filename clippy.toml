@@ -1,0 +1,9 @@
+# a pipe a descendant inherits stays open after its parent exits, so a reader
+# of it outlives the call. src/git.rs denies these (metadata reads capture to
+# files and end the owned process group); other modules opt in by denying the
+# lint, not by this list changing.
+disallowed-methods = [
+    { path = "std::process::Stdio::piped", reason = "descendants keep inherited pipes open; capture to a temp file and end the owned group (git::git_output)" },
+    { path = "std::process::Command::output", reason = "reads pipes to EOF, which an inherited pipe never reaches; capture to a temp file and end the owned group (git::git_output)" },
+    { path = "std::process::Child::wait_with_output", reason = "reads pipes to EOF, which an inherited pipe never reaches; capture to a temp file and end the owned group (git::git_output)" },
+]

@@ -1,0 +1,275 @@
+/* the web half of One UI's Menu draws nothing of its own; iOS shows the system menu */
+.tm-menu-trigger {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.tm-menu {
+  --tm-item-start: 10px;
+  --tm-mark: none;
+  --tm-mark-room: 0px;
+  min-width: 180px;
+  padding: 4px;
+  border: 0.5px solid var(--tm-elevated-border);
+  border-radius: 10px;
+  background: var(--tm-elevated-bg);
+  box-shadow: var(--tm-elevated-shadow);
+  font: 13px/18px var(--f-family);
+  color: var(--color12);
+  opacity: 0;
+  scale: 0.97;
+  transition: opacity 120ms ease-out, scale 120ms ease-out, overlay 120ms allow-discrete, display 120ms allow-discrete;
+}
+
+/* only a menu with something of its own to check keeps a column for the mark.
+   a submenu is its own popup, so the child steps stop at it */
+.tm-menu:has(> [aria-checked], > [role='group'] > [aria-checked], > [role='group'] > [role='group'] > [aria-checked]) {
+  --tm-item-start: 6px;
+  --tm-mark: block;
+  --tm-mark-room: 20px;
+}
+
+.tm-menu:popover-open {
+  opacity: 1;
+  scale: 1;
+}
+
+@starting-style {
+  .tm-menu:popover-open {
+    opacity: 0;
+    scale: 0.97;
+  }
+}
+
+/* the chips share one popover: moving to another chip glides it over and resizes it
+   (One's glide sets --popup-width/--popup-height), crossfading the old content out */
+.tm-chip-popover {
+  width: var(--popup-width, auto);
+  height: var(--popup-height, auto);
+  transition: opacity 120ms ease-out, scale 120ms ease-out, translate 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1), height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    overlay 120ms allow-discrete, display 120ms allow-discrete;
+}
+
+/* the viewport clips while the popup resizes, so the arrow outside it stays drawn */
+.tm-chip-viewport {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+}
+
+.tm-chip-viewport [data-previous] {
+  width: var(--popup-width);
+  height: var(--popup-height);
+  animation: tm-chip-out 160ms ease-out forwards;
+}
+
+.tm-chip-viewport[data-transitioning] [data-current] {
+  animation: tm-chip-in 220ms ease-out;
+}
+
+@keyframes tm-chip-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes tm-chip-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.tm-chip-row {
+  width: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+}
+
+/* an adaptive popover shown as a sheet keeps the popover's light surface and edge, with
+   its shadow cast upward, and takes the sheet's motion instead of the popover-open fade */
+.tm-menu[data-presentation='sheet'] {
+  min-width: 0;
+  padding: 20px 0 0;
+  border: 0;
+  border-top: 0.5px solid var(--tm-elevated-border);
+  border-radius: 28px 28px 0 0;
+  background: var(--tm-elevated-bg);
+  box-shadow: 0 -4px 20px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.5));
+  opacity: 1;
+  scale: 1;
+}
+
+/* a phone's menu reads at the system size, as UIKit's does */
+@media (pointer: coarse) {
+  .tm-menu {
+    --tm-item-start: 12px;
+    min-width: 230px;
+    padding: 6px;
+    border-radius: 14px;
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .tm-menu:has(> [aria-checked], > [role='group'] > [aria-checked], > [role='group'] > [role='group'] > [aria-checked]) {
+    --tm-item-start: 8px;
+  }
+
+  .tm-menu-item {
+    padding: 9px 12px 9px var(--tm-item-start);
+    border-radius: 9px;
+  }
+
+  .tm-menu-label {
+    font-size: 13px;
+  }
+}
+
+.tm-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 5px var(--tm-item-start);
+  border-radius: 6px;
+  flex-wrap: wrap;
+  outline: none;
+}
+
+.tm-menu-item[data-disabled] {
+  color: var(--color9);
+}
+
+.tm-menu-item-destructive,
+.tm-menu-item[data-destructive] {
+  color: var(--red10);
+}
+
+.tm-menu-item[data-highlighted] {
+  background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.09));
+}
+
+.tm-menu-item::before {
+  display: var(--tm-mark);
+  content: '';
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.tm-menu-item[aria-checked='true']::before {
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M2.75 7.25 5.5 10l5.75-6' fill='none' stroke='%23000' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+}
+
+/* the iOS symbol name draws nothing on web, so its slot takes no room */
+.tm-menu-icon:empty {
+  display: none;
+}
+
+.tm-menu-item[aria-haspopup]::after {
+  content: '';
+  display: block;
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 12px;
+  background-color: var(--color10);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M3.25 1.75 6.75 5l-3.5 3.25' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") right center / 10px 10px no-repeat;
+}
+
+.tm-menu-label {
+  padding: 6px 10px 2px calc(var(--tm-item-start) + var(--tm-mark-room));
+  font-size: 11px;
+  color: var(--color10);
+}
+
+.tm-menu-separator {
+  height: 0.5px;
+  margin: 4px 6px;
+  background: light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14));
+}
+
+.tm-menu-subtitle {
+  flex-basis: 100%;
+  padding-left: var(--tm-mark-room);
+  font-size: 11px;
+  color: var(--color10);
+}
+
+.tm-hint {
+  padding: 3px 7px;
+  border: 0.5px solid var(--tm-elevated-border);
+  border-radius: 6px;
+  background: var(--tm-elevated-bg);
+  box-shadow: var(--tm-elevated-shadow);
+  font: 12px/16px var(--f-family);
+  color: var(--color12);
+  white-space: nowrap;
+}
+
+.tm-recipe-menu {
+  box-sizing: border-box;
+  min-width: max(180px, anchor-size(width));
+  max-height: min(480px, calc(50dvh - 24px));
+  overflow-y: auto;
+}
+
+.tm-menu-scroll {
+  max-height: min(420px, calc(50dvh - 24px));
+  overflow-y: auto;
+}
+
+.tm-attach-trigger {
+  display: flex;
+}
+
+/* a turned square in the popup's fill, its side corners just inside the rim so
+   its edges cross the hairline and the outline runs on around it without a notch */
+.tm-menu:has(> .tm-menu-arrow) {
+  /* a popover scrolls its content by default, which would clip the arrow */
+  overflow: visible;
+}
+
+.tm-menu-arrow {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  box-sizing: border-box;
+  border: 0.5px solid var(--tm-elevated-border);
+  background: var(--tm-elevated-bg);
+  rotate: 45deg;
+}
+
+.tm-menu-arrow[data-side='bottom'] {
+  top: -3.5px;
+  border-right-color: transparent;
+  border-bottom-color: transparent;
+}
+
+.tm-menu-arrow[data-side='top'] {
+  bottom: -3.5px;
+  border-left-color: transparent;
+  border-top-color: transparent;
+}
+
+.tm-menu-arrow[data-side='inline-end'] {
+  left: -3.5px;
+  border-top-color: transparent;
+  border-right-color: transparent;
+}
+
+.tm-menu-arrow[data-side='inline-start'] {
+  right: -3.5px;
+  border-bottom-color: transparent;
+  border-left-color: transparent;
+}

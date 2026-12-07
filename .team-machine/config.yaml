@@ -1,0 +1,6 @@
+worktree:
+  setup:
+    - cd gui && bun install --frozen-lockfile
+  max_per_lane: 8
+resume:
+  confirm_after_secs: 3600

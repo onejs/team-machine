@@ -1,0 +1,43 @@
+/* one physical pixel on every display density */
+:root {
+  --hairline: 1px;
+}
+
+/* the raised surface menus and dialogs share: fill, hairline, shadow and the page scrim */
+:root {
+  --tm-elevated-bg: light-dark(#ffffff, #1c1c1e);
+  --tm-elevated-border: light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14));
+  --tm-elevated-shadow: 0 8px 24px light-dark(rgba(0, 0, 0, 0.16), rgba(0, 0, 0, 0.5));
+  --tm-elevated-shadow-high: 0 24px 64px -12px light-dark(rgba(15, 18, 28, 0.24), rgba(0, 0, 0, 0.7)),
+    0 8px 24px -8px light-dark(rgba(15, 18, 28, 0.12), rgba(0, 0, 0, 0.5));
+  --tm-scrim: light-dark(rgba(10, 12, 18, 0.3), rgba(0, 0, 0, 0.6));
+  --tm-placeholder-fill: light-dark(rgba(0, 0, 0, 0.055), rgba(255, 255, 255, 0.065));
+}
+@media (min-resolution: 2dppx) {
+  :root {
+    --hairline: 0.5px;
+  }
+}
+@media (min-resolution: 3dppx) {
+  :root {
+    --hairline: calc(1px / 3);
+  }
+}
+
+/* style() writes no pseudo-element rules, so a field's placeholder colour is set here */
+.tm-field::placeholder {
+  color: var(--tm-field-placeholder, var(--color9));
+}
+
+/* keyboard focus: an inset ring a scroller cannot clip. zero specificity, so a
+   control's own focus style wins. one's web tab host makes the window-sized
+   panel a tab stop, which a ring would frame */
+:where(:focus-visible:not([role='tabpanel'])) {
+  outline: 2px solid var(--focusRing);
+  outline-offset: -2px;
+}
+/* a click and then a hotkey or escape must not leave a ring on the clicked
+   control; layout.ts sets this until tab or an arrow key navigates */
+:root[data-focus-source='pointer'] :focus-visible {
+  outline: none;
+}

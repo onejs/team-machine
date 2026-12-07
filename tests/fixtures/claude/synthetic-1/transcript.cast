@@ -1,0 +1,2 @@
+{"version": 2, "width": 120, "height": 40}
+[0.0, "o", "╭──────────────────────────────────────╮\r\n│ Welcome back, demo operator          │\r\n╰──────────────────────────────────────╯\r\n✻ Churned for 12s · ctx:96%\r\n❯\r\nstale redraw\r\u001b[2KI will update the demo greeting and check the result.\r\nThe demo greeting now says hello, and the check passes. DONE_DEMO.\r\n"]

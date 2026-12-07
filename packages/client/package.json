@@ -1,0 +1,31 @@
+{
+  "name": "@teammachine/client",
+  "version": "0.1.0",
+  "description": "Typed TypeScript client for the Team Machine daemon",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onejs/team-machine.git",
+    "directory": "packages/client"
+  },
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "examples"],
+  "scripts": {
+    "build": "tsc",
+    "generate": "bun scripts/generate.ts",
+    "prepack": "bun run --bun build && bun -e \"await Bun.write('dist/LICENSE', Bun.file('../../LICENSE'))\""
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

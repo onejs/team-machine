@@ -1,0 +1,64 @@
+[
+  {
+    "id": "legacy-project-1-tool.before",
+    "match": "/(^|[;&|]\\s*)(nice\\s+-n\\s+[0-9]+\\s+)?xcodebuild\\s+.*[^ ]+\\.xcworkspace/",
+    "tools": [
+      "Bash"
+    ],
+    "action": "block",
+    "say": "Raw Team Machine iOS xcodebuild is blocked. Use bun scripts/build/xcodebuild-throttled.ts for unavoidable local simulator validation, or the CI/CD TestFlight workflow for build cuts."
+  },
+  {
+    "id": "legacy-project-2-tool.before",
+    "match": "/xcodebuildmcp\\s+simulator\\s+build-and-run\\s+.*[^ ]+\\.xcworkspace/",
+    "tools": [
+      "Bash"
+    ],
+    "action": "block",
+    "say": "Team Machine iOS xcodebuildmcp build-and-run is blocked because it fans out native compilers aggressively. Use Metro with the installed dev app for JS work, bun scripts/build/xcodebuild-throttled.ts for unavoidable local native validation, or CI/CD for build cuts."
+  },
+  {
+    "id": "legacy-project-3-tool.before",
+    "match": "/(?:^|[\\n;&|`]|\\$\\()\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:env\\s+(?:--\\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)?git\\s+(?:(?:-C\\s+\\S+|-C\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+)\\s+)*(?:checkout|switch)\\s+\\S/",
+    "unless": "/git\\s+(?:(?:-C\\s+\\S+|-C\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+)\\s+)*(?:checkout|switch)\\s+(?:main|HEAD|--)(?:\\s|$)/",
+    "cwd": "/^\\/(?:Users|home)\\/[^\\/]+\\/team-machine(?:\\/|$)/",
+    "shell_aware": true,
+    "primary_checkout_only": true,
+    "action": "block",
+    "say": "The primary Team Machine checkout stays on main — switching it to a branch strands every co-tenant session on that branch. Use a worktree instead: tm git worktree add <slug> --base <branch>. (git checkout main / HEAD / -- <files> stay allowed.)"
+  },
+  {
+    "id": "legacy-project-4-tool.before",
+    "match": "/(?x)(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\\s;&|]+)|(?:\\S*\\/)?(?:builtin|command|eval|nohup)\\b(?:\\s+--?\\S+)*|(?:\\S*\\/)?exec\\b(?:\\s+(?:-a\\s+\\S+|-[cl]+|--))*|(?:\\S*\\/)?time\\b(?:\\s+(?:(?:-o|--output)(?:=|\\s+)\\S+|--?\\S+))*|(?:\\S*\\/)?env\\b(?:\\s+(?:(?:-u|--unset|-C|--chdir|-S|--split-string)(?:=|\\s+)\\S+|-[i0v]+|--(?:ignore-environment|null|debug)))*|(?:\\S*\\/)?nice\\b(?:\\s+(?:-n\\s+\\S+|--adjustment(?:=|\\s+)\\S+|-\\d+))*|(?:\\S*\\/)?(?:sudo|doas)\\b(?:\\s+(?:(?:-u|-g|-h|-p|-C|-T|-r|-t|-U)\\s+\\S+|-[A-Za-z]+|--\\S+))*|(?:\\S*\\/)?timeout\\b(?:\\s+(?:(?:-[sk]|--(?:signal|kill-after))(?:=|\\s+)\\S+|--(?:foreground|preserve-status|verbose)))*\\s+\\S+|(?:\\S*\\/)?stdbuf\\b(?:\\s+(?:-[ioe]\\S*|--(?:input|output|error)(?:=|\\s+)\\S+))+|(?:\\S*\\/)?(?:taskset|chrt|ionice)\\b(?:\\s+--?\\S+)*\\s+\\S+|(?:\\S*\\/)?xargs\\b(?:\\s+(?:-[adEIJLnPRSs](?:\\S+|\\s+\\S+)|--(?:arg-file|delimiter|eof|replace|max-lines|max-args|max-procs|max-chars|process-slot-var)(?:=|\\s+)\\S+|-[0oprtx]+|--(?:null|no-run-if-empty|verbose|exit|interactive|open-tty|show-limits)))*)\\s+)*cargo\\s+(?:(?:build|test|run|rustc)\\b[^\\n;&|]*(?:--release\\b|--profile\\s+release\\b)|install\\b[^\\n;&|]*--path\\b|bench\\b)/",
+    "cwd": "/^\\/(?:Users|home)\\/[^\\/]+\\/team-machine(?:\\/|$)/",
+    "shell_aware": true,
+    "allow_cd_outside_cwd": true,
+    "unless": "/(?:\\bCARGO_TARGET_DIR\\s*=\\s*[\"']?(?:\\/(?:private\\/)?tmp|\\/var\\/folders|\\/(?:Users|home)\\/[^\\/]+\\/\\.(?:cache|worktrees))(?:\\/|[\"']|\\s|$)|--target-dir(?:=|\\s+)[\"']?(?:\\/(?:private\\/)?tmp|\\/var\\/folders|\\/(?:Users|home)\\/[^\\/]+\\/\\.(?:cache|worktrees))(?:\\/|[\"']|\\s|$))/",
+    "action": "block",
+    "say": "A release build does NOT make new code live, so this command cannot be what you actually want. The installed binary is .deploy/tm, a path cargo never writes; a release build here produces a file nothing executes, and it can overwrite the live daemon binary on the way. To make new code live: commit, push to origin/main, then run scripts/deploy-daemon.sh from the clean checkout — that is the only path that promotes a build to the running daemon, CLI, and wrappers. For development, use a plain cargo build."
+  },
+  {
+    "id": "legacy-project-5-tool.before",
+    "match": "/(?:CARGO_TARGET_DIR\\s*=\\s*(?:~|\\$HOME|\\/(?:Users|home)\\/[^\\/]+)\\/team-machine\\/target(?:\\/|\\s|$)[^\\n;&|]*cargo\\s+(?:(?:build|test|run|rustc)\\b[^\\n;&|]*(?:--release\\b|--profile\\s+release\\b)|install\\b[^\\n;&|]*--path\\b|bench\\b)|cargo\\s+(?:(?:build|test|run|rustc)\\b[^\\n;&|]*(?:--release\\b|--profile\\s+release\\b)|install\\b[^\\n;&|]*--path\\b|bench\\b)[^\\n;&|]*--target-dir(?:=|\\s+)(?:~|\\$HOME|\\/(?:Users|home)\\/[^\\/]+)\\/team-machine\\/target(?:\\/|\\s|$))/",
+    "shell_aware": true,
+    "action": "block",
+    "say": "A release Cargo command may not write into the primary Team Machine target, and would not deploy anything if it could: what runs is .deploy/tm, which no cargo build writes. To make new code live, commit and push the change, then run scripts/deploy-daemon.sh from that clean origin/main checkout."
+  },
+  {
+    "id": "legacy-project-6-tool.before",
+    "match": "/(?:^|[\\n;&|`]|\\$\\()\\s*make\\s+daemon-restart(?:\\s|$)/",
+    "cwd": "/^\\/(?:Users|home)\\/[^\\/]+\\/\\.worktrees\\/team-machine[^\\/]*(?:\\/|$)/",
+    "shell_aware": true,
+    "action": "block",
+    "say": "Daemon deployment from a feature worktree is blocked. Land on origin/main, then run scripts/deploy-daemon.sh from the clean landed checkout."
+  },
+  {
+    "id": "legacy-project-7-tool.before",
+    "match": "/(?:^|[\\n;&|`]|\\$\\()\\s*(?:(?:\\S*/)?(?:sudo|doas|command|nohup|exec|nice|timeout|taskpolicy|env)\\s+(?:[^\\n;&|`]*?\\s+)?|[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*(?:\\S*/)?du(?:\\s|$)|(?:^|[\\n;&|`]|\\$\\()\\s*(?:\\S*/)?(?:find|xargs)\\b[^\\n;|&`]*?\\s(?:\\S*/)?du(?:\\s|$)/",
+    "shell_aware": true,
+    "action": "block",
+    "unless_large_model": true,
+    "unless": "/\\A[ \\t]*nice[ \\t]+-n[ \\t]+19[ \\t]+(?:\\/usr\\/bin\\/)?du[ \\t]+-x[ \\t]+-k[ \\t]+-d[ \\t]+1(?:[ \\t]+[^\\s;&|`$()<>'\"\\\\-][^\\s;&|`$()<>'\"\\\\]*)+[ \\t]*\\z/",
+    "say": "Use tm machine disk measure for bounded resumable sizing and tm machine disk report for cached observations. Large models may run deeper scans at background priority with a total budget; metadata I/O can slow other agents, so scan one volume at a time and honor quiet windows."
+  }
+]

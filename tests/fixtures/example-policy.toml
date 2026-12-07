@@ -1,0 +1,81 @@
+[[runner.tier_rules]]
+name = "example-no-max-effort"
+model_regex = "(?i)(alpha|beta|epsilon)"
+effort_regex = "(?i)^max$"
+use_instead = "lower effort"
+reason = "example restriction"
+except_human = false
+allow_named_agent = false
+allow_documented_authority = false
+[[runner.tier_rules]]
+name = "example-no-ultra-effort"
+model_regex = ".*"
+effort_regex = "(?i)^ultra$"
+use_instead = "lower effort"
+reason = "example restriction"
+except_human = false
+allow_named_agent = false
+allow_documented_authority = false
+[[runner.tier_rules]]
+name = "example-alpha-xhigh-max"
+model_regex = "(?i)alpha"
+effort_regex = "^(xhigh|max|ultra)$"
+use_instead = "--group lg"
+reason = "example restriction"
+except_human = true
+allow_named_agent = true
+allow_documented_authority = true
+[[runner.tier_rules]]
+name = "example-beta-high-plus"
+model_regex = "(?i)beta"
+effort_regex = "^(high|xhigh|max|ultra)$"
+use_instead = "--group lg"
+reason = "example restriction"
+except_human = true
+allow_named_agent = true
+allow_documented_authority = true
+[[runner.tier_rules]]
+name = "example-gamma-human-only"
+model_regex = "(?i)gamma"
+use_instead = "--group lg"
+reason = "example restriction"
+except_human = true
+allow_named_agent = false
+allow_documented_authority = true
+[[runner.tier_rules]]
+name = "example-delta-human-only"
+model_regex = "(?i)delta"
+use_instead = "--group lg"
+reason = "example restriction"
+except_human = true
+allow_named_agent = false
+allow_documented_authority = true
+[models]
+[[models.sizes]]
+name = "small"
+model_regex = "(?i)alpha"
+[[models.sizes]]
+name = "medium"
+model_regex = "(?i)beta"
+[[models.sizes]]
+name = "large"
+model_regex = "(?i)gamma"
+effort_regex = "^(medium|high)$"
+[[models.sizes]]
+name = "huge"
+model_regex = "(?i)gamma"
+effort_regex = "^(xhigh|max)$"
+[privilege]
+enabled = true
+confirm_window_ms = 300000
+shim_confirm_runners = ["shim-fixture"]
+[[privilege.allowed_models]]
+model_regex = "(?i)(?:^|[^a-z0-9])alpha(?:$|[^a-z0-9])"
+effort_regex = "(?i)^(high|xhigh)$"
+[[privilege.allowed_models]]
+model_regex = "(?i)(?:^|[^a-z0-9])beta(?:$|[^a-z0-9])"
+effort_regex = "(?i)^(medium|high|xhigh)$"
+[[privilege.allowed_models]]
+model_regex = "(?i)(?:^|[^a-z0-9])gamma(?:$|[^a-z0-9])"
+[[privilege.allowed_models]]
+model_regex = "(?i)(?:^|[^a-z0-9])delta(?:$|[^a-z0-9])"

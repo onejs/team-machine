@@ -1,0 +1,6 @@
+[install]
+linker = "hoisted"
+# the tamagui/one snapshot versions this app pins are newer than the global
+# ~/.bunfig.toml release-age gate (3d), which would otherwise block install.
+# exact pins + committed lockfile bound the supply-chain risk. mirrors soot.
+minimumReleaseAge = 0

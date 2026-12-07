@@ -1,0 +1,402 @@
+{
+ "live": {
+  "timeline": [
+   {
+    "type": "user",
+    "id": "phone-1",
+    "dayLabel": "Jun 4, 3:16 AM",
+    "sender": "principal:agent_session:p333197",
+    "status": "done",
+    "text": "You own one whole piece of the cleanup lane. Claim and read task t-1, then rebuild the settings screen so every row keeps its native control.\nKeep the iPhone identical, record each shared file you touched and why the phone is unchanged, and land it on main with before and after captures."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-1",
+    "kind": "activity",
+    "items": [
+     "phone-2 tool done",
+     "phone-3 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-4",
+     "activity:after:phone-1"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "user",
+    "id": "phone-4",
+    "sender": null,
+    "status": null,
+    "text": "<task-notification>\n<task-id>b0no2d17u</task-id>\n<status>completed</status>\n<summary>Background command \"Start the server\" completed (exit code 0)</summary>\n</task-notification>"
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-4",
+    "kind": "activity",
+    "items": [
+     "phone-5 tool done",
+     "wait-wake:w-1 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-7",
+     "activity:after:phone-4"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "assistant",
+    "id": "phone-7",
+    "text": "Done with the first part. The settings rows keep their native switches."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-7",
+    "kind": "activity",
+    "items": [
+     "phone-8 tool done",
+     "wake:build-1 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-10",
+     "activity:after:phone-7"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "user",
+    "id": "phone-10",
+    "sender": "principal:agent_session:fable-platform-lead",
+    "status": null,
+    "text": "Please keep the phone rows identical while you work."
+   },
+   {
+    "type": "user",
+    "id": "phone-11",
+    "sender": "principal:agent_session:b117879",
+    "status": null,
+    "text": "The review found one clipped title on the Mac sidebar."
+   },
+   {
+    "type": "user",
+    "id": "phone-12",
+    "sender": "principal:agent_session:b117246",
+    "status": "done",
+    "text": "Spawned by session `b117246`: you are assigned Team Machine task t-2: Bring the phone chat rows back to their morning shape and prove the open and close motion on the simulator."
+   },
+   {
+    "type": "user",
+    "id": "phone-13",
+    "sender": null,
+    "status": "done",
+    "text": "Here is what I want from the next pass on the chat list:\nthe person's message keeps its drawn bubble and opens and closes with the spring,\ncommand groups collapse with motion in a finished turn and while the agent is still running,\nand nothing jumps by a whole row in one frame when it opens."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-13",
+    "kind": "activity",
+    "items": [
+     "phone-14 tool failed"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-15",
+     "activity:after:phone-13"
+    ],
+    "totalCount": 1,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": true
+   },
+   {
+    "type": "user",
+    "id": "phone-15",
+    "sender": null,
+    "status": null,
+    "text": "<task-notification>\n<task-id>b1x9</task-id>\n<status>failed</status>\n<summary>Background command \"Run the checks\" failed with exit code 1</summary>\n</task-notification>"
+   },
+   {
+    "type": "assistant",
+    "id": "phone-16",
+    "text": "The checks fail on one stale snapshot; fixing it next."
+   },
+   {
+    "type": "user",
+    "id": "phone-17",
+    "sender": null,
+    "status": "failed",
+    "text": "Retry that send please."
+   },
+   {
+    "type": "user",
+    "id": "phone-18",
+    "sender": null,
+    "status": "done",
+    "text": "Go ahead and land it."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-18",
+    "kind": "activity",
+    "items": [
+     "phone-19 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-20",
+     "activity:after:phone-18"
+    ],
+    "totalCount": 1,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "user",
+    "id": "phone-20",
+    "sender": null,
+    "status": null,
+    "text": "<task-notification>\n<task-id>b2k7</task-id>\n<status>completed</status>\n<summary>Background command \"Watch the build\" completed (exit code 0)</summary>\n</task-notification>"
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-20",
+    "kind": "activity",
+    "items": [
+     "phone-21 tool done",
+     "phone-22 tool running"
+    ],
+    "disclosureIds": [
+     "activity:after:phone-20"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": true,
+    "anyError": false
+   }
+  ],
+  "pending": [
+   {
+    "type": "user",
+    "id": "phone-23",
+    "sender": null,
+    "status": "sending",
+    "text": "Also check the Mac toolbar."
+   },
+   {
+    "type": "user",
+    "id": "phone-24",
+    "sender": null,
+    "status": "queued",
+    "text": "And then the web sidebar."
+   }
+  ]
+ },
+ "ended": {
+  "timeline": [
+   {
+    "type": "user",
+    "id": "phone-1",
+    "dayLabel": "Jun 4, 3:16 AM",
+    "sender": "principal:agent_session:p333197",
+    "status": "done",
+    "text": "You own one whole piece of the cleanup lane. Claim and read task t-1, then rebuild the settings screen so every row keeps its native control.\nKeep the iPhone identical, record each shared file you touched and why the phone is unchanged, and land it on main with before and after captures."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-1",
+    "kind": "activity",
+    "items": [
+     "phone-2 tool done",
+     "phone-3 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-4",
+     "activity:after:phone-1"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "user",
+    "id": "phone-4",
+    "sender": null,
+    "status": null,
+    "text": "<task-notification>\n<task-id>b0no2d17u</task-id>\n<status>completed</status>\n<summary>Background command \"Start the server\" completed (exit code 0)</summary>\n</task-notification>"
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-4",
+    "kind": "activity",
+    "items": [
+     "phone-5 tool done",
+     "wait-wake:w-1 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-7",
+     "activity:after:phone-4"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "assistant",
+    "id": "phone-7",
+    "text": "Done with the first part. The settings rows keep their native switches."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-7",
+    "kind": "activity",
+    "items": [
+     "phone-8 tool done",
+     "wake:build-1 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-10",
+     "activity:after:phone-7"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "user",
+    "id": "phone-10",
+    "sender": "principal:agent_session:fable-platform-lead",
+    "status": null,
+    "text": "Please keep the phone rows identical while you work."
+   },
+   {
+    "type": "user",
+    "id": "phone-11",
+    "sender": "principal:agent_session:b117879",
+    "status": null,
+    "text": "The review found one clipped title on the Mac sidebar."
+   },
+   {
+    "type": "user",
+    "id": "phone-12",
+    "sender": "principal:agent_session:b117246",
+    "status": "done",
+    "text": "Spawned by session `b117246`: you are assigned Team Machine task t-2: Bring the phone chat rows back to their morning shape and prove the open and close motion on the simulator."
+   },
+   {
+    "type": "user",
+    "id": "phone-13",
+    "sender": null,
+    "status": "done",
+    "text": "Here is what I want from the next pass on the chat list:\nthe person's message keeps its drawn bubble and opens and closes with the spring,\ncommand groups collapse with motion in a finished turn and while the agent is still running,\nand nothing jumps by a whole row in one frame when it opens."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-13",
+    "kind": "activity",
+    "items": [
+     "phone-14 tool failed"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-15",
+     "activity:after:phone-13"
+    ],
+    "totalCount": 1,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": true
+   },
+   {
+    "type": "user",
+    "id": "phone-15",
+    "sender": null,
+    "status": null,
+    "text": "<task-notification>\n<task-id>b1x9</task-id>\n<status>failed</status>\n<summary>Background command \"Run the checks\" failed with exit code 1</summary>\n</task-notification>"
+   },
+   {
+    "type": "assistant",
+    "id": "phone-16",
+    "text": "The checks fail on one stale snapshot; fixing it next."
+   },
+   {
+    "type": "user",
+    "id": "phone-17",
+    "sender": null,
+    "status": "failed",
+    "text": "Retry that send please."
+   },
+   {
+    "type": "user",
+    "id": "phone-18",
+    "sender": null,
+    "status": "done",
+    "text": "Go ahead and land it."
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-18",
+    "kind": "activity",
+    "items": [
+     "phone-19 tool done"
+    ],
+    "disclosureIds": [
+     "activity:before:phone-20",
+     "activity:after:phone-18"
+    ],
+    "totalCount": 1,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   },
+   {
+    "type": "user",
+    "id": "phone-20",
+    "sender": null,
+    "status": null,
+    "text": "<task-notification>\n<task-id>b2k7</task-id>\n<status>completed</status>\n<summary>Background command \"Watch the build\" completed (exit code 0)</summary>\n</task-notification>"
+   },
+   {
+    "type": "eventGroup",
+    "id": "activity:after:phone-20",
+    "kind": "activity",
+    "items": [
+     "phone-21 tool done",
+     "phone-22 tool interrupted"
+    ],
+    "disclosureIds": [
+     "activity:after:phone-20"
+    ],
+    "totalCount": 2,
+    "hiddenCount": 0,
+    "anyRunning": false,
+    "anyError": false
+   }
+  ],
+  "pending": [
+   {
+    "type": "user",
+    "id": "phone-23",
+    "sender": null,
+    "status": "sending",
+    "text": "Also check the Mac toolbar."
+   },
+   {
+    "type": "user",
+    "id": "phone-24",
+    "sender": null,
+    "status": "queued",
+    "text": "And then the web sidebar."
+   }
+  ]
+ }
+}

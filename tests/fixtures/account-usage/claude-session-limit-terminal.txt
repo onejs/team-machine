@@ -1,0 +1,4 @@
+  ⎿  You've hit your session limit · resets 8pm (Pacific/Honolulu)
+    Continuing automatically at 8pm · esc to cancel
+/usage-credits to continue now
+⏺ Usage limit reached · continuing automatically at 8pm · esc or type to cancel

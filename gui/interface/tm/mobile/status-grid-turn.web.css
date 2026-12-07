@@ -1,0 +1,23 @@
+/* compositor-thread turn for the working status grid on web so an open working
+   chat never schedules a JS rAF loop or style recalculations at idle. */
+@keyframes tm-status-grid-turn {
+  0% {
+    transform: rotate(0deg);
+  }
+  52% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.tm-status-grid-turning {
+  animation: tm-status-grid-turn 1600ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tm-status-grid-turning {
+    animation: none;
+  }
+}

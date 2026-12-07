@@ -1,0 +1,10 @@
+{
+  "name": "team-machine-one-macos",
+  "private": true,
+  "description": "Build scripts for the Team Machine One macOS app",
+  "type": "module",
+  "scripts": {
+    "build:v3": "bun build-v3.ts",
+    "typecheck": "cd .. && bun run typecheck"
+  }
+}

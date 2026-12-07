@@ -1,0 +1,19 @@
+title = "Team Machine"
+
+[extend]
+useDefault = true
+
+# test fixtures and the redaction patterns' own samples
+[[allowlists]]
+description = "fixtures and redaction samples"
+targetRules = ["generic-api-key", "slack-app-token", "slack-bot-token", "github-pat", "stripe-access-token"]
+paths = [
+  '''gui/features/tm/encryption/keyLifecycle\.ts''',
+  '''gui/screens/settings/CloudSyncScreen\.tsx''',
+  '''gui/server/src/cloud/wake-token\.test\.ts''',
+  '''src/commands/messenger\.rs''',
+  '''src/conversation\.rs''',
+  '''src/launch_receipt\.rs''',
+  '''src/redaction\.rs''',
+  '''tests/machine_identity_integration\.rs''',
+]

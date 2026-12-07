@@ -1,0 +1,2 @@
+{"version": 2, "width": 120, "height": 40}
+[0.0, "o", "\u001b[32mread /tmp/demo/README.md\u001b[0m\r\n# Demo\r\nedit /tmp/demo/app.js\r\n+ hello\r\ngrep /alpha/ in /tmp/demo\r\nnotes.txt:1:alpha\r\n$ node /tmp/demo/check.js\r\nCommand exited with code 1\r\n$ node /tmp/demo/fixed.js\r\nCommand exited with code 0\r\nI have checked the demo files.\r\nShould we choose alpha or beta?\r\nThe demo is ready. DONE_DEMO.\r\n"]

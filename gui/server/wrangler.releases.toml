@@ -1,0 +1,12 @@
+name = "team-machine-releases"
+main = "src/public-releases.ts"
+compatibility_date = "2026-06-01"
+workers_dev = false
+
+[[routes]]
+pattern = "teammachine.sh/releases/*"
+zone_name = "teammachine.sh"
+
+[[r2_buckets]]
+binding = "RELEASES"
+bucket_name = "team-machine-releases"

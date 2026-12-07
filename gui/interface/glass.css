@@ -1,0 +1,19 @@
+/* the material layers sit at z-index -1 inside this isolated stack, so the
+   caller's children stay direct flex children drawn above them. */
+.tm-glass {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  flex-shrink: 0;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  corner-shape: squircle;
+}
+
+.tm-glass[data-capsule] {
+  corner-shape: round;
+}
+

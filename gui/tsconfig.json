@@ -1,0 +1,43 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "allowArbitraryExtensions": true,
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "customConditions": [
+      "react-native",
+      "react-native-legacy-deep-imports"
+    ],
+    "jsx": "react-jsx",
+    "strict": true,
+    "strictFunctionTypes": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "types": [
+      "bun-types/test"
+    ],
+    "lib": [
+      "dom",
+      "esnext"
+    ],
+    "paths": {
+      "limesync:app": ["./node_modules/.limesync-data/app/app.ts"],
+      "limesync:app/server": ["./node_modules/.limesync-data/app/app-server.ts"],
+      "~/*": [
+        "./*"
+      ]
+    }
+  },
+  "exclude": [
+    "scripts",
+    "docs-app/app/routes.d.ts",
+    "server",
+    "macos",
+    "one-ui",
+    "**/*.macos.ts",
+    "**/*.macos.tsx",
+    "linux/package.ts"
+  ]
+}

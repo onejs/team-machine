@@ -1,0 +1,245 @@
+/* the web form inside dialogs (NativeChoice.tsx): labels in a narrow column,
+   controls in the rest, every control the height of a dialog field */
+.tm-form,
+.tm-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tm-form {
+  gap: 16px;
+}
+
+.tm-form-section-title {
+  font: 600 12px/16px var(--f-family);
+  color: var(--color10);
+}
+
+.tm-form-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 12px;
+  min-height: 32px;
+}
+
+.tm-form-label {
+  font: 13px/18px var(--f-family);
+  color: var(--color11);
+}
+
+.tm-form-control {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+/* menus render inline as popovers, so only the in-flow control stretches */
+.tm-form-control > :not([popover]) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tm-form-note {
+  font: 12px/16px var(--f-family);
+  color: var(--color10);
+}
+
+.tm-form-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color12);
+  font: 13px var(--f-family);
+}
+
+.tm-form-message {
+  resize: none;
+}
+
+.tm-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 9px 0 10px;
+  border-radius: 8px;
+  background: light-dark(#ffffff, rgba(255, 255, 255, 0.05));
+  border: 0.5px solid light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.14));
+  color: var(--color12);
+  font: 13px var(--f-family);
+  text-align: left;
+}
+
+.tm-select:hover:not(:disabled) {
+  background: light-dark(rgba(0, 0, 0, 0.03), rgba(255, 255, 255, 0.08));
+}
+
+.tm-select:focus-visible,
+.tm-select[aria-expanded='true'] {
+  outline: none;
+  border-color: var(--accent8);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent8) 28%, transparent);
+}
+
+.tm-select:disabled {
+  opacity: 0.45;
+}
+
+.tm-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* opens below when it fits, else above: half the viewport always fits one side */
+.tm-select-menu {
+  box-sizing: border-box;
+  min-width: max(180px, anchor-size(width));
+  max-height: min(320px, calc(50dvh - 24px));
+  overflow-y: auto;
+}
+
+.tm-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07));
+}
+
+/* equal widths while they fit; content width decides when the row wraps */
+.tm-segment {
+  flex: 1 1 0;
+  min-width: max-content;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color11);
+  font: 500 13px var(--f-family);
+  text-align: center;
+  white-space: nowrap;
+}
+
+.tm-segment:hover:not(:disabled):not([aria-checked='true']) {
+  color: var(--color12);
+}
+
+.tm-segment[aria-checked='true'] {
+  background: light-dark(#ffffff, rgba(255, 255, 255, 0.16));
+  color: var(--color12);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.tm-segment:disabled {
+  opacity: 0.4;
+}
+
+.tm-segment:focus-visible,
+.tm-check:focus-visible,
+.tm-disclosure:focus-visible,
+.tm-form-action:focus-visible {
+  outline: 2px solid var(--accent8);
+  outline-offset: 1px;
+}
+
+/* the box sits on the label's first line */
+.tm-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 0;
+}
+
+.tm-check-row[data-disabled] {
+  opacity: 0.45;
+}
+
+.tm-check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--color12);
+}
+
+.tm-check-label {
+  font: 13px/18px var(--f-family);
+  color: var(--color12);
+}
+
+.tm-slider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tm-slider input {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--color12);
+}
+
+.tm-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 4px 0 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color11);
+  font: 600 13px var(--f-family);
+  text-align: left;
+}
+
+.tm-disclosure > svg {
+  transition: transform 160ms ease-out;
+}
+
+.tm-disclosure[aria-expanded='true'] > svg {
+  transform: rotate(90deg);
+}
+
+.tm-disclosure-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  color: var(--color10);
+}
+
+.tm-form-action {
+  justify-self: start;
+  flex: none !important;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color11);
+  font: 600 13px var(--f-family);
+}
+
+.tm-select-detail {
+  color: var(--color10);
+}
+
+/* a note under the control it describes */
+.tm-form-row[data-compact] {
+  min-height: 0;
+  margin-top: -4px;
+}

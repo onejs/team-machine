@@ -1,0 +1,184 @@
+--- a/src/watcher/async.zig
++++ b/src/watcher/async.zig
+@@ -18,9 +18,13 @@
+         // Supported, uses the backend API
+         .wasi_poll => AsyncLoopState(xev, xev.Loop.threaded),
+
+-        // Supported, uses mach port on Darwin and eventfd on BSD.
+-        .kqueue => if (comptime builtin.target.os.tag.isDarwin())
++        // EVFILT_MACHPORT is only available on macOS. Other Darwin targets
++        // still use kqueue, but need an ordinary nonblocking pipe for
++        // cross-thread wakeups.
++        .kqueue => if (comptime builtin.target.os.tag == .macos)
+             AsyncMachPort(xev)
++        else if (comptime builtin.target.os.tag.isDarwin())
++            AsyncPipe(xev)
+         else
+             AsyncEventFd(xev),
+
+@@ -28,6 +32,95 @@
+     };
+ }
+
++/// Async implementation using a nonblocking pipe. Darwin targets other than
++/// macOS cannot register Mach ports with kqueue, so a readable pipe is the
++/// portable wakeup primitive there.
++fn AsyncPipe(comptime xev: type) type {
++    return struct {
++        const Self = @This();
++
++        pub const WaitError = xev.ReadError;
++
++        fds: [2]posix.fd_t,
++
++        pub fn init() !Self {
++            return .{
++                .fds = try posix.pipe2(.{
++                    .NONBLOCK = true,
++                    .CLOEXEC = true,
++                }),
++            };
++        }
++
++        pub fn deinit(self: *Self) void {
++            posix.close(self.fds[0]);
++            posix.close(self.fds[1]);
++        }
++
++        pub fn wait(
++            self: Self,
++            loop: *xev.Loop,
++            c: *xev.Completion,
++            comptime Userdata: type,
++            userdata: ?*Userdata,
++            comptime cb: *const fn (
++                ud: ?*Userdata,
++                l: *xev.Loop,
++                c: *xev.Completion,
++                r: WaitError!void,
++            ) xev.CallbackAction,
++        ) void {
++            c.* = .{
++                .op = .{
++                    .read = .{
++                        .fd = self.fds[0],
++                        .buffer = .{ .array = undefined },
++                    },
++                },
++                .userdata = userdata,
++                .callback = (struct {
++                    fn callback(
++                        ud: ?*anyopaque,
++                        l_inner: *xev.Loop,
++                        c_inner: *xev.Completion,
++                        r: xev.Result,
++                    ) xev.CallbackAction {
++                        return @call(.always_inline, cb, .{
++                            common.userdataValue(Userdata, ud),
++                            l_inner,
++                            c_inner,
++                            drain(c_inner.op.read.fd, r.read),
++                        });
++                    }
++                }).callback,
++            };
++            loop.add(c);
++        }
++
++        pub fn notify(self: Self) !void {
++            _ = posix.write(self.fds[1], &.{1}) catch |err| switch (err) {
++                error.WouldBlock => return,
++                else => return err,
++            };
++        }
++
++        /// kqueue uses EV_CLEAR for reads. Empty the pipe completely so a
++        /// burst larger than ReadBuffer.array does not leave it permanently
++        /// readable without another edge to wake the loop.
++        fn drain(fd: posix.fd_t, initial: xev.ReadError!usize) WaitError!void {
++            assert(try initial > 0);
++            var buf: [256]u8 = undefined;
++            while (true) {
++                const count = posix.read(fd, &buf) catch |err| switch (err) {
++                    error.WouldBlock => return,
++                    else => return err,
++                };
++                if (count == 0) return;
++            }
++        }
++    };
++}
++
+ /// Async implementation using eventfd (Unix/Linux).
+ fn AsyncEventFd(comptime xev: type) type {
+     return struct {
+--- a/src/backend/kqueue.zig
++++ b/src/backend/kqueue.zig
+@@ -1431,7 +1431,7 @@
+ };
+
+ /// The struct used for loop wakeup. This is only internal state.
+-const Wakeup = if (builtin.os.tag.isDarwin()) struct {
++const Wakeup = if (builtin.os.tag == .macos) struct {
+     const Self = @This();
+
+     /// The mach port that this kqueue always has a filter for. Writing
+@@ -1475,6 +1475,58 @@
+
+     fn wakeup(self: *Self) !void {
+         try self.mach_port.notify();
++    }
++} else if (builtin.os.tag.isDarwin()) struct {
++    const Self = @This();
++    const ident = 1;
++
++    kqueue_fd: ?posix.fd_t = null,
++
++    fn init() !Self {
++        return .{};
++    }
++
++    fn deinit(self: *Self) void {
++        _ = self;
++    }
++
++    fn setup(self: *Self, kqueue_fd: posix.fd_t) !void {
++        self.kqueue_fd = kqueue_fd;
++        const events = [_]Kevent{.{
++            .ident = ident,
++            .filter = std.c.EVFILT.USER,
++            .flags = std.c.EV.ADD | std.c.EV.CLEAR,
++            .fflags = 0,
++            .data = 0,
++            .udata = 0,
++            .ext = .{ 0, 0 },
++        }};
++        const n = try kevent_syscall(
++            kqueue_fd,
++            &events,
++            events[0..0],
++            null,
++        );
++        assert(n == 0);
++    }
++
++    fn wakeup(self: *Self) !void {
++        const events = [_]Kevent{.{
++            .ident = ident,
++            .filter = std.c.EVFILT.USER,
++            .flags = 0,
++            .fflags = std.c.NOTE.TRIGGER,
++            .data = 0,
++            .udata = 0,
++            .ext = .{ 0, 0 },
++        }};
++        const n = try kevent_syscall(
++            self.kqueue_fd.?,
++            &events,
++            events[0..0],
++            null,
++        );
++        assert(n == 0);
+     }
+ } else struct {
+     // TODO: We should use eventfd for FreeBSD. Until this is

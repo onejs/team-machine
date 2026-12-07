@@ -1,0 +1,214 @@
+import { recordToDeviceLog } from './deviceLog'
+import { installRollingProfiler } from './rollingProfiler'
+
+// measures the phone's slow taps and slow growth: how long a chat takes from tap to
+// rows, how long the JS thread stalls, and how big the Hermes heap gets. samples
+// and chat opens go to the durable device log and the diagnostics dump.
+
+const LAG_TICK_MS = 250
+const SAMPLE_MS = 60_000
+const MAX_SAMPLES = 360
+const MAX_OPENS = 80
+const DUMP_ITEMS = 40
+const OPEN_TIMEOUT_MS = 8_000
+const MB = 1024 * 1024
+
+type Milestone =
+  | 'frame'
+  | 'mounted'
+  | 'selected'
+  | 'complete'
+  | 'rows'
+  | 'firstFrame'
+  | 'storeStart'
+  | 'storeEnd'
+  | 'storeCommit'
+  | 'rowsRendered'
+
+type OpenMeasure = {
+  sessionId: string
+  index: number
+  startedAt: number
+  marks: Partial<Record<Milestone, number>>
+  lagMaxMs: number
+  timer: ReturnType<typeof setTimeout>
+}
+
+type HermesStats = {
+  js_allocatedBytes?: number
+  js_heapSize?: number
+  js_vaSize?: number
+  js_numGCs?: number
+  js_gcTime?: number
+}
+
+const startedAt = performance.now()
+let continuousLag = false
+const samples: Record<string, number>[] = []
+const opens: Record<string, unknown>[] = []
+const terminals: Record<string, unknown>[] = []
+let openCount = 0
+let active: OpenMeasure | undefined
+let installed = false
+let lagTimer: ReturnType<typeof setInterval> | undefined
+let lastLagTickAt = 0
+let window = { lagMaxMs: 0, over100: 0, over500: 0 }
+
+function hermesStats(): Record<string, number> {
+  const hermes = (globalThis as { HermesInternal?: { getInstrumentedStats?: () => HermesStats } }).HermesInternal
+  const stats = hermes?.getInstrumentedStats?.()
+  if (!stats) return {}
+  return {
+    allocatedMB: Math.round(((stats.js_allocatedBytes ?? 0) / MB) * 10) / 10,
+    heapMB: Math.round(((stats.js_heapSize ?? 0) / MB) * 10) / 10,
+    vaMB: Math.round(((stats.js_vaSize ?? 0) / MB) * 10) / 10,
+    gcs: stats.js_numGCs ?? 0,
+    gcMs: Math.round(stats.js_gcTime ?? 0),
+  }
+}
+
+function emit(name: string, details: Record<string, unknown>) {
+  recordToDeviceLog({ tsMs: Date.now(), name, details })
+}
+
+function finishOpen(measure: OpenMeasure) {
+  if (active !== measure) return
+  active = undefined
+  clearTimeout(measure.timer)
+  if (!continuousLag) stopLagSampling()
+  const since = (milestone: Milestone) => {
+    const at = measure.marks[milestone]
+    return at === undefined ? null : Math.round(at - measure.startedAt)
+  }
+  const record = {
+    sessionId: measure.sessionId,
+    n: measure.index,
+    upS: Math.round((measure.startedAt - startedAt) / 1000),
+    frameMs: since('frame'),
+    mountedMs: since('mounted'),
+    firstFrameMs: since('firstFrame'),
+    storeStartMs: since('storeStart'),
+    storeEndMs: since('storeEnd'),
+    storeCommitMs: since('storeCommit'),
+    rowsRenderedMs: since('rowsRendered'),
+    selectedMs: since('selected'),
+    completeMs: since('complete'),
+    rowsMs: since('rows'),
+    lagMaxMs: Math.round(measure.lagMaxMs),
+    heapMB: hermesStats().heapMB,
+  }
+  opens.push(record)
+  if (opens.length > MAX_OPENS) opens.splice(0, opens.length - MAX_OPENS)
+  emit('perf.chat_open', record)
+}
+
+// call at the tap, before navigating. a second tap while one is measured ends the
+// first as it stands.
+export function markChatTap(sessionId: string) {
+  if (active?.sessionId === sessionId && active.marks.rows === undefined) return
+  if (active) finishOpen(active)
+  const measure: OpenMeasure = {
+    sessionId,
+    index: (openCount += 1),
+    startedAt: performance.now(),
+    marks: {},
+    lagMaxMs: 0,
+    timer: setTimeout(() => finishOpen(measure), OPEN_TIMEOUT_MS),
+  }
+  active = measure
+  if (installed) startLagSampling()
+  // two frames of JS time: how long until the thread is free to render
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (active === measure) markChatMilestone(sessionId, 'frame')
+  }))
+}
+
+export function markChatMilestone(sessionId: string, milestone: Milestone, at = performance.now()) {
+  const measure = active
+  if (!measure || measure.sessionId !== sessionId || measure.marks[milestone] !== undefined) return
+  if (milestone === 'rows') measureOpenLag(at)
+  measure.marks[milestone] = at
+  if (measure.marks.rows === undefined) return
+  if (measure.marks.firstFrame !== undefined && measure.marks.frame !== undefined) {
+    finishOpen(measure)
+  } else if (milestone === 'rows') {
+    // cached rows can commit before the route's first frame callback.
+    requestAnimationFrame(() => requestAnimationFrame(() => finishOpen(measure)))
+  }
+}
+
+let terminalFlip: { sessionId: string; at: number } | undefined
+
+// call when the user flips a chat to its terminal, so a connect can report tap to ready
+export function markTerminalFlip(sessionId: string) {
+  terminalFlip = { sessionId, at: performance.now() }
+}
+
+// one terminal connect: how long each stage took, so a slow one shows where
+export function recordTerminalConnect(record: Record<string, unknown>) {
+  const sinceFlipMs = terminalFlip && terminalFlip.sessionId === record.sessionId ? Math.round(performance.now() - terminalFlip.at) : null
+  const entry = { ...record, sinceFlipMs, upS: Math.round((performance.now() - startedAt) / 1000), heapMB: hermesStats().heapMB }
+  terminals.push(entry)
+  if (terminals.length > MAX_OPENS) terminals.splice(0, terminals.length - MAX_OPENS)
+  emit('perf.terminal_connect', entry)
+}
+
+function takeSample() {
+  const sample = {
+    upS: Math.round((performance.now() - startedAt) / 1000),
+    lagMaxMs: Math.round(window.lagMaxMs),
+    lagOver100: window.over100,
+    lagOver500: window.over500,
+    opens: openCount,
+    ...hermesStats(),
+  }
+  window = { lagMaxMs: 0, over100: 0, over500: 0 }
+  samples.push(sample)
+  if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES)
+  emit('perf.sample', sample)
+}
+
+function measureOpenLag(now: number) {
+  if (lagTimer === undefined || !active || active.marks.rows !== undefined) return
+  const lateDuringOpen = now - Math.max(active.startedAt, lastLagTickAt + LAG_TICK_MS)
+  active.lagMaxMs = Math.max(active.lagMaxMs, lateDuringOpen)
+}
+
+function startLagSampling() {
+  if (lagTimer !== undefined) return
+  lastLagTickAt = performance.now()
+  lagTimer = setInterval(() => {
+    const now = performance.now()
+    const lag = now - lastLagTickAt - LAG_TICK_MS
+    measureOpenLag(now)
+    lastLagTickAt = now
+    if (lag > window.lagMaxMs) window.lagMaxMs = lag
+    if (lag > 100) window.over100 += 1
+    if (lag > 500) window.over500 += 1
+  }, LAG_TICK_MS)
+}
+
+function stopLagSampling() {
+  clearInterval(lagTimer)
+  lagTimer = undefined
+}
+
+export function installPerfProbe() {
+  if (installed) return
+  installed = true
+  if (active) startLagSampling()
+  setInterval(takeSample, SAMPLE_MS)
+  takeSample()
+  installRollingProfiler(emit, (enabled) => {
+    continuousLag = enabled
+    if (enabled) startLagSampling()
+    else if (!active) stopLagSampling()
+  })
+}
+
+// the dump keeps a spread of the whole run, newest last, so memory growth over hours shows
+export function getPerfSnapshot() {
+  const stride = Math.max(1, Math.ceil(samples.length / DUMP_ITEMS))
+  const spread = samples.filter((_, index) => (samples.length - 1 - index) % stride === 0)
+  return { samples: spread, opens: opens.slice(-DUMP_ITEMS), terminals: terminals.slice(-DUMP_ITEMS) }
+}

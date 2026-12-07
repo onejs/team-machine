@@ -1,0 +1,133 @@
+[workspace]
+members = ["crates/tm-machine", "crates/tm-policy"]
+exclude = ["vendor/multer"]
+resolver = "2"
+
+# ci runs clippy with -D warnings; deny the same set locally so a plain
+# cargo clippy fails where ci would. clippy::all covers only clippy lints,
+# so rustc warnings (unused variables and the like) need their own entry.
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[package]
+name = "team-machine"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+description = "Transparent PTY proxy + coordination bus for AI coding agents (Claude, Codex, OpenCode, Pi, shells)"
+license = "MIT"
+repository = "https://github.com/onejs/team-machine"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.102"
+argon2 = "0.5.3"
+aws-lc-rs = { version = "1.18.2", default-features = false, features = ["non-fips"] }
+# Keep in sync with aws-lc-rs, which links this same native library.
+aws-lc-sys = "0.46.0"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+base64 = "0.22.1"
+chrono = "0.4.44"
+clap = { version = "4.6.1", features = ["derive"] }
+core-foundation = "0.10.1"
+crossterm = "0.29.0"
+hyper = "1.10.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+futures = "0.3"
+# Zero pull responses share flate2 through tower-http.
+flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
+httparse = "1"
+iana-time-zone = "0.1.64"
+image = { version = "0.25.10", default-features = false, features = ["gif", "ico", "png", "webp"] }
+libc = "0.2.186"
+notify = "8.2.0"
+portable-pty = "0.9.0"
+pulldown-cmark = { version = "0.13.4", default-features = false }
+qrcode = { version = "0.14.1", default-features = false }
+rand = "0.9"
+regex = "1"
+html-escape = "0.2"
+regex-automata = "0.4"
+rpassword = "7.4.0"
+# keep the search index on the exact bundled SQLite already selected by
+# sync-native, so the daemon carries one SQLite implementation.
+rusqlite = { version = "0.32.1", features = ["bundled", "hooks"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "blocking", "json", "gzip", "query"] }
+# Install the same provider explicitly for every rustls client.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs"] }
+toml = "0.8"
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_json = "1.0.149"
+serde_yaml = "0.9"
+schemars = "1.2.1"
+signal-hook = { version = "0.3.18", features = ["extended-siginfo"] }
+# orez's native sync engine (src/sync). pinned to a full commit SHA, never a
+# branch: an unpinned engine is how a green build starts failing with no commit
+# on our side. sync-native and the local search index share rusqlite 0.32 (bundled).
+sync-core = { git = "https://github.com/natew/orez.git", rev = "cb51f973b3cf4548e1b1cfc5e560e25704875202" }
+sync-native = { git = "https://github.com/natew/orez.git", rev = "cb51f973b3cf4548e1b1cfc5e560e25704875202" }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+tm-machine = { path = "crates/tm-machine" }
+tm-policy = { path = "crates/tm-policy" }
+unicode-width = "0.2"
+vt100 = "0.16.2"
+utoipa = { version = "5.5.0", features = ["axum_extras", "preserve_order"] }
+zeroize = "1.8.2"
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+chacha20poly1305 = "0.10.1"
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+sha2 = "0.10"
+x25519-dalek = "2.0.1"
+tokio = { version = "1.54.1", features = ["test-util"] }
+tm-machine = { path = "crates/tm-machine", features = ["test-support"] }
+
+[profile.dev]
+# the binary crate is large enough that two LLVM workers dominate rebuild time.
+# eight keeps codegen parallel without changing fingerprints with machine load.
+codegen-units = 8
+# line tables preserve useful backtraces without full local-variable DWARF.
+debug = 1
+
+[profile.test]
+# unit tests compile the same large crate under the test harness.
+codegen-units = 8
+debug = 1
+
+[profile.release]
+# Keep runtime testing prod-like (`opt-level=3`, Cargo's default release
+# optimizations), but make repeated daemon rebuilds reuse prior codegen work.
+incremental = true
+# Keep dependencies at two units so their existing artifacts remain compact.
+codegen-units = 2
+
+[profile.release.package.team-machine]
+# parallel codegen cuts incremental deploy build time on the native builder.
+codegen-units = 32
+
+[lib]
+name = "team_machine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tm"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake_agent_bin"
+path = "tests/fakes/fake_agent_bin.rs"
+
+[patch.crates-io]
+multer = { path = "vendor/multer" }

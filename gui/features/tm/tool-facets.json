@@ -1,0 +1,11 @@
+{
+  "run": ["bash", "shell", "exec", "execcommand", "run", "runcommand", "killshell", "bashoutput"],
+  "edit": ["edit", "editfile", "multiedit", "applypatch", "write", "writefile", "notebookedit"],
+  "read": ["read", "readfile"],
+  "search": ["grep", "glob", "search", "websearch"],
+  "fetch": ["webfetch", "fetch"],
+  "todo": ["todowrite", "todo"],
+  "task": ["task", "agent"],
+  "wait": ["wait"],
+  "notice": ["notice"]
+}

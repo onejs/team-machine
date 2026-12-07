@@ -1,0 +1,4 @@
+{
+  "description": "Alt-screen frame with 24-bit SGR, strikethrough, and OSC 8 hyperlink bytes for attach replay.",
+  "bytes": "STALE_PREFIX_SHOULD_NOT_REPLAY\u001b[?1049h\u001b[2J\u001b[1;1H\u001b[38;2;255;100;50mTRUECOLOR\u001b[0m \u001b[9mSTRIKE\u001b[29m \u001b]8;;https://example.com/pty-fixture\u001b\\LINK\u001b]8;;\u001b\\\u001b[24;1H> prompt"
+}

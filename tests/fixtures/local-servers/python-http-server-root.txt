@@ -1,0 +1,8 @@
+HTTP/1.0 200 OK
+Server: SimpleHTTP/0.6 Python/3.14.3
+Date: Fri, 22 May 2026 23:43:39 GMT
+Content-type: text/html
+Content-Length: 75
+Last-Modified: Fri, 22 May 2026 23:43:22 GMT
+
+<!DOCTYPE html><html><head><title>test</title></head><body>hi</body></html>

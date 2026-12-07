@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Team Machine
+Exec=team-machine
+Icon=dev.teammachine.TeamMachine
+Type=Application
+Categories=Development;
+Terminal=false
+StartupNotify=true

@@ -1,0 +1,9 @@
+{
+  "harness": "claude",
+  "harness_version": "synthetic-1",
+  "synthetic": true,
+  "cols": 120,
+  "rows": 40,
+  "scenario": "transcript",
+  "notes": "hand-authored terminal bytes; no recorded session data"
+}

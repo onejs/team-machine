@@ -1,0 +1,573 @@
+import { MacFirstRun } from '../MacFirstRun'
+import { routerStore, Split, Stack, Tabs, style, useCommand, useGlobalSearchParams, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useSplit, useTabs } from 'one'
+import { Skinned } from 'one/skin'
+import { Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, type ComponentProps, type ReactNode } from 'react'
+import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
+import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
+import { RETRO_HEADER_OPTIONS } from '../RetroTimelineChrome'
+import { useRetroNavigationAppearance } from '../useRetroUIKit'
+import { useShadowScheme } from '../style'
+import { useSession } from '~/features/session/useSession'
+import { useFeed } from '~/features/tm/feed/useFeed'
+import { useFeedCleared } from '~/features/tm/feed/cleared'
+import { IS_MACOS, IS_MOBILE, IS_NON_MAC_DESKTOP, IS_WEB } from '~/features/tm/platform'
+import { column, fill, row, tabBarClearance, wideOnly } from '~/interface/layout'
+import { useMacToolbarActions } from '../macToolbarActions'
+import { FocusedShell, useFocusedShellDetailShown } from '../mobile/next/FocusedShell'
+import { DesktopLaunchSheet } from '../DesktopLaunchSheet'
+import { WorkspaceCommandPalette } from '../commandPalette/CommandPalette'
+import { useOwnerStatusSheet } from '../OwnerStatusAction'
+import { useSavedPopover } from '../SavedAction'
+import { useWorkspaceWide } from '../useWorkspaceWindow'
+import { feedNeedsYou } from '../feedPip'
+import { WORKSPACE_BACKGROUND } from './appearance'
+import { NEW_CHAT_HREF, chatHref, chatIdFromPath } from './chats/chatUrl'
+import { CodeStoreProvider } from './codeStore'
+import { FeedFocusProvider } from './feedState'
+import { WorkspaceInsets, useWorkspaceInsets } from './insets'
+import { SectionStrip, WebTabBar } from './SectionNavigation'
+import { SidebarBand } from './SidebarBand'
+import { WorkspaceContent, WorkspaceGround } from './WorkspaceSurface'
+import { SidebarControls } from './SidebarControls'
+import { navigateWorkspaceSection, workspaceCommandId, workspaceSections, workspaceTabRoutes, type SectionProps, type ShellTab, type WorkspaceSection } from './sections'
+import { resolveDesktopSidebarWidth, useWebSidebarWidth, useWorkspaceSidebar } from './sidebarState'
+import { useTeamMachineRosterSession } from '~/features/tm/store'
+import { useDesktopChatCommands } from '../useDesktopChatCommands'
+import { ShellOverviewProvider } from '../useShellOverviewCards'
+import { symbolOf } from '~/interface/icons'
+
+const sectionPane = style(column, fill, tabBarClearance, { minWidth: 0, minHeight: 0, overflow: 'hidden', position: 'relative' })
+const sidebarChrome = style(column, wideOnly, { flexShrink: 0 })
+const dockedSidebarControls = style(row, {
+  height: 44, paddingInline: 16, alignItems: 'center', flexShrink: 0,
+})
+// One's AppKit split holds the compact 32pt section picker right under the titlebar
+// with soft scroll edge effects; a sidebar's first row starts just below it and scrolls beneath it
+const MAC_SIDEBAR_PICKER_CLEARANCE = 36
+const SectionContext = createContext<WorkspaceSection | null>(null)
+type WorkspaceShellValue = {
+  newChat: () => void
+  // the Mac toolbar's status notes and saved popovers
+  statusNotes?: { count: number; open: () => void; setAnchor: (node: HTMLElement | null) => void }
+  savedItems?: { count: number; open: () => void; setAnchor: (node: HTMLElement | null) => void }
+  sidebar: ReturnType<typeof useWorkspaceSidebar>
+}
+const WorkspaceShell = createContext<WorkspaceShellValue | null>(null)
+const WorkspaceChatHistory = createContext<ReturnType<typeof useDesktopChatCommands> | null>(null)
+
+export function useWorkspaceShellState() {
+  return useContext(WorkspaceShell)
+}
+
+export function useWorkspaceShell() {
+  const shell = useWorkspaceShellState()
+  if (!shell) throw new Error('Workspace routes require Tabs')
+  return shell
+}
+
+export function useWorkspaceChatHistory() {
+  const history = useContext(WorkspaceChatHistory)
+  if (!history) throw new Error('Workspace chat history requires DesktopTabs')
+  return history
+}
+
+// a sidebar's own toolbar, which One's split groups at the sidebar's trailing edge
+export function sidebarToolbar(shell: WorkspaceShellValue | null) {
+  if (!shell) return null
+  const notes = shell.statusNotes
+  const saved = shell.savedItems
+  return (
+    <Stack.Toolbar placement="right">
+      {notes && (
+        <Stack.Toolbar.Button icon={notes.count ? 'megaphone.fill' : 'megaphone'} onClick={notes.open}>
+          Status
+        </Stack.Toolbar.Button>
+      )}
+      {saved && (
+        <Stack.Toolbar.Button icon={saved.count ? 'bookmark.fill' : 'bookmark'} onClick={saved.open}>
+          Saved
+        </Stack.Toolbar.Button>
+      )}
+      <Stack.Toolbar.Button icon="square.and.pencil" onClick={shell.newChat}>New Chat</Stack.Toolbar.Button>
+    </Stack.Toolbar>
+  )
+}
+
+// native tab bars take the platform's symbol; the web draws its own bar
+function sectionTabIcon(icon: object) {
+  const name = symbolOf(icon)
+  return name ? { type: 'sfSymbol' as const, name } : undefined
+}
+
+export function useWorkspaceSectionLink() {
+  const router = useRouter()
+  const tabs = useTabs()
+  return (tab: ShellTab) => {
+    const section = workspaceTabRoutes[tab]
+    if (tabs.focused.name === section.name) return
+    const target = tabs.screens.find((screen) => screen.name === section.name)?.href ?? section.href
+    void navigateWorkspaceSection(tab, router.push, target)
+  }
+}
+
+function sectionForPathname(pathname: string): ShellTab {
+  if (pathname === '/feed' || pathname.startsWith('/feed/')) return 'feed'
+  if (pathname === '/dashboard' || pathname.startsWith('/machine/') || pathname.startsWith('/account/')) return 'dashboard'
+  if (pathname === '/tasks' || pathname.startsWith('/tasks/') || pathname.startsWith('/task/')) return 'tasks'
+  if (pathname === '/code' || pathname.startsWith('/code/') || pathname.startsWith('/commit/')) return 'code'
+  return 'chats'
+}
+
+function SectionCommand({ id, onSelect }: { id: ShellTab; onSelect(tab: ShellTab): void }) {
+  useCommand(workspaceCommandId(id), () => onSelect(id))
+  return null
+}
+
+type TabScreenProps = ComponentProps<typeof Tabs.Screen>
+type TabOptions = Exclude<NonNullable<TabScreenProps['options']>, (...args: never[]) => unknown>
+
+export type WorkspaceTabConfig = {
+  screenOptions?: TabOptions
+  options?: Partial<Record<ShellTab, TabOptions>>
+  listeners?: Partial<Record<ShellTab, TabScreenProps['listeners']>>
+  extra?: ReactNode
+  onNativeHandle?: ComponentProps<typeof Tabs>['onNativeHandle']
+}
+
+export function WorkspaceTabs() {
+  return IS_MOBILE ? <FocusedShell renderTabs={renderWorkspaceTabs} /> : <DesktopTabs />
+}
+
+function renderWorkspaceTabs(config: WorkspaceTabConfig) {
+  return <WorkspaceTabTree {...config} />
+}
+
+function WorkspaceTabTree({ screenOptions, options, listeners, extra, onNativeHandle }: WorkspaceTabConfig) {
+  return (
+    <Tabs
+      onNativeHandle={onNativeHandle}
+      initialRouteName="(chats)"
+      screenOptions={{
+        tabBarControllerMode: 'tabSidebar',
+        ...screenOptions,
+      }}
+    >
+      {workspaceSections.map(({ id, label, icon }) => (
+        <Tabs.Screen
+          key={id}
+          name={workspaceTabRoutes[id].name}
+          options={({ route: { params } }) => ({
+            title: label,
+            href: (id === 'code' && !IS_MOBILE && !params.path && !params.sha) ||
+              (id === 'tasks' && !params.id && !params.taskId && !params.sha)
+              ? workspaceTabRoutes[id].href : undefined,
+            tabBarIcon: sectionTabIcon(icon),
+            ...options?.[id],
+          })}
+          listeners={listeners?.[id]}
+        />
+      ))}
+      {extra}
+      <Tabs.Screen name="inbox" options={{ href: null }} />
+      <Tabs.Screen name="projects" options={{ href: null }} />
+      <Tabs.Screen name="share" options={{ href: null }} />
+      <Tabs.Screen name="sites" options={{ href: null }} />
+    </Tabs>
+  )
+}
+
+// web and linux draw their own section strip and compact tab bar
+const DESKTOP_TAB_SCREEN_OPTIONS = {
+  tabBarHidden: IS_NON_MAC_DESKTOP,
+  inactive: IS_MACOS ? 'keep' : 'pause',
+} as const
+
+// isolated from DesktopTabs so feed updates only touch the tab badge, and chat switches
+// never re-render WorkspaceShell consumers or inactive kept Mac tabs
+const DesktopTabTree = memo(function DesktopTabTree() {
+  const { entries } = useFeed()
+  const cleared = useFeedCleared()
+  const needsYou = feedNeedsYou(entries, cleared).length
+  const tabOptions = useMemo(
+    () => ({ feed: { tabBarBadge: needsYou > 0 ? needsYou : undefined } }),
+    [needsYou],
+  )
+  return (
+    <WorkspaceTabTree
+      screenOptions={DESKTOP_TAB_SCREEN_OPTIONS}
+      options={tabOptions}
+    />
+  )
+})
+
+function DesktopRouteProvider({
+  toggleSidebar,
+  newChat,
+  closePopovers,
+  children,
+}: {
+  toggleSidebar: () => void
+  newChat: () => void
+  closePopovers: () => void
+  children: ReactNode
+}) {
+  const pathname = usePathname()
+  const router = useRouter()
+  const id = chatIdFromPath(pathname)
+  const activeTab = sectionForPathname(pathname)
+  const lastHrefByTab = useRef<Partial<Record<ShellTab, string>>>({})
+  useEffect(() => {
+    closePopovers()
+  }, [closePopovers, pathname])
+  useEffect(() => {
+    const href = routerStore.routeInfo?.unstable_globalHref ?? pathname
+    if (href && (activeTab !== 'chats' || pathname !== '/')) {
+      lastHrefByTab.current[activeTab] = href
+    }
+  }, [activeTab, pathname])
+  const selectSection = useCallback((tab: ShellTab) => {
+    if (sectionForPathname(routerStore.routeInfo?.pathname ?? pathname) === tab) return
+    const target = lastHrefByTab.current[tab] ?? workspaceTabRoutes[tab].href
+    void navigateWorkspaceSection(tab, router.navigate, target)
+  }, [pathname, router])
+  const rosterSession = useTeamMachineRosterSession(id || undefined)
+  const { session } = useSession(id && !rosterSession ? id : undefined)
+  const chatHistory = useDesktopChatCommands(id, rosterSession ?? session, (nextId) => {
+    const href = chatHref(nextId)
+    if (id) void router.replace(href, { scroll: false })
+    else void router.navigate(href, { scroll: false })
+  })
+  return (
+    <WorkspaceChatHistory.Provider value={chatHistory}>
+      {workspaceSections.map(({ id: sectionId }) => (
+        <SectionCommand key={sectionId} id={sectionId} onSelect={selectSection} />
+      ))}
+      {children}
+      <WorkspaceCommandPalette
+        activeSessionId={id}
+        toggleSidebar={toggleSidebar}
+        openNewChat={newChat}
+      />
+    </WorkspaceChatHistory.Provider>
+  )
+}
+
+function DesktopTabs() {
+  const router = useRouter()
+  const sidebar = useWorkspaceSidebar()
+  const { count: statusCount, open: toggleStatusNotes, close: closeStatusNotes, setAnchor: setStatusAnchor, sheet: statusSheet } = useOwnerStatusSheet()
+  const { count: savedCount, open: toggleSaved, close: closeSaved, setAnchor: setSavedAnchor, popover: savedPopover } = useSavedPopover()
+  const openStatusNotes = useCallback(() => {
+    closeSaved()
+    toggleStatusNotes()
+  }, [closeSaved, toggleStatusNotes])
+  const openSaved = useCallback(() => {
+    closeStatusNotes()
+    toggleSaved()
+  }, [closeStatusNotes, toggleSaved])
+  const statusNotes = useMemo(
+    () => (IS_MACOS ? { count: statusCount, open: openStatusNotes, setAnchor: setStatusAnchor } : undefined),
+    [openStatusNotes, setStatusAnchor, statusCount],
+  )
+  const savedItems = useMemo(
+    () => (IS_MACOS ? { count: savedCount, open: openSaved, setAnchor: setSavedAnchor } : undefined),
+    [openSaved, savedCount, setSavedAnchor],
+  )
+  const closePopovers = useCallback(() => {
+    closeStatusNotes()
+    closeSaved()
+  }, [closeSaved, closeStatusNotes])
+  const newChat = useCallback(() => {
+    closePopovers()
+    void router.navigate(NEW_CHAT_HREF, { scroll: false })
+  }, [closePopovers, router])
+  useCommand('chat.new', newChat)
+  const shellValue = useMemo(
+    () => ({ newChat, statusNotes, savedItems, sidebar }),
+    [newChat, savedItems, sidebar, statusNotes],
+  )
+  const openLaunchSession = useCallback((id: string) => void router.push(chatHref(id)), [router])
+  return (
+    <ShellOverviewProvider>
+      <MacFirstRun>
+        <WorkspaceShell.Provider value={shellValue}>
+          <DesktopRouteProvider toggleSidebar={sidebar.toggle} newChat={newChat} closePopovers={closePopovers}>
+            <DesktopTabTree />
+          </DesktopRouteProvider>
+          <DesktopLaunchSheet onOpen={openLaunchSession} />
+        </WorkspaceShell.Provider>
+        {statusSheet}
+        {savedPopover}
+      </MacFirstRun>
+    </ShellOverviewProvider>
+  )
+}
+
+
+// a section's list with the sidebar's own band and section picker. on the Mac the toolbar
+// and the native picker hold those, and the list runs the column's full height, its content
+// starting below the picker so it scrolls beneath it
+export function WorkspaceSidebarColumn({ tab, chrome = true, children }: {
+  tab: ShellTab
+  chrome?: boolean
+  children: ReactNode
+}) {
+  const insets = useWorkspaceInsets()
+  const selectSection = useWorkspaceSectionLink()
+  const shell = useWorkspaceShellState()
+  const tabs = useTabs()
+  const tabActive = tabs.focused.name === workspaceTabRoutes[tab].name
+  const mac = IS_MACOS && chrome
+  const columnInsets = useMemo(
+    () => (mac ? { ...insets, top: insets.top + MAC_SIDEBAR_PICKER_CLEARANCE } : insets),
+    [insets, mac],
+  )
+  return (
+    <>
+      {mac && tabActive && (
+        <>
+          <div
+            ref={shell?.statusNotes?.setAnchor}
+            style={{ position: 'absolute', top: insets.top, right: 92, width: 1, height: 1, pointerEvents: 'none' }}
+          />
+          <div
+            ref={shell?.savedItems?.setAnchor}
+            style={{ position: 'absolute', top: insets.top, right: 54, width: 1, height: 1, pointerEvents: 'none' }}
+          />
+        </>
+      )}
+      {chrome && !IS_MACOS && (
+        // a compact window swaps the band and strip for the tab bar
+        <div {...sidebarChrome}>
+          <SidebarBand search={tab === 'chats'} />
+          <SectionStrip tab={tab} onSelect={selectSection} />
+        </div>
+      )}
+      <WorkspaceInsets.Provider value={columnInsets}>
+        {children}
+      </WorkspaceInsets.Provider>
+    </>
+  )
+}
+
+function FeedRouteFocusProvider({ children }: { children: ReactNode }) {
+  const pathname = usePathname()
+  const { key } = useParams<{ key?: string }>()
+  const route = useMemo(
+    () => ({ key: pathname.startsWith('/feed/') ? key : undefined }),
+    [key, pathname],
+  )
+  return <FeedFocusProvider route={route}>{children}</FeedFocusProvider>
+}
+
+export function WorkspaceRouteLayout({ section }: { section: WorkspaceSection }) {
+  const { id: tab, State } = section
+  const label = workspaceSections.find(({ id }) => id === tab)!.label
+  const reducedMotion = useReducedMotion()
+  const active = useIsFocused()
+  const wide = useWorkspaceWide(768)
+  const width = useWebSidebarWidth()
+  const shell = useWorkspaceShellState()
+  const sidebar = shell?.sidebar
+  const newChat = shell?.newChat
+  const contextActions = useMacToolbarActions()
+  const selectSection = useWorkspaceSectionLink()
+  const scheme = useShadowScheme()
+  const skinGround = useAppSkinGround(scheme)
+  const skinned = skinGround !== null
+  const skinId = useAppSkinId()
+  const retro = IS_MOBILE && skinId === 'retro'
+  const retroBars = useRetroNavigationAppearance(retro)
+  const mobileHeader = retro ? RETRO_MOBILE_SECTION_HEADER : MOBILE_SECTION_HEADER
+  // a regular-width phone window has no section detail to set beside the list, so the
+  // section takes the whole window and pushes its pages over it
+  const fullWidth = useFocusedShellDetailShown()
+  const overviewRoute = `(overview)/${tab}`
+  const mobileScreens = IS_MOBILE && (
+    tab === 'code' ? <>
+      <Split.Screen name="code/folder/[projectId]/[path]" options={mobileCodeOptions} />
+      <Split.Screen name="code/file/[projectId]/[path]" options={mobileCodeOptions} />
+      <Split.Screen name="commit/[sha]" options={reducedMotion ? undefined : MOBILE_COMMIT_ANIMATION} />
+    </> : tab === 'tasks' ? <>
+      <Split.Screen name="tasks/new" options={{ headerShown: false }} />
+      <Split.Screen name="tasks/[taskId]" options={{ headerShown: false }} />
+    </> : false
+  )
+  if (fullWidth) {
+    return (
+      <Stack initialRouteName={overviewRoute} screenOptions={mobileHeader}>
+        <Stack.Screen name={overviewRoute} options={{ title: label }} onNativeHandle={retroBars} />
+        {mobileScreens}
+      </Stack>
+    )
+  }
+  const split = (
+    <Split
+      sidebar={`(${IS_MOBILE ? 'overview' : 'sidebar'})/${tab}`}
+      initialRouteName={overviewRoute}
+      sidebarWidth={resolveDesktopSidebarWidth(width, IS_NON_MAC_DESKTOP)}
+      columnVisibility={sidebar?.collapsed ? 'detailOnly' : 'all'}
+      onColumnVisibilityChange={(value) => sidebar?.set(value === 'detailOnly')}
+      screenOptions={IS_MOBILE ? mobileHeader : { title: label, headerBackVisible: false }}
+    >
+      {IS_MACOS && (
+        <Stack.Toolbar placement="right">
+          {section.id === 'tasks' && contextActions.map((action) => (
+            <Stack.Toolbar.Button key={action.id} identifier={action.id}
+              icon={action.systemImage} disabled={action.disabled} onClick={action.onPress}>
+              {action.label}
+            </Stack.Toolbar.Button>
+          ))}
+          {newChat && (!wide || sidebar?.collapsed) && (
+            <Stack.Toolbar.Button icon="square.and.pencil" onClick={newChat}>New Chat</Stack.Toolbar.Button>
+          )}
+        </Stack.Toolbar>
+      )}
+      {mobileScreens}
+      {IS_MOBILE && <Split.Screen name={overviewRoute} options={{ title: label }} onNativeHandle={retroBars} />}
+      <Split.Screen name={`(sidebar)/${tab}`}>
+        {sidebarToolbar(shell)}
+      </Split.Screen>
+    </Split>
+  )
+  if (IS_MOBILE) return split
+  const body = (
+    <>
+      {State && <State active={active} wide={wide} routed />}
+      <div {...sectionPane} style={{ backgroundColor: skinGround ?? WORKSPACE_BACKGROUND }}>
+        {skinned ? (
+          <Skinned skin="app.ground" state={{ dark: scheme === 'dark' }} style={overlayAbsoluteFill} />
+        ) : null}
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative', zIndex: 1 }}>
+          {split}
+        </div>
+      </div>
+      {IS_NON_MAC_DESKTOP && <WebTabBar tab={tab} onSelect={selectSection} />}
+    </>
+  )
+  const content = tab === 'feed'
+    ? <FeedRouteFocusProvider>{body}</FeedRouteFocusProvider>
+    : tab === 'code'
+      ? <CodeStoreProvider>{body}</CodeStoreProvider>
+      : body
+  return <SectionContext.Provider value={section}>{content}</SectionContext.Provider>
+}
+
+const MOBILE_SECTION_HEADER = {
+  headerShown: true,
+  headerTransparent: true,
+  headerShadowVisible: false,
+  headerBackButtonDisplayMode: 'minimal',
+  scrollEdgeEffects: { top: 'soft', bottom: 'soft' },
+} as const
+const RETRO_MOBILE_SECTION_HEADER = { ...MOBILE_SECTION_HEADER, ...RETRO_HEADER_OPTIONS, scrollEdgeEffects: { top: 'hidden', bottom: 'soft' } } as const
+
+function mobileCodeOptions({ route }: { route: { params: Record<string, string | string[]> } }) {
+  return {
+    title: route.params.path?.toString().split('/').pop(),
+    fullScreenGestureEnabled: true,
+  }
+}
+
+const MOBILE_COMMIT_ANIMATION = { animation: 'simple_push', animationDuration: 300 } as const
+
+function useWorkspaceRouteSelection(tab: ShellTab): SectionProps['selection'] {
+  const router = useRouter()
+  const pathname = usePathname()
+  const { id, taskId } = useGlobalSearchParams<{ id?: string; taskId?: string }>()
+  if (tab === 'tasks') {
+    return {
+      id: pathname.startsWith('/task/') ? id : pathname.startsWith('/tasks/') ? taskId : undefined,
+      select: (id) => void router.push({ pathname: '/task/[id]', params: { id } }, { scroll: false }),
+    }
+  }
+  if (tab === 'dashboard') {
+    return {
+      id: id && (/^\/(machine|account)\//.exec(pathname)?.[1] ?? '') + ':' + id,
+      select: (scope) => {
+        if (scope === 'overview') void router.push('/dashboard', { scroll: false })
+        else if (scope.startsWith('machine:')) {
+          void router.push({ pathname: '/machine/[id]', params: { id: scope.slice('machine:'.length) } }, { scroll: false })
+        } else if (scope.startsWith('account:')) {
+          void router.push({ pathname: '/account/[id]', params: { id: scope.slice('account:'.length) } }, { scroll: false })
+        }
+      },
+    }
+  }
+}
+
+function RoutedSectionView({
+  tab,
+  View,
+  onOpenSession,
+}: {
+  tab: ShellTab
+  View: WorkspaceSection['Sidebar']
+  onOpenSession: (id: string) => void
+}) {
+  if (tab === 'tasks' || tab === 'dashboard') {
+    return <SelectedSectionView tab={tab} View={View} onOpenSession={onOpenSession} />
+  }
+  return <View onOpenSession={onOpenSession} routed />
+}
+
+function SelectedSectionView({
+  tab,
+  View,
+  onOpenSession,
+}: {
+  tab: 'tasks' | 'dashboard'
+  View: WorkspaceSection['Sidebar']
+  onOpenSession: (id: string) => void
+}) {
+  const selection = useWorkspaceRouteSelection(tab)
+  return <View onOpenSession={onOpenSession} selection={selection} routed />
+}
+
+export function WorkspaceSidebarRoute() {
+  const section = useContext(SectionContext)!
+  const { collapsed, toggleSidebar } = useSplit()
+  const router = useRouter()
+  const top = useSafeAreaInsets().top
+  const { Sidebar } = section
+  const openSession = useCallback((id: string) => void router.push(chatHref(id), { scroll: false }), [router])
+  useCommand('workspace.sidebar', toggleSidebar, { enabled: !collapsed })
+  const insets = useMemo(() => ({ top: IS_MACOS ? top : 0, wide: true, nativeSplit: IS_MACOS }), [top])
+  return (
+    <WorkspaceInsets.Provider value={insets}>
+      <WorkspaceGround id="workspace-sidebar" clearTabBar>
+        <WorkspaceSidebarColumn tab={section.id}>
+          <Suspense fallback={null}><RoutedSectionView tab={section.id} View={Sidebar} onOpenSession={openSession} /></Suspense>
+        </WorkspaceSidebarColumn>
+      </WorkspaceGround>
+    </WorkspaceInsets.Provider>
+  )
+}
+
+export function WorkspaceOverviewRoute() {
+  const section = useContext(SectionContext)!
+  const { collapsed, columnVisibility, toggleSidebar } = useSplit()
+  const top = useSafeAreaInsets().top
+  const router = useRouter()
+  const select = useWorkspaceSectionLink()
+  const wide = !collapsed
+  const sidebarCollapsed = columnVisibility === 'detailOnly'
+  const Detail = (collapsed && section.Narrow) || section.Detail
+  const openSession = useCallback((id: string) => void router.push(chatHref(id), { scroll: false }), [router])
+  const insets = useMemo(
+    () => ({ top: IS_MACOS ? top : 0, wide, nativeSplit: IS_MACOS && wide }),
+    [top, wide],
+  )
+  return (
+    <WorkspaceInsets.Provider value={insets}>
+      <WorkspaceContent>
+        {IS_NON_MAC_DESKTOP && wide && sidebarCollapsed && (
+          <div {...dockedSidebarControls}>
+            <SidebarControls tab={section.id} toggle={toggleSidebar} onSelect={select} />
+          </div>
+        )}
+        <Suspense fallback={null}><RoutedSectionView tab={section.id} View={Detail} onOpenSession={openSession} /></Suspense>
+      </WorkspaceContent>
+    </WorkspaceInsets.Provider>
+  )
+}

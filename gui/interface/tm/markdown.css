@@ -1,0 +1,195 @@
+/* Markdown in chat, share previews and the showcase: one stylesheet for web, macOS and iOS.
+   each scale variant only sets the custom properties the shared rules read */
+
+/* chat (desktop, regular) */
+.tm-md {
+  --md-body: 15px; --md-body-lh: 22.5px; --md-gap: 16px;
+  --md-h1: 21px; --md-h1-lh: 28px; --md-h2: 19px; --md-h2-lh: 25px; --md-h3: 17px; --md-h3-lh: 23px;
+  --md-h4: 15px; --md-h4-lh: 21px; --md-h5: 15px; --md-h5-lh: 21px; --md-h6: 14px; --md-h6-lh: 19px;
+  --md-code: 13.5px; --md-code-lh: 20px;
+  --md-block: 13px; --md-block-lh: 19px; --md-block-pad: 0; --md-block-gap: 16px;
+  --md-table: 14px; --md-table-lh: 20px; --md-table-gap: 16px;
+  --md-item: 5px; --md-rule-top: 8px; --md-rule-bottom: 10px;
+  --md-text: light-dark(#18181b, #f4f4f5);
+  --md-dim: light-dark(#52525b, #a1a1aa);
+  --md-code-bg: light-dark(#f1f1f3, #1a1a1d);
+  --md-line: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.08));
+  --md-link: light-dark(#2563eb, #60a5fa);
+  /* a desktop sets code blocks on the page itself */
+  --md-block-bg: transparent;
+  --md-heading-weight: 600;
+  color: var(--md-text);
+  font-family: system-ui;
+  font-size: var(--md-body);
+  line-height: var(--md-body-lh);
+}
+.tm-md-compact {
+  --md-body: 13.5px; --md-body-lh: 19px; --md-gap: 6px;
+  --md-h1: 16px; --md-h1-lh: 21px; --md-h2: 15px; --md-h2-lh: 20px; --md-h3: 14px; --md-h3-lh: 19px;
+  --md-h4: 13.5px; --md-h4-lh: 19px; --md-h5: 13.5px; --md-h5-lh: 19px; --md-h6: 12.5px; --md-h6-lh: 18px;
+  --md-code: 12.5px; --md-code-lh: 18px;
+  --md-block: 12px; --md-block-lh: 17px; --md-block-gap: 6px;
+  --md-table: 12.5px; --md-table-lh: 17px; --md-table-gap: 6px;
+  --md-item: 3px; --md-rule-top: 4px; --md-rule-bottom: 6px;
+}
+.tm-md-phone {
+  --md-body: 17px; --md-body-lh: 22px; --md-gap: 10px;
+  --md-h1: 24px; --md-h1-lh: 30px; --md-h2: 21px; --md-h2-lh: 27px; --md-h3: 19px; --md-h3-lh: 24px;
+  --md-h4: 17px; --md-h4-lh: 22px; --md-h5: 17px; --md-h5-lh: 22px; --md-h6: 15px; --md-h6-lh: 20px;
+  --md-code: 15px; --md-code-lh: 22px;
+  --md-block: 13.5px; --md-block-lh: 19px; --md-block-pad: 10px; --md-block-gap: 10px;
+  --md-table: 15px; --md-table-lh: 20px; --md-table-gap: 10px;
+  --md-block-bg: var(--md-code-bg);
+  --md-heading-weight: bold;
+}
+.tm-md-phone.tm-md-compact {
+  --md-body: 15px; --md-body-lh: 20px; --md-gap: 6px;
+  --md-h1: 18px; --md-h1-lh: 23px; --md-h2: 17px; --md-h2-lh: 22px; --md-h3: 16px; --md-h3-lh: 21px;
+  --md-h4: 15px; --md-h4-lh: 20px; --md-h5: 15px; --md-h5-lh: 20px; --md-h6: 14px; --md-h6-lh: 19px;
+  --md-code: 13.5px; --md-code-lh: 20px;
+  --md-block: 12.5px; --md-block-lh: 17px; --md-block-pad: 8px; --md-block-gap: 6px;
+  --md-table: 13.5px; --md-table-lh: 18px; --md-table-gap: 6px;
+}
+.tm-md-retro {
+  --md-link: light-dark(#1766ad, #82bfff);
+}
+
+.tm-md .one-markdown-text > :is(p, ul, ol, blockquote) {
+  margin-bottom: var(--md-gap);
+}
+.tm-md :is(h1, h2, h3, h4, h5, h6) {
+  font-family: system-ui;
+  font-weight: var(--md-heading-weight);
+}
+.tm-md h1 { font-size: var(--md-h1); line-height: var(--md-h1-lh); margin: 14px 0 6px; }
+.tm-md h2 { font-size: var(--md-h2); line-height: var(--md-h2-lh); margin: 12px 0 4px; }
+.tm-md h3 { font-size: var(--md-h3); line-height: var(--md-h3-lh); margin: 10px 0 4px; }
+.tm-md h4 { font-size: var(--md-h4); line-height: var(--md-h4-lh); margin: 8px 0 4px; }
+.tm-md h5 { font-size: var(--md-h5); line-height: var(--md-h5-lh); margin: 6px 0 2px; }
+.tm-md h6 { font-size: var(--md-h6); line-height: var(--md-h6-lh); margin: 6px 0 2px; color: var(--md-dim); }
+.tm-md-compact :is(h1, h2) { margin: 6px 0 4px; }
+.tm-md-compact :is(h3, h4, h5, h6) { margin: 4px 0 2px; }
+.tm-md :is(em, del) {
+  color: var(--md-dim);
+}
+.tm-md a {
+  color: var(--md-link);
+  text-decoration: underline;
+}
+.tm-md code:not(pre code) {
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--md-code-bg);
+  font-family: ui-monospace, monospace;
+  font-size: var(--md-code);
+  line-height: var(--md-code-lh);
+}
+.tm-md pre {
+  margin-bottom: var(--md-block-gap);
+  padding: var(--md-block-pad);
+  border-radius: 8px;
+  background: var(--md-block-bg);
+  font-family: ui-monospace, monospace;
+  font-size: var(--md-block);
+  line-height: var(--md-block-lh);
+}
+.tm-md li + li {
+  margin-top: var(--md-item);
+}
+.tm-md blockquote {
+  border-color: var(--md-line);
+  color: var(--md-dim);
+}
+.tm-md hr {
+  margin: var(--md-rule-top) 0 var(--md-rule-bottom);
+  border-top-color: var(--md-line);
+}
+.tm-md .one-markdown-table {
+  margin-bottom: var(--md-table-gap);
+}
+.tm-md table {
+  font-family: system-ui;
+  font-size: var(--md-table);
+  line-height: var(--md-table-lh);
+}
+.tm-md :is(th, td) {
+  border-bottom-color: var(--md-line);
+}
+
+/* a shared document: the app palette, a calmer desktop scale beside the chat */
+.tm-md-preview {
+  color: var(--color12);
+  font-size: 13.5px;
+  line-height: 20px;
+}
+.tm-md-preview .one-markdown-text > :is(p, ul, ol, blockquote) { margin-bottom: 8px; }
+.tm-md-preview li + li { margin-top: 4px; }
+.tm-md-preview :is(h1, h2, h3, h4, h5, h6) { margin-bottom: 4px; font-weight: 600; }
+.tm-md-preview h1 { font-size: 18px; line-height: 23px; margin-top: 14px; }
+.tm-md-preview h2 { font-size: 15.5px; line-height: 20px; margin-top: 12px; }
+.tm-md-preview h3 { font-size: 14.5px; line-height: 19px; margin-top: 10px; }
+.tm-md-preview :is(h4, h5) { font-size: 13.5px; line-height: 17px; margin-top: 8px; }
+.tm-md-preview h6 { font-size: 12.5px; line-height: 16px; margin-top: 8px; }
+.tm-md-preview a { color: light-dark(#007aff, #0a84ff); text-decoration: none; }
+.tm-md-preview code:not(pre code) {
+  padding: 0 4px;
+  border-radius: 5px;
+  font-family: ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.tm-md-preview pre {
+  margin: 6px 0 10px;
+  padding: 10px;
+  border: 1px solid light-dark(rgba(120, 120, 128, 0.15), rgba(120, 120, 128, 0.25));
+  background: light-dark(rgba(120, 120, 128, 0.08), rgba(0, 0, 0, 0.3));
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 17.5px;
+}
+.tm-md-preview .one-markdown-table { margin: 6px 0 10px; }
+.tm-md-preview table { font-size: 13px; line-height: 18px; }
+.tm-md-preview th { background: light-dark(rgba(120, 120, 128, 0.06), rgba(120, 120, 128, 0.1)); }
+.tm-md-preview :is(th, td) { border-bottom-color: rgba(120, 120, 128, 0.2); }
+/* the document starts at the body's top inset whatever block opens it */
+.tm-md-preview .one-markdown-text:first-child > :first-child { margin-top: 0; }
+.tm-md-preview.tm-md-phone { font-size: 17px; line-height: 22px; }
+.tm-md-preview.tm-md-phone .one-markdown-text > :is(p, ul, ol, blockquote) { margin-bottom: 10px; }
+.tm-md-preview.tm-md-phone li + li { margin-top: 5px; }
+.tm-md-preview.tm-md-phone :is(h1, h2, h3, h4, h5, h6) { margin-bottom: 6px; font-weight: 700; }
+.tm-md-preview.tm-md-phone h1 { font-size: 24px; line-height: 31px; margin-top: 18px; }
+.tm-md-preview.tm-md-phone h2 { font-size: 21px; line-height: 27px; margin-top: 16px; }
+.tm-md-preview.tm-md-phone h3 { font-size: 19px; line-height: 24px; margin-top: 14px; }
+.tm-md-preview.tm-md-phone h4 { font-size: 17px; line-height: 22px; margin-top: 12px; }
+.tm-md-preview.tm-md-phone h5 { font-size: 17px; line-height: 22px; margin-top: 10px; }
+.tm-md-preview.tm-md-phone h6 { font-size: 15px; line-height: 19px; margin-top: 10px; }
+.tm-md-preview.tm-md-phone code:not(pre code) { font-size: 15px; line-height: 22px; }
+.tm-md-preview.tm-md-phone pre { margin-bottom: 12px; padding: 12px; font-size: 13.5px; line-height: 19px; }
+.tm-md-preview.tm-md-phone .one-markdown-table { margin-bottom: 12px; }
+.tm-md-preview.tm-md-phone table { font-size: 15px; line-height: 20px; }
+
+/* the streaming showcase */
+.tm-md-showcase {
+  color: var(--color12);
+  font-size: 15px;
+  line-height: 23px;
+}
+.tm-md-showcase .one-markdown-text > :is(p, ul, ol, blockquote) { margin-bottom: 10px; }
+.tm-md-showcase h1 { font-size: 24px; line-height: 31px; margin: 22px 0 8px; }
+.tm-md-showcase h2 { font-size: 20px; line-height: 26px; margin: 18px 0 7px; }
+.tm-md-showcase h3 { font-size: 17px; line-height: 22px; margin: 15px 0 6px; }
+.tm-md-showcase a { color: light-dark(#007aff, #5ac8fa); text-decoration: none; }
+.tm-md-showcase pre {
+  margin: 4px 0 12px;
+  padding: 12px;
+  border: 1px solid light-dark(rgba(120, 120, 128, 0.18), rgba(120, 120, 128, 0.28));
+  background: light-dark(rgba(120, 120, 128, 0.08), rgba(0, 0, 0, 0.34));
+  font-size: 12.5px;
+  line-height: 19px;
+}
+.tm-md-showcase .one-markdown-table { margin: 4px 0 12px; }
+.tm-md-showcase table { font-size: 14px; line-height: 21px; }
+.tm-md-showcase th { background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14)); }
+.tm-md-showcase :is(th, td) { border-bottom-color: rgba(120, 120, 128, 0.24); }
+.tm-md-showcase .one-markdown-images { margin-bottom: 10px; }
+.tm-md-showcase .one-markdown-image { height: 152px; border-radius: 10px; }

@@ -1,0 +1,22 @@
+{
+ "person's message pressed": {
+  "from": 86.1,
+  "to": 231,
+  "settleFrame": 31
+ },
+ "person's message pressed again": {
+  "from": 231,
+  "to": 86.1,
+  "settleFrame": 32
+ },
+ "agent-started first message pressed": {
+  "from": 132.1,
+  "to": 290,
+  "settleFrame": 32
+ },
+ "agent-started first message pressed again": {
+  "from": 290,
+  "to": 132.1,
+  "settleFrame": 32
+ }
+}

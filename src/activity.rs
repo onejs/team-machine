@@ -1,0 +1,1156 @@
+//! `src/activity.rs` — the activity decoder (`remote.md` §5).
+//!
+//! Emits typed [`Activity`] events into `<id>.events.jsonl` alongside the
+//! state-machine transitions. Core activity types are `tool_call` (open /
+//! close), `assistant_message` (a prose block), `model_usage` (provider token
+//! counts), `question` (a prompt plus any visible options), and
+//! provenance-bearing rows such as `user_message`, `file_change`, and
+//! `session_diff`.
+//!
+//! Per the R3 API spike (`plans/r3-api-spike.md`) each tier-1 harness has
+//! exactly **one** activity source, chosen statically — never a runtime
+//! fallback:
+//!
+//! - **pi** → the universal PTY parser ([`PiPtyParser`]). pi's RPC mode is
+//!   headless (fails the concurrency gate) and its session JSONL lacks
+//!   question structure, so pi is parsed off the decoded PTY byte stream.
+//! - **codex** → Codex's session JSONL under `~/.codex/sessions`.
+//! - **claude** → the hook bridge + transcript-JSONL tail
+//!   ([`ClaudeNativeAdapter`]).
+//! - **opencode** → injected local plugin JSONL capture
+//!   ([`OpenCodeNativeAdapter`]).
+//! - **grok** → Grok Build ACP stdio for configured control sessions, and
+//!   the on-disk `updates.jsonl` tailer for interactive TUI wrappers. TUI
+//!   bytes stay terminal-only.
+//! - **agy** → the on-disk conversation sqlite under
+//!   `~/.gemini/antigravity-cli/conversations`. Its rich interactive
+//!   terminal stays the runtime; print mode is a different, unused path.
+//! - **muse** → the on-disk `session.jsonl` under
+//!   `~/.local/share/muse/sessions/YYYY/MM/DD/<uuid>`. The interactive
+//!   TUI stays the runtime; `exec --json` is a separate one-shot path.
+//!
+//! For process-backed harnesses the decoder runs alongside the PTY. Embedded
+//! ACP harnesses feed the same sink directly and never create a second
+//! conversation path from their synthetic terminal.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize, de};
+use serde_json::Value as Json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::events::{Event, EventLog, now_ms};
+use crate::harness::Harness;
+use crate::state::StateMachine;
+
+/// A semantic activity event decoded above the raw PTY stream.
+///
+/// `type`-tagged so the wire form is `activity.tool_call`, etc. — the
+/// prefix `remote.md` §3/§14 calls for. Carried inside [`Event::Activity`]
+/// in `events.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Activity {
+    /// A tool invocation. Emitted twice per tool: once `running` when the
+    /// call opens, once `done` when it closes. `args_preview` is a short,
+    /// single-line summary of the arguments.
+    ToolCall {
+        /// native identity shared by the running and done edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        tool: String,
+        args_preview: String,
+        status: ToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<ToolResult>,
+    },
+    /// A block of assistant prose — the text between tool calls and
+    /// thinking indicators. `model` carries the harness-reported model id
+    /// that produced this turn (claude transcript `message.model`, codex
+    /// `turn_context.model`), when the source exposes it; `None` for
+    /// PTY-parsed harnesses that don't.
+    AssistantMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Effective reasoning effort reported for this turn. Codex exposes it
+        /// in `turn_context.effort`; other harnesses currently leave it absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Exact usage reported by the provider for one model invocation. Input
+    /// tokens include cached input; `cached_input_tokens` and
+    /// `reasoning_output_tokens` are subsets of their corresponding totals.
+    ModelUsage {
+        #[serde(flatten)]
+        usage: ModelUsage,
+        /// stable provider identity for deduplicating transcript rows that
+        /// describe separate content blocks from the same model invocation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_message_id: Option<String>,
+    },
+    /// The harness is soliciting an answer. `prompt` is the question text;
+    /// `options` holds any visible choices, or `None` when the question is
+    /// free-form.
+    Question {
+        prompt: String,
+        options: Option<Vec<QuestionOption>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        approval: bool,
+    },
+    /// A user-authored message observed through a harness-native channel.
+    /// This is distinct from [`crate::events::Event::Send`] /
+    /// [`crate::events::Event::Command`] /
+    /// [`crate::events::Event::Answer`], which are low-level control
+    /// actions initiated through Team Machine itself.
+    UserMessage {
+        text: String,
+        session_id: Option<String>,
+        message_id: Option<String>,
+    },
+    /// A file mutation attributed to an agent tool call or harness diff
+    /// stream. `diff` is a unified diff when the harness exposes one;
+    /// cumulative snapshots may only provide counts.
+    FileChange {
+        path: String,
+        change: FileChangeKind,
+        diff: Option<String>,
+        additions: Option<u64>,
+        deletions: Option<u64>,
+        tool_call_id: Option<String>,
+        session_id: Option<String>,
+    },
+    /// The provider refused THIS session's own turn for quota. Decoded from a
+    /// harness-native record the session's own process wrote about its own
+    /// request, never from terminal text, so reading or quoting someone else's
+    /// refusal cannot produce it. Consumers may deprioritize the account that
+    /// was refused; it is an observation of one request, not a health
+    /// measurement, so it must never be stored as one.
+    AccountQuotaRefusal { message: String },
+    /// A harness-level cumulative session diff. This is useful evidence
+    /// for commit attribution, but consumers should treat per-tool
+    /// [`Activity::FileChange`] rows as more precise when both exist.
+    SessionDiff {
+        session_id: String,
+        files: Vec<FileDiffSummary>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ModelUsage {
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
+}
+
+impl ModelUsage {
+    pub fn total_tokens(self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub fn fresh_tokens(self) -> u64 {
+        self.input_tokens
+            .saturating_sub(self.cached_input_tokens)
+            .saturating_add(self.output_tokens)
+    }
+
+    /// configured dollar cost for this usage; absent prices produce no estimate.
+    pub fn cost_usd(self, model_or_runner: &str, cwd: &std::path::Path) -> Option<f64> {
+        let price = match crate::policy::load_model_price_for(cwd, model_or_runner) {
+            Ok(price) => price,
+            Err(error) => {
+                tracing::warn!("model prices: {error:#}; usage has no cost estimate");
+                return None;
+            }
+        }?;
+        let (input_rate, output_rate, cache_read_rate) = (
+            price.input_per_million,
+            price.output_per_million,
+            price.cache_read_per_million,
+        );
+        let non_cached_input = self.input_tokens.saturating_sub(self.cached_input_tokens);
+        let cost = (non_cached_input as f64 * input_rate
+            + self.cached_input_tokens as f64 * cache_read_rate
+            + self.output_tokens as f64 * output_rate)
+            / 1_000_000.0;
+        Some(cost)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl QuestionOption {
+    #[cfg(test)]
+    pub fn new(label: impl Into<String>, description: Option<String>) -> Self {
+        QuestionOption {
+            label: label.into(),
+            description,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for QuestionOption {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Label(String),
+            Object {
+                label: Option<String>,
+                title: Option<String>,
+                value: Option<String>,
+                description: Option<String>,
+            },
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Label(label) => Ok(QuestionOption {
+                label,
+                description: None,
+            }),
+            Wire::Object {
+                label,
+                title,
+                value,
+                description,
+            } => {
+                let label = label
+                    .or(title)
+                    .or(value)
+                    .ok_or_else(|| de::Error::missing_field("label"))?;
+                Ok(QuestionOption { label, description })
+            }
+        }
+    }
+}
+
+pub(crate) fn question_options_from_json(value: Option<&Json>) -> Option<Vec<QuestionOption>> {
+    let options: Vec<QuestionOption> = value
+        .and_then(Json::as_array)
+        .map(|opts| opts.iter().filter_map(question_option_from_json).collect())
+        .unwrap_or_default();
+    (!options.is_empty()).then_some(options)
+}
+
+fn question_option_from_json(value: &Json) -> Option<QuestionOption> {
+    let label = value
+        .get("label")
+        .or_else(|| value.get("title"))
+        .or_else(|| value.get("value"))
+        .and_then(Json::as_str)
+        .or_else(|| value.as_str())?
+        .trim()
+        .to_string();
+    if label.is_empty() {
+        return None;
+    }
+    let description = value
+        .get("description")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .map(str::to_string);
+    Some(QuestionOption { label, description })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FileDiffSummary {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Running,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ToolResult {
+    Ok {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+/// locate a native call, or an identifiable call in an older event without ids.
+/// an anonymous completion without arguments can settle only one candidate.
+pub(crate) fn tool_call_index<'a>(
+    open: impl IntoIterator<Item = &'a Activity>,
+    edge: &Activity,
+) -> Option<usize> {
+    let Activity::ToolCall {
+        call_id,
+        tool,
+        args_preview,
+        ..
+    } = edge
+    else {
+        return None;
+    };
+    let mut anonymous = None;
+    let mut ambiguous = false;
+    for (index, activity) in open.into_iter().enumerate() {
+        let Activity::ToolCall {
+            call_id: open_id,
+            tool: open_tool,
+            args_preview: open_args,
+            ..
+        } = activity
+        else {
+            continue;
+        };
+        if let Some(id) = call_id {
+            if open_id.as_ref() == Some(id) {
+                return Some(index);
+            }
+        } else if open_id.is_none() && tool == open_tool {
+            if !args_preview.is_empty() {
+                if args_preview == open_args {
+                    return Some(index);
+                }
+            } else if anonymous.replace(index).is_some() {
+                ambiguous = true;
+            }
+        }
+    }
+    if ambiguous { None } else { anonymous }
+}
+
+impl Activity {
+    /// Stable discriminant string (`tool_call` / `assistant_message` /
+    /// `question` / ...) — the suffix of the `activity.*` wire type.
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Activity::ToolCall { .. } => "tool_call",
+            Activity::AssistantMessage { .. } => "assistant_message",
+            Activity::ModelUsage { .. } => "model_usage",
+            Activity::Question { .. } => "question",
+            Activity::UserMessage { .. } => "user_message",
+            Activity::FileChange { .. } => "file_change",
+            Activity::AccountQuotaRefusal { .. } => "account_quota_refusal",
+            Activity::SessionDiff { .. } => "session_diff",
+        }
+    }
+}
+
+/// A bounded preview of tool arguments — `remote.md` §3's `args_preview`.
+/// Sized to match `ACTIVITY_GROUP_ITEM_BODY_MAX` (2,000 chars) and preserves
+/// multi-line formatting so commands and tool calls stay legible in detail
+/// sheets without bloating event rows. Shared by every adapter.
+pub(crate) fn args_preview(s: &str) -> String {
+    const MAX: usize = 2_000;
+    let normalized = s.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() <= MAX {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(MAX - 1).collect();
+    format!("{}…", truncated.trim_end())
+}
+
+/// Which activity source a harness uses, recorded in the adapter metadata
+/// (`PLAN.md` phase 6, `plans/r3-api-spike.md` "adapter metadata").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivitySource {
+    /// The universal PTY parser — best-effort, lossy, works for any
+    /// harness.
+    Pty,
+    /// A native structured realtime API — exact state, exact tool-call
+    /// boundaries, exact question prompt + options.
+    Native,
+}
+
+impl ActivitySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActivitySource::Pty => "pty",
+            ActivitySource::Native => "native",
+        }
+    }
+}
+
+/// The activity source for a harness, per the R3 spike verdicts. This is
+/// static — there is no runtime fallback.
+pub fn source_for(harness: Harness) -> ActivitySource {
+    match harness {
+        // codex session JSONL, claude hooks+transcript, opencode plugin
+        // hooks — all expose structured tool/user/file events.
+        Harness::Codex
+        | Harness::Claude
+        | Harness::OpenCode
+        | Harness::Grok
+        | Harness::Agy
+        | Harness::Muse
+        | Harness::Fx => ActivitySource::Native,
+        // pi failed the concurrency/completeness gates; shell and other parse off PTY.
+        Harness::Pi | Harness::Shell | Harness::Other => ActivitySource::Pty,
+    }
+}
+
+/// Sink for decoded activity. Wraps the session's [`EventLog`] so activity
+/// rows land in the same `events.jsonl` as state transitions.
+#[derive(Clone)]
+pub struct ActivitySink {
+    events: EventLog,
+    session_id: Option<String>,
+    native_session_id: Option<Arc<Mutex<Option<String>>>>,
+    cwd: Option<PathBuf>,
+    state_machine: Option<Arc<StateMachine>>,
+    question_sync: Arc<Mutex<QuestionSync>>,
+    last_usage_message_id: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Default)]
+struct QuestionSync {
+    question_tool_open: bool,
+    question_seen_for_open_tool: bool,
+    suppress_late_question: bool,
+}
+
+impl ActivitySink {
+    pub fn new(events: EventLog) -> Self {
+        ActivitySink {
+            events,
+            session_id: None,
+            native_session_id: None,
+            cwd: None,
+            state_machine: None,
+            question_sync: Arc::new(Mutex::new(QuestionSync::default())),
+            last_usage_message_id: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_state_machine(events: EventLog, state_machine: Arc<StateMachine>) -> Self {
+        ActivitySink {
+            state_machine: Some(state_machine),
+            ..Self::new(events)
+        }
+    }
+
+    pub fn with_session_id(mut self, session_id: String) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
+
+    pub(crate) fn with_native_session_id(
+        mut self,
+        native_session_id: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        self.native_session_id = Some(native_session_id);
+        self
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.session_id.clone().or_else(|| self.events.session_id())
+    }
+
+    pub(crate) fn mark_native_input_ready(&self) {
+        if let Some(state_machine) = &self.state_machine {
+            state_machine.mark_native_input_ready();
+        }
+    }
+
+    /// Persist one activity event with default source and exact confidence.
+    pub fn emit(&self, activity: Activity) {
+        self.emit_with(activity, "native", crate::events::Confidence::Exact, None);
+    }
+
+    /// Persist one activity event with explicit row-level provenance
+    /// (`source`, `confidence`, optional `turn_id`). Per W1a — see
+    /// `plans/learning-checkpoints.md` §"schema additions".
+    ///
+    /// Best-effort: a write failure is logged by the underlying
+    /// [`EventLog`] and dropped — the raw transcript is always ground
+    /// truth (§5).
+    pub fn emit_with(
+        &self,
+        activity: Activity,
+        source: &str,
+        confidence: crate::events::Confidence,
+        turn_id: Option<&str>,
+    ) {
+        if let Activity::ModelUsage {
+            provider_message_id: Some(message_id),
+            ..
+        } = &activity
+        {
+            let mut last = self
+                .last_usage_message_id
+                .lock()
+                .expect("model usage dedup poisoned");
+            if last.as_deref() == Some(message_id) {
+                return;
+            }
+            *last = Some(message_id.clone());
+        }
+        let state_activity = activity.clone();
+        let _ = self.events.write(&Event::Activity {
+            ts_ms: now_ms(),
+            turn_id: turn_id.map(str::to_string),
+            source: source.to_string(),
+            confidence,
+            activity,
+        });
+        self.record_observed_file_change(&state_activity);
+        self.sync_state_from_activity(&state_activity, turn_id);
+    }
+
+    fn record_observed_file_change(&self, activity: &Activity) {
+        if let Activity::FileChange {
+            path,
+            session_id: act_session_id,
+            ..
+        } = activity
+        {
+            let session = act_session_id
+                .as_ref()
+                .map(|actor| {
+                    // only a transport-bound alias belongs to this sink's owner;
+                    // forwarded or unknown native actors keep their own identity.
+                    let is_native_owner = self.native_session_id.as_ref().is_some_and(|native| {
+                        native
+                            .lock()
+                            .is_ok_and(|native| native.as_ref() == Some(actor))
+                    });
+                    if is_native_owner {
+                        self.session_id().unwrap_or_else(|| actor.clone())
+                    } else {
+                        actor.clone()
+                    }
+                })
+                .or_else(|| self.session_id());
+            let Some(session_id) = session else {
+                return;
+            };
+            let candidate_path = Path::new(path);
+            let raw_abs = if candidate_path.is_absolute() {
+                candidate_path.to_path_buf()
+            } else if let Some(cwd) = &self.cwd {
+                cwd.join(candidate_path)
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(candidate_path)
+            } else {
+                return;
+            };
+            let abs_path = crate::policy::resolve_deepest_existing(&raw_abs).unwrap_or(raw_abs);
+            let Some(repo_root) = crate::policy::find_primary_repo_root(&abs_path) else {
+                return;
+            };
+            if let Ok(rel) = abs_path.strip_prefix(&repo_root) {
+                let _ = crate::policy::record_dirty_owner(
+                    &repo_root,
+                    &rel.to_string_lossy(),
+                    &session_id,
+                );
+            }
+        }
+    }
+
+    fn sync_state_from_activity(&self, activity: &Activity, turn_id: Option<&str>) {
+        let Some(state_machine) = &self.state_machine else {
+            return;
+        };
+        let before = state_machine.snapshot();
+        if let Activity::ToolCall { status, .. } = activity {
+            state_machine.mark_native_progress(Some(matches!(status, ToolStatus::Running)));
+        }
+        match activity {
+            Activity::Question {
+                prompt,
+                options,
+                approval,
+            } => {
+                let mut sync = self.question_sync.lock().expect("question sync poisoned");
+                if sync.suppress_late_question && !sync.question_tool_open {
+                    return;
+                }
+                if sync.question_tool_open {
+                    sync.question_seen_for_open_tool = true;
+                }
+                drop(sync);
+                state_machine.mark_activity_question(prompt, options.clone(), *approval);
+            }
+            Activity::UserMessage { .. } => {
+                let mut sync = self.question_sync.lock().expect("question sync poisoned");
+                *sync = QuestionSync::default();
+                drop(sync);
+                state_machine.clear_question();
+                state_machine.clear_provider_limit_candidate();
+            }
+            Activity::ToolCall { tool, status, .. } if is_question_tool(tool) => {
+                let mut sync = self.question_sync.lock().expect("question sync poisoned");
+                match status {
+                    ToolStatus::Running => {
+                        sync.question_tool_open = true;
+                        sync.question_seen_for_open_tool = false;
+                        sync.suppress_late_question = false;
+                    }
+                    ToolStatus::Done => {
+                        sync.suppress_late_question = !sync.question_seen_for_open_tool;
+                        sync.question_tool_open = false;
+                        sync.question_seen_for_open_tool = false;
+                    }
+                }
+                drop(sync);
+                state_machine.clear_question();
+            }
+            Activity::ToolCall {
+                status: ToolStatus::Running,
+                ..
+            } => {
+                state_machine.clear_question();
+                state_machine.mark_provider_limit_recovered_for_turn(turn_id);
+            }
+            Activity::AccountQuotaRefusal { message } => {
+                state_machine.mark_provider_limit_wedged_for_turn(message, turn_id);
+            }
+            Activity::AssistantMessage { text, .. } => {
+                if !text.trim().is_empty() && !crate::harness_filter::is_hard_provider_limit(text) {
+                    state_machine.mark_native_progress(None);
+                    state_machine.mark_provider_limit_recovered_for_turn(turn_id);
+                }
+            }
+            Activity::ModelUsage { usage, .. } if usage.total_tokens() > 0 => {
+                state_machine.mark_native_progress(None);
+                state_machine.mark_provider_limit_recovered_for_turn(turn_id);
+            }
+            _ => {}
+        }
+        let after = state_machine.snapshot();
+        if before.state != after.state
+            || before.awaiting_answer != after.awaiting_answer
+            || before.pending_question != after.pending_question
+            || before.provider_limit_wedge != after.provider_limit_wedge
+        {
+            self.persist_machine_state();
+        }
+    }
+
+    /// Write the state machine's latest emit onto the session record.
+    ///
+    /// PTY harnesses get this from the wrapper ticker. Embedded Grok does
+    /// not: its ACP turn emits `running` into the event log and, without
+    /// this write, `tm list` keeps the idle record from session start for
+    /// the whole turn.
+    fn persist_machine_state(&self) {
+        let Some(state_machine) = &self.state_machine else {
+            return;
+        };
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        let Ok(record) = crate::session::load_record(&session_id) else {
+            return;
+        };
+        // the id is the events file stem. a test log named like a live session
+        // must not publish its state onto that session.
+        if record.events_path != self.events.path() {
+            return;
+        }
+        crate::state::persist_state_to_record(&record, &state_machine.snapshot());
+    }
+
+    /// Open a conversation turn — emits an [`Event::TurnStart`] row into
+    /// the same event log activities ride on. Per W1a the turn is the
+    /// grouping handle every other activity row references through its
+    /// `turn_id` field.
+    pub fn emit_turn_start(
+        &self,
+        turn_id: &str,
+        native_turn_id: Option<&str>,
+        trigger: crate::events::TurnTrigger,
+        source: &str,
+    ) {
+        if let Some(state_machine) = &self.state_machine {
+            state_machine.mark_native_turn_started();
+        }
+        let _ = self.events.write(&crate::events::Event::TurnStart {
+            ts_ms: now_ms(),
+            turn_id: turn_id.to_string(),
+            native_turn_id: native_turn_id.map(str::to_string),
+            trigger,
+            source: source.to_string(),
+        });
+        self.persist_machine_state();
+    }
+
+    /// Close a conversation turn — emits an [`Event::TurnEnd`].
+    pub fn emit_turn_end(&self, turn_id: &str, status: crate::events::TurnStatus, source: &str) {
+        self.write_turn_end(turn_id, status, source, None);
+    }
+
+    /// Close a turn the harness reported as failed, keeping its reason.
+    pub fn emit_turn_failed(&self, turn_id: &str, error: &str, source: &str) {
+        self.write_turn_end(
+            turn_id,
+            crate::events::TurnStatus::Errored,
+            source,
+            Some(error.to_string()),
+        );
+    }
+
+    fn write_turn_end(
+        &self,
+        turn_id: &str,
+        status: crate::events::TurnStatus,
+        source: &str,
+        error: Option<String>,
+    ) {
+        if let Some(state_machine) = &self.state_machine {
+            state_machine.mark_native_turn_ended(status);
+        }
+        let _ = self.events.write(&crate::events::Event::TurnEnd {
+            ts_ms: now_ms(),
+            turn_id: turn_id.to_string(),
+            status,
+            source: source.to_string(),
+            error,
+        });
+        self.persist_machine_state();
+    }
+}
+
+pub(crate) fn is_question_tool(tool: &str) -> bool {
+    let normalized = tool
+        .trim()
+        .trim_start_matches("mcp__")
+        .replace(['-', '/', ':'], "_")
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "ask_user_question"
+            | "askuserquestion"
+            | "ask_userquestion"
+            | "request_user_input"
+            | "requestuserinput"
+    ) || normalized.ends_with("_ask_user_question")
+        || normalized.ends_with("_askuserquestion")
+        || normalized.ends_with("_request_user_input")
+}
+
+// --- the universal PTY parser ---------------------------------------------
+
+mod pty_parser;
+
+pub use pty_parser::PiPtyParser;
+
+// --- shared turn bookkeeping (W1a) ----------------------------------------
+
+mod turn;
+
+pub use turn::TurnTracker;
+
+/// The streaming activity decoder bound to one session.
+///
+/// `tm _session` feeds it the same decoded PTY byte stream the state
+/// machine sees (`pty.rs::spawn_output_proxy`). For a PTY-sourced harness
+/// the bytes are parsed; for a native-sourced harness the byte stream is
+/// ignored here (the native adapter feeds the sink directly) so the
+/// decoder is a no-op on this path — the PTY still flows for the terminal
+/// and transcript lenses regardless.
+pub struct ActivityDecoder {
+    inner: DecoderInner,
+}
+
+enum DecoderInner {
+    /// pi (and any unknown harness) — parse the byte stream.
+    Pty(Box<PiPtyParser>),
+    /// Structured harnesses — activity comes from the native adapter, not the
+    /// terminal byte stream. The decoder does nothing.
+    Native,
+}
+
+impl ActivityDecoder {
+    /// Build the decoder for a session. The source is chosen statically
+    /// from the harness per the R3 spike verdicts.
+    pub fn new(harness: Harness, sink: ActivitySink) -> Self {
+        let inner = match source_for(harness) {
+            ActivitySource::Pty => DecoderInner::Pty(Box::new(PiPtyParser::new(sink))),
+            ActivitySource::Native => DecoderInner::Native,
+        };
+        ActivityDecoder { inner }
+    }
+
+    /// Feed a chunk of decoded PTY bytes. No-op for native-sourced
+    /// harnesses.
+    pub fn handle_chunk(&mut self, bytes: &[u8]) {
+        match &mut self.inner {
+            DecoderInner::Pty(parser) => parser.feed(bytes),
+            DecoderInner::Native => {}
+        }
+    }
+
+    /// Flush any buffered-but-unemitted activity. Called once on session
+    /// exit so a trailing tool-call close / assistant message is not lost.
+    pub fn finish(&mut self) {
+        match &mut self.inner {
+            DecoderInner::Pty(parser) => parser.finish(),
+            DecoderInner::Native => {}
+        }
+    }
+}
+
+// --- native adapters + their live transport -------------------------------
+//
+// codex, claude, grok, agy, muse, and opencode are native-API harnesses.
+// The `*_native` modules are the pure *decode* half — the mapping from a
+// native event (a codex JSON-RPC notification, a claude hook payload +
+// transcript row, a grok updates.jsonl ACP row, an agy conversation
+// sqlite step, a muse session.jsonl record) to an [`Activity`]. The
+// `*_transport` modules are the
+// runtime half: they feed the decoders from a live harness process and
+// route the decoded [`Activity`] into the session's [`ActivitySink`],
+// running alongside the PTY (never replacing it).
+
+mod agy_hook;
+pub(crate) use agy_hook::is_generated_agy_plugin_file;
+mod agy_native;
+mod agy_transport;
+mod claude_native;
+mod claude_transport;
+#[cfg(test)]
+mod codex_native;
+mod codex_transport;
+mod grok_guard;
+mod grok_native;
+mod grok_transport;
+mod mail_ride;
+mod muse_native;
+pub(crate) use muse_native::MUSE_SESSION_LOG_SOURCE;
+mod muse_transport;
+mod native_log_claim;
+mod opencode_native;
+mod opencode_transport;
+mod session_log_tail;
+pub(crate) mod streaming_text;
+pub(crate) mod usage;
+pub(crate) use usage::totals as usage_totals;
+mod pi_transport;
+
+pub(crate) use agy_hook::install_session_hooks as install_agy_session_hooks;
+pub use agy_hook::run_agy_hook;
+pub(crate) use agy_hook::{SHELL_HOOK_ENV as AGY_SHELL_HOOK_ENV, shell_env as agy_shell_env};
+pub use agy_transport::AgySessionLogTransport;
+pub(crate) use agy_transport::agy_home;
+pub(crate) use agy_transport::command_supports_agy_session_log;
+pub use claude_native::ClaudeNativeAdapter;
+pub use claude_transport::{
+    ClaudeTranscriptTransport, HookBridge, cleanup_hook_settings, forward_hook_payload,
+    shell_hook_command, shell_quote, write_hook_settings_file,
+};
+#[cfg(test)]
+pub use codex_native::CodexNativeAdapter;
+pub(crate) use codex_transport::model_api_tool_names;
+pub use codex_transport::{
+    CodexAppServer, CodexDeliveryControl, CodexDynamicToolCall, CodexModelApiSnapshot,
+    CodexSessionLogTransport, MODEL_API_DYNAMIC_TOOLS_ENV, MODEL_API_HISTORY_ENV,
+    MODEL_API_INSTRUCTIONS_ENV,
+};
+pub use grok_guard::{GrokSessionGuard, GrokTuiGuard};
+pub use grok_transport::GrokSessionLogTransport;
+pub(crate) use grok_transport::command_supports_grok_session_log;
+pub(crate) use grok_transport::encode_session_group;
+pub use muse_transport::{MuseMailBridge, MuseSessionLogTransport, forward_muse_mail_payload};
+pub(crate) use muse_transport::{
+    cleanup_muse_hook_settings, command_supports_muse_policy_hook,
+    command_supports_muse_session_log, write_muse_hook_settings,
+};
+pub use opencode_native::OpenCodeNativeAdapter;
+pub use opencode_transport::OpenCodeTransport;
+pub(crate) use opencode_transport::launch_blocker as opencode_launch_blocker;
+pub use pi_transport::PiGuard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_event_log_keeps_the_type_tagged_wire_shape() {
+        {
+            let tc = Activity::ToolCall {
+                call_id: None,
+                tool: "Bash".into(),
+                args_preview: "ls -la".into(),
+                status: ToolStatus::Running,
+                result: None,
+            };
+            let json = serde_json::to_value(&tc).unwrap();
+            assert_eq!(json["type"], "tool_call");
+            assert_eq!(json["tool"], "Bash");
+            assert_eq!(json["status"], "running");
+            assert!(json.get("result").is_none());
+
+            let q = Activity::Question {
+                approval: false,
+                prompt: "alpha or beta?".into(),
+                options: Some(vec![
+                    QuestionOption::new("alpha", None),
+                    QuestionOption::new("beta", None),
+                ]),
+            };
+            let json = serde_json::to_value(&q).unwrap();
+            assert_eq!(json["type"], "question");
+            assert_eq!(json["options"][0]["label"], "alpha");
+            let legacy: Activity =
+                serde_json::from_str(r#"{"type":"question","prompt":"pick","options":["alpha"]}"#)
+                    .unwrap();
+            assert_eq!(
+                legacy,
+                Activity::Question {
+                    approval: false,
+                    prompt: "pick".into(),
+                    options: Some(vec![QuestionOption::new("alpha", None)]),
+                }
+            );
+
+            let change = Activity::FileChange {
+                path: "src/lib.rs".into(),
+                change: FileChangeKind::Modified,
+                diff: Some("@@ -1 +1 @@".into()),
+                additions: Some(1),
+                deletions: Some(1),
+                tool_call_id: Some("call-1".into()),
+                session_id: Some("ses-1".into()),
+            };
+            let json = serde_json::to_value(&change).unwrap();
+            assert_eq!(json["type"], "file_change");
+            assert_eq!(json["change"], "modified");
+
+            let usage = Activity::ModelUsage {
+                usage: ModelUsage {
+                    input_tokens: 123,
+                    cached_input_tokens: 45,
+                    output_tokens: 67,
+                    reasoning_output_tokens: 8,
+                },
+                provider_message_id: Some("msg-usage-1".into()),
+            };
+            let json = serde_json::to_value(&usage).unwrap();
+            assert_eq!(json["type"], "model_usage");
+            assert_eq!(json["input_tokens"], 123);
+            assert_eq!(json["cached_input_tokens"], 45);
+            assert_eq!(json["provider_message_id"], "msg-usage-1");
+        }
+
+        {
+            // Activity rides in the same kind-tagged Event enum; a row must
+            // serialize and parse back without disturbing the other variants.
+            let ev = Event::Activity {
+                ts_ms: 1_700_000_000_000,
+                turn_id: Some("turn-1".into()),
+                source: "claude_hook".into(),
+                confidence: crate::events::Confidence::Exact,
+                activity: Activity::AssistantMessage {
+                    text: "all done".into(),
+                    model: None,
+                    effort: None,
+                },
+            };
+            let line = serde_json::to_string(&ev).unwrap();
+            assert!(line.contains("\"kind\":\"activity\""));
+            assert!(line.contains("\"type\":\"assistant_message\""));
+            assert!(line.contains("\"turn_id\":\"turn-1\""));
+            assert!(line.contains("\"source\":\"claude_hook\""));
+            assert!(line.contains("\"confidence\":\"exact\""));
+            let back: Event = serde_json::from_str(&line).unwrap();
+            match back {
+                Event::Activity {
+                    activity,
+                    turn_id,
+                    source,
+                    confidence,
+                    ..
+                } => {
+                    assert_eq!(turn_id.as_deref(), Some("turn-1"));
+                    assert_eq!(source, "claude_hook");
+                    assert_eq!(confidence, crate::events::Confidence::Exact);
+                    assert_eq!(
+                        activity,
+                        Activity::AssistantMessage {
+                            text: "all done".into(),
+                            model: None,
+                            effort: None,
+                        }
+                    );
+                }
+                other => panic!("expected Activity, got {other:?}"),
+            }
+        }
+
+        {
+            use std::sync::Arc;
+            let (_guard, home) = crate::test_env::EnvGuard::temp_state_home();
+            let log = EventLog::create(home.path().join("quota-prose.events.jsonl")).unwrap();
+            let machine = Arc::new(StateMachine::new(Harness::Claude, log.clone()));
+            let sink = ActivitySink::with_state_machine(log, Arc::clone(&machine));
+            for text in [
+                "I've assigned custody of the skeptic campaign to lead m46086. Now shifting focus to the staffing blocker: the Apple account shows quota exceeded despite clearly working.",
+                "You've hit your session limit is the notice this test quotes.",
+            ] {
+                sink.emit_with(
+                    Activity::AssistantMessage {
+                        text: text.into(),
+                        model: None,
+                        effort: None,
+                    },
+                    "claude_transcript",
+                    crate::events::Confidence::Exact,
+                    Some("turn-prose"),
+                );
+                machine.handle_chunk(format!("\n{text}\n").as_bytes());
+                assert!(!machine.has_provider_limit_candidate_for_test());
+                machine.tick();
+                assert!(
+                    machine.snapshot().provider_limit_wedge.is_none(),
+                    "ordinary completed prose: {text}"
+                );
+            }
+            sink.emit_with(
+                Activity::AccountQuotaRefusal {
+                    message: "You've hit your session limit".into(),
+                },
+                "claude_transcript",
+                crate::events::Confidence::Exact,
+                Some("turn-refused"),
+            );
+            // native transcript decoding emits the error event and its display text.
+            sink.emit_with(
+                Activity::AssistantMessage {
+                    text: "You've hit your session limit".into(),
+                    model: None,
+                    effort: None,
+                },
+                "claude_transcript",
+                crate::events::Confidence::Exact,
+                Some("turn-refused"),
+            );
+            assert!(
+                machine
+                    .snapshot()
+                    .provider_limit_wedge
+                    .as_ref()
+                    .is_some_and(|w| w.provider_event)
+            );
+        }
+
+        {
+            use std::sync::Arc;
+
+            let (_guard, home) = crate::test_env::EnvGuard::temp_state_home();
+            let log = EventLog::create(home.path().join("limit.events.jsonl")).expect("event log");
+            let state_machine = Arc::new(StateMachine::new(Harness::Claude, log.clone()));
+            let sink = ActivitySink::with_state_machine(log, Arc::clone(&state_machine));
+            let reason = "You've hit your monthly spend limit · raise it at claude.ai/settings/usage?from=cc_cli_limit_message";
+
+            sink.emit_with(
+                Activity::AssistantMessage {
+                    text: reason.into(),
+                    model: Some("claude-opus-5".into()),
+                    effort: None,
+                },
+                "claude_transcript",
+                crate::events::Confidence::Exact,
+                Some("turn-1"),
+            );
+            // quoted limit text is a sighting, never an on-sight wedge: the model
+            // can discuss a limit without being refused itself.
+            assert!(
+                state_machine.snapshot().provider_limit_wedge.is_none(),
+                "assistant text must not wedge on sight"
+            );
+            // even completed prose stays non-authoritative after silence.
+            assert!(!state_machine.has_provider_limit_candidate_for_test());
+            state_machine.tick();
+            assert!(state_machine.snapshot().provider_limit_wedge.is_none());
+            sink.emit_with(
+                Activity::AccountQuotaRefusal {
+                    message: reason.into(),
+                },
+                "claude_transcript",
+                crate::events::Confidence::Exact,
+                Some("turn-1"),
+            );
+            let wedged = state_machine
+                .snapshot()
+                .provider_limit_wedge
+                .expect("a stalled refusal must wedge");
+            assert_eq!(wedged.reason, reason);
+
+            sink.emit_with(
+                Activity::ModelUsage {
+                    usage: ModelUsage::default(),
+                    provider_message_id: Some("bounced".into()),
+                },
+                "claude_transcript",
+                crate::events::Confidence::Exact,
+                Some("turn-1"),
+            );
+            sink.emit_with(
+                Activity::UserMessage {
+                    text: "try again".into(),
+                    session_id: None,
+                    message_id: None,
+                },
+                "claude_hook",
+                crate::events::Confidence::Exact,
+                Some("turn-2"),
+            );
+
+            // a confirmed wedge stays sticky across bounced prompts: only model
+            // work proves service resumed.
+            assert!(
+                state_machine.snapshot().provider_limit_wedge.is_some(),
+                "confirmed wedge must survive bounced prompts"
+            );
+
+            sink.emit_with(
+                Activity::ModelUsage {
+                    usage: ModelUsage {
+                        input_tokens: 12,
+                        cached_input_tokens: 0,
+                        output_tokens: 3,
+                        reasoning_output_tokens: 0,
+                    },
+                    provider_message_id: Some("recovered".into()),
+                },
+                "claude_transcript",
+                crate::events::Confidence::Exact,
+                Some("turn-3"),
+            );
+            assert!(state_machine.snapshot().provider_limit_wedge.is_none());
+        }
+    }
+}

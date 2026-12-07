@@ -1,0 +1,259 @@
+name: Release binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Version to build (vMAJOR.MINOR.PATCH or nightly-NAME)
+        required: true
+        type: string
+      publish:
+        description: Publish the verified binaries to teammachine.sh
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TM_RELEASE_TAG: ${{ inputs.release-tag }}
+
+jobs:
+  web:
+    name: Build web app and relay runtime
+    runs-on: ${{ fromJSON(vars.TM_RELEASE_WEB_RUNNER || '["heavy","agentbus","ota"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release source and version
+        shell: bash
+        run: |
+          if [[ ! "$TM_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && ! "$TM_RELEASE_TAG" =~ ^nightly-[a-zA-Z0-9._-]+$ ]]; then
+            echo '::error::Release version must be vMAJOR.MINOR.PATCH or nightly-<name>'
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: ./.github/actions/one-v3-source
+        timeout-minutes: 10
+      - uses: ./.github/actions/setup-bun
+      - name: Build release assets
+        working-directory: gui
+        env:
+          ONE_V3_ROOT: ${{ github.workspace }}/one-v3
+        run: |
+          bash ../scripts/ci/ci-bun-cache.sh bash -euo pipefail -c '
+            bun install --frozen-lockfile
+            (cd "$ONE_V3_ROOT" && bun install --frozen-lockfile --ignore-scripts)
+            bun run build:release
+          '
+          test -s dist/assets/index.html
+          bun scripts/bundle-cloud-writer.ts --outfile "$RUNNER_TEMP/relay-writer.js"
+          tar -czf "$RUNNER_TEMP/web-assets.tar.gz" -C dist/assets .
+      - name: Bundle release licenses
+        run: |
+          tar -czf "$RUNNER_TEMP/licenses.tar.gz" LICENSE THIRD_PARTY_NOTICES.md \
+            vendor/libghostty-vt/licenses/LICENSE vendor/libghostty-vt/licenses/afl++-LICENSE \
+            vendor/libghostty-vt/licenses/translate-c-LICENSE vendor/libghostty-vt/licenses/nerd-fonts-LICENSE \
+            vendor/fx-core/licenses/LICENSE vendor/fx-core/licenses/THIRD_PARTY_NOTICES.md \
+            vendor/multer/LICENSE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-licenses
+          path: ${{ runner.temp }}/licenses.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web-and-relay
+          path: |
+            ${{ runner.temp }}/web-assets.tar.gz
+            ${{ runner.temp }}/relay-writer.js
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: web
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            zig_platform: aarch64-macos
+            runner: ${{ vars.TM_RELEASE_MACOS_ARM64_RUNNER || '"macos-15"' }}
+          - platform: linux-x86_64
+            zig_platform: x86_64-linux
+            runner: ${{ vars.TM_RELEASE_LINUX_X64_RUNNER || '"ubuntu-24.04"' }}
+          - platform: linux-arm64
+            zig_platform: aarch64-linux
+            runner: ${{ vars.TM_RELEASE_LINUX_ARM64_RUNNER || '"ubuntu-24.04-arm"' }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web-and-relay
+          path: ${{ runner.temp }}/web-and-relay
+      - uses: ./.github/actions/setup-bun
+      - name: Build release binary
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          case "$(uname -s):$(uname -m):$PLATFORM" in
+            Darwin:arm64:macos-arm64|Linux:x86_64:linux-x86_64|Linux:aarch64:linux-arm64) ;;
+            *) echo "Runner architecture does not match $PLATFORM" >&2; exit 1 ;;
+          esac
+          export TM_WEB_ASSETS="$RUNNER_TEMP/web-and-relay/assets"
+          export TM_RELAY_RUNTIME="$RUNNER_TEMP/web-and-relay/relay-writer.js"
+          mkdir -p "$TM_WEB_ASSETS"
+          tar -xzf "$RUNNER_TEMP/web-and-relay/web-assets.tar.gz" -C "$TM_WEB_ASSETS"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/team-machine-target"
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              CARGO_BUILD_JOBS=$(sysctl -n hw.logicalcpu)
+            else
+              CARGO_BUILD_JOBS=$(nproc)
+            fi
+            export CARGO_BUILD_JOBS
+          fi
+          TM_BUILD_IDENTITY=$(bun scripts/build/build-identity.ts)
+          export TM_BUILD_IDENTITY
+          cargo build --locked --release --bin tm
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$CARGO_TARGET_DIR/release/tm" "$RUNNER_TEMP/release/tm-$PLATFORM"
+          "$RUNNER_TEMP/release/tm-$PLATFORM" --version
+      - name: Sign and notarize macOS binary
+        if: inputs.publish && matrix.platform == 'macos-arm64'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_AUTH_KEY_P8: ${{ secrets.APPLE_AUTH_KEY_P8 }}
+        run: |
+          # the runner's background session sees the signing keychain locked, so codesign
+          # would wait on a password prompt and fail with errSecInternalComponent
+          keychain="$HOME/Library/Keychains/tm-signing.keychain-db"
+          security unlock-keychain -p "$(cat "$HOME/.tm-signing/pass")" "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ && !found++ {print $2}')
+          ASC_PRIVATE_KEY_DIR=$(mktemp -d "$RUNNER_TEMP/notary.XXXXXXXX")
+          export ASC_PRIVATE_KEY_DIR
+          trap 'rm -rf "$ASC_PRIVATE_KEY_DIR"' EXIT
+          bun gui/scripts/asc-install-key.ts
+          unset APPLE_AUTH_KEY_P8
+          binary="$RUNNER_TEMP/release/tm-macos-arm64"
+          codesign --force --keychain "$keychain" --sign "${identity:?The macOS runner needs a Developer ID Application identity}" \
+            --timestamp --options runtime --identifier dev.team-machine.cli "$binary"
+          codesign --verify --strict "$binary"
+          ditto -c -k --keepParent "$binary" "$ASC_PRIVATE_KEY_DIR/tm.zip"
+          xcrun notarytool submit "$ASC_PRIVATE_KEY_DIR/tm.zip" --wait --output-format json \
+            --key "$ASC_PRIVATE_KEY_DIR/AuthKey_${APPLE_API_KEY}.p8" \
+            --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
+            | jq -e '.status == "Accepted"'
+      - name: Write checksum
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          shasum -a 256 "tm-$PLATFORM" | cut -d ' ' -f 1 > "tm-$PLATFORM.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.platform }}
+          path: ${{ runner.temp }}/release/tm-*
+          if-no-files-found: error
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.platform == 'macos-arm64'
+        with:
+          name: binary-macos-arm64
+          path: ${{ runner.temp }}/smoke
+      - name: Smoke test the Mac release
+        if: matrix.platform == 'macos-arm64'
+        run: bun scripts/release/smoke.ts "$RUNNER_TEMP/smoke/tm-macos-arm64"
+
+  homebrew:
+    name: Prepare Homebrew formula
+    needs: build
+    if: startsWith(inputs.release-tag, 'v')
+    runs-on: ${{ fromJSON(vars.TM_RELEASE_PUBLISH_RUNNER || '"ubuntu-24.04"') }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bun
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: binary-*
+          path: ${{ runner.temp }}/release
+          merge-multiple: true
+      - name: Generate formula from checksummed assets
+        run: bun scripts/release/release-homebrew.ts "$TM_RELEASE_TAG" "$RUNNER_TEMP/release" > "$RUNNER_TEMP/team-machine.rb"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: homebrew-formula
+          path: ${{ runner.temp }}/team-machine.rb
+          if-no-files-found: error
+
+  publish:
+    name: Publish release downloads
+    needs: build
+    if: inputs.publish && github.event.repository.private
+    runs-on: ${{ fromJSON(vars.TM_RELEASE_PUBLISH_RUNNER || '"ubuntu-24.04"') }}
+    concurrency: publish-release-binaries
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: binary-*
+          path: ${{ runner.temp }}/release
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-licenses
+          path: ${{ runner.temp }}/release
+      - uses: ./.github/actions/setup-bun
+      - name: Upload and promote the release
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          bun install --cwd gui/tools --frozen-lockfile
+          wrangler=(bun gui/tools/node_modules/wrangler/bin/wrangler.js)
+          bucket=team-machine-releases
+          "${wrangler[@]}" r2 bucket info "$bucket" || "${wrangler[@]}" r2 bucket create "$bucket"
+          "${wrangler[@]}" deploy --config gui/server/wrangler.releases.toml
+          origin=https://teammachine.sh/releases
+          assets="$RUNNER_TEMP/release"
+          for platform in macos-arm64 linux-x86_64 linux-arm64; do
+            asset="tm-$platform"
+            url="$origin/$TM_RELEASE_TAG/$asset"
+            if ! curl -fsS "$url.sha256" -o "$RUNNER_TEMP/published.sha256"; then
+              "${wrangler[@]}" r2 object put "$bucket/$TM_RELEASE_TAG/$asset" --remote \
+                --file "$assets/$asset" --content-type application/octet-stream
+              "${wrangler[@]}" r2 object put "$bucket/$TM_RELEASE_TAG/$asset.sha256" --remote \
+                --file "$assets/$asset.sha256" --content-type text/plain
+              curl -fsS "$url.sha256" -o "$RUNNER_TEMP/published.sha256"
+            fi
+            cmp "$assets/$asset.sha256" "$RUNNER_TEMP/published.sha256"
+            curl -fsSI "$url" >/dev/null
+          done
+          "${wrangler[@]}" r2 object put "$bucket/$TM_RELEASE_TAG/licenses.tar.gz" --remote \
+            --file "$assets/licenses.tar.gz" --content-type application/gzip
+          channel=stable
+          if [[ "$TM_RELEASE_TAG" == nightly-* ]]; then channel=nightly; fi
+          printf '%s\n' "$TM_RELEASE_TAG" > "$assets/$channel"
+          "${wrangler[@]}" r2 object put "$bucket/$channel" --remote \
+            --file "$assets/$channel" --content-type text/plain
+          test "$(curl -fsS "$origin/$channel")" = "$TM_RELEASE_TAG"

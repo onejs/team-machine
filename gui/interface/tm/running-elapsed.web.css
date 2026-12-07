@@ -1,0 +1,15 @@
+/* the shared ticker writes data-elapsed; the text is drawn here so a tick never
+   touches react or the text node */
+.tm-elapsed {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color8);
+  white-space: nowrap;
+}
+.tm-elapsed::after {
+  content: attr(data-elapsed);
+}
+.tm-elapsed:not([data-elapsed]) {
+  display: none;
+}

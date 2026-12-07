@@ -1,0 +1,2 @@
+tests/summary_eval_corpus/**/*.log -text whitespace=cr-at-eol
+vendor/fx-core/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof

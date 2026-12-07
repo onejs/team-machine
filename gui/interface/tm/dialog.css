@@ -1,0 +1,306 @@
+/* the Team Machine dialog: a centered card on the raised surface, a bottom sheet
+   below One's compact width. the page behind dims under one scrim. */
+.tm-dialog {
+  /* the sheet stops short of the top edge so the dimmed page shows above it */
+  --tm-sheet-top-gap: 24px;
+  --sheet-inset-top: var(--tm-sheet-top-gap);
+  transition: display 220ms allow-discrete, overlay 220ms allow-discrete;
+}
+
+.tm-dialog-backdrop {
+  background: var(--tm-scrim);
+  transition: opacity 220ms ease-out;
+}
+
+.tm-dialog[data-closed] .tm-dialog-backdrop {
+  opacity: 0;
+}
+
+.tm-dialog-popup {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 48px);
+  border-radius: 14px;
+  background: var(--tm-elevated-bg);
+  border: 0.5px solid var(--tm-elevated-border);
+  box-shadow: var(--tm-elevated-shadow-high);
+  color: var(--color12);
+  outline: none;
+  overflow: hidden;
+  transition: opacity 200ms ease-out, transform 220ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.tm-dialog-popup[data-presentation='card'][data-closed] {
+  opacity: 0;
+  transform: translateY(6px) scale(0.97);
+}
+
+@starting-style {
+  .tm-dialog[data-open] .tm-dialog-backdrop {
+    opacity: 0;
+  }
+
+  .tm-dialog-popup[data-presentation='card'][data-open] {
+    opacity: 0;
+    transform: translateY(6px) scale(0.965);
+  }
+}
+
+.tm-dialog-popup[data-shake] {
+  animation: tm-dialog-shake 360ms cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+
+@keyframes tm-dialog-shake {
+  15%, 85% { translate: -2px 0; }
+  30%, 70% { translate: 4px 0; }
+  45% { translate: -6px 0; }
+  60% { translate: 6px 0; }
+}
+
+.tm-dialog-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 18px 56px 14px 20px;
+}
+
+.tm-dialog-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 24px;
+}
+
+.tm-dialog-title {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--f-family);
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 650;
+  color: var(--color12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tm-dialog-subtitle {
+  margin: 0;
+  font-family: var(--f-family);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--color10);
+}
+
+.tm-dialog-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color10);
+}
+
+.tm-dialog-close:hover {
+  background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.09));
+}
+
+.tm-dialog-close:focus-visible,
+.tm-dialog-button:focus-visible {
+  outline: 2px solid var(--accent8);
+  outline-offset: 1px;
+}
+
+/* the body scrolls inside a card; its edges fade while there is more to scroll */
+.tm-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 2px 20px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  --tm-fade-top: 0px;
+  --tm-fade-bottom: 0px;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--tm-fade-top),
+    #000 calc(100% - var(--tm-fade-bottom)),
+    transparent 100%
+  );
+}
+
+.tm-dialog-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tm-dialog-body[data-fade-top] {
+  --tm-fade-top: 20px;
+}
+
+.tm-dialog-body[data-fade-bottom] {
+  --tm-fade-bottom: 20px;
+}
+
+.tm-dialog-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 20px 16px;
+  background: var(--tm-elevated-bg);
+}
+
+.tm-dialog-body + .tm-dialog-footer {
+  padding-top: 12px;
+  border-top: 0.5px solid var(--tm-elevated-border);
+}
+
+/* an alert answers through its buttons alone, as on the Mac */
+.tm-dialog[role='alertdialog'] .tm-dialog-close {
+  display: none;
+}
+
+.tm-dialog[role='alertdialog'] .tm-dialog-header {
+  padding-right: 20px;
+}
+
+.tm-dialog-footer-spacer {
+  flex: 1 1 0;
+}
+
+.tm-dialog-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 80px;
+  height: 32px;
+  padding: 0 14px;
+  border: 0.5px solid var(--tm-elevated-border);
+  border-radius: 8px;
+  background: light-dark(#ffffff, rgba(255, 255, 255, 0.06));
+  color: var(--color12);
+  font-family: var(--f-family);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.tm-dialog-button:hover:not(:disabled) {
+  background: light-dark(rgba(0, 0, 0, 0.04), rgba(255, 255, 255, 0.1));
+}
+
+.tm-dialog-button.tm-feed-answer {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding: 5px 10px;
+  text-align: start;
+  white-space: normal;
+}
+
+.tm-dialog-button.tm-feed-answer[data-sent] {
+  border-color: var(--blue8);
+  background: var(--blue3);
+}
+
+.tm-dialog-button[data-primary] {
+  border-color: transparent;
+  background: var(--color12);
+  color: var(--color1);
+}
+
+.tm-dialog-button[data-primary]:hover:not(:disabled) {
+  background: var(--color11);
+}
+
+.tm-dialog-button[data-destructive] {
+  border-color: transparent;
+  background: var(--red9);
+  color: white;
+}
+
+.tm-dialog-button[data-destructive]:hover:not(:disabled) {
+  background: var(--red10);
+}
+
+.tm-dialog-button:disabled {
+  opacity: 0.4;
+}
+
+/* the sheet: full width from the bottom edge with a grab handle, never taller
+   than the dialog's sheet height. like the card, the body scrolls and the footer
+   stays pinned. */
+.tm-dialog-popup[data-presentation='sheet'] {
+  width: 100% !important;
+  max-width: none;
+  /* one extends the sheet with a bottom border below the viewport */
+  box-sizing: content-box !important;
+  max-height: calc(100dvh - var(--tm-sheet-top-gap));
+  border-radius: 16px 16px 0 0;
+  border-width: 0.5px 0 0;
+}
+
+.tm-dialog-popup[data-presentation='sheet']::before {
+  content: '';
+  align-self: center;
+  flex: none;
+  width: 36px;
+  height: 5px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: var(--color8);
+  opacity: 0.6;
+}
+
+.tm-dialog-popup[data-presentation='sheet'] .tm-dialog-header {
+  padding-top: 10px;
+}
+
+.tm-dialog-popup[data-presentation='sheet'] .tm-dialog-close {
+  top: 17px;
+}
+
+.tm-dialog-popup[data-presentation='sheet'] .tm-dialog-footer {
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+.tm-dialog-popup[data-presentation='sheet'] .tm-dialog-footer-spacer {
+  display: none;
+}
+
+.tm-dialog-popup[data-presentation='sheet'] .tm-dialog-footer .tm-dialog-button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 40px;
+  font-size: 15px;
+}
+
+.tm-dialog-field {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 34px;
+  border-radius: 8px;
+  background: light-dark(#ffffff, rgba(255, 255, 255, 0.05));
+  border: 0.5px solid light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.14));
+  transition: border-color 120ms ease-out, box-shadow 120ms ease-out;
+}
+
+.tm-dialog-field:focus-within {
+  border-color: light-dark(rgba(0, 122, 255, 0.68), rgba(10, 132, 255, 0.78));
+  box-shadow: 0 0 0 2.5px light-dark(rgba(0, 122, 255, 0.2), rgba(10, 132, 255, 0.26));
+}

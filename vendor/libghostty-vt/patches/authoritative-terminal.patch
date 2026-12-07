@@ -1,0 +1,456 @@
+diff --git a/include/ghostty/vt/formatter.h b/include/ghostty/vt/formatter.h
+index 5cdcd11..3b38b9d 100644
+--- a/include/ghostty/vt/formatter.h
++++ b/include/ghostty/vt/formatter.h
+@@ -137,6 +137,43 @@ GHOSTTY_API GhosttyResult ghostty_formatter_terminal_new(
+     GhosttyTerminal terminal,
+     GhosttyFormatterTerminalOptions options);
+ 
++/**
++ * Create a formatter that emits terminal-level state without screen content.
++ *
++ * Screen-level extras in options are ignored because no screen is formatted.
++ * This is useful when a caller serializes one or more screen buffers
++ * separately.
++ */
++GHOSTTY_API GhosttyResult ghostty_formatter_terminal_state_new(
++    const GhosttyAllocator* allocator,
++    GhosttyFormatter* formatter,
++    GhosttyTerminal terminal,
++    GhosttyFormatterTerminalOptions options);
++
++/**
++ * Create a formatter for one terminal screen buffer's active grid.
++ *
++ * This is the non-mutating way to serialize an inactive primary or alternate
++ * screen. When options.selection is NULL, only the screen's visible grid is
++ * formatted, excluding scrollback. The selected screen must already exist.
++ *
++ * @param allocator Pointer to allocator, or NULL to use the default allocator
++ * @param formatter Pointer to store the created formatter handle
++ * @param terminal The terminal containing the screen
++ * @param screen The primary or alternate screen to format
++ * @param options Formatting options
++ * @return GHOSTTY_SUCCESS on success, or GHOSTTY_INVALID_VALUE when the
++ *         terminal is NULL or the selected screen has not been initialized
++ *
++ * @ingroup formatter
++ */
++GHOSTTY_API GhosttyResult ghostty_formatter_terminal_screen_new(
++    const GhosttyAllocator* allocator,
++    GhosttyFormatter* formatter,
++    GhosttyTerminal terminal,
++    GhosttyTerminalScreen screen,
++    GhosttyFormatterTerminalOptions options);
++
+ /**
+  * Run the formatter and produce output into the caller-provided buffer.
+  *
+diff --git a/include/ghostty/vt/grid_ref.h b/include/ghostty/vt/grid_ref.h
+index c43791d..cf541c0 100644
+--- a/include/ghostty/vt/grid_ref.h
++++ b/include/ghostty/vt/grid_ref.h
+@@ -137,6 +137,25 @@ GHOSTTY_API GhosttyResult ghostty_grid_ref_cell(const GhosttyGridRef *ref,
+ GHOSTTY_API GhosttyResult ghostty_grid_ref_row(const GhosttyGridRef *ref,
+                                    GhosttyRow *out_row);
+ 
++/**
++ * Move a grid reference by whole rows.
++ *
++ * Negative values move toward older rows and positive values move toward
++ * newer rows. The terminal must not be mutated concurrently.
++ *
++ * @param ref Source grid reference
++ * @param delta Signed row offset
++ * @param[out] out Shifted grid reference. Must not be NULL.
++ * @return GHOSTTY_SUCCESS on success, or GHOSTTY_INVALID_VALUE when the
++ *         offset leaves the terminal's retained pages
++ *
++ * @ingroup grid_ref
++ */
++GHOSTTY_API GhosttyResult ghostty_grid_ref_offset_rows(
++    const GhosttyGridRef *ref,
++    intptr_t delta,
++    GhosttyGridRef *out);
++
+ /**
+  * Get the grapheme cluster codepoints for the cell at the grid reference's
+  * position.
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index 9ae4e6c..07e4a82 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -1213,6 +1213,28 @@ typedef enum GHOSTTY_ENUM_TYPED {
+    * Output type: bool *
+    */
+   GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR = 33,
++
++  /**
++   * Monotonic count of rows moved into the active screen's scrollback.
++   *
++   * This continues increasing when retained rows are evicted by the
++   * scrollback byte budget.
++   *
++   * Output type: uint64_t *
++   */
++  GHOSTTY_TERMINAL_DATA_SCROLLBACK_GENERATION = 34,
++
++  /** Zero-indexed top edge of the terminal scrolling region (`uint16_t *`). */
++  GHOSTTY_TERMINAL_DATA_SCROLLING_REGION_TOP = 35,
++
++  /** Zero-indexed inclusive bottom edge (`uint16_t *`). */
++  GHOSTTY_TERMINAL_DATA_SCROLLING_REGION_BOTTOM = 36,
++
++  /** Zero-indexed left edge of the terminal scrolling region (`uint16_t *`). */
++  GHOSTTY_TERMINAL_DATA_SCROLLING_REGION_LEFT = 37,
++
++  /** Zero-indexed inclusive right edge (`uint16_t *`). */
++  GHOSTTY_TERMINAL_DATA_SCROLLING_REGION_RIGHT = 38,
+   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalData;
+ 
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index c6ac937..10228bc 100644
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -228,6 +228,8 @@ comptime {
+         @export(&c.sgr_attribute_tag, .{ .name = "ghostty_sgr_attribute_tag" });
+         @export(&c.sgr_attribute_value, .{ .name = "ghostty_sgr_attribute_value" });
+         @export(&c.formatter_terminal_new, .{ .name = "ghostty_formatter_terminal_new" });
++        @export(&c.formatter_terminal_state_new, .{ .name = "ghostty_formatter_terminal_state_new" });
++        @export(&c.formatter_terminal_screen_new, .{ .name = "ghostty_formatter_terminal_screen_new" });
+         @export(&c.formatter_format_buf, .{ .name = "ghostty_formatter_format_buf" });
+         @export(&c.formatter_format_alloc, .{ .name = "ghostty_formatter_format_alloc" });
+         @export(&c.formatter_free, .{ .name = "ghostty_formatter_free" });
+@@ -307,6 +309,7 @@ comptime {
+         @export(&c.kitty_graphics_placement_render_info, .{ .name = "ghostty_kitty_graphics_placement_render_info" });
+         @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
+         @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
++        @export(&c.grid_ref_offset_rows, .{ .name = "ghostty_grid_ref_offset_rows" });
+         @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
+         @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+         @export(&c.grid_ref_style, .{ .name = "ghostty_grid_ref_style" });
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+index 9ba3a56..beeb6d7 100644
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -47,6 +47,12 @@ pages: PageList,
+ /// we can always have an active screen.
+ no_scrollback: bool = false,
+ 
++/// Monotonic count of rows moved into scrollback. Unlike `pages.total_rows`,
++/// this does not decrease when the byte budget evicts old pages.
++/// Coordinates remain comparable across ordinary scrolling. Resize and reflow
++/// callers must invalidate cursors because those operations can reorder rows.
++scrollback_generation: u64 = 0,
++
+ /// The current cursor position
+ cursor: Cursor,
+ 
+@@ -576,6 +582,7 @@ pub fn clone(
+         .alloc = alloc,
+         .pages = pages,
+         .no_scrollback = self.no_scrollback,
++        .scrollback_generation = self.scrollback_generation,
+         .cursor = cursor,
+         .selection = sel,
+         .dirty = self.dirty,
+@@ -931,6 +938,7 @@ pub fn cursorDownScroll(self: *Screen) !void {
+         // Grow our pages by one row. The PageList will handle if we need to
+         // allocate, prune scrollback, whatever.
+         _ = try self.pages.grow();
++        self.scrollback_generation +|= 1;
+ 
+         const new_pin = new_pin: {
+             // Calculate this before cursorChangePin because that function may
+@@ -1038,8 +1046,10 @@ pub fn cursorScrollAbove(self: *Screen) !void {
+ 
+     const old_pin = self.cursor.page_pin.*;
+     if (try self.pages.grow()) |new_node| {
++        if (!self.no_scrollback) self.scrollback_generation +|= 1;
+         try self.cursorScrollAboveRotate(new_node);
+     } else {
++        if (!self.no_scrollback) self.scrollback_generation +|= 1;
+         // In this case, it means grow() didn't allocate a new page.
+ 
+         if (self.cursor.page_pin.node == self.pages.pages.last) {
+@@ -2033,6 +2043,8 @@ pub inline fn resize(
+         self.cursor.hyperlink = null;
+     }
+ 
++    const old_scrollback_rows = self.pages.total_rows -| self.pages.rows;
++
+     // Perform the resize operation.
+     try tw.check(.pages);
+     try self.pages.resize(.{
+@@ -2057,6 +2069,10 @@ pub inline fn resize(
+     // erase our history. This is because PageList always keeps at least
+     // a page size of history.
+     if (self.no_scrollback) self.pages.eraseHistory(null);
++    const new_scrollback_rows = self.pages.total_rows -| self.pages.rows;
++    if (new_scrollback_rows > old_scrollback_rows) {
++        self.scrollback_generation +|= @intCast(new_scrollback_rows - old_scrollback_rows);
++    }
+ 
+     // If our cursor was updated, we do a full reload so all our cursor
+     // state is correct.
+diff --git a/src/terminal/c/formatter.zig b/src/terminal/c/formatter.zig
+index 5b4504c..d4c0871 100644
+--- a/src/terminal/c/formatter.zig
++++ b/src/terminal/c/formatter.zig
+@@ -6,6 +6,7 @@ const terminal_c = @import("terminal.zig");
+ const grid_ref = @import("grid_ref.zig");
+ const selection_c = @import("selection.zig");
+ const ZigTerminal = @import("../Terminal.zig");
++const Selection = @import("../Selection.zig");
+ const formatterpkg = @import("../formatter.zig");
+ const Result = @import("result.zig").Result;
+ 
+@@ -112,6 +113,59 @@ pub fn terminal_new(
+     result.* = terminal_new_(
+         alloc_,
+         terminal_,
++        null,
++        false,
++        opts,
++    ) catch |err| {
++        result.* = null;
++        return switch (err) {
++            error.InvalidValue => .invalid_value,
++            error.OutOfMemory => .out_of_memory,
++        };
++    };
++
++    return .success;
++}
++
++/// Create a terminal formatter that emits only terminal-level state.
++pub fn terminal_state_new(
++    alloc_: ?*const CAllocator,
++    result: *Formatter,
++    terminal_: terminal_c.Terminal,
++    opts: TerminalOptions,
++) callconv(lib.calling_conv) Result {
++    result.* = terminal_new_(
++        alloc_,
++        terminal_,
++        null,
++        true,
++        opts,
++    ) catch |err| {
++        result.* = null;
++        return switch (err) {
++            error.InvalidValue => .invalid_value,
++            error.OutOfMemory => .out_of_memory,
++        };
++    };
++
++    return .success;
++}
++
++/// Create a formatter for the active grid of a specific terminal screen.
++/// Unlike terminal_new, a null selection here means the visible grid only,
++/// never the selected screen's scrollback history.
++pub fn terminal_screen_new(
++    alloc_: ?*const CAllocator,
++    result: *Formatter,
++    terminal_: terminal_c.Terminal,
++    screen: terminal_c.TerminalScreen,
++    opts: TerminalOptions,
++) callconv(lib.calling_conv) Result {
++    result.* = terminal_new_(
++        alloc_,
++        terminal_,
++        screen,
++        false,
+         opts,
+     ) catch |err| {
+         result.* = null;
+@@ -127,6 +181,8 @@ pub fn terminal_new(
+ fn terminal_new_(
+     alloc_: ?*const CAllocator,
+     terminal_: terminal_c.Terminal,
++    screen_: ?terminal_c.TerminalScreen,
++    state_only: bool,
+     opts: TerminalOptions,
+ ) error{
+     InvalidValue,
+@@ -146,11 +202,32 @@ fn terminal_new_(
+     });
+     formatter.extra = opts.extra.toZig();
+ 
++    if (screen_) |key| {
++        const screen = t.screens.get(key) orelse
++            return error.InvalidValue;
++        formatter.screen = screen;
++        if (opts.selection == null) {
++            const start = screen.pages.pin(.{
++                .active = .{ .x = 0, .y = 0 },
++            }) orelse return error.InvalidValue;
++            const end = screen.pages.pin(.{
++                .active = .{ .x = t.cols - 1, .y = t.rows - 1 },
++            }) orelse return error.InvalidValue;
++            formatter.content = .{
++                .selection = Selection.init(start, end, false),
++            };
++        }
++    }
++
+     // Setup the content that we're formatting
+     if (opts.selection) |sel| formatter.content = .{
+         .selection = sel.toZig() orelse
+             return error.InvalidValue,
+     };
++    if (state_only) {
++        formatter.content = .none;
++        formatter.extra.screen = .none;
++    }
+ 
+     ptr.* = .{
+         .kind = .{ .terminal = formatter },
+diff --git a/src/terminal/c/grid_ref.zig b/src/terminal/c/grid_ref.zig
+index 946ca8a..ee0b816 100644
+--- a/src/terminal/c/grid_ref.zig
++++ b/src/terminal/c/grid_ref.zig
+@@ -58,6 +58,23 @@ pub fn grid_ref_row(
+     return .success;
+ }
+ 
++/// Move a grid reference by whole rows without walking from the page-list
++/// origin. The caller must synchronize against terminal mutation.
++pub fn grid_ref_offset_rows(
++    ref: *const CGridRef,
++    delta: isize,
++    out: ?*CGridRef,
++) callconv(lib.calling_conv) Result {
++    const p = ref.toPin() orelse return .invalid_value;
++    const result = out orelse return .invalid_value;
++    const shifted = if (delta < 0) negative: {
++        const magnitude: usize = @intCast(-(delta + 1));
++        break :negative p.up(magnitude + 1);
++    } else p.down(@intCast(delta));
++    result.* = CGridRef.fromPin(shifted orelse return .invalid_value);
++    return .success;
++}
++
+ pub fn grid_ref_graphemes(
+     ref: *const CGridRef,
+     out_buf: ?[*]u32,
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index 37dc576..35573f3 100644
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -76,6 +76,8 @@ pub const focus_encode = focus.encode;
+ pub const mode_report_encode = modes.report_encode;
+ 
+ pub const formatter_terminal_new = formatter.terminal_new;
++pub const formatter_terminal_state_new = formatter.terminal_state_new;
++pub const formatter_terminal_screen_new = formatter.terminal_screen_new;
+ pub const formatter_format_buf = formatter.format_buf;
+ pub const formatter_format_alloc = formatter.format_alloc;
+ pub const formatter_free = formatter.free;
+@@ -221,6 +223,7 @@ pub const unicode_grapheme_width = unicode.grapheme_width;
+ 
+ pub const grid_ref_cell = grid_ref.grid_ref_cell;
+ pub const grid_ref_row = grid_ref.grid_ref_row;
++pub const grid_ref_offset_rows = grid_ref.grid_ref_offset_rows;
+ pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
+ pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+ pub const grid_ref_style = grid_ref.grid_ref_style;
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index 1fdbcad..3184401 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -814,6 +814,11 @@ pub const TerminalData = enum(c_int) {
+     selection = 31,
+     viewport_active = 32,
+     vt_processing_error = 33,
++    scrollback_generation = 34,
++    scrolling_region_top = 35,
++    scrolling_region_bottom = 36,
++    scrolling_region_left = 37,
++    scrolling_region_right = 38,
+ 
+     /// Output type expected for querying the data of the given kind.
+     pub fn OutType(comptime self: TerminalData) type {
+@@ -848,6 +853,12 @@ pub const TerminalData = enum(c_int) {
+             .kitty_image_medium_temp_file => lib.String,
+             .kitty_graphics => KittyGraphics,
+             .selection => selection_c.CSelection,
++            .scrollback_generation => u64,
++            .scrolling_region_top,
++            .scrolling_region_bottom,
++            .scrolling_region_left,
++            .scrolling_region_right,
++            => size.CellCountInt,
+         };
+     }
+ };
+@@ -928,6 +939,11 @@ fn getTyped(
+         },
+         .total_rows => out.* = t.screens.active.pages.total_rows,
+         .scrollback_rows => out.* = t.screens.active.pages.total_rows - t.rows,
++        .scrollback_generation => out.* = t.screens.active.scrollback_generation,
++        .scrolling_region_top => out.* = t.scrolling_region.top,
++        .scrolling_region_bottom => out.* = t.scrolling_region.bottom,
++        .scrolling_region_left => out.* = t.scrolling_region.left,
++        .scrolling_region_right => out.* = t.scrolling_region.right,
+         .width_px => out.* = t.width_px,
+         .height_px => out.* = t.height_px,
+         .color_foreground => out.* = (t.colors.foreground.get() orelse return .no_value).cval(),
+diff --git a/src/terminal/formatter.zig b/src/terminal/formatter.zig
+index f8cf61e..c809468 100644
+--- a/src/terminal/formatter.zig
++++ b/src/terminal/formatter.zig
+@@ -142,6 +142,9 @@ pub const TerminalFormatter = struct {
+     /// The terminal to format.
+     terminal: *const Terminal,
+ 
++    /// The screen whose content and screen-local state are formatted.
++    screen: *const Screen,
++
+     /// The common options
+     opts: Options,
+ 
+@@ -236,6 +239,7 @@ pub const TerminalFormatter = struct {
+     ) TerminalFormatter {
+         return .{
+             .terminal = terminal,
++            .screen = terminal.screens.active,
+             .opts = opts,
+             .content = .{ .selection = null },
+             .extra = .styles,
+@@ -290,7 +294,7 @@ pub const TerminalFormatter = struct {
+                 // the node pointer is always properly initialized.
+                 m.map.appendNTimes(
+                     m.alloc,
+-                    self.terminal.screens.active.pages.getTopLeft(.screen),
++                    self.screen.pages.getTopLeft(.screen),
+                     std.math.cast(usize, discarding.count) orelse return error.WriteFailed,
+                 ) catch return error.WriteFailed;
+             }
+@@ -328,13 +332,13 @@ pub const TerminalFormatter = struct {
+                 // the node pointer is always properly initialized.
+                 m.map.appendNTimes(
+                     m.alloc,
+-                    self.terminal.screens.active.pages.getTopLeft(.screen),
++                    self.screen.pages.getTopLeft(.screen),
+                     std.math.cast(usize, discarding.count) orelse return error.WriteFailed,
+                 ) catch return error.WriteFailed;
+             }
+         }
+ 
+-        var screen_formatter: ScreenFormatter = .init(self.terminal.screens.active, self.opts);
++        var screen_formatter: ScreenFormatter = .init(self.screen, self.opts);
+         screen_formatter.content = self.content;
+         screen_formatter.extra = self.extra.screen;
+         screen_formatter.pin_map = self.pin_map;
+@@ -412,7 +416,7 @@ pub const TerminalFormatter = struct {
+                             .x = last.x,
+                             .y = last.y,
+                         };
+-                    } else self.terminal.screens.active.pages.getTopLeft(.screen),
++                    } else self.screen.pages.getTopLeft(.screen),
+                     std.math.cast(usize, discarding.count) orelse return error.WriteFailed,
+                 ) catch return error.WriteFailed;
+             }

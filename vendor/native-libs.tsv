@@ -1,0 +1,9 @@
+# Prebuilt static archives for libghostty-vt and fx-core so normal builds and CI
+# do not require Zig. Rebuild on demand with `bun scripts/build/build-native-libs.ts`.
+# Columns: lib<TAB>target<TAB>repo<TAB>tag<TAB>asset<TAB>sha256 (uncompressed .a)
+ghostty-vt	aarch64-apple-darwin	natew/team-machine	native-libs-v1	ghostty-vt-e8525c0f-aarch64-apple-darwin.a.gz	a133c8e985ec7bff0eb6d7d92657989ebb050c8c760ad1a3d8ff1dc4a2e3e165
+fx-core	aarch64-apple-darwin	natew/team-machine	native-libs-v1	fx-core-f73a51b2-aarch64-apple-darwin.a.gz	93f1442dc7a7760d624f7e0c1c405cbd41e48b98d21e7645ef3815053aab2996
+ghostty-vt	x86_64-unknown-linux-gnu	natew/team-machine	native-libs-v1	ghostty-vt-e8525c0f-x86_64-unknown-linux-gnu.a.gz	3005ad4deee860be296f86c1685ff87d94eead1e1d656bd233d6d7dd32de59ff
+fx-core	x86_64-unknown-linux-gnu	natew/team-machine	native-libs-v1	fx-core-f73a51b2-x86_64-unknown-linux-gnu.a.gz	2c4ee5ad48e20fa5079df78100e39f1b53677221829011b7a1a23052ff486964
+ghostty-vt	aarch64-unknown-linux-gnu	natew/team-machine	native-libs-v1	ghostty-vt-e8525c0f-aarch64-unknown-linux-gnu.a.gz	3de9945ecd7c5a93fc81df7a891d59cfbb9616544a5a46f58021393af82cf4d7
+fx-core	aarch64-unknown-linux-gnu	natew/team-machine	native-libs-v1	fx-core-f73a51b2-aarch64-unknown-linux-gnu.a.gz	725db0bc711d93dc597af8d674144be253a71e55135a4070d82f92bbb5b256f5

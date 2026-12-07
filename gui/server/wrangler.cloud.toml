@@ -1,0 +1,65 @@
+name = "agentbus-cloud-beta"
+main = "src/cloud/worker.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+
+[vars]
+CLOUD_COMMAND_STORAGE_FORMAT = "reference"
+
+# Immutable web release objects and the one mutable current-release pointer.
+# The publisher writes all content-addressed objects and the manifest before it
+# replaces releases/current.json, so an edge reader never observes a partial
+# release.
+[[r2_buckets]]
+binding = "WEB_RELEASES"
+bucket_name = "agentbus-web-releases"
+
+# encrypted command and result bodies; Zero stores only bounded references.
+[[r2_buckets]]
+binding = "COMMAND_BODIES"
+bucket_name = "agentbus-command-bodies"
+
+# Placeholder route: cloud:deploy substitutes the configured production route
+# (see server/src/cloud/worker-route-pattern.ts) into a generated config file
+# at deploy time. Never publish this pattern directly — no zone exists for it,
+# so the upload would succeed while the publication outcome stays unconfirmed.
+[[routes]]
+pattern = "cloud.tunnel-alpha.example.invalid"
+custom_domain = true
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["orez-sync-cf-host/wasm-module.wasm"]
+fallthrough = true
+
+[[durable_objects.bindings]]
+name = "SYNC_DO"
+class_name = "AgentbusSyncDurableObject"
+
+[[durable_objects.bindings]]
+name = "ENROLLMENT_DO"
+class_name = "AgentbusEnrollmentDurableObject"
+
+[[durable_objects.bindings]]
+name = "BROWSER_AUTH_DO"
+class_name = "AgentbusBrowserAuthDurableObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AgentbusSyncDurableObject", "AgentbusEnrollmentDurableObject", "AgentbusCoordinatorDurableObject"]
+
+[[migrations]]
+tag = "v2"
+deleted_classes = ["AgentbusCoordinatorDurableObject"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["AgentbusBrowserAuthDurableObject"]
+
+# bundle-time source identity; cloud:deploy overrides it with --define.
+[define]
+CLOUD_WORKER_SOURCE_SHA = '"unrecorded"'
+
+[observability]
+enabled = true

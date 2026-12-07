@@ -1,0 +1,15 @@
+{
+  "name": "team-machine",
+  "version": "0.1.0",
+  "description": "Define a Team Machine tree: fleet, models, agents, schedules, events, rules, commands and channels",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./defaults/*": "./defaults/*.ts",
+    "./providers/*": "./providers/*.ts"
+  }
+}

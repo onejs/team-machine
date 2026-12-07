@@ -1,0 +1,141 @@
+import { One } from 'one'
+import { createMutators, createPermissions } from 'limesync/data'
+import {
+  createNativeZero,
+  createOrezTransport,
+  NativeZeroAuthError,
+} from 'limesync/zero/native'
+import { models } from 'limesync:app'
+import type { CloudZeroConnection } from '../cloud/cloudZeroTarget'
+import { isNativeReplicaResetResponse } from '../zeroClientHelpers'
+import { teamMachineZeroSchema } from '../zeroSchema'
+import { forgetLiveWake, gateLiveWake } from './scrollUpdates'
+import { rewriteDirectDaemonPullBody } from './daemonQueryTransform'
+import { manageNativeZeroConnection } from './nativeZeroConnection'
+import './core'
+
+export async function createNativeTeamMachineZero(options: {
+  server: string
+  storageKey: string
+  storeEpoch: number
+  auth?: string
+  cloud?: CloudZeroConnection
+  onError: (error: unknown) => void
+  onReplicaReset: () => void
+}) {
+  const cloud = options.cloud
+  let auth = options.auth
+  const { bindCan } = createPermissions({
+    schema: teamMachineZeroSchema,
+    environment: 'client',
+  })
+  const mutators = createMutators({
+    models,
+    bindCan,
+    authData: null,
+    environment: 'client',
+  })
+  const orez = createOrezTransport({
+    server: options.server,
+    appID: 'zero',
+    schemaVersion: '1',
+    wake: cloud ? { getToken: cloud.getWakeToken } : { auth: () => auth },
+    payloadCodec: cloud
+      ? {
+          encodePush: (body) =>
+            cloud.payloadCodec.encodePush(
+              body as Parameters<CloudZeroConnection['payloadCodec']['encodePush']>[0]
+            ),
+          decodePull: (body) =>
+            cloud.payloadCodec.decodePull(
+              body as Parameters<CloudZeroConnection['payloadCodec']['decodePull']>[0]
+            ),
+        }
+      : undefined,
+    headers: (): Record<string, string> =>
+      auth ? { authorization: `Bearer ${auth}` } : {},
+    async fetch(input, init) {
+      const directPullBody =
+        !cloud &&
+        typeof init?.body === 'string' &&
+        new URL(String(input)).pathname.endsWith('/pull')
+          ? init.body
+          : undefined
+      const nextInit = directPullBody === undefined
+        ? init
+        : { ...init, body: rewriteDirectDaemonPullBody(directPullBody) }
+      const response = await fetch(input, {
+        ...nextInit,
+        credentials: cloud?.credentials ?? nextInit?.credentials,
+      })
+      if (response.status === 401 || response.status === 403) {
+        throw new NativeZeroAuthError(
+          String(input).includes('/push?') ? 'mutate' : 'query',
+          response.status
+        )
+      }
+      if (
+        !init?.signal?.aborted &&
+        (response.status === 409 || response.status === 410)
+      ) {
+        // the transport only reads the status of an unsuccessful response.
+        const body: unknown = await response.json().catch(() => null)
+        if (!init?.signal?.aborted && isNativeReplicaResetResponse(response.status, body)) {
+          options.onReplicaReset()
+        }
+      }
+      return response
+    },
+  })
+  const transport: typeof orez = {
+    ...orez,
+    subscribeWake(identity, request) {
+      const unsubscribe = orez.subscribeWake(identity, gateLiveWake(request))
+      return () => {
+        forgetLiveWake(request)
+        unsubscribe()
+      }
+    },
+  }
+  const baseIdentity = cloud
+    ? JSON.stringify([options.storageKey, cloud.origin, cloud.networkID, cloud.deviceID])
+    : options.storageKey
+  const storeIdentity = options.storeEpoch
+    ? JSON.stringify([baseIdentity, options.storeEpoch])
+    : baseIdentity
+  const adapter = await createNativeZero({
+    name:
+      'team-machine-' +
+      (await One.Crypto.digestString('SHA-256', storeIdentity)),
+    schema: teamMachineZeroSchema,
+    mutators: mutators as unknown as Parameters<typeof createNativeZero>[0]['mutators'],
+    onError: options.onError,
+    transport,
+    userID: 'team-machine',
+    auth,
+    active: false,
+    onAuthChange(next) {
+      auth = next
+    },
+  })
+  const recovery = manageNativeZeroConnection(adapter)
+  const setForeground = (state: ReturnType<typeof One.AppState.current>) =>
+    recovery.setForeground(state === 'active' || (One.platform === 'macos' && state === 'inactive'))
+  const unsubscribe = One.AppState.subscribe(setForeground)
+  setForeground(One.AppState.current())
+  const dispose = () => {
+    unsubscribe()
+    recovery.stop()
+  }
+  const close = adapter.close
+  const remove = adapter.delete
+  adapter.close = async () => {
+    dispose()
+    await close()
+  }
+  adapter.delete = async () => {
+    dispose()
+    return remove()
+  }
+  return Object.assign(adapter, { reconnect: recovery.reconnect })
+}

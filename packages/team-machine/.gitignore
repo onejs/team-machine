@@ -1,0 +1,3 @@
+node_modules/
+# dev link to ../../config; the embedded package carries the real defaults
+/defaults

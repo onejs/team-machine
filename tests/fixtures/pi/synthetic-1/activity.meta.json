@@ -1,0 +1,9 @@
+{
+  "harness": "pi",
+  "harness_version": "synthetic-1",
+  "synthetic": true,
+  "cols": 120,
+  "rows": 40,
+  "scenario": "activity",
+  "notes": "hand-authored terminal bytes; no recorded session data"
+}

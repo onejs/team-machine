@@ -1,0 +1,10 @@
+# fleet rust toolchain pin.
+#
+# daemon artifact keys hash `rustc -vV` and `cargo -Vv`, so changing this pin
+# changes the key and makes each machine rebuild a commit once.
+#
+# rust 1.98.0 fixes llvm-objcopy output whose misaligned Mach-O string table
+# makes macOS 27 reject rustc-generated proc-macro dylibs; see rust-lang/rust#158410.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]

@@ -1,0 +1,2916 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Team Machine hook event",
+  "type": "object",
+  "required": [
+    "event",
+    "ts_ms",
+    "hook",
+    "session",
+    "payload"
+  ],
+  "properties": {
+    "event": {
+      "type": "string"
+    },
+    "ts_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hook": {
+      "type": "string"
+    },
+    "session": {},
+    "payload": {
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "title": "tool.before",
+      "description": "Before a provider tool call.",
+      "properties": {
+        "event": {
+          "const": "tool.before"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "tool.after",
+      "description": "After a provider tool call.",
+      "properties": {
+        "event": {
+          "const": "tool.after"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "prompt.submit",
+      "description": "When a prompt is submitted to the provider.",
+      "properties": {
+        "event": {
+          "const": "prompt.submit"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "turn.stop",
+      "description": "When the provider requests to stop a turn.",
+      "properties": {
+        "event": {
+          "const": "turn.stop"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "session.start",
+      "description": "When the provider reports session startup.",
+      "properties": {
+        "event": {
+          "const": "session.start"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "session.end",
+      "description": "When the provider reports session shutdown.",
+      "properties": {
+        "event": {
+          "const": "session.end"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "notification",
+      "description": "When the provider emits a notification.",
+      "properties": {
+        "event": {
+          "const": "notification"
+        },
+        "payload": {
+          "$ref": "#/$defs/HarnessPayload"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "session.started",
+      "description": "A session began.",
+      "properties": {
+        "event": {
+          "const": "session.started"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "session_start"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "session.ended",
+      "description": "A session exited.",
+      "properties": {
+        "event": {
+          "const": "session.ended"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "session_end"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "turn.started",
+      "description": "A conversation turn began.",
+      "properties": {
+        "event": {
+          "const": "turn.started"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "turn_start"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "turn.ended",
+      "description": "A conversation turn finished.",
+      "properties": {
+        "event": {
+          "const": "turn.ended"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "turn_end"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "question.asked",
+      "description": "A session is awaiting an answer.",
+      "properties": {
+        "event": {
+          "const": "question.asked"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "state"
+                  ]
+                },
+                "awaiting_answer": {
+                  "const": true
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "message.sent",
+      "description": "A message, command, or answer reached the session.",
+      "properties": {
+        "event": {
+          "const": "message.sent"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "send",
+                    "command",
+                    "answer"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "session.action",
+      "description": "An action was recorded against the session.",
+      "properties": {
+        "event": {
+          "const": "session.action"
+        },
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Event"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "action"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/HookSession"
+        }
+      }
+    },
+    {
+      "title": "share.created",
+      "description": "A share was created.",
+      "properties": {
+        "event": {
+          "const": "share.created"
+        },
+        "payload": {
+          "$ref": "#/$defs/ShareCreated"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "inbox.answered",
+      "description": "A person answered an inbox question.",
+      "properties": {
+        "event": {
+          "const": "inbox.answered"
+        },
+        "payload": {
+          "$ref": "#/$defs/InboxAnswered"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "task.create.before",
+      "description": "Before a new task is written.",
+      "properties": {
+        "event": {
+          "const": "task.create.before"
+        },
+        "payload": {
+          "$ref": "#/$defs/TaskCreate"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "task.update.before",
+      "description": "Before a task update, claim or release is written.",
+      "properties": {
+        "event": {
+          "const": "task.update.before"
+        },
+        "payload": {
+          "$ref": "#/$defs/TaskMutation"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "task.slots.before",
+      "description": "Before a slot rule is set, paused or removed.",
+      "properties": {
+        "event": {
+          "const": "task.slots.before"
+        },
+        "payload": {
+          "$ref": "#/$defs/TaskMutation"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "session.resume.before",
+      "description": "Before an existing session is relaunched under the same id.",
+      "properties": {
+        "event": {
+          "const": "session.resume.before"
+        },
+        "payload": {
+          "$ref": "#/$defs/ResumeState"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "task.updated",
+      "description": "A task change was committed.",
+      "properties": {
+        "event": {
+          "const": "task.updated"
+        },
+        "payload": {
+          "$ref": "#/$defs/TaskUpdated"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "account.limited",
+      "description": "A provider refused an account due to rate or quota limits.",
+      "properties": {
+        "event": {
+          "const": "account.limited"
+        },
+        "payload": {
+          "$ref": "#/$defs/AccountLimited"
+        },
+        "session": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "title": "machine.pressure",
+      "description": "A resource crossed its machine admission threshold.",
+      "properties": {
+        "event": {
+          "const": "machine.pressure"
+        },
+        "payload": {
+          "$ref": "#/$defs/MachinePressure"
+        },
+        "session": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "title": "schedule",
+      "description": "A scheduled hook is due.",
+      "properties": {
+        "event": {
+          "const": "schedule"
+        },
+        "payload": {
+          "$ref": "#/$defs/Schedule"
+        },
+        "session": {
+          "type": "null"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "id",
+            "pid",
+            "command",
+            "cwd",
+            "harness",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "id": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "command": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "session_start"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "state",
+            "awaiting_answer",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "state": {
+              "$ref": "#/$defs/State"
+            },
+            "awaiting_answer": {
+              "type": "boolean"
+            },
+            "question": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "state"
+              ]
+            }
+          }
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Activity"
+            },
+            {
+              "type": "object",
+              "required": [
+                "ts_ms"
+              ],
+              "properties": {
+                "ts_ms": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "turn_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "confidence": {
+                  "$ref": "#/$defs/Confidence"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "description": "Semantic activity decoded above the raw PTY stream (`remote.md` §5).\nRides in the same `events.jsonl` as the state machine; the\n`activity` body is `type`-tagged (`tool_call` / `assistant_message`\n/ `question`) so a consumer distinguishes them by prefix.\n\n`turn_id` / `source` / `confidence` are W1a row-level provenance\nfields (`plans/learning-checkpoints.md` §\"schema additions\").\nLegacy rows missing them default to `None` / `\"unknown\"` /\n`BestEffort` so consumers always see populated fields.",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "activity"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Semantic activity decoded above the raw PTY stream (`remote.md` §5).\nRides in the same `events.jsonl` as the state machine; the\n`activity` body is `type`-tagged (`tool_call` / `assistant_message`\n/ `question`) so a consumer distinguishes them by prefix.\n\n`turn_id` / `source` / `confidence` are W1a row-level provenance\nfields (`plans/learning-checkpoints.md` §\"schema additions\").\nLegacy rows missing them default to `None` / `\"unknown\"` /\n`BestEffort` so consumers always see populated fields."
+        },
+        {
+          "type": "object",
+          "description": "A new conversation turn opens. `turn_id` is team-machine-local; the\n`native_turn_id` (when available) is the harness's own identifier\n(codex `turnId`, opencode session counter, etc.).",
+          "required": [
+            "ts_ms",
+            "turn_id",
+            "trigger",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "native_turn_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "trigger": {
+              "$ref": "#/$defs/TurnTrigger"
+            },
+            "source": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "turn_start"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "A conversation turn closes.",
+          "required": [
+            "ts_ms",
+            "turn_id",
+            "status",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/TurnStatus"
+            },
+            "source": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The harness's own reason when the turn failed (`model stream idle\ntimeout after 180000ms`), so a parent learns why, not only that."
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "turn_end"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "text",
+            "enter",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "text": {
+              "type": "string"
+            },
+            "enter": {
+              "type": "boolean"
+            },
+            "message_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The sender's optimistic-row identity, or a wrapper-minted injection\nidentity when the sender supplied none. Written when bytes reached the PTY, so\nthis row is the durable proof that *that* client message was\ndelivered — see [`crate::control::record_injection`]."
+            },
+            "actor": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/ActionActor"
+                }
+              ]
+            },
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "send"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The authoritative result for a client-identified send that did not\nreach the PTY immediately. Successful delivery is already represented\nby [`Event::Send`]; held and rejected outcomes need their own durable row\nso a reconnect can replay the result instead of losing an ephemeral\nbroadcast.",
+          "required": [
+            "ts_ms",
+            "message_id",
+            "delivery",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "delivery": {
+              "$ref": "#/$defs/SendDelivery"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "send_outcome"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "text",
+            "enter",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "text": {
+              "type": "string"
+            },
+            "enter": {
+              "type": "boolean"
+            },
+            "actor": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/ActionActor"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "command"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "text",
+            "enter",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "text": {
+              "type": "string"
+            },
+            "enter": {
+              "type": "boolean"
+            },
+            "actor": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/ActionActor"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "answer"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "path",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "path": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "summary"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The interactive terminal that launched this worker went away. The\nwrapper and child remain reachable through Team Machine for the configured\nterminal-close grace period instead of being mistaken for an ordinary\nlive/idle terminal session.",
+          "required": [
+            "ts_ms",
+            "source",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "source": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "terminal_detached"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "A terminal lens attached while the close grace was active, taking\nownership of the still-running session and cancelling its expiry.",
+          "required": [
+            "ts_ms",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "terminal_reattached"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ts_ms",
+            "exit_code",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "exit_code": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "session_end"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Direct, cascade, or lifecycle action taken on this session.",
+          "required": [
+            "ts_ms",
+            "action",
+            "actor",
+            "cause",
+            "kind"
+          ],
+          "properties": {
+            "ts_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "action": {
+              "$ref": "#/$defs/SessionActionKind"
+            },
+            "actor": {
+              "$ref": "#/$defs/ActionActor"
+            },
+            "cause": {
+              "$ref": "#/$defs/ActionCause"
+            },
+            "detail": {},
+            "kind": {
+              "type": "string",
+              "enum": [
+                "action"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "State": {
+      "type": "string",
+      "enum": [
+        "running",
+        "thinking",
+        "tool_call",
+        "idle",
+        "limit_wedged",
+        "errored",
+        "exited"
+      ]
+    },
+    "Confidence": {
+      "type": "string",
+      "description": "Confidence that an activity row is exact ground-truth.\n\nPer `plans/learning-checkpoints.md` design rule #4 (\"confidence is\nexplicit\"): native-hook / session-log / plugin sources are `Exact`;\nthe PTY parser is `BestEffort`; structured-but-derived facts (e.g.,\ninferred from a transcript) are `High`.",
+      "enum": [
+        "exact",
+        "high",
+        "best_effort"
+      ]
+    },
+    "Activity": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "A tool invocation. Emitted twice per tool: once `running` when the\ncall opens, once `done` when it closes. `args_preview` is a short,\nsingle-line summary of the arguments.",
+          "required": [
+            "tool",
+            "args_preview",
+            "status",
+            "type"
+          ],
+          "properties": {
+            "call_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "native identity shared by the running and done edges."
+            },
+            "tool": {
+              "type": "string"
+            },
+            "args_preview": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/ToolStatus"
+            },
+            "result": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/ToolResult"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "tool_call"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "A block of assistant prose — the text between tool calls and\nthinking indicators. `model` carries the harness-reported model id\nthat produced this turn (claude transcript `message.model`, codex\n`turn_context.model`), when the source exposes it; `None` for\nPTY-parsed harnesses that don't.",
+          "required": [
+            "text",
+            "type"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Effective reasoning effort reported for this turn. Codex exposes it\nin `turn_context.effort`; other harnesses currently leave it absent."
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "assistant_message"
+              ]
+            }
+          }
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ModelUsage"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "provider_message_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "stable provider identity for deduplicating transcript rows that\ndescribe separate content blocks from the same model invocation."
+                }
+              }
+            },
+            {
+              "type": "object",
+              "description": "Exact usage reported by the provider for one model invocation. Input\ntokens include cached input; `cached_input_tokens` and\n`reasoning_output_tokens` are subsets of their corresponding totals.",
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "model_usage"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Exact usage reported by the provider for one model invocation. Input\ntokens include cached input; `cached_input_tokens` and\n`reasoning_output_tokens` are subsets of their corresponding totals."
+        },
+        {
+          "type": "object",
+          "description": "The harness is soliciting an answer. `prompt` is the question text;\n`options` holds any visible choices, or `None` when the question is\nfree-form.",
+          "required": [
+            "prompt",
+            "type"
+          ],
+          "properties": {
+            "prompt": {
+              "type": "string"
+            },
+            "options": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/QuestionOption"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "question"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "A user-authored message observed through a harness-native channel.\nThis is distinct from [`crate::events::Event::Send`] /\n[`crate::events::Event::Command`] /\n[`crate::events::Event::Answer`], which are low-level control\nactions initiated through Team Machine itself.",
+          "required": [
+            "text",
+            "type"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "message_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "user_message"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "A file mutation attributed to an agent tool call or harness diff\nstream. `diff` is a unified diff when the harness exposes one;\ncumulative snapshots may only provide counts.",
+          "required": [
+            "path",
+            "change",
+            "type"
+          ],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "change": {
+              "$ref": "#/$defs/FileChangeKind"
+            },
+            "diff": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "additions": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "deletions": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "tool_call_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "file_change"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The provider refused THIS session's own turn for quota. Decoded from a\nharness-native record the session's own process wrote about its own\nrequest, never from terminal text, so reading or quoting someone else's\nrefusal cannot produce it. Consumers may deprioritize the account that\nwas refused; it is an observation of one request, not a health\nmeasurement, so it must never be stored as one.",
+          "required": [
+            "message",
+            "type"
+          ],
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "account_quota_refusal"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "A harness-level cumulative session diff. This is useful evidence\nfor commit attribution, but consumers should treat per-tool\n[`Activity::FileChange`] rows as more precise when both exist.",
+          "required": [
+            "session_id",
+            "files",
+            "type"
+          ],
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FileDiffSummary"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "session_diff"
+              ]
+            }
+          }
+        }
+      ],
+      "description": "A semantic activity event decoded above the raw PTY stream.\n\n`type`-tagged so the wire form is `activity.tool_call`, etc. — the\nprefix `remote.md` §3/§14 calls for. Carried inside [`Event::Activity`]\nin `events.jsonl`."
+    },
+    "TurnTrigger": {
+      "type": "string",
+      "description": "What opened a new conversation turn.",
+      "enum": [
+        "user_prompt",
+        "user_answer",
+        "team_machine_send",
+        "resume",
+        "unknown"
+      ]
+    },
+    "TurnStatus": {
+      "type": "string",
+      "description": "How a conversation turn ended.",
+      "enum": [
+        "completed",
+        "interrupted",
+        "errored",
+        "unknown"
+      ]
+    },
+    "ActionActor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Mapped from authorization::Actor (LocalCli, HumanDevice, AgentSession, Service)",
+          "required": [
+            "actor_kind",
+            "id",
+            "kind"
+          ],
+          "properties": {
+            "actor_kind": {
+              "$ref": "#/$defs/ActorKind"
+            },
+            "id": {
+              "type": "string"
+            },
+            "machine_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "principal"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Team Machine internal automation / daemon",
+          "required": [
+            "component",
+            "kind"
+          ],
+          "properties": {
+            "component": {
+              "type": "string"
+            },
+            "machine_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "system"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "External OS process / kernel",
+          "required": [
+            "source",
+            "kind"
+          ],
+          "properties": {
+            "source": {
+              "type": "string"
+            },
+            "signal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "external"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "SendDelivery": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Text was injected into the target's input and submitted.",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "delivered"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "task",
+            "status"
+          ],
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "task_note"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The text is in the target's composer and the harness has not been seen\nto start a turn for it. The sender must not resend: the text is already\nthere, so a second paste doubles it. Two producers: an idle target that\ndid not start a turn after the Enter retry, and the rollout shim\n(2026-07-21) for wrappers built from 94a090bc/96d0e476, which inserted\ntext without Enter whenever a terminal lens was attached. drop the shim\nproducer once the live session list has no pre-11a0ee25 wrappers;\ntracked by t-mrul6ujx-l1g0.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "inserted"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Target is live but its harness has not reached an input-ready composer.\nThe message is durable pending mail and the idle nudge submits it once\nstartup finishes.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending_startup"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Another submission was in flight on the target, so nothing was\nwritten. The message is durable pending mail and the idle nudge submits\nit when that turn ends. A detached wait's wake used to die here: the\nrefusal read as final and the sleeper slept to its own deadline.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending_busy"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Sender targeted its own session. Nothing was injected.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "rejected_self"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Target is asking a question / showing a selection dialog. Nothing was\ninjected — a send could answer it by accident (codex's rate-limit\ndialog defaults to a model downgrade). The message is recorded as a\npending delivery instead and the idle mail nudge delivers it once the\nquestion clears; to answer the question itself use `tm session answer`.",
+          "required": [
+            "question",
+            "answer_hint",
+            "status"
+          ],
+          "properties": {
+            "question": {
+              "type": "string"
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "answer_hint": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending_question"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The text is in a BUSY target's composer and will be consumed when its\ncurrent turn ends. An agent TUI legitimately holds a pasted line while\nit is mid-turn, so \"no native user-message yet\" is the expected state\nthere, not a parked composer. This used to be reported as a\n`not_submitted` transport error, and roughly two thirds of sends to a\nworking agent hit it: the senders could not tell a delayed delivery from\na failed one and resent the same report two and three times, a full turn\non both sides each time.\n\nThis says the write landed and names what it does not prove: the daemon\nsaw the bytes go out under the PTY writer lock, and did not see a turn\nstart within the confirm window because the target was already in one.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "queued_mid_turn"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "a human has non-empty, unsubmitted terminal input in the target. nothing\nwas injected; the message is recorded as a visible pending delivery.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending_human_attached"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "the provider refused the target's latest turn because its account is\nexhausted. the message is durable mail and will be submitted once a\nlater successful model invocation clears the wedge. agent traffic only:\na direct send from a person is never held this way, because it is the\nthing that produces that invocation.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "reset_at_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending_provider_limit"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "the recipient is paused. automated mail is held in its paused\ndirectory and is delivered, or offered to the person, on resume. A\nperson's own message is never held this way.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "paused"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The same sender put this exact message into this session moments ago, so\nnothing was injected — the words are already in its input.\n\n`client_message_id` cannot catch this. It is minted per invocation, so a\ncommand run twice carries two ids and looks like two unrelated messages\nto every id-keyed check. The duplicate senders actually produce is a\nre-run, not a retry of one request, and every delivery costs the\nrecipient a full turn. See [`crate::recent_sends`].",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "already_delivered"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The recipient coalesces inbound agent messages, and this one joined the\nopen window instead of waking it. It is durable mail with a delivery\ndeadline, and the idle nudge submits the whole window as one prompt.\n\nThis exists because a busy fleet costs its coordinator one model turn\nper inbound message, and every prompt-level instruction to stay quiet\nhas failed: each agent judges its own message worth sending, correctly\nand in isolation, and the bill lands on the owner. So the limit is in\nthe transport. The sender is told the exact landing time and how many\nmessages it is batched with, because a sender that cannot tell a delayed\ndelivery from a failed one resends — which is the same cost again.",
+          "required": [
+            "reason",
+            "window_size",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "deliver_at_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "description": "clock deadline, or none when mail waits for the next wake.",
+              "minimum": 0
+            },
+            "window_size": {
+              "type": "integer",
+              "description": "How many messages are already queued in the same window, this one\nincluded. `1` means it opened the window.",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "throttled"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The target's owner is temporarily unreachable over the fleet (its cloud\nlease lapsed, or it did not acknowledge within the wait). Nothing was\ninjected yet; the send is durably queued as a fleet command and the\nowner applies it on reconnect, running its own safety checks then.\nDistinct from [`SendDelivery::Offline`], which is a terminal refusal\nfor a target its owner reports dead or that no owner claims.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending_offline"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Target is not live. Nothing was injected.",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "offline"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "An agent addressed a session idle past the configured cold-delivery window.\nNothing was injected or stored: waking it re-reads its whole context\nat full price, so the sender must choose that with `--wake-cold`.",
+          "required": [
+            "idle_ms",
+            "status"
+          ],
+          "properties": {
+            "idle_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "cold_target"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "An agent's message that only acknowledges, confirms or reports\nprogress. The global contract forbids that mail; each one costs the\nrecipient a full turn.",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "ack_refused"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "SessionActionKind": {
+      "type": "string",
+      "enum": [
+        "stop",
+        "send",
+        "answer",
+        "command",
+        "spawn",
+        "resume",
+        "respawn",
+        "move",
+        "detach",
+        "wake",
+        "wake_refused",
+        "interrupt",
+        "pause",
+        "unpause",
+        "unattributed_end",
+        "finish"
+      ]
+    },
+    "ActionCause": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Direct command targeting this session",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "direct"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Cascaded termination from an ancestor session",
+          "required": [
+            "ancestor_id",
+            "root_actor",
+            "type"
+          ],
+          "properties": {
+            "ancestor_id": {
+              "type": "string"
+            },
+            "root_actor": {
+              "$ref": "#/$defs/ActionActor"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "cascade"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Inactivity grace expired",
+          "required": [
+            "idle_duration_ms",
+            "type"
+          ],
+          "properties": {
+            "idle_duration_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "idle_timeout"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Interactive terminal window closed and grace period expired",
+          "required": [
+            "grace_ms",
+            "type"
+          ],
+          "properties": {
+            "grace_ms": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "terminal_closed"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Daemon orphan reaper cleaned up an unmanaged/dead wrapper",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "orphan_reaper"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "OS signal delivered from outside tm",
+          "required": [
+            "signal",
+            "type"
+          ],
+          "properties": {
+            "signal": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "external_signal"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Natural process exit",
+          "required": [
+            "exit_code",
+            "type"
+          ],
+          "properties": {
+            "exit_code": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "process_exit"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The session is gone and nothing recorded how. This is the stable\norigin of last resort: it says the origin is unknown instead of\nguessing daemon restart versus external signal.",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "unknown"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ToolStatus": {
+      "type": "string",
+      "enum": [
+        "running",
+        "done"
+      ]
+    },
+    "ToolResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "outcome"
+          ],
+          "properties": {
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "ok"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "outcome"
+          ],
+          "properties": {
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "error"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ModelUsage": {
+      "type": "object",
+      "required": [
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens"
+      ],
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "cached_input_tokens": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "reasoning_output_tokens": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        }
+      }
+    },
+    "QuestionOption": {
+      "type": "object",
+      "required": [
+        "label"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FileChangeKind": {
+      "type": "string",
+      "enum": [
+        "added",
+        "modified",
+        "deleted",
+        "unknown"
+      ]
+    },
+    "FileDiffSummary": {
+      "type": "object",
+      "required": [
+        "path",
+        "additions",
+        "deletions"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "additions": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "deletions": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        }
+      }
+    },
+    "ActorKind": {
+      "type": "string",
+      "enum": [
+        "local_cli",
+        "human_device",
+        "agent_session",
+        "service"
+      ]
+    },
+    "HookSession": {
+      "type": "object",
+      "required": [
+        "id",
+        "provider",
+        "cwd",
+        "scope"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "slug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "the permission set in force: the launch override, else the configured one"
+        }
+      }
+    },
+    "HarnessPayload": {
+      "type": "object",
+      "description": "The normalized input from a provider hook adapter.",
+      "required": [
+        "command",
+        "cwd"
+      ],
+      "properties": {
+        "tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        }
+      }
+    },
+    "ShareCreated": {
+      "type": "object",
+      "description": "A share created on this machine.",
+      "required": [
+        "share_id",
+        "session_id",
+        "kind",
+        "title"
+      ],
+      "properties": {
+        "share_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ShareKind"
+        },
+        "title": {
+          "type": "string"
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ShareKind": {
+      "type": "string",
+      "description": "What kind of share item this is — drives the icon + viewer in the GUI.",
+      "enum": [
+        "Url",
+        "File",
+        "Folder",
+        "Session"
+      ]
+    },
+    "InboxAnswered": {
+      "type": "object",
+      "description": "A person's answer to an inbox question.",
+      "required": [
+        "item_id",
+        "answer"
+      ],
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answer": {
+          "type": "string"
+        }
+      }
+    },
+    "TaskCreate": {
+      "type": "object",
+      "required": [
+        "title",
+        "labels",
+        "global",
+        "actor",
+        "sessions",
+        "lanes"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "priority": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "minimum": 0
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "global": {
+          "type": "boolean"
+        },
+        "launch_actor_kind": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ActorKind"
+            }
+          ]
+        },
+        "actor": {
+          "$ref": "#/$defs/TaskActor"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskSession"
+          }
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskFacts"
+          }
+        },
+        "parent": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/TaskFacts"
+          }
+        }
+      }
+    },
+    "TaskActor": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "grants"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ActorKind"
+        },
+        "id": {
+          "type": "string"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActorGrant"
+          }
+        }
+      }
+    },
+    "TaskSession": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "slug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "launch_lane": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exec_origin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TaskFacts": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "labels",
+        "status",
+        "assignees",
+        "has_slots"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "$ref": "#/$defs/TaskStatus"
+        },
+        "claimed_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_slots": {
+          "type": "boolean"
+        },
+        "slot_lead": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ActorGrant": {
+      "type": "object",
+      "required": [
+        "action",
+        "scope"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/PermissionScope"
+        }
+      }
+    },
+    "PermissionScope": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RelationshipScope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "resource"
+          ],
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/ExplicitResourceKind"
+            },
+            "resource": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "RelationshipScope": {
+      "type": "string",
+      "enum": [
+        "self",
+        "parent",
+        "children",
+        "team",
+        "project",
+        "machine",
+        "network"
+      ]
+    },
+    "ExplicitResourceKind": {
+      "type": "string",
+      "enum": [
+        "machine",
+        "project",
+        "worktree",
+        "task",
+        "session",
+        "spawn_target"
+      ]
+    },
+    "TaskStatus": {
+      "type": "string",
+      "description": "Canonical 5-value status (org-mode's not-done / done split). Every backend's\nricher status maps onto one of these; the raw value is preserved in `extra`\nso nothing is lost on a future round-trip.",
+      "enum": [
+        "open",
+        "in_progress",
+        "blocked",
+        "done",
+        "canceled"
+      ]
+    },
+    "TaskMutation": {
+      "type": "object",
+      "required": [
+        "actor",
+        "sessions",
+        "lanes",
+        "targets",
+        "change"
+      ],
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/TaskActor"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskSession"
+          }
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskFacts"
+          }
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/TaskFacts"
+            }
+          }
+        },
+        "new_parent": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/TaskFacts"
+          }
+        },
+        "change": {}
+      }
+    },
+    "ResumeState": {
+      "type": "object",
+      "required": [
+        "actor",
+        "session",
+        "worktree",
+        "repo"
+      ],
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/ResumeActor"
+        },
+        "session": {
+          "$ref": "#/$defs/ResumeSession"
+        },
+        "worktree": {
+          "$ref": "#/$defs/ResumeWorktree"
+        },
+        "repo": {
+          "$ref": "#/$defs/ResumeRepo"
+        }
+      }
+    },
+    "ResumeActor": {
+      "type": "object",
+      "required": [
+        "kind",
+        "is_human"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ActorKind"
+        },
+        "is_human": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ResumeSession": {
+      "type": "object",
+      "required": [
+        "id",
+        "harness",
+        "cwd"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "slug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness": {
+          "type": "string"
+        },
+        "harness_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "finished_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "minimum": 0
+        },
+        "superseded_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ResumeWorktree": {
+      "type": "object",
+      "required": [
+        "exists",
+        "path"
+      ],
+      "properties": {
+        "exists": {
+          "type": "boolean"
+        },
+        "managed_lifecycle": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ManagedLifecycle"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      }
+    },
+    "ResumeRepo": {
+      "type": "object",
+      "properties": {
+        "primary_checkout": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ManagedLifecycle": {
+      "type": "string",
+      "enum": [
+        "planned",
+        "active",
+        "archive_pending",
+        "archived",
+        "needs_recovery"
+      ]
+    },
+    "TaskUpdated": {
+      "type": "object",
+      "description": "The identity and new state of a committed task.",
+      "required": [
+        "id",
+        "project",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/TaskStatus"
+        },
+        "claimed_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "minimum": 0
+        }
+      }
+    },
+    "AccountLimited": {
+      "type": "object",
+      "description": "A provider account has become rate limited or exhausted.",
+      "required": [
+        "provider",
+        "account",
+        "status"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/AccountStatus"
+        },
+        "reset_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "minimum": 0
+        }
+      }
+    },
+    "AccountStatus": {
+      "type": "string",
+      "enum": [
+        "active",
+        "credits",
+        "low",
+        "rate_limited",
+        "quota_exceeded",
+        "paused",
+        "signed_out",
+        "unknown"
+      ]
+    },
+    "MachinePressure": {
+      "type": "object",
+      "description": "A resource crossed its machine admission threshold.",
+      "required": [
+        "machine",
+        "resource",
+        "value",
+        "threshold"
+      ],
+      "properties": {
+        "machine": {
+          "type": "string"
+        },
+        "resource": {
+          "$ref": "#/$defs/PressureResource"
+        },
+        "value": {
+          "type": "number",
+          "format": "double"
+        },
+        "threshold": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "PressureResource": {
+      "type": "string",
+      "enum": [
+        "load_per_core",
+        "available_memory_mib",
+        "free_disk_gib",
+        "home_free_disk_gib"
+      ]
+    },
+    "Schedule": {
+      "type": "object",
+      "description": "The local scheduler selected this hook to run.",
+      "required": [
+        "machine"
+      ],
+      "properties": {
+        "machine": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

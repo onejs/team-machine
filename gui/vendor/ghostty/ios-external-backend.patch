@@ -1,0 +1,1244 @@
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 5ec1885b0..82696b4e5 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -459,6 +459,21 @@ typedef union {
+   ghostty_platform_ios_s ios;
+ } ghostty_platform_u;
+
++typedef enum {
++  GHOSTTY_BACKEND_EXEC = 0,
++  GHOSTTY_BACKEND_EXTERNAL = 1,
++} ghostty_backend_type_e;
++
++typedef void (*ghostty_write_callback_fn)(ghostty_surface_t surface,
++                                          const char* data,
++                                          size_t len);
++
++typedef void (*ghostty_resize_callback_fn)(ghostty_surface_t surface,
++                                           uint16_t cols,
++                                           uint16_t rows,
++                                           uint32_t width_px,
++                                           uint32_t height_px);
++
+ typedef enum {
+   GHOSTTY_SURFACE_CONTEXT_WINDOW = 0,
+   GHOSTTY_SURFACE_CONTEXT_TAB = 1,
+@@ -478,6 +493,9 @@ typedef struct {
+   const char* initial_input;
+   bool wait_after_command;
+   ghostty_surface_context_e context;
++  ghostty_backend_type_e backend_type;
++  ghostty_write_callback_fn write_callback;
++  ghostty_resize_callback_fn resize_callback;
+ } ghostty_surface_config_s;
+
+ typedef struct {
+@@ -1110,6 +1128,7 @@ GHOSTTY_API bool ghostty_surface_needs_confirm_quit(ghostty_surface_t);
+ GHOSTTY_API bool ghostty_surface_process_exited(ghostty_surface_t);
+ GHOSTTY_API void ghostty_surface_refresh(ghostty_surface_t);
+ GHOSTTY_API void ghostty_surface_draw(ghostty_surface_t);
++GHOSTTY_API void ghostty_surface_draw_now(ghostty_surface_t);
+ GHOSTTY_API void ghostty_surface_set_content_scale(ghostty_surface_t, double, double);
+ GHOSTTY_API void ghostty_surface_set_focus(ghostty_surface_t, bool);
+ GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
+@@ -1126,6 +1145,9 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
+                                                    ghostty_input_key_s,
+                                                    ghostty_binding_flags_e*);
+ GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
++GHOSTTY_API void ghostty_surface_write_output(ghostty_surface_t,
++                                               const char*,
++                                               uintptr_t);
+ GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
+ GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
+ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
+diff --git a/src/Surface.zig b/src/Surface.zig
+index dfc3a50ea..91df04284 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -635,38 +635,40 @@ pub fn init(
+     // This separate block ({}) is important because our errdefers must
+     // be scoped here to be valid.
+     {
+-        var env = rt_surface.defaultTermioEnv() catch |err| env: {
+-            // If an error occurs, we don't want to block surface startup.
+-            log.warn("error getting env map for surface err={}", .{err});
+-            break :env internal_os.getEnvMap(alloc) catch
+-                std.process.EnvMap.init(alloc);
+-        };
+-        errdefer env.deinit();
++        var io_backend: termio.Backend = if (@hasDecl(apprt.runtime.Surface, "usesExternalBackend") and
++            rt_surface.usesExternalBackend())
++            try rt_surface.getTermioBackend(alloc)
++        else exec: {
++            var env = rt_surface.defaultTermioEnv() catch |err| fallback: {
++                log.warn("error getting env map for surface err={}", .{err});
++                break :fallback internal_os.getEnvMap(alloc) catch
++                    std.process.EnvMap.init(alloc);
++            };
++            errdefer env.deinit();
+
+-        // don't leak GHOSTTY_LOG to any subprocesses
+-        env.remove("GHOSTTY_LOG");
++            env.remove("GHOSTTY_LOG");
+
+-        var buf: [18]u8 = undefined;
+-        try env.put(
+-            "GHOSTTY_SURFACE_ID",
+-            std.fmt.bufPrint(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
+-        );
++            var buf: [18]u8 = undefined;
++            try env.put(
++                "GHOSTTY_SURFACE_ID",
++                std.fmt.bufPrint(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
++            );
+
+-        // Initialize our IO backend
+-        var io_exec = try termio.Exec.init(alloc, .{
+-            .command = command,
+-            .env = env,
+-            .env_override = config.env,
+-            .shell_integration = config.@"shell-integration",
+-            .shell_integration_features = config.@"shell-integration-features",
+-            .cursor_blink = config.@"cursor-style-blink",
+-            .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
+-            .resources_dir = global_state.resources_dir.host(),
+-            .term = config.term,
+-            .rt_pre_exec_info = .init(config),
+-            .rt_post_fork_info = .init(config),
+-        });
+-        errdefer io_exec.deinit();
++            break :exec .{ .exec = try termio.Exec.init(alloc, .{
++                .command = command,
++                .env = env,
++                .env_override = config.env,
++                .shell_integration = config.@"shell-integration",
++                .shell_integration_features = config.@"shell-integration-features",
++                .cursor_blink = config.@"cursor-style-blink",
++                .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
++                .resources_dir = global_state.resources_dir.host(),
++                .term = config.term,
++                .rt_pre_exec_info = .init(config),
++                .rt_post_fork_info = .init(config),
++            }) };
++        };
++        errdefer io_backend.deinit();
+
+         // Initialize our IO mailbox
+         var io_mailbox = try termio.Mailbox.initSPSC(alloc);
+@@ -676,7 +678,7 @@ pub fn init(
+             .size = size,
+             .full_config = config,
+             .config = try termio.Termio.DerivedConfig.init(alloc, config),
+-            .backend = .{ .exec = io_exec },
++            .backend = io_backend,
+             .mailbox = io_mailbox,
+             .renderer_state = &self.renderer_state,
+             .renderer_wakeup = render_thread.wakeup,
+@@ -719,19 +721,35 @@
+     try renderer_impl.finalizeSurfaceInit(rt_surface);
+ 
++    // zig defaults to a 16 MiB stack per thread, which exhausts iOS virtual
++    // stack space and fails pthread_create with EAGAIN. join any spawned
++    // thread on errdefer so renderer_thr never dereferences freed state.
++    const thread_stack_size: usize = if (comptime builtin.os.tag == .ios)
++        2 * 1024 * 1024
++    else
++        std.Thread.SpawnConfig.default_stack_size;
++
+     // Start our renderer thread
+     self.renderer_thr = try std.Thread.spawn(
+-        .{},
++        .{ .stack_size = thread_stack_size },
+         rendererpkg.Thread.threadMain,
+         .{&self.renderer_thread},
+     );
++    errdefer {
++        self.renderer_thread.stop.notify() catch {};
++        self.renderer_thr.join();
++    }
+     self.renderer_thr.setName("renderer") catch {};
+ 
+     // Start our IO thread
+     self.io_thr = try std.Thread.spawn(
+-        .{},
++        .{ .stack_size = thread_stack_size },
+         termio.Thread.threadMain,
+         .{ &self.io_thread, &self.io },
+     );
++    errdefer {
++        self.io_thread.stop.notify() catch {};
++        self.io_thr.join();
++    }
+     self.io_thr.setName("io") catch {};
+ 
+     // Determine our initial window size if configured. We need to do this
+@@ -1312,6 +1330,7 @@ fn childExitedAbnormally(
+     // Build up our command for the error message
+     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
+         .exec => |*exec| exec.subprocess.args,
++        .external => &.{},
+     });
+     const runtime_str = try std.fmt.allocPrint(alloc, "{d} ms", .{info.runtime_ms});
+
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index ad20cf465..2a317ea8f 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -15,6 +15,7 @@ const input = @import("../input.zig");
+ const internal_os = @import("../os/main.zig");
+ const renderer = @import("../renderer.zig");
+ const terminal = @import("../terminal/main.zig");
++const termio = @import("../termio.zig");
+ const CoreApp = @import("../App.zig");
+ const CoreInspector = @import("../inspector/main.zig").Inspector;
+ const CoreSurface = @import("../Surface.zig");
+@@ -416,10 +417,36 @@ pub const Surface = struct {
+     cursor_pos: apprt.CursorPos,
+     inspector: ?*Inspector = null,
+
++    /// The backend type for the terminal I/O.
++    backend_type: BackendType = .exec,
++
++    /// Write callback for external backend.
++    write_callback: ?*const fn (
++        surface: *Surface,
++        data: [*]const u8,
++        len: usize,
++    ) callconv(.c) void = null,
++
++    resize_callback: ?*const fn (
++        surface: *Surface,
++        cols: u16,
++        rows: u16,
++        width_px: u32,
++        height_px: u32,
++    ) callconv(.c) void = null,
++
+     /// The current title of the surface. The embedded apprt saves this so
+     /// that getTitle works without the implementer needing to save it.
+     title: ?[:0]const u8 = null,
+
++    /// The backend type for the terminal I/O.
++    pub const BackendType = enum(c_int) {
++        /// Execute a subprocess with a PTY (default).
++        exec = 0,
++        /// External data source (e.g., SSH, serial). Data is fed via API.
++        external = 1,
++    };
++
+     /// Surface initialization options.
+     pub const Options = extern struct {
+         /// The platform that this surface is being initialized for and
+@@ -461,6 +488,28 @@ pub const Surface = struct {
+
+         /// Context for the new surface
+         context: apprt.surface.NewSurfaceContext = .window,
++
++        /// The backend type for the terminal I/O.
++        /// Default is exec (subprocess with PTY).
++        backend_type: BackendType = .exec,
++
++        /// Callback for the external backend when the terminal wants to
++        /// send data (e.g., user keyboard input). The embedder should send
++        /// this data to the external source (e.g., SSH connection).
++        /// Only used when backend_type is .external.
++        write_callback: ?*const fn (
++            surface: *Surface,
++            data: [*]const u8,
++            len: usize,
++        ) callconv(.c) void = null,
++
++        resize_callback: ?*const fn (
++            surface: *Surface,
++            cols: u16,
++            rows: u16,
++            width_px: u32,
++            height_px: u32,
++        ) callconv(.c) void = null,
+     };
+
+     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+@@ -475,6 +524,9 @@ pub const Surface = struct {
+             },
+             .size = .{ .width = 800, .height = 600 },
+             .cursor_pos = .{ .x = -1, .y = -1 },
++            .backend_type = opts.backend_type,
++            .write_callback = opts.write_callback,
++            .resize_callback = opts.resize_callback,
+         };
+
+         // Add ourselves to the list of surfaces on the app.
+@@ -607,6 +659,45 @@ pub const Surface = struct {
+         self.core_surface.deinit();
+     }
+
++    /// Returns the termio backend configuration for this surface.
++    /// This is called by the core Surface during initialization.
++    pub fn getTermioBackend(self: *Surface, alloc: std.mem.Allocator) !termio.Backend {
++        return switch (self.backend_type) {
++            .exec => .{ .exec = undefined }, // Exec requires separate initialization
++            .external => .{
++                .external = try termio.External.init(alloc, .{
++                    .write_callback = if (self.write_callback != null) struct {
++                        fn wrapper(data: []const u8, userdata: ?*anyopaque) void {
++                            const surface: *Surface = @ptrCast(@alignCast(userdata));
++                            const callback = surface.write_callback.?;
++                            callback(surface, data.ptr, data.len);
++                        }
++                    }.wrapper else null,
++                    .write_userdata = self,
++                    .resize_callback = if (self.resize_callback != null) struct {
++                        fn wrapper(
++                            cols: u16,
++                            rows: u16,
++                            width_px: u32,
++                            height_px: u32,
++                            userdata: ?*anyopaque,
++                        ) void {
++                            const surface: *Surface = @ptrCast(@alignCast(userdata));
++                            const callback = surface.resize_callback.?;
++                            callback(surface, cols, rows, width_px, height_px);
++                        }
++                    }.wrapper else null,
++                    .resize_userdata = self,
++                }),
++            },
++        };
++    }
++
++    /// Returns true if this surface uses an external backend.
++    pub fn usesExternalBackend(self: *const Surface) bool {
++        return self.backend_type == .external;
++    }
++
+     /// Initialize the inspector instance. A surface can only have one
+     /// inspector at any given time, so this will return the previous inspector
+     /// if it was already initialized.
+@@ -774,6 +865,14 @@ pub const Surface = struct {
+         };
+     }
+
++    /// Request an immediate, non-coalescing frame on the renderer thread.
++    /// Platform display links use this instead of drawing on the UI thread.
++    pub fn drawNow(self: *Surface) void {
++        self.core_surface.renderer_thread.draw_now.notify() catch |err| {
++            log.err("error in draw now err={}", .{err});
++        };
++    }
++
+     pub fn updateContentScale(self: *Surface, x: f64, y: f64) void {
+         // We are an embedded API so the caller can send us all sorts of
+         // garbage. We want to make sure that the float values are valid
+@@ -1691,6 +1790,11 @@ pub const CAPI = struct {
+         surface.draw();
+     }
+
++    /// Request an immediate frame via the renderer thread's draw-now signal.
++    export fn ghostty_surface_draw_now(surface: *Surface) void {
++        surface.drawNow();
++    }
++
+     /// Update the size of a surface. This will trigger resize notifications
+     /// to the pty and the renderer.
+     export fn ghostty_surface_set_size(surface: *Surface, w: u32, h: u32) void {
+@@ -1822,6 +1926,28 @@ pub const CAPI = struct {
+         surface.textCallback(ptr[0..len]);
+     }
+
++    /// Write data directly to the terminal output. This feeds data to the
++    /// terminal emulator as if it came from a subprocess/PTY. This is the
++    /// counterpart to ghostty_surface_text (which sends input TO a subprocess).
++    ///
++    /// Use this for external data sources like SSH connections, serial ports,
++    /// or any scenario where terminal output data comes from outside the
++    /// normal subprocess flow.
++    ///
++    /// The data should be raw terminal output including any escape sequences.
++    /// This function processes the data through the terminal emulator and
++    /// triggers a render.
++    export fn ghostty_surface_write_output(
++        surface: *Surface,
++        ptr: [*]const u8,
++        len: usize,
++    ) void {
++        // Embedders must call this off their UI thread. Parsing here mirrors
++        // Ghostty's manual Termio API while leaving the IO mailbox consumer
++        // free to deliver replies generated by terminal queries.
++        surface.core_surface.io.processOutput(ptr[0..len]);
++    }
++
+     /// Set the preedit text for the surface. This is used for IME
+     /// composition. If the length is 0, then the preedit text is cleared.
+     export fn ghostty_surface_preedit(
+diff --git a/src/config/Config.zig b/src/config/Config.zig
+index 13f78eea6..d2c324a84 100644
+--- a/src/config/Config.zig
++++ b/src/config/Config.zig
+@@ -4009,10 +4009,17 @@ fn writeConfigTemplate(path: []const u8) !void {
+ /// The legacy `config` file (without extension) is first loaded,
+ /// then `config.ghostty`.
+ pub fn loadDefaultFiles(self: *Config, alloc: Allocator) !void {
+-    // Load XDG first
+-    const legacy_xdg_path = try file_load.legacyDefaultXdgPath(alloc);
++    // iOS has no passwd-backed home directory. Embedded apps provide their
++    // configuration explicitly, so there are no default files to load.
++    const legacy_xdg_path = file_load.legacyDefaultXdgPath(alloc) catch |err| switch (err) {
++        error.NoHomeDir => return,
++        else => return err,
++    };
+     defer alloc.free(legacy_xdg_path);
+-    const xdg_path = try file_load.defaultXdgPath(alloc);
++    const xdg_path = file_load.defaultXdgPath(alloc) catch |err| switch (err) {
++        error.NoHomeDir => return,
++        else => return err,
++    };
+     defer alloc.free(xdg_path);
+     const xdg_loaded: bool = xdg_loaded: {
+         const legacy_xdg_action = self.loadOptionalFile(alloc, legacy_xdg_path);
+diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
+index 6c7432d..bb53a37 100644
+--- a/src/renderer/Metal.zig
++++ b/src/renderer/Metal.zig
+@@ -61,6 +61,8 @@ max_texture_size: u32,
+ /// We start an AutoreleasePool before `drawFrame` and end it afterwards.
+ autorelease_pool: ?*objc.AutoreleasePool = null,
+
++pending_shader_format: ?mtl.MTLPixelFormat = null,
++
+ pub fn init(alloc: Allocator, opts: rendererpkg.Options) !Metal {
+     comptime switch (builtin.os.tag) {
+         .macos, .ios => {},
+@@ -156,6 +158,10 @@ pub fn init(alloc: Allocator, opts: rendererpkg.Options) !Metal {
+ }
+
+ pub fn deinit(self: *Metal) void {
++    self.layer.setDisplayCallback(null, null);
++    if (comptime builtin.os.tag == .ios) {
++        self.layer.layer.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
++    }
+     self.queue.release();
+     self.device.release();
+     self.layer.release();
+@@ -169,6 +175,10 @@ pub fn loopEnter(self: *Metal) void {
+     );
+ }
+
++pub fn loopExit(self: *Metal) void {
++    self.layer.setDisplayCallback(null, null);
++}
++
+ fn displayCallback(renderer: *Renderer) align(8) void {
+     renderer.drawFrame(true) catch |err| {
+         log.warn("Error drawing frame in display callback, err={}", .{err});
+@@ -193,23 +203,23 @@ pub fn drawFrameEnd(self: *Metal) void {
+ }
+
+ pub fn initShaders(
+-    self: *const Metal,
++    self: *Metal,
+     alloc: Allocator,
+     custom_shaders: []const [:0]const u8,
+-) !shaders.Shaders {
+-    return try shaders.Shaders.init(
+-        alloc,
+-        self.device,
+-        custom_shaders,
+-        // Using an `*_srgb` pixel format makes Metal gamma encode
+-        // the pixels written to it *after* blending, which means
+-        // we get linear alpha blending rather than gamma-incorrect
+-        // blending.
+-        if (self.blending.isLinear())
+-            mtl.MTLPixelFormat.bgra8unorm_srgb
+-        else
+-            mtl.MTLPixelFormat.bgra8unorm,
+-    );
++) !?shaders.Shaders {
++    // An sRGB render target encodes the output after blending, giving linear
++    // alpha blending rather than blending in gamma space.
++    const pixel_format: mtl.MTLPixelFormat = if (self.blending.isLinear())
++        .bgra8unorm_srgb
++    else
++        .bgra8unorm;
++    const notify_layer = if (self.pending_shader_format != pixel_format) self.layer.layer else null;
++    const builtin_shaders = try shaders.acquireBuiltin(self.device, pixel_format, notify_layer) orelse {
++        self.pending_shader_format = pixel_format;
++        return null;
++    };
++    self.pending_shader_format = null;
++    return shaders.Shaders.init(alloc, self.device, builtin_shaders, custom_shaders, pixel_format);
+ }
+
+ /// Get the current size of the runtime surface.
+diff --git a/src/renderer/OpenGL.zig b/src/renderer/OpenGL.zig
+index 4b01da0..1153c87 100644
+--- a/src/renderer/OpenGL.zig
++++ b/src/renderer/OpenGL.zig
+@@ -267,7 +267,7 @@ pub fn initShaders(
+     self: *const OpenGL,
+     alloc: Allocator,
+     custom_shaders: []const [:0]const u8,
+-) !shaders.Shaders {
++) !?shaders.Shaders {
+     _ = alloc;
+     return try shaders.Shaders.init(
+         self.alloc,
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 0f4a294..f600e62 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -217,7 +217,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         has_custom_shaders: bool = false,
+
+         /// Our shader pipelines.
+-        shaders: Shaders,
++        shaders: ?Shaders = null,
+
+         /// The render state we update per loop.
+         terminal_state: terminal.RenderState = .empty,
+@@ -777,16 +777,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 .font_shaper = font_shaper,
+                 .font_shaper_cache = font.ShaperCache.init(),
+
+-                // Shaders (initialized below)
+-                .shaders = undefined,
+-
+                 // Graphics API stuff
+                 .api = api,
+                 .swap_chain = swap_chain,
+                 .display_link = display_link,
+             };
+
+-            try result.initShaders();
++            _ = try result.initShaders();
++            errdefer result.deinitShaders();
+
+             // Ensure our undefined values above are correctly initialized.
+             result.updateFontGridUniforms();
+@@ -830,10 +828,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         }
+
+         fn deinitShaders(self: *Self) void {
+-            self.shaders.deinit(self.alloc);
++            if (self.shaders) |*shaders| shaders.deinit(self.alloc);
++            self.shaders = null;
+         }
+
+-        fn initShaders(self: *Self) !void {
++        fn initShaders(self: *Self) !bool {
+             var arena = ArenaAllocator.init(self.alloc);
+             defer arena.deinit();
+             const arena_alloc = arena.allocator();
+@@ -850,14 +849,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+
+             const has_custom_shaders = custom_shaders.len > 0;
+
+-            var shaders = try self.api.initShaders(
++            const shaders = try self.api.initShaders(
+                 self.alloc,
+                 custom_shaders,
+-            );
+-            errdefer shaders.deinit(self.alloc);
++            ) orelse return false;
+
++            self.deinitShaders();
+             self.shaders = shaders;
+             self.has_custom_shaders = has_custom_shaders;
++            self.reinitialize_shaders = false;
++            return true;
+         }
+
+         /// This is called early right after surface creation.
+@@ -952,7 +953,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             assert(self.swap_chain.defunct);
+
+             // We reinitialize our shaders and our swap chain.
+-            try self.initShaders();
++            _ = try self.initShaders();
+             self.swap_chain = try SwapChain.init(
+                 self.api,
+                 self.has_custom_shaders,
+@@ -980,7 +981,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             // This will mark them as defunct so that they
+             // can't be double-freed or used in draw calls.
+             self.swap_chain.deinit();
+-            self.shaders.deinit(self.alloc);
++            self.deinitShaders();
+         }
+
+         fn displayLinkCallback(
+@@ -1472,11 +1473,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 self.size.screen.width != surface_size.width or
+                 self.size.screen.height != surface_size.height;
+
++            const shaders_changed = self.shaders == null or self.reinitialize_shaders;
++            if (shaders_changed and !try self.initShaders()) return;
++            const shaders = &self.shaders.?;
++
+             // Conditions under which we need to draw the frame, otherwise we
+             // don't need to since the previous frame should be identical.
+             const needs_redraw =
+                 size_changed or
+                 self.cells_rebuilt or
++                shaders_changed or
+                 self.hasAnimations() or
+                 sync;
+
+@@ -1494,16 +1500,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             errdefer self.swap_chain.releaseFrame();
+             // log.debug("drawing frame index={}", .{self.swap_chain.frame_index});
+
+-            // If we need to reinitialize our shaders, do so.
+-            if (self.reinitialize_shaders) {
+-                self.reinitialize_shaders = false;
+-                self.shaders.deinit(self.alloc);
+-                try self.initShaders();
+-            }
+-
+-            // Our shaders should not be defunct at this point.
+-            assert(!self.shaders.defunct);
+-
+             // If we have custom shaders, make sure we have the
+             // custom shader state in our frame state, otherwise
+             // if we have a state but don't need it we remove it.
+@@ -1611,7 +1607,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 //       that we should remove this step and use clear_color.
+                 if (self.bg_image) |img| switch (img) {
+                     .ready => |texture| pass.step(.{
+-                        .pipeline = self.shaders.pipelines.bg_image,
++                        .pipeline = shaders.pipelines.bg_image,
+                         .uniforms = frame.uniforms.buffer,
+                         .buffers = &.{frame.bg_image_buffer.buffer},
+                         .textures = &.{texture},
+@@ -1620,7 +1616,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                     else => {},
+                 } else {
+                     pass.step(.{
+-                        .pipeline = self.shaders.pipelines.bg_color,
++                        .pipeline = shaders.pipelines.bg_color,
+                         .uniforms = frame.uniforms.buffer,
+                         .buffers = &.{ null, frame.cells_bg.buffer },
+                         .draw = .{ .type = .triangle, .vertex_count = 3 },
+@@ -1631,14 +1627,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // to be behind text AND cell backgrounds.
+                 self.images.draw(
+                     &self.api,
+-                    self.shaders.pipelines.image,
++                    shaders.pipelines.image,
+                     &pass,
+                     .kitty_below_bg,
+                 );
+
+                 // Then we draw any opaque cell backgrounds.
+                 pass.step(.{
+-                    .pipeline = self.shaders.pipelines.cell_bg,
++                    .pipeline = shaders.pipelines.cell_bg,
+                     .uniforms = frame.uniforms.buffer,
+                     .buffers = &.{ null, frame.cells_bg.buffer },
+                     .draw = .{ .type = .triangle, .vertex_count = 3 },
+@@ -1647,14 +1643,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // Kitty images between cell backgrounds and text.
+                 self.images.draw(
+                     &self.api,
+-                    self.shaders.pipelines.image,
++                    shaders.pipelines.image,
+                     &pass,
+                     .kitty_below_text,
+                 );
+
+                 // Text.
+                 pass.step(.{
+-                    .pipeline = self.shaders.pipelines.cell_text,
++                    .pipeline = shaders.pipelines.cell_text,
+                     .uniforms = frame.uniforms.buffer,
+                     .buffers = &.{
+                         frame.cells.buffer,
+@@ -1674,7 +1670,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // Kitty images in front of text.
+                 self.images.draw(
+                     &self.api,
+-                    self.shaders.pipelines.image,
++                    shaders.pipelines.image,
+                     &pass,
+                     .kitty_above_text,
+                 );
+@@ -1683,7 +1679,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // because our debug overlay is aligned with the grid.
+                 if (self.overlay != null) self.images.draw(
+                     &self.api,
+-                    self.shaders.pipelines.image,
++                    shaders.pipelines.image,
+                     &pass,
+                     .overlay,
+                 );
+@@ -1694,11 +1690,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // Sync our uniforms.
+                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
+
+-                for (self.shaders.post_pipelines, 0..) |pipeline, i| {
++                for (shaders.post_pipelines, 0..) |pipeline, i| {
+                     defer state.swap();
+
+                     var pass = frame_ctx.renderPass(&.{.{
+-                        .target = if (i < self.shaders.post_pipelines.len - 1)
++                        .target = if (i < shaders.post_pipelines.len - 1)
+                             .{ .texture = state.front_texture }
+                         else
+                             .{ .target = frame.target },
+diff --git a/src/renderer/metal/shaders.zig b/src/renderer/metal/shaders.zig
+index 0be0235..650ceed 100644
+--- a/src/renderer/metal/shaders.zig
++++ b/src/renderer/metal/shaders.zig
+@@ -1,4 +1,5 @@
+ const std = @import("std");
++const dispatch = @import("macos").dispatch;
+ const Allocator = std.mem.Allocator;
+ const macos = @import("macos");
+ const objc = @import("objc");
+@@ -94,6 +95,112 @@ const PipelineCollection = t: {
+     } });
+ };
+
++const BuiltinShaders = struct {
++    library: objc.Object,
++    pipelines: PipelineCollection,
++
++    fn init(device: objc.Object, pixel_format: mtl.MTLPixelFormat) !BuiltinShaders {
++        const library = try initLibrary(device);
++        errdefer library.release();
++
++        var pipelines: PipelineCollection = undefined;
++        var initialized: usize = 0;
++        errdefer inline for (pipeline_descs, 0..) |pipeline, index| {
++            if (index < initialized) @field(pipelines, pipeline[0]).deinit();
++        };
++
++        inline for (pipeline_descs) |pipeline| {
++            @field(pipelines, pipeline[0]) = try pipeline[1].initPipeline(device, library, pixel_format);
++            initialized += 1;
++        }
++
++        return .{ .library = library, .pipelines = pipelines };
++    }
++
++    fn retain(self: BuiltinShaders) BuiltinShaders {
++        _ = self.library.retain();
++        inline for (pipeline_descs) |pipeline| {
++            _ = @field(self.pipelines, pipeline[0]).state.retain();
++        }
++        return self;
++    }
++};
++
++// iOS has one system Metal device. keep the built-in pipelines for each
++// blending pixel format alive across surface mounts.
++var ios_gamma: BuiltinCache = .{ .pixel_format = .bgra8unorm };
++var ios_linear: BuiltinCache = .{ .pixel_format = .bgra8unorm_srgb };
++
++const BuiltinCache = struct {
++    pixel_format: mtl.MTLPixelFormat,
++    mutex: std.Thread.Mutex = .{},
++    group: dispatch.c.dispatch_group_t = null,
++    device: objc.Object = undefined,
++    shaders: ?BuiltinShaders = null,
++
++    fn acquire(self: *BuiltinCache, device: objc.Object, notify_layer: ?objc.Object) !?BuiltinShaders {
++        self.mutex.lock();
++        defer self.mutex.unlock();
++
++        if (self.shaders) |shaders| return shaders.retain();
++        if (self.group == null) {
++            self.group = dispatch.c.dispatch_group_create() orelse return error.MetalFailed;
++            self.device = device.retain();
++            dispatch.c.dispatch_group_async_f(
++                self.group,
++                dispatch.c.dispatch_get_global_queue(dispatch.c.QOS_CLASS_USER_INITIATED, 0),
++                self,
++                &compile,
++            );
++        }
++        if (notify_layer) |layer| {
++            // the layer can outlive a closed surface. teardown clears its
++            // display callback before this notification reaches the main queue.
++            dispatch.c.dispatch_group_notify_f(
++                self.group,
++                dispatch.c.dispatch_get_main_queue(),
++                layer.retain().value,
++                &requestDisplay,
++            );
++        }
++        return null;
++    }
++
++    fn compile(context: ?*anyopaque) callconv(.c) void {
++        const self: *BuiltinCache = @ptrCast(@alignCast(context.?));
++        const pool = objc.AutoreleasePool.init();
++        defer pool.deinit();
++        defer self.device.release();
++
++        const shaders = BuiltinShaders.init(self.device, self.pixel_format) catch |err| {
++            log.err("error compiling iOS Metal pipelines err={}", .{err});
++            return;
++        };
++
++        self.mutex.lock();
++        defer self.mutex.unlock();
++        self.shaders = shaders;
++    }
++
++    fn requestDisplay(context: ?*anyopaque) callconv(.c) void {
++        const layer = objc.Object.fromId(context.?);
++        defer layer.release();
++        layer.msgSend(void, objc.sel("setNeedsDisplay"), .{});
++    }
++};
++
++pub fn acquireBuiltin(
++    device: objc.Object,
++    pixel_format: mtl.MTLPixelFormat,
++    notify_layer: ?objc.Object,
++) !?BuiltinShaders {
++    if (comptime @import("builtin").os.tag != .ios) {
++        return try BuiltinShaders.init(device, pixel_format);
++    }
++    const cache = if (pixel_format == .bgra8unorm_srgb) &ios_linear else &ios_gamma;
++    return try cache.acquire(device, notify_layer);
++}
++
+ /// This contains the state for the shaders used by the Metal renderer.
+ pub const Shaders = struct {
+     library: objc.Object,
+@@ -110,43 +217,17 @@ pub const Shaders = struct {
+     /// of shaders it will just be ignored, to prevent double-free.
+     defunct: bool = false,
+
+-    /// Initialize our shader set.
+-    ///
+-    /// "post_shaders" is an optional list of postprocess shaders to run
+-    /// against the final drawable texture. This is an array of shader source
+-    /// code, not file paths.
+     pub fn init(
+         alloc: Allocator,
+         device: objc.Object,
++        builtin: BuiltinShaders,
+         post_shaders: []const [:0]const u8,
+         pixel_format: mtl.MTLPixelFormat,
+-    ) !Shaders {
+-        const library = try initLibrary(device);
+-        errdefer library.msgSend(void, objc.sel("release"), .{});
+-
+-        var pipelines: PipelineCollection = undefined;
+-
+-        var initialized_pipelines: usize = 0;
+-
+-        errdefer inline for (pipeline_descs, 0..) |pipeline, i| {
+-            if (i < initialized_pipelines) {
+-                @field(pipelines, pipeline[0]).deinit();
+-            }
+-        };
+-
+-        inline for (pipeline_descs) |pipeline| {
+-            @field(pipelines, pipeline[0]) = try pipeline[1].initPipeline(
+-                device,
+-                library,
+-                pixel_format,
+-            );
+-            initialized_pipelines += 1;
+-        }
+-
++    ) Shaders {
+         const post_pipelines: []const Pipeline = initPostPipelines(
+             alloc,
+             device,
+-            library,
++            builtin.library,
+             post_shaders,
+             pixel_format,
+         ) catch |err| err: {
+@@ -156,14 +237,9 @@ pub const Shaders = struct {
+             log.warn("error initializing postprocess shaders err={}", .{err});
+             break :err &.{};
+         };
+-        errdefer if (post_pipelines.len > 0) {
+-            for (post_pipelines) |pipeline| pipeline.deinit();
+-            alloc.free(post_pipelines);
+-        };
+-
+         return .{
+-            .library = library,
+-            .pipelines = pipelines,
++            .library = builtin.library,
++            .pipelines = builtin.pipelines,
+             .post_pipelines = post_pipelines,
+         };
+     }
+diff --git a/src/termio.zig b/src/termio.zig
+index b16885109..f0dab45bb 100644
+--- a/src/termio.zig
++++ b/src/termio.zig
+@@ -23,6 +23,7 @@ const message = @import("termio/message.zig");
+ pub const backend = @import("termio/backend.zig");
+ pub const mailbox = @import("termio/mailbox.zig");
+ pub const Exec = @import("termio/Exec.zig");
++pub const External = @import("termio/External.zig");
+ pub const Options = @import("termio/Options.zig");
+ pub const Termio = @import("termio/Termio.zig");
+ pub const Thread = @import("termio/Thread.zig");
+diff --git a/src/termio/External.zig b/src/termio/External.zig
+new file mode 100644
+index 000000000..355a456ce
+--- /dev/null
++++ b/src/termio/External.zig
+@@ -0,0 +1,210 @@
++//! External implements a termio backend for external data sources.
++//!
++//! Unlike the Exec backend which spawns a subprocess with a PTY, the External
++//! backend receives terminal output data through explicit API calls. This is
++//! useful for scenarios where the data source is external to the process,
++//! such as:
++//!
++//!   - SSH connections where data comes from a remote host
++//!   - Serial port connections
++//!   - Replay/testing scenarios
++//!   - Embedded terminal widgets receiving data from network sources
++//!
++//! The External backend still maintains proper terminal state (modes, cursor,
++//! etc.) and supports bidirectional communication - input from the terminal
++//! (keyboard events) is queued and can be read by the embedder to send to
++//! the external source.
++const External = @This();
++
++const std = @import("std");
++const builtin = @import("builtin");
++const assert = @import("../quirks.zig").inlineAssert;
++const Allocator = std.mem.Allocator;
++const xev = @import("../global.zig").xev;
++const renderer = @import("../renderer.zig");
++const terminal = @import("../terminal/main.zig");
++const termio = @import("../termio.zig");
++const configpkg = @import("../config.zig");
++
++const log = std.log.scoped(.io_external);
++
++/// Configuration for the External backend.
++pub const Config = struct {
++    /// Initial terminal size
++    cols: u16 = 80,
++    rows: u16 = 24,
++
++    /// Callback for when terminal wants to write data (user input).
++    /// The embedder should send this data to the external source (e.g., SSH).
++    /// If null, input is silently discarded.
++    write_callback: ?*const fn (data: []const u8, userdata: ?*anyopaque) void = null,
++    write_userdata: ?*anyopaque = null,
++
++    resize_callback: ?*const fn (
++        cols: u16,
++        rows: u16,
++        width_px: u32,
++        height_px: u32,
++        userdata: ?*anyopaque,
++    ) void = null,
++    resize_userdata: ?*anyopaque = null,
++};
++
++// Log initialization
++const init_log = std.log.scoped(.external_init);
++
++/// The current terminal grid size
++grid_size: renderer.GridSize,
++
++/// The current screen size in pixels
++screen_size: renderer.ScreenSize,
++
++/// Write callback for sending input to external source
++write_callback: ?*const fn (data: []const u8, userdata: ?*anyopaque) void,
++write_userdata: ?*anyopaque,
++
++resize_callback: ?*const fn (
++    cols: u16,
++    rows: u16,
++    width_px: u32,
++    height_px: u32,
++    userdata: ?*anyopaque,
++) void,
++resize_userdata: ?*anyopaque,
++
++/// Initialize the External backend.
++pub fn init(
++    alloc: Allocator,
++    cfg: Config,
++) !External {
++    _ = alloc;
++
++    init_log.info("External backend initializing with {d}x{d}, callback={}", .{
++        cfg.cols,
++        cfg.rows,
++        cfg.write_callback != null,
++    });
++
++    return .{
++        .grid_size = .{
++            .columns = cfg.cols,
++            .rows = cfg.rows,
++        },
++        .screen_size = .{
++            .width = 0,
++            .height = 0,
++        },
++        .write_callback = cfg.write_callback,
++        .write_userdata = cfg.write_userdata,
++        .resize_callback = cfg.resize_callback,
++        .resize_userdata = cfg.resize_userdata,
++    };
++}
++
++pub fn deinit(self: *External) void {
++    self.* = undefined;
++}
++
++/// Initialize terminal state for this backend.
++pub fn initTerminal(self: *External, term: *terminal.Terminal) void {
++    // Set initial size
++    self.resize(.{
++        .columns = term.cols,
++        .rows = term.rows,
++    }, .{
++        .width = term.width_px,
++        .height = term.height_px,
++    }) catch {};
++}
++
++/// Called when entering the IO thread.
++pub fn threadEnter(
++    self: *External,
++    alloc: Allocator,
++    io: *termio.Termio,
++    td: *termio.Termio.ThreadData,
++) !void {
++    _ = self;
++    _ = alloc;
++    _ = io;
++
++    // Initialize thread data for external backend
++    td.backend = .{ .external = .{} };
++
++    log.info("external backend thread entered", .{});
++}
++
++/// Called when exiting the IO thread.
++pub fn threadExit(self: *External, td: *termio.Termio.ThreadData) void {
++    _ = self;
++    assert(td.backend == .external);
++    log.info("external backend thread exiting", .{});
++}
++
++/// Handle focus changes.
++pub fn focusGained(
++    self: *External,
++    td: *termio.Termio.ThreadData,
++    focused: bool,
++) !void {
++    _ = self;
++    _ = td;
++    _ = focused;
++    // External backend doesn't need to do anything special for focus
++}
++
++/// Resize the terminal.
++pub fn resize(
++    self: *External,
++    grid_size: renderer.GridSize,
++    screen_size: renderer.ScreenSize,
++) !void {
++    self.grid_size = grid_size;
++    self.screen_size = screen_size;
++    log.debug("external backend resized to {}x{}", .{ grid_size.columns, grid_size.rows });
++    if (self.resize_callback) |callback| {
++        callback(
++            grid_size.columns,
++            grid_size.rows,
++            screen_size.width,
++            screen_size.height,
++            self.resize_userdata,
++        );
++    }
++}
++
++/// Queue a write to the external source.
++/// This is called when the terminal wants to send data (user input).
++pub fn queueWrite(
++    self: *External,
++    alloc: Allocator,
++    td: *termio.Termio.ThreadData,
++    data: []const u8,
++    linefeed: bool,
++) !void {
++    _ = alloc;
++    _ = td;
++
++    // If we have a write callback, call it
++    if (self.write_callback) |cb| {
++        cb(data, self.write_userdata);
++
++        // If linefeed requested, also send CR
++        if (linefeed) {
++            cb(&[_]u8{'\r'}, self.write_userdata);
++        }
++    } else {
++        log.debug("external write discarded (no callback): {} bytes", .{data.len});
++    }
++}
++
++/// Thread data specific to the External backend.
++pub const ThreadData = struct {
++    // External backend doesn't need thread-specific state currently,
++    // but we keep this struct for consistency with other backends.
++
++    pub fn deinit(self: *ThreadData, alloc: Allocator) void {
++        _ = alloc;
++        self.* = undefined;
++    }
++};
+diff --git a/src/termio/backend.zig b/src/termio/backend.zig
+index c29009acb..7d308d15e 100644
+--- a/src/termio/backend.zig
++++ b/src/termio/backend.zig
+@@ -11,28 +11,38 @@ const ProcessInfo = @import("../pty.zig").ProcessInfo;
+ const WRITE_REQ_PREALLOC = std.math.pow(usize, 2, 5);
+
+ /// The kinds of backends.
+-pub const Kind = enum { exec };
++pub const Kind = enum {
++    /// Exec uses posix exec to run a command with a pty.
++    exec,
++    /// External receives data from an external source (e.g., SSH, serial).
++    external,
++};
+
+ /// Configuration for the various backend types.
+ pub const Config = union(Kind) {
+     /// Exec uses posix exec to run a command with a pty.
+     exec: termio.Exec.Config,
++    /// External receives data from an external source.
++    external: termio.External.Config,
+ };
+
+ /// Backend implementations. A backend is responsible for owning the pty
+ /// behavior and providing read/write capabilities.
+ pub const Backend = union(Kind) {
+     exec: termio.Exec,
++    external: termio.External,
+
+     pub fn deinit(self: *Backend) void {
+         switch (self.*) {
+             .exec => |*exec| exec.deinit(),
++            .external => |*ext| ext.deinit(),
+         }
+     }
+
+     pub fn initTerminal(self: *Backend, t: *terminal.Terminal) void {
+         switch (self.*) {
+             .exec => |*exec| exec.initTerminal(t),
++            .external => |*ext| ext.initTerminal(t),
+         }
+     }
+
+@@ -44,12 +54,14 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.threadEnter(alloc, io, td),
++            .external => |*ext| try ext.threadEnter(alloc, io, td),
+         }
+     }
+
+     pub fn threadExit(self: *Backend, td: *termio.Termio.ThreadData) void {
+         switch (self.*) {
+             .exec => |*exec| exec.threadExit(td),
++            .external => |*ext| ext.threadExit(td),
+         }
+     }
+
+@@ -60,6 +72,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.focusGained(td, focused),
++            .external => |*ext| try ext.focusGained(td, focused),
+         }
+     }
+
+@@ -70,6 +83,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.resize(grid_size, screen_size),
++            .external => |*ext| try ext.resize(grid_size, screen_size),
+         }
+     }
+
+@@ -82,6 +96,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.queueWrite(alloc, td, data, linefeed),
++            .external => |*ext| try ext.queueWrite(alloc, td, data, linefeed),
+         }
+     }
+
+@@ -99,6 +114,7 @@ pub const Backend = union(Kind) {
+                 exit_code,
+                 runtime_ms,
+             ),
++            .external => {},
+         }
+     }
+
+@@ -108,6 +124,7 @@ pub const Backend = union(Kind) {
+     pub fn getProcessInfo(self: *Backend, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
+         return switch (self.*) {
+             .exec => |*exec| exec.getProcessInfo(info),
++            .external => null,
+         };
+     }
+ };
+@@ -115,9 +132,11 @@ pub const Backend = union(Kind) {
+ /// Termio thread data. See termio.ThreadData for docs.
+ pub const ThreadData = union(Kind) {
+     exec: termio.Exec.ThreadData,
++    external: termio.External.ThreadData,
+
+     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
+         switch (self.*) {
+             .exec => |*exec| exec.deinit(alloc),
++            .external => |*ext| ext.deinit(alloc),
+         }
+     }
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -2987,5 +2987,8 @@ pub fn switchScreen(self: *Terminal, key: ScreenSet.Key) !?*Screen {
+                 .rows = self.rows,
+                 .max_scrollback = switch (key) {
+                     .primary => primary.pages.explicit_max_size,
+-                    .alternate => 0,
++                    // the iOS external backend replays retained PTY bytes into
++                    // alternate-screen TUIs such as Claude. keeping this at
++                    // zero makes that history impossible to scroll.
++                    .alternate => primary.pages.explicit_max_size,
+                 },
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index fb3a6b3ff..5e3c90d9a 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -241,10 +241,9 @@ pub const StreamHandler = struct {
+             .cursor_style => try self.setCursorStyle(value),
+             .erase_display_below => self.terminal.eraseDisplay(.below, value),
+             .erase_display_above => self.terminal.eraseDisplay(.above, value),
+-            .erase_display_complete => {
+-                self.terminal.scrollViewport(.{ .bottom = {} });
+-                self.terminal.eraseDisplay(.complete, value);
+-            },
++            // A repaint clears the active screen, but must not pull a user out
++            // of scrollback. Output tail-follow remains config-owned.
++            .erase_display_complete => self.terminal.eraseDisplay(.complete, value),
+             .erase_display_scrollback => self.terminal.eraseDisplay(.scrollback, value),
+             .erase_display_scroll_complete => self.terminal.eraseDisplay(.scroll_complete, value),
+             .erase_line_right => self.terminal.eraseLine(.right, value),

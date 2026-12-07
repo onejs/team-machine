@@ -1,0 +1,5 @@
+.chat-header-glass {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}

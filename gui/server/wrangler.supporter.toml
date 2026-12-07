@@ -1,0 +1,24 @@
+# Supporter fulfillment for the App Store build, separate from the per-owner
+# fleet cloud so self-hosted fleets never ship it. Not deployed: the repo and
+# secret below wait on Nate's approval.
+name = "team-machine-supporter"
+main = "src/supporter/worker.ts"
+compatibility_date = "2026-06-01"
+workers_dev = false
+
+[[routes]]
+pattern = "teammachine.sh/supporter/*"
+zone_name = "teammachine.sh"
+
+[vars]
+# "owner/name" of the repo that receives priority-supporter issues.
+SUPPORTER_ISSUE_REPO = ""
+# "true" accepts Sandbox and Xcode transactions; never set in production.
+SUPPORTER_STOREKIT_TESTING = ""
+# base64 DER of Xcode's StoreKit testing certificate, the anchor for Xcode
+# transactions when testing is on.
+SUPPORTER_XCODE_ROOT_CERT = ""
+
+# Secrets (wrangler secret put --config server/wrangler.supporter.toml):
+# SUPPORTER_ISSUES_GITHUB_TOKEN  fine-grained PAT, issue repo only, Issues: write
+
