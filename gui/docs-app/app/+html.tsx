@@ -10,7 +10,6 @@ export default function Document({ children }: { children: ReactNode }) {
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
         <meta name="theme-color" content="#141417" />
-        <meta name="robots" content="noindex" />
         <link rel="icon" type="image/png" href={favicon} />
         <link rel="apple-touch-icon" href={appleTouchIcon} />
         <meta property="og:site_name" content="Team Machine" />
