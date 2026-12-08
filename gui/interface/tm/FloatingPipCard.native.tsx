@@ -731,6 +731,36 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     },
   )
 
+  const requestCardCapture = useStableCallback(() => {
+    if (captureRequested.current || !fillRef.current || !pos.trash || card3DActive.get() !== 0) return
+    captureRequested.current = true
+    pos.trash.prepare()
+    const count = ++captureCount.current
+    void UI.captureElement(fillRef.current, {
+      rect: { x: 0, y: captureTopPts, width: ef.w, height: tuckedCardH },
+    }).then((shot) => {
+      if (!shot) return
+      if (count === captureCount.current) handleCardSnapshot(shot.image, shot.bounds)
+      else shot.image.close()
+    })
+  })
+
+  // pre-capture the card snapshot, GPU texture, and 3D crumple mesh off the gesture
+  // path right after expand settles so pulling into the trash never stalls mid-drag.
+  useEffect(() => {
+    if (!stackActive || minimized || !contentArmed || !pos.trash) {
+      dropCapture()
+      snapshotMetaRef.current.ready = false
+      return
+    }
+    const timer = setTimeout(() => {
+      if (!trashDragging3DRef.current && !trashThrowingRef.current && pullY.get() === 0) {
+        requestCardCapture()
+      }
+    }, 420)
+    return () => clearTimeout(timer)
+  }, [contentArmed, minimized, pos.trash, pullY, requestCardCapture, stackActive])
+
   const handlePull = useStableCallback((x: number, y: number, pivotX: number, pivotY: number) => {
     if (archiveKey.get() === stackKey || trashThrowingRef.current) return
     if (keyboardPullDistance.current > 0 || (pullY.get() === 0 && keyboardVisible.get())) {
@@ -756,21 +786,9 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       return
     }
 
-    // pre-warm both the card snapshot and the Metal trash scene as soon as a downward-left
-    // drag begins so crossing PULL_DETACH_DISTANCE hands off with zero encode/init stall.
-    if (!captureRequested.current && y >= 12 && x <= -4 && fillRef.current && card3DActive.get() === 0) {
-      captureRequested.current = true
-      pos.trash?.prepare()
-      const count = ++captureCount.current
-      void UI.captureElement(fillRef.current, {
-        rect: { x: 0, y: captureTopPts, width: ef.w, height: tuckedCardH },
-      }).then((shot) => {
-        if (!shot) return
-        if (count === captureCount.current) handleCardSnapshot(shot.image, shot.bounds)
-        else shot.image.close()
-      })
-    } else if (y === 0) {
-      dropCapture()
+    // fallback if the user starts dragging before the post-expand pre-capture finishes.
+    if (!captureRequested.current && y >= 12 && x <= -4) {
+      requestCardCapture()
     }
     Values.batch(() => {
       pullPivotX.set(pivotX)
@@ -839,7 +857,6 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   })
 
   const handlePullRelease = useStableCallback((x: number, y: number, cancelled: boolean) => {
-    dropCapture()
     pullDetached.current = false
     pullArmed.current = false
     if (trashHoldTimerRef.current !== undefined) {
@@ -855,7 +872,6 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     lastCrumpleTargetRef.current = 0
     lastFingerRef.current.t = 0
     smoothVelRef.current = { vx: 0, vy: 0 }
-    snapshotMetaRef.current.ready = false
     clearHideUiKitRaf()
 
     const keyboardDistance = keyboardPullDistance.current
@@ -870,6 +886,8 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       archiveKey.get() !== stackKey &&
       pos.trash
     ) {
+      dropCapture()
+      snapshotMetaRef.current.ready = false
       trashThrowingRef.current = true
       const alreadyPresented = card3DActive.get() > 0
       const hideUiKitForThrow = () => {

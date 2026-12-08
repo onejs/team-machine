@@ -985,7 +985,7 @@ export function createPipTrashWorld({
       prevHeldX = wx
       prevHeldY = wy
       hasPrevHeld = true
-      presentCountdown = 2
+      presentCountdown = 4
       dragCardStepped = false
       ensureDragCardEntity()
       writeDragCardTransform()
@@ -1102,7 +1102,7 @@ export function createPipTrashWorld({
     )
 
     phase = 'flying'
-    presentCountdown = waitForPresent ? 2 : 0
+    presentCountdown = waitForPresent ? 4 : 0
     targetSlide = 1
     armedTarget = 0.25
     flightElapsed = 0
