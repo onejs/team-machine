@@ -1,13 +1,7 @@
-//! Ordinary `tm stop` must not silently abandon a lead's live work
-//! (t-mvf65550-fnq0): an agent stopping a session that owns open tasks or
-//! live children is refused unless it names a live `--successor` to inherit
-//! them or passes `--orphan-ok`. A person stopping deliberately is never
-//! refused.
-//!
-//! Everything here runs against an isolated home with its own daemon, using
-//! real sessions: agent-actor stops run nested (`tm run --wait -- tm stop …`)
-//! so they carry genuine agent credentials, and person-actor stops run from
-//! the test shell.
+//! an agent stopping a session that owns open tasks or live children is refused
+//! unless it names a live `--successor` or passes `--orphan-ok`; a person is never
+//! refused. agent-actor stops run nested (`tm run --wait -- tm stop …`) to carry
+//! real agent credentials.
 
 #[path = "support/daemon.rs"]
 mod daemon_support;
@@ -37,8 +31,6 @@ fn sandbox(tag: &str) -> PathBuf {
     path
 }
 
-/// Permission sets every session in the fixture launches under, plus the
-/// local CLI principal that lets the test shell drive spawn and stop.
 fn install_permissions(home: &Path) {
     fs::create_dir_all(home.join("config/permissions")).expect("permission directory");
     fs::create_dir_all(home.join("config/principals")).expect("principal directory");
@@ -52,6 +44,7 @@ fn install_permissions(home: &Path) {
         "schema: 1\nkind: local_cli\npermissions: global:launcher\n",
     )
     .expect("local CLI principal");
+    support::tree_fixture::convert(&home.join("config"));
 }
 
 fn isolated_tm_command(home: &Path) -> Command {
@@ -65,8 +58,7 @@ fn isolated_tm_command(home: &Path) -> Command {
         .env("TM_HOME", home)
         .env("HOME", home)
         .env("CODEX_HOME", home.join("codex-empty"));
-    // the test's own launch context must not leak into the fixture (this only
-    // bites when the suite itself runs inside a wrapped session).
+    // keep the suite's own launch context out of the fixture.
     for key in [
         "TM_SESSION",
         "TM_TOKEN",
@@ -180,7 +172,6 @@ fn combined(output: &Output) -> String {
     )
 }
 
-/// Spawn a long-lived inline worker; returns its session id.
 fn spawn_worker(home: &Path, parent: Option<&str>) -> String {
     let mut args = vec![
         "run",
@@ -216,8 +207,7 @@ fn spawn_worker(home: &Path, parent: Option<&str>) -> String {
         .to_string()
 }
 
-/// Run `tm stop …` as an agent session: the nested `tm run --wait` carries
-/// genuine agent credentials, the shape that orphaned the leads.
+/// the nested `tm run --wait` carries genuine agent credentials.
 fn agent_stop(home: &Path, args: &[&str]) -> Output {
     let mut stop = vec!["stop"];
     stop.extend_from_slice(args);
@@ -306,10 +296,7 @@ fn session_parent(home: &Path, id: &str) -> Option<String> {
         .and_then(|row| row["parent_id"].as_str().map(str::to_string))
 }
 
-/// A stopped session converges to answering a person stop with "already
-/// stopped". The wrapper can still be mid-teardown when the first check
-/// lands (its cleanup owns the session identity briefly), so await the
-/// converged answer with a deadline instead of asserting one probe.
+/// the wrapper may still be mid-teardown on the first check, so await the converged answer.
 fn assert_stopped(home: &Path, id: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -330,9 +317,6 @@ fn assert_stopped(home: &Path, id: &str) {
     }
 }
 
-/// An agent stopping a lead that owns open tasks and live children is
-/// refused; the refusal changes nothing. A worker with neither stops fine
-/// (negative control), and a person stopping the same lead proceeds.
 #[test]
 fn agent_stop_refuses_orphaning_lead_but_allows_clean_and_person_stops() {
     let home = sandbox("refuse");
@@ -347,9 +331,6 @@ fn agent_stop_refuses_orphaning_lead_but_allows_clean_and_person_stops() {
     let child_owned = create_global_task(&home, "child work");
     claim_task_for(&home, &child_owned, &child);
 
-    // the incident shape: an agent stops a lead with open tasks and a live
-    // child. refused, naming the work, both escape hatches, and the gapless
-    // way to move a lead.
     let refused = agent_stop(&home, &[&parent]);
     let text = combined(&refused);
     assert!(
@@ -367,7 +348,6 @@ fn agent_stop_refuses_orphaning_lead_but_allows_clean_and_person_stops() {
     ] {
         assert!(text.contains(token), "refusal must name {token}: {text}");
     }
-    // refusal changes nothing: holders keep their claims, everyone lives.
     assert_eq!(task_holder(&home, &owned).as_deref(), Some(parent.as_str()));
     assert_eq!(
         task_holder(&home, &child_owned).as_deref(),
@@ -376,8 +356,6 @@ fn agent_stop_refuses_orphaning_lead_but_allows_clean_and_person_stops() {
     assert_live(&home, &parent);
     assert_live(&home, &child);
 
-    // negative control: the same agent stops a worker with no tasks and no
-    // children exactly as before.
     let output = agent_stop(&home, &[&clean]);
     assert!(
         output.status.success(),
@@ -386,7 +364,6 @@ fn agent_stop_refuses_orphaning_lead_but_allows_clean_and_person_stops() {
     );
     assert_stopped(&home, &clean);
 
-    // a person stopping the same lead deliberately is never refused.
     let output = run_tm(&home, &["stop", &parent]);
     assert!(
         output.status.success(),
@@ -397,9 +374,6 @@ fn agent_stop_refuses_orphaning_lead_but_allows_clean_and_person_stops() {
     assert_stopped(&home, &child);
 }
 
-/// `--successor` moves the stopped session's open claims and live children
-/// to a live session before stopping; the moved children keep their own
-/// claims. `--orphan-ok` stops anyway.
 #[test]
 fn agent_stop_successor_moves_tasks_and_children() {
     let home = sandbox("successor");
@@ -418,8 +392,6 @@ fn agent_stop_successor_moves_tasks_and_children() {
     let lone_owned = create_global_task(&home, "lone work");
     claim_task_for(&home, &lone_owned, &loner);
 
-    // the lead's claim moves to the successor and its child is adopted; the
-    // adopted child keeps its own claim because it survives.
     let output = agent_stop(&home, &["--successor", &successor, &parent]);
     let text = combined(&output);
     assert!(
@@ -446,7 +418,6 @@ fn agent_stop_successor_moves_tasks_and_children() {
     assert_live(&home, &child);
     assert_stopped(&home, &parent);
 
-    // a childless task owner transfers claims alone.
     let output = agent_stop(&home, &["--successor", &heir, &loner]);
     assert!(
         output.status.success(),
@@ -459,7 +430,6 @@ fn agent_stop_successor_moves_tasks_and_children() {
     );
     assert_stopped(&home, &loner);
 
-    // explicit orphan intent stops anyway.
     let output = agent_stop(&home, &["--orphan-ok", &child]);
     assert!(
         output.status.success(),
@@ -468,7 +438,6 @@ fn agent_stop_successor_moves_tasks_and_children() {
     );
     assert_stopped(&home, &child);
 
-    // cleanup: deliberate person stops, never refused.
     for id in [&successor, &heir] {
         let output = run_tm(&home, &["stop", id]);
         assert!(

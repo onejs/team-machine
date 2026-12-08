@@ -56,7 +56,6 @@ async fn build_combined_projects(state: &AppState) -> Vec<ProjectRecord> {
     })
     .await
     .unwrap_or_default();
-    // Each peer reports the same configured-only inventory from its own disk.
     let inventories = state.peer_inventories.read().await;
     for inventory in inventories.values() {
         for project in &inventory.projects {
@@ -65,9 +64,7 @@ async fn build_combined_projects(state: &AppState) -> Vec<ProjectRecord> {
             }
         }
     }
-    // A participant has no peer inventories; the cloud projection carries the
-    // same configured-project rows instead. /api/projects gains the fleet the
-    // way /api/machines already did.
+    // a participant has no peer inventories; the cloud projection carries the same configured-project rows.
     if state.reads_fleet_from_cloud()
         && let Some(mirror) = fleet_mirror_cached(state).await
     {
@@ -206,10 +203,9 @@ pub(super) async fn project_worktrees_handler(
                 .or_else(|| Some(state.machine_id.to_string())),
         ),
     )?;
-    // dirty scans shell out to git per worktree — run them off the async runtime
-    // so a many-worktree repo can't starve the PTY loop, and coalesce the GUI's
-    // burst polls (≈7 identical requests at once) onto one scan. the whole
-    // resolve+scan is inside the cache, so a cache hit does no git work.
+    // dirty scans shell out to git per worktree: run them off the async runtime so a many-worktree repo
+    // cannot starve the PTY loop, and coalesce the GUI's burst polls onto one scan. the whole resolve+scan
+    // is inside the cache, so a hit does no git work.
     let cache_state = state.clone();
     let cache_id = id.clone();
     let worktrees = state
@@ -517,7 +513,6 @@ pub(super) async fn worktree_handler(
                 .or_else(|| Some(state.machine_id.to_string())),
         ),
     )?;
-    // lookup is identity-only; fill the single record's dirty off-thread.
     let worktree = tokio::task::spawn_blocking(move || {
         let mut record = worktree;
         crate::worktrees::fill_dirty(std::slice::from_mut(&mut record));
@@ -723,7 +718,6 @@ async fn perform_remote_removal(
     .map_err(|error| ApiError::bad_request(format!("worktree removal: {error:#}")))
 }
 
-/// a session attaching itself to, or releasing itself from, a worktree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AttachmentOp {
@@ -1000,7 +994,6 @@ pub(super) async fn worktree_authority_handler(
 /// where a retired tree's files and snapshot went, so a failed adoption of its
 /// old path names the recovery location instead of only "no such path".
 fn retired_tree_note(path: &std::path::Path, machine: &str) -> Option<String> {
-    // an absent unrelated checkout must not hide the recovery location.
     let projects = crate::projects::configured_projects_present(Some(machine)).ok()?;
     for project in projects
         .into_iter()
@@ -1285,9 +1278,8 @@ pub(super) async fn worktree_diff_handler(
         .await?;
         return Ok(axum::Json(redact_response(body)?));
     }
-    // the GUI polls this in bursts and the diff costs hundreds of ms; coalesce
-    // concurrent/near-repeat polls onto one computation. the whole resolve+diff
-    // is inside the cache, so a cache hit does no session-gathering or diffing.
+    // the GUI polls this in bursts and the diff costs hundreds of ms: coalesce near-repeat polls onto one
+    // computation, with the whole resolve+diff inside the cache.
     let cache_key = format!("wt:{id}:{:?}:{:?}:{}", q.scope, q.path, q.patches);
     let body = state
         .diff_cache
@@ -1708,25 +1700,17 @@ pub(super) async fn session_servers_handler(
     Ok(axum::Json(out))
 }
 
-/// Idle gap left between dev-server scans. A scan over many listeners takes
-/// several seconds; this gap is applied *after* each scan completes so the
-/// loop never runs back-to-back (which a fixed `interval` shorter than the
-/// scan time would, via `MissedTickBehavior::Burst`).
+/// idle gap left after each dev-server scan completes, so the loop never runs back-to-back.
 const SCAN_IDLE_GAP: Duration = Duration::from_secs(20);
 
-/// How long a previously-detected local server is retained after a scan stops
-/// seeing it. A heavy dev server busy serving proxied traffic can miss the
-/// scan's TCP-gate/HTTP probe (or `lsof` itself can hiccup under load and return
-/// nothing), and a wholesale cache replace would drop the site mid-load — every
-/// in-flight proxy request then 404s ("no such live site"). Holding a port for a
-/// few missed scans past its `last_seen_ms` smooths those transient misses while
-/// still dropping a genuinely-stopped server within a bounded window.
+/// how long a previously-detected local server is retained after a scan stops seeing it. a busy dev
+/// server can miss the scan's probe (or `lsof` can return nothing under load), and a wholesale cache
+/// replace would 404 every in-flight proxy request. a genuinely stopped server still drops within a
+/// bounded window.
 const SCAN_GRACE: Duration = Duration::from_secs(75);
 
-/// Run one local-server scan off the request path (it shells out to `lsof` +
-/// HTTP probes), excluding Team Machine's daemon and capability listeners. The `scan_lock`
-/// coalesces concurrent callers (background loop + any `POST .../scan`) onto
-/// one scan at a time so probe threads never multiply.
+/// run one local-server scan off the request path (it shells out to `lsof` + HTTP probes), excluding
+/// the daemon and capability listeners. `scan_lock` coalesces concurrent callers onto one scan at a time.
 async fn run_scan(state: &AppState) -> Vec<LocalServerRecord> {
     let _guard = state.scan_lock.lock().await;
     let machine_id = state.machine_id.to_string();
@@ -1762,11 +1746,9 @@ pub(super) enum LocalServerDelta {
     },
 }
 
-/// Merge a fresh scan with the previous cache, carrying forward any server the
-/// scan missed this cycle that was seen within [`SCAN_GRACE`]. Fresh records win
-/// (they refresh `last_seen_ms` and any changed fields); a missed server keeps
-/// its old record — and thus its old `last_seen_ms` — so the grace is measured
-/// from the last *real* detection and it eventually drops if it stays gone.
+/// merge a fresh scan with the previous cache, carrying forward servers missed this cycle that were
+/// seen within [`SCAN_GRACE`]. a carried server keeps its old `last_seen_ms`, so the grace is measured
+/// from the last real detection.
 pub(super) fn merge_scan_with_grace(
     previous: &[LocalServerRecord],
     fresh: Vec<LocalServerRecord>,
@@ -1836,8 +1818,6 @@ fn local_server_changed(old: &LocalServerRecord, new: &LocalServerRecord) -> boo
 async fn apply_local_server_scan(state: &AppState, servers: Vec<LocalServerRecord>) {
     let deltas = {
         let mut cache = state.local_servers.write().await;
-        // retain recently-seen servers the scan transiently missed (SCAN_GRACE)
-        // so a busy/slow dev server doesn't flap out of the cache and 404 the proxy.
         let merged = merge_scan_with_grace(&cache, servers, events::now_ms());
         let deltas = local_server_deltas(&cache, &merged);
         *cache = merged;
@@ -1877,10 +1857,8 @@ pub(super) fn next_global_seq(state: &AppState) -> u64 {
         + 1
 }
 
-/// Periodically refresh the local dev-server scan cache. The first scan runs
-/// immediately (so the cache warms within one scan duration of startup),
-/// then a fixed [`SCAN_IDLE_GAP`] is left *after* each scan completes — so a
-/// long scan can never make the loop run continuously.
+/// periodically refresh the local dev-server scan cache: the first scan runs immediately, then a fixed
+/// [`SCAN_IDLE_GAP`] is left after each scan completes.
 pub(super) async fn local_server_scan_loop(state: AppState, self_port: u16) {
     state
         .self_port

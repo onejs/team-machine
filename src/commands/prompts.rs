@@ -10,7 +10,6 @@ use crate::external_codex;
 use crate::session;
 use crate::timeutil;
 
-/// Text output is a bounded summary; `--all` and `--json` print everything.
 const DEFAULT_PROMPTS: usize = 10;
 const DEFAULT_PROMPT_CHARS: usize = 800;
 
@@ -24,11 +23,7 @@ struct PromptEntry {
     ts: String,
     kind: String,
     substantive: bool,
-    /// When this turn is a `/goal …` (or other instruction) relayed via
-    /// `tm send` (or surfaced by the idle nudge), the session that relayed
-    /// it. The `[team-machine] …` relay envelope is stripped from `text` and
-    /// surfaced here instead, so the payload reads as the instruction it is.
-    /// `None` for ordinary turns.
+    /// the session that relayed this `/goal …` (or other instruction) via `tm send` or the idle nudge; its `[team-machine] …` envelope is stripped from `text` and surfaced here. `None` for ordinary turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
     text: String,
@@ -36,10 +31,7 @@ struct PromptEntry {
 
 pub fn run(request: PromptsRequest) -> Result<i32> {
     let id = session::resolve_id(&request.session).unwrap_or_else(|_| request.session.clone());
-    // An explicit native Codex id has a direct filename lookup. Use it
-    // before the daemon like `tm show summary` does: team-machine session ids
-    // never carry the `cx-` prefix, so this cannot shadow a live record,
-    // and it keeps a local archive read from paying a peer round trip.
+    // an explicit native Codex id has a direct filename lookup; use it before the daemon like `tm show summary`. session ids never carry the `cx-` prefix, so it cannot shadow a live record, and a local archive read skips a peer round trip.
     if request.machine.is_none()
         && id.starts_with("cx-")
         && let Some(session) = external_codex::find(&id)?
@@ -66,10 +58,7 @@ pub fn run(request: PromptsRequest) -> Result<i32> {
                     &id,
                     Some(&local_err),
                 );
-                // The daemon only knows team-machine records. A miss falls
-                // through to the native archive like `tm show summary` does, so a
-                // `cx-` id the fast path above missed (or a bare native id)
-                // still resolves. An explicit machine stays authoritative.
+                // the daemon only knows team-machine records; a miss falls through to the native archive, as `tm show summary` does. an explicit machine stays authoritative.
                 if request.machine.is_none()
                     && let Some(session) = external_codex::find(&id)?
                 {
@@ -103,15 +92,10 @@ fn fetch_remote_entries(
     Ok(projected_turn_entries(id, harness, &turns, kind))
 }
 
-/// Turns per remote page. The owner drops tool and assistant rows before
-/// answering, so a page is a few hundred bytes per turn plus prompt text and
-/// stays far under the capability body cap that the whole turn list can pass.
+/// the owner drops tool and assistant rows before answering, so a page stays far under the capability body cap that the whole turn list can pass.
 const PROMPT_PAGE_TURNS: usize = 2000;
 
-/// Walk the owner's turn windows oldest first until a short page. Any page
-/// error fails the read; a partial list is never returned as success. Turn
-/// ids are unique within a session, so a page that repeats an earlier turn
-/// means the owner ignored the window and the walk would never end.
+/// walk the owner's turn windows oldest first until a short page. any page error fails the read; a partial list is never success. turn ids are unique, so a repeated turn means the owner ignored the window and the walk would never end.
 fn collect_turn_pages(
     mut fetch: impl FnMut(usize) -> Result<Vec<crate::turns::Turn>>,
 ) -> Result<Vec<crate::turns::Turn>> {
@@ -119,7 +103,6 @@ fn collect_turn_pages(
     let mut seen = std::collections::HashSet::new();
     loop {
         let page = fetch(turns.len())?;
-        // an owner built before windows answers the whole list for every page
         anyhow::ensure!(
             page.len() <= PROMPT_PAGE_TURNS
                 && page.iter().all(|turn| seen.insert(turn.turn_id.clone())),
@@ -316,12 +299,7 @@ fn prompt_entry(
     kind: &str,
     text: &str,
 ) -> PromptEntry {
-    // A relayed instruction (`/goal …` via `tm send`, or surfaced by the
-    // idle nudge) arrives wrapped in a `[team-machine] …` relay envelope. Strip it
-    // for display and tag the origin; judge substance on the RAW text so the
-    // retrieval predicate (not the titling one) decides — a relayed `/goal` is
-    // substantive, a bare nudge is not. This is the incident fix: `--substantive`
-    // must keep the relayed goal it used to drop.
+    // a relayed instruction arrives wrapped in a `[team-machine] …` envelope: strip it for display and tag the origin, but judge substance on the raw text with the retrieval predicate, so a relayed `/goal` is substantive and a bare nudge is not.
     let (display, origin) = match crate::title::strip_relay_envelope(text) {
         Some(mail) => (mail.payload.to_string(), Some(mail.from.to_string())),
         None => (text.to_string(), None),
@@ -394,8 +372,6 @@ mod tests {
         }
 
         {
-            // an older owner answers the whole list for every page; a list of exactly
-            // one page length is never oversized and never short
             let mut calls = 0;
             let error = collect_turn_pages(|_| {
                 calls += 1;

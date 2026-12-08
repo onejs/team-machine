@@ -1,15 +1,5 @@
-//! `tm app connect` pairs the Team Machine phone app to this machine's
-//! daemon. Prints a `team-machine://connect?...` client link + a scannable QR that
-//! the app's scanner decodes into `{ url(s), token }`.
-//!
-//! This is the **client** pairing primitive (phone-as-UI). It is NOT
-//! `network invite`, which pairs another *machine* into a federation
-//! (`plans/phone-pairing.md`).
-//!
-//! The link carries **multiple candidate URLs** — tailnet first, then LAN — so
-//! the app can happy-eyeballs whichever it can reach (home vs away) without the
-//! user picking a host. Because the QR is a trusted physical pairing channel,
-//! it also pins the machine's X25519 public key for hostile-edge detection.
+//! `tm app connect` pairs the phone app (a client, not `network invite`, which pairs another machine; `plans/phone-pairing.md`) with this daemon: a `team-machine://connect?...` link plus QR decoding to `{ url(s), token }`.
+//! the link carries several candidate URLs (tailnet first, then LAN) so the app can happy-eyeball whichever it reaches, and pins the machine's X25519 public key for hostile-edge detection since the QR is a trusted physical channel.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -38,11 +28,8 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
         refuse_captured_pairing_output(std::env::var_os("TM_SESSION").as_deref())?;
     }
 
-    // Optionally bring the daemon up phone-ready first (bind to LAN/tailnet +
-    // token). Reuses the one launchd install path so behaviour is identical to
-    // `daemon install --bind … --token …`.
+    // optionally bring the daemon up phone-ready first, through the same launchd install path as `daemon install --bind … --token …`.
     if req.setup {
-        // port `None` preserves the existing plist's port (else default).
         let code =
             crate::commands::daemon::install(None, Some(req.bind.clone()), req.token.clone())?;
         if code != 0 {
@@ -76,10 +63,7 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
                     "cloud phone pairing is configured, but the daemon is not reachable with a bearer; run `tm app connect --setup` before emitting the cloud credential"
                 );
             }
-            // No tailnet address means the cloud credential cannot be emitted,
-            // and that must not cost the owner the pairing code entirely. The
-            // link below still carries every direct route AND the tunnel, which
-            // is the one route that works from away from home.
+            // with no tailnet address the cloud credential cannot be emitted, but the owner must still get a pairing code: the link carries every direct route and the tunnel, the one route that works away from home.
             let payload = cloud_connect_payload(config, port)?;
             if payload.is_none() {
                 eprintln!(
@@ -93,9 +77,7 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
         }
         None => None,
     };
-    // if a tunnel is up, carry its URL + PIN too so one scan configures both the
-    // local (home) and tunnel (away) endpoints. the phone picks whichever it can
-    // reach: local first, tunnel as fallback.
+    // a live tunnel's URL and PIN go in too so one scan configures home and away: local first, tunnel as fallback.
     let tunnel = crate::commands::daemon_tunnel::public_endpoint();
     let link = match &cloud {
         Some(_) => build_bootstrap_link(
@@ -107,8 +89,7 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
             &encryption,
         ),
         None => {
-            // Only an uncaptured human terminal can arm a single-use direct-QR
-            // pairing proof; captured agent sessions never mint auto-approval.
+            // only an uncaptured human terminal can arm a single-use direct-QR pairing proof.
             let direct_nonce = if std::env::var_os("TM_SESSION").is_none() && token.is_some() {
                 crate::cloud_devices::arm_direct_pairing_nonce(crate::session::now_ms()).ok()
             } else {
@@ -126,9 +107,7 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
     };
 
     if let Some(simulator) = &req.simulator {
-        // try the Dev app's scheme first, then a Release build's. simctl can
-        // include the secret URL in its error output, so capture it and report
-        // only the status.
+        // try the Dev app's scheme first, then Release. simctl can print the secret URL in errors, so report only the status.
         let dev_link = link.replacen("team-machine://", "team-machine-dev://", 1);
         let mut status = None;
         for (candidate, app) in [(&dev_link, "Dev"), (&link, "Release")] {
@@ -176,7 +155,6 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
         println!("   for away-from-home access: `tm daemon tunnel start`, then re-run this.)");
     }
 
-    // Reachability / auth warnings — be loud, this is the usual failure.
     if req.url.is_none() && loopback_only {
         println!();
         println!(
@@ -209,18 +187,9 @@ fn refuse_captured_pairing_output(session: Option<&std::ffi::OsStr>) -> Result<(
     Ok(())
 }
 
-/// Candidate base URLs, tailnet-first. `--url` overrides everything; otherwise
-/// every reachable interface address (filtered by `--tailnet`/`--lan`).
-/// A phone reaches this machine over exactly one LAN interface, but a dev box
-/// advertises several private addresses (docker bridges, VPN taps, a second NIC).
-/// Emitting every one of them bloats the QR and buries the candidates that
-/// actually work, so keep the tailnet address(es) — which are stable and the ones
-/// that matter away from home — plus a couple of LAN fallbacks, and drop the rest.
+/// `--url` overrides everything; otherwise every reachable interface address (filtered by `--tailnet`/`--lan`). a dev box advertises many private addresses (docker bridges, VPN taps), which bloat the QR, so keep the stable tailnet address(es) plus a couple of LAN fallbacks.
 const MAX_LAN_CANDIDATES: usize = 2;
 
-/// Which subset of this machine's addresses a caller wants. `tm app connect`
-/// narrows it with `--url`/`--tailnet`/`--lan`; the live endpoint route serving
-/// already-paired phones always wants everything.
 pub(crate) struct CandidateFilter<'a> {
     pub explicit_url: Option<&'a str>,
     pub tailnet_only: bool,
@@ -261,18 +230,10 @@ pub(crate) fn candidate_urls(
     )
 }
 
-/// How long a candidate on this host gets to accept a TCP connection. These are
-/// our own addresses, so success is a loopback-speed round trip and failure is an
-/// immediate refusal; the budget only covers a name that has to resolve first.
+/// our own addresses answer or refuse at loopback speed; the budget only covers a name that must resolve first.
 const ENDPOINT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Whether this base URL actually accepts a connection right now.
-///
-/// The reachability a machine advertises has to be measured, not assumed. Two
-/// real failures on this machine both looked like "the network is broken" from
-/// the phone and were invisible from here: a proxy left bound to loopback by an
-/// older binary kept being advertised on its LAN address, and an mDNS name kept
-/// being advertised on a network whose resolver did not answer for it.
+/// advertised reachability must be measured: a proxy left bound to loopback was advertised on its LAN address, and an mDNS name on a network whose resolver did not answer for it, both invisible from here.
 pub(crate) fn endpoint_answers(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -283,20 +244,13 @@ pub(crate) fn endpoint_answers(url: &str) -> bool {
     let Some(port) = parsed.port_or_known_default() else {
         return false;
     };
-    // resolution is part of the question: a `.local` candidate is only useful on
-    // a network where mDNS actually answers for it.
+    // resolution is part of the question: a `.local` candidate only helps where mDNS answers.
     let Ok(addresses) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
         return false;
     };
     std::thread::scope(|scope| {
         let probes: Vec<_> = addresses
-            // A loopback answer is never evidence, and treating it as evidence is an
-            // easy way to advertise something no phone can use: this host resolves
-            // its own mDNS name to BOTH 127.0.0.1 and its LAN address, so probing
-            // the loopback one reported that name as reachable while the daemon was
-            // bound to loopback and a phone would have been refused. Probing only
-            // addresses a phone could actually dial makes this measure the phone's
-            // experience instead of our own.
+            // a loopback answer is never evidence: this host resolves its mDNS name to both 127.0.0.1 and its LAN address, so probing loopback reported it reachable while a phone would be refused. probe only addresses a phone could dial.
             .filter(|address| !address.ip().is_loopback())
             .take(4)
             .map(|address| {
@@ -309,13 +263,7 @@ pub(crate) fn endpoint_answers(url: &str) -> bool {
     })
 }
 
-/// This host's mDNS/Bonjour name, the one candidate that survives a DHCP lease
-/// change. On macOS the system publishes it as `LocalHostName`, which is NOT the
-/// same string as `gethostname()`: a router handing out a search domain makes
-/// `gethostname()` read `host-alpha.lan` while Bonjour still answers on
-/// `host-alpha.local`. Deriving from `gethostname()` alone therefore drops the
-/// stable name on exactly the networks whose addresses churn most, which is how a
-/// paired phone ends up holding nothing but a dead DHCP address.
+/// the mDNS/Bonjour name survives DHCP lease changes. macOS publishes it as `LocalHostName`, which differs from `gethostname()` when a router hands out a search domain (`host-alpha.lan` vs `host-alpha.local`), so deriving from `gethostname()` drops the stable name.
 fn mdns_hostname() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -357,10 +305,7 @@ fn mdns_hostname() -> Option<String> {
     }
 }
 
-/// Every URL that reaches this daemon right now, in happy-eyeballs order. This
-/// is the one definition of "how to reach this machine": the pairing QR renders
-/// it once, and `/api/endpoints` re-serves it to already-paired phones so a DHCP
-/// lease change never costs the user another scan.
+/// the one definition of how to reach this machine: the pairing QR renders it once and `/api/endpoints` re-serves it to paired phones so a DHCP change never costs another scan.
 pub(crate) fn live_candidate_urls(port: u16) -> Vec<String> {
     candidate_urls_from(
         &CandidateFilter::all(),
@@ -423,8 +368,7 @@ fn candidate_urls_from(
         .map(|address| format!("http://{}:{port}", address.ip))
         .collect();
 
-    // a .local hostname survives DHCP changes, while literal LAN addresses
-    // remain fallbacks for networks that block mDNS.
+    // a .local hostname survives DHCP changes; literal LAN addresses are fallbacks for networks that block mDNS.
     if !filter.tailnet_only
         && addresses
             .iter()
@@ -436,8 +380,7 @@ fn candidate_urls_from(
         }
     }
 
-    // addresses are already ordered and exclude loopback/link-local; keep a
-    // couple of literal LAN fallbacks without bloating the pairing QR.
+    // addresses are already ordered and exclude loopback/link-local: keep a couple of LAN fallbacks without bloating the QR.
     let mut lan_kept = 0usize;
     urls.extend(addresses.into_iter().filter_map(|address| {
         if address.kind == AddrKind::Lan {
@@ -451,8 +394,6 @@ fn candidate_urls_from(
     urls
 }
 
-/// `team-machine://connect?v=2&t=…&u=…` carries the compact v2 fields decoded by
-/// the app's `connectPayload`.
 fn build_link(
     urls: &[String],
     token: Option<&str>,
@@ -485,9 +426,6 @@ fn build_link(
     format!("team-machine://connect?{}", parts.join("&"))
 }
 
-/// Cloud QR codes carry the physical trust anchor, authenticated direct
-/// candidates, and the tunnel. Once scanned, the app retrieves the complete
-/// cloud profile from `/api/connect-profile` using the bearer the QR delivered.
 fn build_bootstrap_link(
     urls: &[String],
     token: &str,
@@ -495,9 +433,7 @@ fn build_bootstrap_link(
     encryption: &MachineEncryptionAnchor,
 ) -> String {
     let mut parts = vec!["v=3".to_string(), format!("t={token}")];
-    // the QR is only the first authenticated contact. keep its two strongest
-    // routes (tailnet first, literal LAN last); /api/endpoints restores mDNS
-    // and any additional live candidates as soon as the phone connects.
+    // the QR is only the first authenticated contact: keep its two strongest routes; /api/endpoints restores the rest once the phone connects.
     if let Some(url) = urls.first() {
         parts.push(format!("u={url}"));
     }
@@ -506,20 +442,7 @@ fn build_bootstrap_link(
     {
         parts.push(format!("u={url}"));
     }
-    // The tunnel has to be IN the QR, not behind it. This link deliberately
-    // stayed short by leaving the tunnel to `/api/connect-profile`, but that
-    // endpoint refuses tunnel-borne requests on purpose
-    // (`require_direct_pairing_credential`: the tunnel is a reachability path,
-    // not a pairing authority). So the one route that works from anywhere was
-    // reachable only by a phone that was already home, and configuring cloud
-    // pairing made a machine strictly HARDER to pair than leaving it off, since
-    // the v2 link carries `x=`/`p=` and just works. Owner hit this from away:
-    // the QR held a tailnet address his phone could not reach, so pairing asked
-    // him to connect Tailscale for a machine whose tunnel was up the whole time.
-    //
-    // This restores the route only. The pairing-authority boundary is untouched:
-    // a tunnel-borne request still cannot mint or read a cloud device
-    // credential, so the cloud profile continues to require direct reachability.
+    // the tunnel must be in the QR: `/api/connect-profile` refuses tunnel-borne requests on purpose (`require_direct_pairing_credential`: the tunnel is a reachability path, not a pairing authority), so leaving it out made a machine harder to pair away from home. this restores only the route; a tunnel-borne request still cannot mint or read a cloud device credential.
     if let Some((url, pin)) = tunnel {
         parts.push(format!("x={}", pct(url)));
         parts.push(format!("p={}", pct(pin)));
@@ -559,10 +482,7 @@ fn machine_encryption_anchor(
     })
 }
 
-/// `None` when this machine has no Tailscale IPv4 address: a cloud bearer is
-/// never emitted without its authenticated tailnet pairing URL. That makes cloud
-/// pairing unavailable, which is not the same as pairing being unavailable, so
-/// the caller carries on and emits a QR without it.
+/// `None` without a Tailscale IPv4 address: a cloud bearer is never emitted without its authenticated tailnet pairing URL. cloud pairing is unavailable, not pairing, so the caller emits a QR without it.
 fn cloud_connect_payload(config: CloudConnectV1, port: u16) -> Result<Option<CloudConnectPayload>> {
     let Some(tailnet) = reachable_ipv4s()
         .into_iter()
@@ -578,9 +498,7 @@ fn cloud_connect_payload(config: CloudConnectV1, port: u16) -> Result<Option<Clo
     }))
 }
 
-/// The profile `/api/connect-profile` hands a phone that already holds the
-/// bearer. A machine without cloud pairing still has direct routes, a tunnel and
-/// a trust anchor worth refreshing, so only the cloud group is conditional.
+/// only the cloud group is conditional: a machine without cloud pairing still has direct routes, a tunnel and a trust anchor worth refreshing.
 pub(crate) fn connect_profile_link(port: u16, token: &str) -> Result<String> {
     let cloud = match load_cloud_connect()? {
         Some(config) => cloud_connect_payload(config, port)?,
@@ -591,8 +509,7 @@ pub(crate) fn connect_profile_link(port: u16, token: &str) -> Result<String> {
 
 pub(crate) fn cloud_connect_profile_link(port: u16, token: &str) -> Result<String> {
     let config = load_cloud_connect()?.context("cloud phone pairing is not configured")?;
-    // the device-proof refresh exists ONLY to hand back the cloud profile, so
-    // there is nothing useful to return without a tailnet pairing URL.
+    // the device-proof refresh exists only to hand back the cloud profile: nothing to return without a tailnet pairing URL.
     let cloud = cloud_connect_payload(config, port)?.context(
         "cloud phone pairing is configured, but this machine has no Tailscale IPv4 address; \
          refusing to emit a cloud bearer without its authenticated tailnet pairing URL",
@@ -735,7 +652,6 @@ fn is_loopback_host(host: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Percent-encode a value for a query string (keeps RFC3986 unreserved chars).
 fn pct(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -782,9 +698,7 @@ mod tests {
                     "http://192.168.12.70:7777".to_string(),
                 ],
                 &"a".repeat(64),
-                // real shapes, not convenient ones: the tunnel PIN is 32 hex chars
-                // and a machine id is `mc-` plus 12. A 12-char pin here quietly fit
-                // an older byte bound that real values blow straight past.
+                // real shapes: the tunnel PIN is 32 hex chars and a machine id is `mc-` plus 12; shorter fixtures fit byte bounds real values blow past.
                 Some(&(
                     "https://tunnel-alpha.example.invalid".to_string(),
                     "f".repeat(32),
@@ -792,9 +706,7 @@ mod tests {
                 &test_anchor(),
             );
             assert_eq!(query_keys(&link), ["v", "t", "u", "u", "x", "p", "i", "k"]);
-            // the away-from-home route has to be IN the code: a phone off the LAN
-            // and off the tailnet cannot fetch it afterwards, because
-            // `require_direct_pairing_credential` refuses tunnel-borne requests.
+            // the away-from-home route must be in the code: a phone off the LAN and tailnet cannot fetch it afterwards (`require_direct_pairing_credential` refuses tunnel-borne requests).
             assert!(link.contains("x=https%3A%2F%2Ftunnel-alpha.example.invalid"));
             assert!(link.contains(&format!("p={}", "f".repeat(32))));
             let embedded_urls: Vec<_> = reqwest::Url::parse(&link)
@@ -806,12 +718,7 @@ mod tests {
                 embedded_urls,
                 ["http://100.64.0.11:7777", "http://192.168.12.70:7777"]
             );
-            // Scannability is the actual constraint, and QR module width is what
-            // encodes it: 65 modules is version 12, which a phone camera reads
-            // reliably at arm's length. Version 12 at EC level M holds 322 bytes, so
-            // that is the byte bound too. The previous 260 was tighter than the
-            // format requires and did not survive adding the one route that makes a
-            // code work away from home.
+            // scannability is the constraint: 65 modules is QR version 12, which phone cameras read reliably at arm's length, and version 12 at EC level M holds 322 bytes, so that is the byte bound.
             let code =
                 qrcode::QrCode::with_error_correction_level(link.as_bytes(), qrcode::EcLevel::M)
                     .unwrap();

@@ -1,8 +1,8 @@
-import { HapticTap, style, systemColor } from 'one'
+import { style, systemColor } from 'one'
 import * as UI from 'one/ui'
 import { macOS } from 'one/macos'
 import { Plus } from '~/interface/icons/lucide'
-import { SettingsScreenChrome, isMacSettings } from './SettingsScreenChrome'
+import { SettingsScreenChrome, isMacSettings, settingsGround } from './SettingsScreenChrome'
 import { Section } from './SettingsScreenRows'
 import { useCustomDictionary } from '~/interface/tm/mobile/useCustomDictionary'
 import { column, fill, lines, row, textSize } from '~/interface/layout'
@@ -13,7 +13,7 @@ const addWordButton = style(row, {
 })
 const addWordButtonReady = style(addWordButton, { backgroundColor: 'var(--accent9)' })
 
-const customDictionaryScreen = style(column, fill, { backgroundColor: isMacSettings ? 'transparent' : 'var(--color1)' })
+const customDictionaryScreen = style(column, fill, { backgroundColor: settingsGround })
 
 const dictionarySection = style(column, { gap: 'var(--c-space-2)' })
 
@@ -64,12 +64,10 @@ const dictionaryInput = style(fill, {
   boxSizing: 'border-box',
   margin: 0,
   padding: isMacSettings ? '6px 10px' : '10px 12px',
-  borderWidth: isMacSettings ? 0.5 : 'var(--hairline)',
-  borderStyle: 'solid',
-  borderColor: isMacSettings ? 'light-dark(rgba(0, 0, 0, 0.14), rgba(255, 255, 255, 0.16))' : 'var(--color6)',
+  borderWidth: 0,
   borderRadius: isMacSettings ? 7 : 10,
   outlineStyle: 'none',
-  backgroundColor: isMacSettings ? 'light-dark(rgba(255, 255, 255, 0.75), rgba(255, 255, 255, 0.06))' : 'var(--color3)',
+  backgroundColor: isMacSettings ? 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06))' : 'var(--color3)',
   fontFamily: 'var(--f-family)',
   fontSize: isMacSettings ? 13 : 16,
   fontWeight: isMacSettings ? '400' : '500',
@@ -191,9 +189,9 @@ function DictionaryWordRow({ word, onDelete }: { word: string; onDelete: () => v
           Delete
         </UI.Swipeable.Action>
       </UI.Swipeable.Actions>
-      <HapticTap {...dictionaryWordRow} data-testid={`settings-custom-dictionary-row:${word}`}>
+      <div {...dictionaryWordRow} data-testid={`settings-custom-dictionary-row:${word}`}>
         <span {...dictionaryWord}>{word}</span>
-      </HapticTap>
+      </div>
     </UI.Swipeable.Root>
   )
 }

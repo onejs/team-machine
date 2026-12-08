@@ -22,18 +22,10 @@ use crate::state::{self, StateMachine};
 
 pub(crate) type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-// urgent PTY delivery may spend 4s settling an interrupt and 2s finalizing
-// the largest paste, then persists the event log before replying; 15s leaves
-// 9s for persistence and scheduler contention.
+// urgent PTY delivery may spend 4s settling an interrupt and 2s finalizing the largest paste, then persists the event log before replying; 15s leaves 9s of headroom.
 const URGENT_DELIVERY_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
-// a PTY submission on a harness that can park a paste finalizes it (up to 2s),
-// then holds the reply for one `SUBMIT_CONFIRM_WINDOW` per Enter (the paste's
-// and up to `SUBMIT_ENTER_RETRIES` retries, one for agy) before it gives up and
-// reports the text unsubmitted. agy gets one further bounded slow wait
-// (`AGY_SLOW_CONFIRM_WINDOW`) past that for its network-backed eligibility
-// check. urgent adds its 4s interrupt settle on top. 55s leaves room for the
-// event-log write and scheduler contention; a confirmed submission replies as
-// soon as the harness starts its turn, so the common path never approaches this.
+// a confirmed PTY submission waits one `SUBMIT_CONFIRM_WINDOW` per Enter (plus retries, plus agy's `AGY_SLOW_CONFIRM_WINDOW`) before reporting the text unsubmitted; urgent adds a 4s interrupt settle.
+// 55s leaves room for the event-log write. a confirmed submission replies as soon as the turn starts, so the common path never approaches this.
 const CONFIRMED_DELIVERY_CONTROL_TIMEOUT: Duration = Duration::from_secs(55);
 const NATIVE_DELIVERY_CONTROL_TIMEOUT: Duration = Duration::from_secs(65);
 
@@ -76,9 +68,7 @@ fn control_peer_is_owner(stream: &UnixStream) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlMessage {
-    /// probe whether this session wrapper can deliver Codex messages through
-    /// the app-server protocol. an older wrapper closes the unknown request
-    /// without a reply, which lets a newer daemon select its legacy PTY path.
+    /// probe whether this session wrapper can deliver Codex messages through the app-server protocol. an older wrapper closes the unknown request without a reply, so a newer daemon falls back to the legacy PTY path.
     DeliveryCapability,
     IdleMaintenance {
         action: crate::idle_sessions::IdleAction,
@@ -99,12 +89,8 @@ pub enum ControlMessage {
         /// submission, so they bypass the unsubmitted-terminal-input hold.
         #[serde(default)]
         bypass_human_input: bool,
-        /// disruptive delivery: interrupt the target's current turn before
-        /// injecting. The wrapper performs the interrupt under the same PTY
-        /// writer lock as the paste and the Enter, so a turn is never
-        /// interrupted for a send that then gets held (see `handle_stream`).
-        /// `#[serde(default)]`: a pre-rollout wrapper silently ignores this and
-        /// delivers without interrupting, which is the old behavior.
+        /// disruptive delivery: interrupt the target's current turn before injecting. the wrapper interrupts under the same PTY writer lock as the paste and the Enter, so a turn is never interrupted for a send that then gets held (see `handle_stream`).
+        /// a pre-rollout wrapper ignores this field and delivers without interrupting.
         #[serde(default)]
         urgent: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,12 +137,8 @@ pub enum ControlMessage {
     /// written straight into the PTY master, no event logged. Local stdin
     /// and these remote bytes merge transparently, like `screen -x`.
     TermInput { bytes_b64: String },
-    /// Lossless terminal input for shell first prompts — `bytes_b64` is
-    /// base64-encoded bytes written into the PTY master while the slave is
-    /// held non-canonical, so lines longer than the tty canonical limit
-    /// (255 bytes on macOS, 4095 on Linux) arrive intact instead of
-    /// truncated. the previous termios is restored before replying, and no
-    /// event is logged. only the spawn delivery worker sends this.
+    /// lossless terminal input for shell first prompts: `bytes_b64` is written into the PTY master while the slave is held non-canonical, so lines past the tty canonical limit (255 bytes on macOS, 4095 on Linux) arrive intact.
+    /// the previous termios is restored before replying, and no event is logged. only the spawn delivery worker sends this.
     TermInputLossless {
         bytes_b64: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,19 +154,8 @@ pub enum ControlMessage {
     /// length-prefixed [`TermAttachFrame`] values, and remains open for live
     /// updates in whichever [`TermLiveMode`] the client requested.
     TermAttach {
-        /// Whether this client wants the wrapper's retained scrollback paged
-        /// in after the O(screen) baseline.
-        ///
-        /// Without it the wrapper had no way to know, so it formatted and sent
-        /// its entire retention to every client — 8 MiB for a long-running
-        /// session — while clients that paint only the live screen threw all
-        /// of it away, and each chunk took the same lock the live PTY tee
-        /// needs. Only a client that actually renders history (`tm attach`,
-        /// the GUI/mobile lens) asks for it.
-        ///
-        /// Defaults to true: a client that predates this field is one that
-        /// always received the backfill, so an unspecified request keeps the
-        /// behavior that client was written against.
+        /// whether this client wants the wrapper's retained scrollback paged in after the O(screen) baseline. only a client that renders history (`tm attach`, the GUI/mobile lens) should ask: the wrapper otherwise formats its entire retention (8 MiB for a long session) under the lock the live PTY tee needs.
+        /// defaults to true so a client that predates this field keeps the backfill it was written against.
         #[serde(default = "term_attach_history_default")]
         history: bool,
         /// How live updates reach this client.
@@ -208,17 +179,8 @@ pub enum TermLiveMode {
     /// there what it means here.
     #[default]
     Raw,
-    /// Bounded [`TermAttachFrame::State`] renders of the authoritative screen,
-    /// coalesced to a frame cadence and skipped when the screen is unchanged.
-    ///
-    /// This is for a client that only ever shows the current screen, such as
-    /// `tm attach`. A harness that renders inline repaints continuously and
-    /// repetitively, so the raw stream's size tracks how much it repainted
-    /// rather than how much changed; a client that paints nothing but the
-    /// current screen would spend all of that walking to a screen it could have
-    /// been handed. Coalescing makes its cost track the screen instead. Raw
-    /// consumers keep exact bytes because a terminal emulator holds the same
-    /// terminal state the wrapper does and builds its own scrollback from them.
+    /// bounded [`TermAttachFrame::State`] renders of the authoritative screen, coalesced to a frame cadence and skipped when the screen is unchanged.
+    /// for a client that only shows the current screen, such as `tm attach`: an inline-repainting harness makes the raw stream's size track repaints rather than change, and coalescing makes the cost track the screen. raw consumers keep exact bytes because a terminal emulator builds its own scrollback from them.
     Screen,
 }
 
@@ -457,25 +419,10 @@ pub fn open_term_attach(
     Ok(stream)
 }
 
-/// process-local model of human-origin terminal input, shared by the daemon's
-/// attachment state and the long-lived session wrapper. `send`/`answer`/
-/// `command` injections never touch it; the raw `TermInput` plane does, so
-/// `tm session input`, `interrupt`, and `continue` register here exactly like a
-/// keystroke (that is deliberate — text they leave in a composer deserves the
-/// same protection). The atomic is the cheap decision surface; the editor model
-/// handles common terminal line-editing keys so deleting back to empty releases
-/// a held delivery.
-///
-/// The hold is indefinite: while the model is non-empty, agent mail waits. An
-/// earlier one-minute deadline submitted the queued mail behind a quiet draft,
-/// and the submit Enter flushed the human's half-written reply along with it.
-/// A submitted composer is empty again, so every out-of-band submission clears
-/// the model through `mark_submitted` instead of the clock.
-///
-/// The stream this reads is a terminal's output to its application, so it also
-/// carries machine traffic the human never typed: replies to capability probes,
-/// focus events, mouse reports. Those must leave the model untouched — see
-/// `HumanInputBuffer::observe`.
+/// process-local model of human-origin terminal input, shared by the daemon's attachment state and the long-lived session wrapper. `send`/`answer`/`command` injections never touch it; the raw `TermInput` plane does, so `tm session input`, `interrupt`, and `continue` register like a keystroke.
+/// the atomic is the cheap decision surface; the editor model handles common terminal line-editing keys so deleting back to empty releases a held delivery.
+/// the hold is indefinite while the model is non-empty. every out-of-band submission clears the model through `mark_submitted` instead of the clock.
+/// the stream is a terminal's output to its application, so it also carries machine traffic (capability-probe replies, focus events, mouse reports) that must leave the model untouched; see `HumanInputBuffer::observe`.
 pub struct HumanInputState {
     pending: AtomicBool,
     buffer: Mutex<HumanInputBuffer>,
@@ -494,10 +441,7 @@ struct HumanInputBuffer {
     string_prev_escape: bool,
 }
 
-/// A string sequence longer than this is a malformed terminal reply, not a
-/// reply we are still waiting to finish. Bounding it means a terminal that
-/// never sends its terminator cannot swallow the human's subsequent typing and
-/// silently disable the hold.
+/// a string sequence longer than this is a malformed terminal reply. bounding it stops a terminal that never sends its terminator from swallowing the human's typing and disabling the hold.
 const MAX_STRING_SEQUENCE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -591,30 +535,14 @@ impl HumanInputBuffer {
                     index += 3;
                     continue;
                 }
-                // OSC / DCS / APC / PM / SOS introduce a *string* sequence that
-                // runs to BEL or ST. These carry the terminal's answers to an
-                // application's capability probes — Claude Code opens every
-                // session with `\x1b]11;?` (background color) and `\x1b[>0q`
-                // (XTVERSION), and the answers arrive here on stdin. Skipping
-                // only the two introducer bytes dumped `11;rgb:1e1e/...` into
-                // the composer model, so every session began life looking like
-                // the human had a twenty-character draft pending.
+                // OSC/DCS/APC/PM/SOS introduce a string sequence that runs to BEL or ST. they carry the terminal's answers to capability probes (Claude Code opens every session with `\x1b]11;?` and `\x1b[>0q`), so skipping only the introducer would leak the reply into the composer model as a phantom draft.
                 if matches!(remaining.get(1), Some(b']' | b'P' | b'^' | b'_' | b'X')) {
                     self.string_sequence = Some(0);
                     self.string_prev_escape = false;
                     index += 2;
                     continue;
                 }
-                // a lone Escape or an Alt-prefixed key is a command/navigation
-                // gesture, not inserted input. Terminal encoders send the
-                // complete sequence in one term.input frame. A bare Escape also
-                // dismisses whatever a prior arrow/history/unknown key might
-                // have opened, so it retracts the phantom cell that key left
-                // behind. This is what makes `tm session input key <id> esc`
-                // release a session latched in a modal: the dialog opens on an
-                // otherwise-empty composer, Up/Down inserts one Unknown cell,
-                // and without this the hold survived the Escape that closed the
-                // dialog (observed on p2025/p2010, 2026-07-24).
+                // a lone Escape or an Alt-prefixed key is a gesture, not inserted input. a bare Escape also dismisses whatever a prior arrow/history/unknown key opened, so it retracts the phantom cell that key left; otherwise the hold survives the Escape that closes a modal dialog.
                 if remaining.get(1).is_none() {
                     self.dismiss_unknown();
                 }
@@ -631,10 +559,7 @@ impl HumanInputBuffer {
     /// ST (`ESC \`) and may straddle reads. Returns how many bytes were taken.
     fn consume_string_sequence(&mut self, bytes: &[u8]) -> usize {
         let consumed = self.string_sequence.unwrap_or(0);
-        // ST is two bytes, so its ESC can be the last byte of one read and its
-        // backslash the first byte of the next. Carrying this means a reply
-        // split at exactly that seam still terminates, instead of leaving the
-        // parser inside a string sequence swallowing the human's next keys.
+        // ST is two bytes, so its ESC can end one read and its backslash start the next; carrying this lets a split reply still terminate.
         let mut prev_escape = self.string_prev_escape;
         for (offset, byte) in bytes.iter().enumerate() {
             if *byte == 0x07 || (*byte == b'\\' && prev_escape) {
@@ -871,14 +796,7 @@ pub fn start_with_term_hooks(
     )
 }
 
-/// Handoff depth for the one in-flight submission. One: it holds the single
-/// admitted submission while the worker is scheduled, so admission never
-/// depends on whether the worker has reached `recv`. A second submission
-/// racing the first is refused via the active flag in
-/// `try_claim_submission`, never queued behind it. The refusal is written
-/// before any byte reaches the PTY, so resending later cannot double the
-/// text, and the accept loop never parks inside a kernel write —
-/// writer-free probes stay answerable while a submission blocks.
+/// handoff depth for the one in-flight submission: it holds the single admitted submission while the worker is scheduled, so admission never depends on the worker having reached `recv`. a racing second submission is refused via the active flag in `try_claim_submission` before any byte reaches the PTY, so a resend cannot double the text and the accept loop never parks in a kernel write.
 const CONTROL_SUBMIT_QUEUE_DEPTH: usize = 1;
 
 /// messages that require exclusive submission admission. raw terminal keys
@@ -906,14 +824,7 @@ enum SubmissionClaim {
     WorkerGone,
 }
 
-/// Reserve the single active submission independently of worker scheduling.
-/// A zero-capacity rendezvous alone conflates "no receiver waiting yet" (an
-/// idle worker that has not reached `recv`) with "a submission is already
-/// active", so an idle worker could falsely refuse. The flag owns the
-/// submission instead: the first claimant is admitted even when the worker
-/// has not reached `recv` yet, and a racing second claimant is refused while
-/// the first is still active. The channel only transports the one admitted
-/// submission, so it never holds a waiting backlog.
+/// reserve the single active submission independently of worker scheduling. a zero-capacity rendezvous conflates "worker not yet at `recv`" with "a submission is already active", so an idle worker could falsely refuse; the flag owns the submission and the channel only transports it.
 fn try_claim_submission(
     active: &AtomicBool,
     submit_tx: &std::sync::mpsc::SyncSender<(UnixStream, String)>,
@@ -939,13 +850,7 @@ fn try_claim_submission(
     }
 }
 
-/// Read one control request line on the accept thread so the message can be
-/// classified before dispatch. Bounded by the existing request timeout so a
-/// connected-but-silent client cannot park the accept loop; the timeout is
-/// cleared before dispatch so downstream handling (including the attach
-/// handshake) sees the same blocking socket it always did. Clients send one
-/// line then await the reply (attach waits for the magic prelude), so the
-/// buffer holds no pipelined bytes after the newline.
+/// read one control request line on the accept thread so the message can be classified before dispatch. bounded by the request timeout so a silent client cannot park the accept loop; the timeout is cleared before dispatch. clients send one line then await the reply, so the buffer holds no pipelined bytes.
 fn read_control_request_line(stream: &mut UnixStream) -> Result<Option<String>> {
     stream
         .set_read_timeout(Some(CONTROL_REQUEST_TIMEOUT))
@@ -980,10 +885,7 @@ fn start_full(
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .context("restrict control socket permissions")?;
 
-    // the submission worker owns one in-flight submitted turn, including its
-    // confirmation. raw keys use a separate worker below, while writer-free
-    // probes are answered inline. both workers serialize actual bytes through
-    // the same PTY writer lock and the same control handler.
+    // the submission worker owns one in-flight submitted turn, including its confirmation. raw keys use a separate worker below and writer-free probes are answered inline; both workers serialize bytes through the same PTY writer lock and control handler.
     let active = Arc::new(AtomicBool::new(false));
     let (submit_tx, submit_rx) =
         std::sync::mpsc::sync_channel::<(UnixStream, String)>(CONTROL_SUBMIT_QUEUE_DEPTH);
@@ -999,10 +901,7 @@ fn start_full(
         codex_delivery.clone(),
     );
 
-    // raw terminal input must remain usable while a submitted turn waits for
-    // harness confirmation. its own bounded worker still takes the shared PTY
-    // writer lock, so keys cannot interleave with a bracketed paste and a
-    // blocked write cannot stall presence probes on the accept thread.
+    // raw terminal input stays usable while a submitted turn waits for harness confirmation. its own worker still takes the shared PTY writer lock, so keys cannot interleave with a bracketed paste and a blocked write cannot stall presence probes on the accept thread.
     let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<(UnixStream, String)>(1);
     start_control_worker(
         input_rx,
@@ -1336,11 +1235,7 @@ pub(crate) fn submit_shell_first_prompt(
     write!(script, "eval {}", crate::activity::shell_quote(prompt))?;
     script.flush()?;
     let quoted_path = crate::activity::shell_quote(&path.to_string_lossy());
-    // capture the whole file before producing executable text, so a failed
-    // read or unlink aborts instead of executing a partial script. the
-    // temporary variable lives only inside the command substitution. the
-    // script also enters history: a person recalling the loader would find its
-    // file gone, and the root guard asks them to rerun the identical command.
+    // capture the whole file before producing executable text, so a failed read or unlink aborts instead of running a partial script. the temporary variable lives only inside the command substitution.
     let command = format!(
         "if [ -n \"${{ZSH_VERSION-}}\" ]; then print -rs -- \"$(cat -- {quoted_path})\"; elif [ -n \"${{BASH_VERSION-}}\" ]; then history -s -- \"$(cat -- {quoted_path})\"; fi 2>/dev/null; eval \"$(if p=$(cat -- {quoted_path}) && rm -- {quoted_path}; then printf %s \"$p\"; else printf %s false; fi)\"\n"
     );
@@ -1442,9 +1337,7 @@ fn write_pty_input_lossless(
     );
     // safety: restoring the exact termios read above.
     let restored = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &guard.saved) };
-    // the explicit restore above already ran; the guard only covers a
-    // panic inside the write or drain wait, and restoring twice is
-    // idempotent anyway.
+    // the explicit restore above already ran; the guard only covers a panic inside the write or drain wait.
     std::mem::forget(guard);
     result?;
     if restored != 0 {
@@ -1556,14 +1449,8 @@ impl Drop for TermiosRestore {
     }
 }
 
-/// the queue is empty before every write and each write is followed by its
-/// own drain wait, so a write never blocks on a full queue and the flip
-/// buffer never holds more than one chunk. the chunk always fits the line discipline's
-/// input queue, so one flush delivers all of it and an empty poll after
-/// it means the child consumed it. without that bound, a reader that
-/// empties the queue while the rest of the batch still waits in the flip
-/// buffer (queue full, delivery kicked but not yet run) polls empty too
-/// early, and the canonical restore truncates what is still in flight.
+/// the queue is empty before every write and each write is followed by its own drain wait, so a write never blocks on a full queue and the flip buffer never holds more than one chunk.
+/// the chunk fits the line discipline's input queue, so one flush delivers all of it and an empty poll means the child consumed it. without that bound, a reader that empties the queue while the rest still waits in the flip buffer polls empty too early and the canonical restore truncates what is in flight.
 fn poll_bounded_write(
     writer: &mut dyn Write,
     fd: std::os::unix::io::RawFd,
@@ -1696,10 +1583,7 @@ pub fn probe_presence(socket_path: &Path) -> Result<PresenceProbeResult> {
 pub enum SendReply {
     /// The listener accepted and submitted the text.
     Delivered,
-    /// rollout shim (2026-07-21): a pre-11a0ee25 wrapper inserted the text but
-    /// withheld Enter. the daemon must report that exact outcome instead of a
-    /// 503, and must not append Enter because only the wrapper knows whether a
-    /// local human draft is present. remove with t-mrul6ujx-l1g0.
+    /// a pre-rollout wrapper inserted the text but withheld Enter. the daemon reports that outcome instead of a 503 and must not append Enter, since only the wrapper knows whether a local human draft is present.
     LegacyInserted,
     /// The listener's backstop rejected it because the target is mid-question.
     /// The daemon's safe-send normally catches this before injecting; this is
@@ -2218,18 +2102,11 @@ fn send_reply_from_control_response(id: &str, response: &str) -> SendReply {
     let answer_hint = crate::delivery::answer_hint(id);
     match response {
         "ok" => SendReply::Delivered,
-        // wrappers from 94a090bc/96d0e476 used this wire reply. this is the
-        // explicit rollout boundary; current listeners have one submit path
-        // and never return `inserted`.
+        // wrappers predating the single submit path used this wire reply; current listeners never return `inserted`.
         "inserted" => SendReply::LegacyInserted,
         "human_input_pending" => SendReply::HumanInputPending,
         "pending_startup" => SendReply::PendingStartup,
-        // the wrapper injected the text but could not prove the harness
-        // submitted it, even after the discrete Enter retry. the sender must
-        // know it is parked; re-sending would double the text in the composer.
-        // the target was mid-turn when the paste landed, so no user-message was
-        // ever going to appear inside the confirm window. the text is in its
-        // composer and gets consumed when that turn ends.
+        // the target was mid-turn when the paste landed, so no user-message was going to appear inside the confirm window. the text is in its composer and gets consumed when that turn ends.
         response if response.starts_with("queued_mid_turn:") => SendReply::QueuedMidTurn(
             response
                 .trim_start_matches("queued_mid_turn:")
@@ -2483,9 +2360,7 @@ pub(crate) fn clear_staged_recovery_note(session_id: &str) {
     }
 }
 
-/// Synchronous read-then-handle path, kept for the focused unit tests that
-/// drive the handler directly. Production listeners classify first and call
-/// `handle_control_line`, so the accept thread never parks in a PTY write.
+/// synchronous read-then-handle path for the focused unit tests that drive the handler directly. production listeners classify first and call `handle_control_line`.
 #[cfg(test)]
 fn handle_stream(stream: UnixStream, ctx: StreamCtx<'_>) -> Result<()> {
     let mut line = String::new();
@@ -2498,11 +2373,7 @@ fn handle_stream(stream: UnixStream, ctx: StreamCtx<'_>) -> Result<()> {
     handle_control_line(stream, &line, ctx)
 }
 
-/// The whole control request body for one already-read request line: the
-/// single implementation behind the accept thread (writer-free messages),
-/// the submission worker (writer messages), and the legacy `handle_stream`
-/// path. Splitting the read from the body is what lets the accept loop
-/// classify without parking in a kernel write.
+/// the whole control request body for one already-read line: the single implementation behind the accept thread (writer-free messages), the submission worker (writer messages) and the legacy `handle_stream` path.
 fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -> Result<()> {
     let mut message: ControlMessage =
         serde_json::from_str(line.trim()).context("failed to parse control message")?;
@@ -2601,14 +2472,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         return Ok(());
     }
 
-    // Idempotent retry: the sender stamps a durable `client_message_id`, so a
-    // resend of a message this wrapper already put in the PTY is answered
-    // without writing anything twice. The wrapper owns this because the
-    // wrapper is what actually delivers; the daemon used to answer the same
-    // question by re-parsing the entire event log on every single send.
-    // A duplicate whose original is still queued in the composer reports
-    // queued again, not delivered: its turn has not started, so claiming `ok`
-    // would count a heal that never resumed.
+    // idempotent retry: the sender stamps a durable `client_message_id`, so a resend of a message this wrapper already put in the PTY is answered without writing twice.
+    // a duplicate whose original is still queued in the composer reports queued again, not delivered: its turn has not started, so claiming `ok` would count a heal that never resumed.
     if let ControlMessage::Send {
         client_message_id: Some(client_message_id),
         ..
@@ -2905,12 +2770,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         _ => {}
     }
 
-    // While a codex model-downgrade prompt is on screen, Team Machine is
-    // auto-declining it (keeping the capable model — see the state ticker).
-    // Refuse to inject a manual send/answer/command in that window: each writes
-    // text then Enter through the PTY, so any of them could land on the dialog's
-    // downgrade default and silently drop the model. `input` (raw keys) stays
-    // available as the deliberate manual override.
+    // while a codex model-downgrade prompt is on screen, Team Machine auto-declines it (see the state ticker). refuse a manual send/answer/command in that window: each writes text then Enter, so any could land on the dialog's downgrade default. `input` (raw keys) stays available as the manual override.
     if matches!(
         &message,
         ControlMessage::Send { .. }
@@ -2949,11 +2809,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         return Ok(());
     }
 
-    // `urgent` MUST be bound here. This branch returns before the PTY path
-    // below, so a native-delivery Codex session never reaches the interrupt in
-    // the writer-lock section. Dropping the flag on the floor here meant an
-    // urgent send to Codex was steered into the running turn instead of
-    // stopping it, and the reordering fix silently did nothing for Codex.
+    // `urgent` must be bound here: this branch returns before the PTY path, so a native-delivery Codex session never reaches the interrupt in the writer-lock section, and dropping the flag would steer an urgent send into the running turn instead of stopping it.
     if let ControlMessage::Send {
         text,
         enter: true,
@@ -3095,20 +2951,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         | ControlMessage::PresenceProbe => unreachable!(),
     };
 
-    // One critical section for the whole submission: the hold decision, the
-    // urgent interrupt, the paste, and the Enter all run under the single
-    // shared PTY writer lock that every other writer to this PTY takes.
-    //
-    // The *order* here is the fix. The interrupt used to live in the daemon
-    // (`serve.rs` safe_send), which ran it before re-checking human input — so
-    // a key accepted in that window got the agent's turn interrupted and then
-    // the send held anyway, destroying a turn for a message that was never
-    // delivered. The interrupt is now downstream of the hold decision and
-    // inside the same lock, so that outcome is unreachable rather than
-    // unlikely. Local stdin records its key before taking this same lock, so a
-    // key racing us either wins the hold above or lands after the Enter below.
-    // snapshot open tool calls outside the writer lock so the injection does
-    // not perform full-history event log I/O while holding the PTY writer lock.
+    // one critical section for the whole submission: the hold decision, the urgent interrupt, the paste and the Enter all run under the single shared PTY writer lock. the interrupt sits downstream of the hold decision, so a turn is never interrupted for a send that is then held. local stdin records its key before taking this lock, so a racing key either wins the hold or lands after the Enter.
+    // open tool calls are snapshotted outside the lock so the injection does no full-history event log I/O while holding it.
     let open_tools_snapshot = if matches!(ctx.state_machine.snapshot().state, state::State::Idle) {
         Some(crate::events::OpenToolSnapshot::from_path(
             &ctx.record.events_path,
@@ -3202,22 +3046,9 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         None => text,
     };
 
-    // Disruptive delivery: stop the current turn, then wait — bounded — for the
-    // harness to leave its busy states before pasting. An explicit human chat
-    // send (`bypass_human_input`) is the attached human's own submission and
-    // never interrupts.
-    //
-    // The busy label alone is not enough to justify the key. Claude's
-    // interrupt is ESC ESC, which stops a running turn but opens the rewind
-    // menu ("Restore the code and/or conversation to the point before…") at an
-    // idle composer — and the state machine holds `Running` through a native
-    // turn for up to 60s of silence, so a second urgent send moments after the
-    // first routinely fires it at a session that already stopped. The next
-    // paste then lands inside that menu, where Enter selects a rewind instead
-    // of submitting. Observed on p1984 (2026-07-24): the rewind menu and an
-    // "[team-machine] 2 pending message(s)" paste sit adjacent in its pty log.
-    // A live agent TUI repaints its spinner several times a second, so recent
-    // output is the signal that a turn is genuinely in flight.
+    // disruptive delivery: stop the current turn, then wait, bounded, for the harness to leave its busy states before pasting. an explicit human chat send (`bypass_human_input`) never interrupts.
+    // the busy label alone does not justify the key: Claude's interrupt (ESC ESC) opens the rewind menu at an idle composer, and the state machine holds `Running` through a native turn for up to 60s of silence, so a second urgent send can hit an already stopped session and the next paste would select a rewind.
+    // a live agent TUI repaints its spinner several times a second, so recent output is the signal that a turn is in flight.
     if urgent
         && !bypass_human_input
         && matches!(
@@ -3298,12 +3129,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         }
         return Err(error);
     }
-    // The Enter submitted the composer, so any draft the model held — a
-    // bypassed GUI send submits the human's own words along with its text —
-    // is gone. Under the same writer lock as the hold check above, so a
-    // keystroke racing us either won the hold or lands after this and is
-    // tracked. Without this the indefinite hold would strand mail behind a
-    // composer that is already empty.
+    // the Enter submitted the composer, so any draft the model held (a bypassed GUI send submits the human's own words too) is gone. cleared under the same writer lock as the hold check, so a racing keystroke either won the hold or lands after this and is tracked.
     if enter {
         ctx.human_input.mark_submitted();
     }
@@ -3335,20 +3161,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         state::persist_state_to_record(ctx.record, &ctx.state_machine.snapshot());
     }
 
-    // An agent TUI can swallow the submit Enter while its paste chip is still
-    // finalizing, leaving the text parked in the composer — and the write
-    // succeeding says nothing about that. Confirmation used to run only for
-    // `send --urgent`, in the daemon, so an ordinary `tm send` to a live idle
-    // worker reported Delivered for a message the harness never submitted
-    // (the `tm run --quiet` then `tm send` bug). It is a property of the
-    // submission, not of urgency, so it runs here for every enter-send on a
-    // harness that can park one.
-    //
-    // A send into a *busy* session is different: leaving Idle proves nothing
-    // and only the native user-message can confirm it.
-    // Without that capture there is nothing to confirm against — claiming
-    // otherwise would turn every mid-turn send into a false failure — so the
-    // submission is reported as written.
+    // an agent TUI can swallow the submit Enter while its paste chip is finalizing, parking the text in the composer while the write still succeeds. so every enter-send on a harness that can park one is confirmed here, not only `send --urgent`.
+    // a send into a busy session is different: leaving Idle proves nothing and only the native user-message can confirm it. without that capture there is nothing to confirm against, so the submission is reported as written.
     if needs_confirmation {
         let mut confirmed = confirm_submitted_turn(
             ctx.record,
@@ -3393,14 +3207,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                 };
             }
         }
-        // agy runs a network-backed eligibility check on every submit, so
-        // submit-to-evidence latency routinely exceeds the two fast windows
-        // even when the paste submitted fine (p53224: the turn ran, the 503
-        // was false). one bounded slow wait separates that case from a
-        // genuinely parked paste before anything is reported. only for an
-        // idle injection: a busy session is already running for reasons that
-        // have nothing to do with our paste, so turn evidence there proves
-        // nothing about our submission.
+        // agy runs a network-backed eligibility check on every submit, so submit-to-evidence latency routinely exceeds the two fast windows even when the paste submitted fine. one bounded slow wait separates that from a genuinely parked paste before anything is reported. only for an idle injection: a busy session runs for reasons unrelated to our paste, so turn evidence there proves nothing.
         if ctx.harness == Harness::Agy && agy_failure.is_none() && !confirmed && idle_at_injection {
             let mut open_tools = open_tools_snapshot.unwrap_or_default();
             let silent_pty = crate::pty::pty_log_head(ctx.record) == submitted_at.pty;
@@ -3451,10 +3258,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             match outcome {
                 AgySlowOutcome::Confirmed => confirmed = true,
                 AgySlowOutcome::EligibilityFailed(reason) => agy_failure = Some(reason),
-                // idle at injection, the paste went in under the one PTY
-                // writer lock, and a turn is running: that turn is ours, and
-                // only agy's native row is late. reporting it not_submitted
-                // made callers stop working agents (p54454 stopped m17948).
+                // idle at injection, pasted under the one PTY writer lock, and a turn is running: that turn is ours and only agy's native row is late. reporting not_submitted would make callers stop working agents.
                 AgySlowOutcome::TurnRunning => confirmed = true,
                 AgySlowOutcome::Parked => {
                     // genuinely parked: no turn evidence in the full budget.
@@ -3569,15 +3373,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             write_control_response(&mut stream, response.as_bytes())?;
             return Ok(());
         }
-        // Two different outcomes wear the same shape here, and only one is a
-        // failure. Idle at injection means the composer should have submitted
-        // and did not: a genuinely parked paste. Busy at injection means the
-        // native acknowledgement may arrive later, so a transport error would
-        // make senders resend a message already delivered.
-        //
-        // A session that exited while the wait ran is neither. Its composer is
-        // gone with it and no future turn can pick the text up, so reporting
-        // "queued, do not resend" would promise a delivery nobody will read.
+        // idle at injection means the composer should have submitted and did not: a genuinely parked paste. busy at injection means the native acknowledgement may arrive later, so a transport error would make senders resend a delivered message.
+        // a session that exited while the wait ran is neither: its composer is gone, so reporting "queued, do not resend" would promise a delivery nobody will read.
         let session_exited = matches!(ctx.state_machine.snapshot().state, state::State::Exited);
         let response = if idle_at_injection {
             if waiting_attachment
@@ -3653,16 +3450,8 @@ fn agy_eligibility_failure_since(record: &SessionRecord, since: u64) -> Option<&
         .then_some("agy eligibility check failed while fetching the profile picture; the turn did not start")
 }
 
-/// Extra confirmation budget for an idle agy submit past the two fast
-/// windows. agy's per-submit eligibility check is network-backed, so a
-/// healthy submit can take well over 5s to show any evidence; failing it
-/// there reports a parked composer for a turn that is already running.
-/// Bounded to cover a turn that only starts ~40s after the paste, so the
-/// p53224-class false 503 — reporting "parked, safe to resend" for a turn that
-/// did submit — cannot come back. 15s was not enough on a saturated machine:
-/// on primary-64 at 5% idle, r49175's turn started 22s after its first prompt,
-/// 2s after this wait gave up and cleared it. Worst case (≤2s paste + 2x2.5s
-/// windows + this) is ≈47s, inside the confirmed-delivery control timeout.
+/// extra confirmation budget for an idle agy submit past the two fast windows. agy's eligibility check is network-backed, so a healthy submit can take well over 5s to show evidence; failing early reports a parked composer for a turn that is already running.
+/// sized to cover a turn that starts ~40s after the paste on a saturated machine. worst case (up to 2s paste + 2x2.5s windows + this) is about 47s, inside the confirmed-delivery control timeout.
 pub(crate) const AGY_SLOW_CONFIRM_WINDOW: Duration = Duration::from_secs(40);
 
 /// Outcome of the agy slow confirmation wait.
@@ -3709,7 +3498,6 @@ pub(crate) fn agy_slow_confirm(
             return AgySlowOutcome::Parked;
         }
 
-        // incrementally consume only new event rows appended since previous check
         open_tools.update_from_path(&record.events_path);
 
         // an errored state means a turn existed and died, so the paste
@@ -3731,24 +3519,9 @@ pub(crate) fn agy_slow_confirm(
     }
 }
 
-/// Inject one submitted user turn into a session's PTY, atomically.
-///
-/// The bracketed-paste body, the debounce delay that lets an agent TUI
-/// finalize its paste chip, and the submit `\r` are one critical section under
-/// the single shared PTY writer lock. Every other writer to that PTY — another
-/// send/answer/command, the idle mail nudge, the raw `TermInput` path, and the
-/// local terminal passthrough — takes the same lock, so none can interpose
-/// bytes into this turn's still-open paste. That interposition was the bug: the
-/// old code dropped the writer lock across the delay, so a concurrent injection
-/// wrote its own `\x1b[200~…` into the open bracket, and the terminal saw one
-/// garbled nested paste — text parked in the composer, and the same mail batch
-/// was submitted twice (p2193, 2026-07-24). Holding the lock across the sleep
-/// briefly blocks the other writers, which is correct: a keystroke landing
-/// mid-paste would corrupt it regardless.
-///
-/// automatic submissions must recheck the composer inside the writer lock.
-/// terminal input observes under that lock, so a draft either blocks this
-/// write or arrives after it and remains pending for the next submission.
+/// inject one submitted user turn into a session's PTY, atomically.
+/// the bracketed-paste body, the debounce delay that lets an agent TUI finalize its paste chip, and the submit `\r` are one critical section under the single shared PTY writer lock. every other writer to that PTY (send/answer/command, the idle mail nudge, raw `TermInput`, local passthrough) takes the same lock, so none can interpose bytes into the still-open paste. holding the lock across the sleep briefly blocks them, which is correct.
+/// automatic submissions must recheck the composer inside the writer lock. terminal input observes under that lock, so a draft either blocks this write or arrives after it and remains pending for the next submission.
 pub(crate) fn write_submitted_turn_unless_human_input(
     writer: &SharedPtyWriter,
     human_input: &HumanInputState,
@@ -3873,21 +3646,10 @@ fn agy_sends_immediately(record: &SessionRecord) -> bool {
     configured.as_deref() == Some("send-immediately")
 }
 
-/// The body of [`write_submitted_turn`], for a caller that already holds the
-/// PTY writer lock and needs more than the submission itself inside its
-/// How recently the harness must have produced terminal output for a busy
-/// state to count as a live turn worth interrupting. Above any agent TUI's
-/// spinner repaint cadence, far below the state machine's 60s native-turn
-/// latch, so a stale `Running` can never authorize an interrupt key.
+/// how recently the harness must have produced terminal output for a busy state to count as a live turn worth interrupting. above any agent TUI's spinner repaint cadence, far below the state machine's 60s native-turn latch, so a stale `Running` never authorizes an interrupt key.
 const INTERRUPT_OUTPUT_FRESHNESS_MS: u64 = 2_000;
 
-/// a write that meets a momentarily full PTY queue waits it out instead of
-/// failing the whole injection. the master is shared with the harness reader
-/// through a duplicated descriptor, so one side's nonblocking flag is visible
-/// to the other: a large first prompt can meet `EAGAIN` (`WouldBlock`, os
-/// error 35 on macOS) while smaller sends slide through. retry at most this
-/// many times before a genuinely wedged terminal fails instead of parking
-/// the control handler.
+/// a write that meets a momentarily full PTY queue waits it out instead of failing the whole injection. the master is shared with the harness reader through a duplicated descriptor, so its nonblocking flag is visible to both: a large first prompt can meet `EAGAIN` (os error 35 on macOS) while smaller sends slide through. retry at most this many times before a wedged terminal fails.
 const PTY_WRITE_RETRIES: u32 = 100;
 const PTY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(5);
 
@@ -3969,10 +3731,7 @@ fn write_screen_answer(
     bail!("The provider did not highlight the selected option")
 }
 
-/// critical section — the guarded urgent path in `handle_stream` interrupts
-/// and settles under the same lock before submitting. Keeping this as the only
-/// implementation of paste→finalize→Enter means the two entry points differ
-/// solely in who acquires the lock.
+/// the body of [`write_submitted_turn`], for a caller that already holds the PTY writer lock and needs more than the submission inside its critical section (the guarded urgent path in `handle_stream` interrupts and settles under the same lock first). the only implementation of paste, finalize, Enter.
 pub(crate) fn write_submitted_turn_locked(
     writer: &mut (dyn Write + Send),
     harness: Harness,
@@ -4035,24 +3794,9 @@ impl SubmittedAt {
 /// request timeout that bounds the whole exchange.
 const SUBMIT_CONFIRM_WINDOW: Duration = Duration::from_millis(2500);
 
-/// Confirm a submitted turn actually started, retrying a discrete Enter once if
-/// the harness parked the paste. [`write_submitted_turn`] guarantees the
-/// paste+Enter reached the PTY atomically, but an agent TUI can still swallow
-/// that Enter when its paste chip has not finalized (the guessed debounce delay
-/// was too short) — the text then sits in the composer unsubmitted. We watch for
-/// the harness leaving idle and for the harness-native user-message that only a
-/// real submit produces; if neither appears, we send the bare `\r` a human would
-/// (the raw carriage return used in a manual retry) and confirm once
-/// more. Returns true only when submission is proven.
-///
-/// an empty composer tolerates a late retry, but human input may have arrived
-/// during confirmation. each retry rechecks it while holding the writer lock
-/// before writing Enter, preserving the human's draft.
-///
-/// `require_event` drops the state-machine shortcut and demands the
-/// authoritative user-message. Set it when the session was already busy at
-/// injection: it is running for reasons that have nothing to do with our paste,
-/// so "state is not Idle" would confirm unconditionally.
+/// confirm a submitted turn actually started, retrying a discrete Enter if the harness parked the paste. [`write_submitted_turn`] guarantees paste+Enter reached the PTY atomically, but an agent TUI can still swallow that Enter while its paste chip is finalizing. we watch for the harness leaving idle and for the native user-message that only a real submit produces; if neither appears, we send the bare `\r` a human would and confirm again. returns true only when submission is proven.
+/// an empty composer tolerates a late retry, but human input may have arrived during confirmation, so each retry rechecks it under the writer lock before writing Enter.
+/// `require_event` drops the state-machine shortcut and demands the authoritative user-message. set it when the session was already busy at injection, where "state is not Idle" would confirm unconditionally.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn confirm_submitted_turn(
     record: &SessionRecord,
@@ -4081,12 +3825,7 @@ pub(crate) fn confirm_submitted_turn(
     ) {
         return true;
     }
-    // parked: submit the discrete Enter and confirm again. empty text + enter
-    // writes only `\r`, atomically, through the one submission primitive. a
-    // loaded machine finalizes the paste chip late enough to swallow the first
-    // retry too (s937 -> p54109 on primary-128 at full load: a later manual Enter
-    // submitted it), so the retry repeats; an Enter on an empty composer is a
-    // no-op, so a slow success costs nothing.
+    // parked: submit the discrete Enter and confirm again. a loaded machine can finalize the paste chip late enough to swallow the first retry too, so the retry repeats; an Enter on an empty composer is a no-op.
     // agy already spends its budget on a slow eligibility wait after this
     let retries = if harness == Harness::Agy {
         1
@@ -4245,31 +3984,12 @@ fn ensure_send_message_id(message: &mut ControlMessage) {
     }
 }
 
-/// Record a Team Machine-initiated injection (`send` / `command` / `answer`) in the event
-/// log as two layered rows:
+/// record a Team Machine-initiated injection (`send` / `command` / `answer`) in the event log as two layered rows:
+/// 1. the low-level [`Event::Send`] / [`Event::Command`] / [`Event::Answer`] control-audit record, carrying the `enter` flag.
+/// 2. a semantic [`Activity::UserMessage`] so the injected prompt rides the same activity pipeline as harness-native user messages (`turns`, the activity WS lens, commit attribution), tagged `source = "team_machine_send"`, `"team_machine_command"` or `"team_machine_answer"`.
 ///
-/// 1. the low-level [`Event::Send`] / [`Event::Command`] /
-///    [`Event::Answer`] control-audit
-///    record — it carries the `enter` flag and is the ground truth of what
-///    Team Machine injected, and
-/// 2. a semantic [`Activity::UserMessage`] so the injected prompt rides the
-///    *same* activity pipeline as intercepted, harness-native user messages
-///    — surfacing in `turns`, the activity WS lens, and commit attribution,
-///    and queryable for the UI.
-///
-/// The semantic row is tagged `source = "team_machine_send"` /
-/// `"team_machine_command"` / `"team_machine_answer"`
-/// so a consumer can tell a Team Machine-injected prompt apart from one a human
-/// typed straight into the harness (`"claude_hook"`, `"opencode_plugin"`,
-/// …). Whitespace-only injections (a bare enter, control bytes) record the
-/// control event but no user message — there is no prompt to show.
-///
-/// for harnesses with a **native** activity source (claude, codex,
-/// opencode), the semantic row is skipped until the harness re-observes the
-/// prompt in its own history. [`EventLog::expect_user_message`] carries a GUI
-/// client id across that boundary so the pending row and the native row still
-/// converge by primary key. pty-parsed harnesses (pi, shell, other), which
-/// have no reliable native capture, get the semantic copy here.
+/// whitespace-only injections record the control event but no user message.
+/// for harnesses with a native activity source (claude, codex, opencode), the semantic row is skipped until the harness re-observes the prompt in its own history; [`EventLog::expect_user_message`] carries a GUI client id across that boundary so the rows converge by primary key. pty-parsed harnesses (pi, shell, other) get the semantic copy here.
 pub(crate) fn record_injection(
     events_log: &EventLog,
     _harness: Harness,
@@ -4357,10 +4077,7 @@ pub(crate) fn record_injection_at(
         crate::note!("attachment publication deferred: {error:#}");
     }
 
-    // The bytes are already in the PTY by the time we get here, so this is the
-    // one point where "delivered" becomes true for both the PTY and the
-    // codex-native path. Recording the receipt beside the injection row keeps
-    // the dedupe index and the event log from ever disagreeing.
+    // the bytes are already in the PTY here, so this is where "delivered" becomes true for both the PTY and codex-native paths. recording the receipt beside the injection row keeps the dedupe index and the event log in agreement.
     if let Some(message_id) = client_message_id
         && let Err(error) = events_log.record_delivery(message_id)
     {
@@ -4436,11 +4153,7 @@ fn team_machine_prompt_from_source_with_slug(
     strip_legacy_authority_disclaimers(&format!("{header}\n{text}\n{trailer}"))
 }
 
-/// The agent-mail header carried `(not the user; …)` from the envelope's
-/// introduction until 2026-09-16, when the composer dropped it. Long-lived
-/// agents can reproduce the old format by hand, so the exact suffixes are
-/// scrubbed from every envelope at this one point. `title.rs` keeps the same
-/// strings for reading legacy titles.
+/// the agent-mail header once carried `(not the user; …)`. long-lived agents can reproduce the old format by hand, so the exact suffixes are scrubbed from every envelope at this one point. `title.rs` keeps the same strings for reading legacy titles.
 fn strip_legacy_authority_disclaimers(text: &str) -> String {
     let mut out = text.to_string();
     for disclaimer in [
@@ -4525,25 +4238,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// A session parked in a Claude modal (the Rewind dialog) with an
-    /// otherwise-empty composer latches the hold: arrowing the dialog inserts
-    /// one phantom cell, and the Escape that closes the dialog must retract it
-    /// so delivery resumes. Reproduced by p1570 on p2025/p2010 (2026-07-24):
-    /// before this, `esc` left the hold armed and only a following `ctrl-c`
-    /// cleared it, so the supported recovery was two keys. Now `esc` alone is
-    /// the clear — and Escape is the safe key, since it never confirms a modal.
+    /// a session parked in a Claude modal (the Rewind dialog) with an empty composer latches the hold: arrowing the dialog inserts one phantom cell, and the Escape that closes it must retract it so delivery resumes. `esc` alone is the clear, and the safe key since it never confirms a modal.
 
-    /// A TUI probes its terminal at startup and the terminal answers on the
-    /// session's stdin. Those answers are machine traffic, not a human draft:
-    /// counting them as typed input holds every agent message for a minute.
-    /// Claude Code's real startup burst is captured in `p2006.pty.log`:
-    /// `\x1b]11;?` (background color), `\x1b[c` (DA1), `\x1b[>0q` (XTVERSION),
-    /// `\x1b[?2026$p` (DECRQM) — the OSC and DCS answers are the leak.
+    /// a TUI probes its terminal at startup and the terminal answers on the session's stdin. those answers are machine traffic, not a human draft, and counting them would hold every agent message. Claude Code's startup burst: `\x1b]11;?` (background color), `\x1b[c` (DA1), `\x1b[>0q` (XTVERSION), `\x1b[?2026$p` (DECRQM); the OSC and DCS answers are the leak.
 
-    /// The hold is indefinite while the model is non-empty, so a stale model
-    /// would strand mail forever instead of for a minute. Terminal chatter
-    /// that changes nothing must leave the model untouched, or focus/mouse
-    /// traffic keeps a wrong hold alive indefinitely.
+    /// the hold is indefinite while the model is non-empty, so a stale model would strand mail. terminal chatter that changes nothing must leave the model untouched, or focus/mouse traffic keeps a wrong hold alive.
 
     #[derive(Clone)]
     struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
@@ -4560,11 +4259,7 @@ mod tests {
     }
 
     fn with_event_log<T>(f: impl FnOnce(EventLog) -> T) -> T {
-        // macOS per-user TMPDIR nests deep under /var/folders, which pushes
-        // control socket paths past sockaddr_un's SUN_LEN limit before the
-        // listener even binds. keep the fixture home directly under /tmp the
-        // way child startup sockets do, so the socket path stays short on any
-        // machine regardless of TMPDIR depth.
+        // macOS per-user TMPDIR nests deep under /var/folders, pushing control socket paths past sockaddr_un's SUN_LEN limit. keep the fixture home directly under /tmp so the socket path stays short.
         let mut guard = crate::test_env::EnvGuard::new();
         for key in crate::machine::tm_environment_keys() {
             guard.remove_var(key);
@@ -4584,9 +4279,7 @@ mod tests {
 
     #[test]
     fn terminal_control_delivers_held_input_once_and_refuses_a_wedged_writer() {
-        // A recovery note staged for a native resume claims exactly once like an
-        // idle-start deferred prompt, and the stale clear only removes the exact
-        // recovery marker, never idle content (t-mw1iveld-18oq0).
+        // a recovery note staged for a native resume claims exactly once like an idle-start deferred prompt, and the stale clear only removes the exact recovery marker, never idle content.
         {
             let mut guard = crate::test_env::EnvGuard::new();
             for key in crate::machine::tm_environment_keys() {
@@ -4824,8 +4517,7 @@ mod tests {
         let test = thread.name().expect("named test thread");
         if let Ok(id) = std::env::var(CHILD) {
             if let Some(id) = id.strip_prefix("legacy:") {
-                // reproduce the original pre-submit claim boundary with the
-                // unchanged primitive the old release called.
+                // reproduce the pre-submit claim boundary with the unchanged primitive.
                 super::take_pending_context(id).unwrap();
                 let record = crate::session::load_record(id).unwrap();
                 let mut socket = UnixStream::connect(&record.socket_path).unwrap();
@@ -5116,12 +4808,7 @@ mod tests {
         }
     }
 
-    /// The `tm run --quiet` then `tm send` bug. An agent TUI whose paste chip
-    /// has not finalized swallows the submit Enter and parks the text in its
-    /// composer. The PTY write still succeeds, so before this the wrapper
-    /// replied `ok` and the sender was told Delivered for a message the harness
-    /// never ran. The wrapper must retry one discrete Enter and, when the turn
-    /// still never starts, say so instead of claiming delivery.
+    /// an agent TUI whose paste chip has not finalized swallows the submit Enter and parks the text in its composer. the PTY write still succeeds, so the wrapper must retry one discrete Enter and, when the turn still never starts, say so instead of claiming delivery.
 
     /// A send into a running turn is legitimate: an agent TUI holds the pasted
     /// line in its composer and submits it when the turn ends. With no native

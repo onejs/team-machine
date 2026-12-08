@@ -125,6 +125,18 @@ async function runJob(job: Job) {
         (plistValue(plist, 'OneUpdatesRuntimeVersion') !== nativeRuntimeVersion || plistValue(plist, 'OneUpdatesPublicKey') !== otaPublicKey))) {
       throw new Error('Prepared iPhone app has an unexpected build number or OTA runtime')
     }
+    const smokeStarted = performance.now()
+    await run(
+      [process.execPath, '--no-env-file', 'scripts/ios-v3-boot-smoke.ts', join(root, 'simulator')],
+      gui,
+      {
+        ...process.env,
+        ...environment,
+        TM_BOOT_SMOKE_NO_WINDOW: '1',
+        PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}`,
+      },
+    )
+    console.log(`Phone boot smoke on ${policy.label}: ${seconds(smokeStarted)}s`)
     const delivery = join(root, `delivery-${job.delivery}`)
     mkdirSync(join(delivery, 'ios'), { recursive: true })
     try {
@@ -172,8 +184,8 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
     }
     return JSON.parse(placement.stdout) as Host[]
   }
-  // `--gpu` selects the Macs; the typecheck-only job runs on every other host
-  const macs = place('--gpu').map(({ label }) => label)
+  // a host without a GPU is `never` under `--gpu`; the rest are the Macs, and the typecheck-only job runs on every other host
+  const macs = place('--gpu').filter(({ disposition }) => disposition !== 'never').map(({ label }) => label)
   const eligible = place(...(build ? ['--min-os', '26'] : [])).filter(
     (host) => !host.local && macs.includes(host.label) === Boolean(build),
   )

@@ -1,6 +1,3 @@
-//! The fleet task store. Lanes retain a local read cache and compare-and-set writes
-//! against the selected authority through the daemon's `/api/task-store/*` routes.
-
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -19,15 +16,11 @@ use crate::tasks::TaskRecord;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: usize = 8;
-/// how long a request waits out a restarting sidecar.
 const RESTART_BUDGET: Duration = Duration::from_secs(90);
 /// the edge caps a sealed record at 1,000,000 base64 characters.
 pub(crate) const MAX_RECORD_BYTES: usize = 740_000;
-/// closed tasks older than this stay out of a lane refresh.
 const REFRESH_WINDOW_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-/// how often a cloud lane reconciles locally-open cached tasks against the store's
-/// open set so tasks moved to another lane or closed outside the window are evicted.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REFRESH_SKEW_MS: u64 = 5 * 60 * 1000;
 pub(crate) const REFRESH_STAMP: &str = ".cloud-refresh";
@@ -57,7 +50,6 @@ pub(crate) fn cloud_projection_allowed() -> bool {
     })
 }
 
-/// The fleet key of a lane whose authority is the task store.
 pub(crate) fn cloud_lane_key(git_dir: &Path, remote: Option<&str>, global: bool) -> Option<String> {
     let snapshot = crate::config_engine::runtime_global_snapshot().ok()?;
     let tasks = &snapshot.engine.as_ref()?.value.tasks;
@@ -74,12 +66,8 @@ pub(crate) fn cloud_lane_key(git_dir: &Path, remote: Option<&str>, global: bool)
     (all || tasks.cloud_lanes.contains(&key)).then_some(key)
 }
 
-/// The fleet-wide name of a Git task lane: the repository its clones share, from
-/// `origin` (or the task remote when there is none) without scheme, user or
-/// `.git`. A clone of a local path takes that repository's name, and an SSH host
-/// alias resolves to its host, so every clone of one repository shares its tasks.
-/// A global lane is its task remote's repository, prefixed `global:`. `None` for
-/// a lane without a remote, which stays on this machine.
+/// the fleet-wide lane name: the repository its clones share, from `origin` (or the task remote)
+/// without scheme, user or `.git`. a global lane is prefixed `global:`; `None` without a remote.
 type LaneKeys = Mutex<HashMap<(PathBuf, String, bool), String>>;
 
 pub(crate) fn lane_key(git_dir: &Path, remote: Option<&str>, global: bool) -> Option<String> {
@@ -121,7 +109,6 @@ fn remote_url(git_dir: &Path, remote: &str) -> Option<String> {
 
 fn repository_name(url: &str) -> Option<String> {
     let mut url = url.to_string();
-    // a clone of a local checkout names whatever that checkout clones.
     for _ in 0..4 {
         let path = url.strip_prefix("file://").unwrap_or(&url);
         if !(path.starts_with('/') || path.starts_with('.') || path.starts_with('~')) {
@@ -147,7 +134,6 @@ fn repository_name(url: &str) -> Option<String> {
     Some(format!("{host}/{path}"))
 }
 
-/// The host an SSH alias such as `github-work` connects to, per `ssh -G`.
 fn ssh_hostname(alias: &str) -> String {
     let alias = alias.split_once(':').map_or(alias, |(host, _)| host);
     std::process::Command::new("ssh")
@@ -166,7 +152,6 @@ fn ssh_hostname(alias: &str) -> String {
 fn normalize_url(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
-    // scp form `host:owner/repo`; a port follows `://` forms only.
     let rest = if url.contains("://") {
         rest.to_string()
     } else {
@@ -179,8 +164,7 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
-/// Every write is a compare-and-set, so a request the daemon or its sidecar dropped
-/// while restarting is safe to send again.
+/// every write is a compare-and-set, so a request dropped during a restart is safe to resend.
 fn post<T: serde::de::DeserializeOwned>(op: &str, body: serde_json::Value) -> Result<T> {
     let started = std::time::Instant::now();
     let retry_read = op == "list" || (op == "get" && body.get("after_version").is_none());
@@ -224,7 +208,6 @@ pub(crate) fn get(id: &str) -> Result<Option<FleetTask>> {
     get_after(id, None)
 }
 
-/// Single-shot bounded read used for recovery when local cache evidence is absent.
 pub(crate) fn get_once_bounded(id: &str, timeout: Duration) -> Result<Option<FleetTask>> {
     if uses_local_authority()? && crate::federation::Network::load()?.is_none() {
         return crate::task_store_local::local_store()?.get_sync(id);
@@ -251,8 +234,7 @@ pub(crate) fn get_after(id: &str, after_version: Option<u64>) -> Result<Option<F
     )
 }
 
-/// The wait supervisor owns the deadline; keep the same cursor while a daemon
-/// restart interrupts its read, including when the restart outlasts `post`'s budget.
+/// keeps the same cursor while a daemon restart interrupts the read, even past `post`'s budget.
 pub(crate) fn get_for_watch(id: &str, after_version: Option<u64>) -> Result<Option<FleetTask>> {
     loop {
         match get_after(id, after_version) {
@@ -277,7 +259,6 @@ pub(crate) fn get_for_watch(id: &str, after_version: Option<u64>) -> Result<Opti
     }
 }
 
-/// the paths open tasks declare, in one request to the task authority.
 pub(crate) fn custody_paths() -> Result<Vec<String>> {
     post("custody-paths", serde_json::json!({}))
 }
@@ -331,9 +312,7 @@ pub(crate) fn scan(
     )
 }
 
-/// Read directly from the local-authority store (`tasks.store: zero`) without
-/// going through this daemon's loopback HTTP listener, so pre-bind cold
-/// bootstrap reaches the coordinator board before the server binds.
+/// read the local-authority store directly, so pre-bind cold bootstrap reaches the board before the server binds.
 pub(crate) fn scan_zero_authority(
     project: Option<&str>,
     since: u64,
@@ -355,8 +334,6 @@ pub(crate) fn scan_zero_authority(
     )
 }
 
-/// Write every stored task to `<dir>/tasks-<utc date>.json` and drop exports
-/// older than `keep_days`. Returns the file written and how many tasks it holds.
 pub(crate) fn export(dir: &Path, keep_days: u64) -> Result<(PathBuf, usize)> {
     anyhow::ensure!(
         !uses_local_authority()?,
@@ -444,7 +421,6 @@ fn put_request(project: &str, base_version: u64, record: &TaskRecord) -> Result<
     })
 }
 
-/// Create a task row, returning the stored row and whether it was created.
 pub(crate) fn create(project: &str, record: TaskRecord) -> Result<(VersionedTask, bool)> {
     match put(&put_request(project, 0, &record)?)? {
         TaskPutOutcome::Committed { task_version } => Ok((
@@ -471,8 +447,6 @@ pub(crate) fn create(project: &str, record: TaskRecord) -> Result<(VersionedTask
     }
 }
 
-/// Place an imported task under `project`, keeping whichever copy changed last and
-/// its timestamp. Returns whether it wrote.
 pub(crate) fn import(
     project: &str,
     record: &TaskRecord,
@@ -508,11 +482,9 @@ pub(crate) fn import(
     )
 }
 
-/// Read, change and compare-and-set one task until a write lands on the version it
-/// read. `cached` supplies a task this lane holds that the store has not seen, which
-/// the first write publishes. Version zero is an unchanged, unpublished record. The
-/// change receives the current lane and can select a destination for the write.
-/// the stored task and its lane are returned together.
+/// read, change and compare-and-set one task until a write lands on the version read. `cached`
+/// supplies a task this lane holds that the store has not seen, which the first write
+/// publishes; version zero is an unchanged, unpublished record.
 pub(crate) fn mutate(
     project: &str,
     task_id: &str,
@@ -552,10 +524,8 @@ pub(crate) fn mutate(
     bail!("task `{task_id}` changed under {MAX_ATTEMPTS} consecutive writes; retry")
 }
 
-/// Bring a lane cache up to the store: open tasks and anything touched in the last
-/// two weeks, or since shortly before the previous refresh once there was one.
-/// Periodically runs a full open-set pass and invokes `reconcile_stale` with the
-/// scan start time and every task id returned so stale/moved cache files are evicted.
+/// open tasks plus anything touched in the last two weeks, or since shortly before the previous
+/// refresh. periodically runs a full open-set pass so stale or moved cache files are evicted.
 pub(crate) fn refresh(
     dir: &Path,
     project: &str,

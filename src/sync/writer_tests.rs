@@ -75,8 +75,6 @@ impl Store {
     }
 }
 
-// ── fixtures ────────────────────────────────────────────────────────────────
-
 fn session_record(id: &str, events_path: PathBuf) -> SessionRecord {
     SessionRecord {
         execution_target: None,
@@ -467,10 +465,8 @@ fn activity(ts_ms: u64, turn: &str, activity: Activity) -> Event {
     }
 }
 
-/// `exchanges` complete chat exchanges — turn open, user prompt, a tool call
-/// opening and closing, an assistant reply, turn close — written to a real
-/// event log. That is the ordinary shape of a coding session, so the fold has
-/// activity bursts to collapse and turn boundaries to refold across.
+/// `exchanges` complete chat exchanges (turn, prompt, tool call, reply) written to a real event log,
+/// so the fold has activity bursts to collapse and turn boundaries to refold across.
 fn write_event_log(dir: &TempDir, name: &str, exchanges: usize, body_bytes: usize) -> PathBuf {
     let mut lines = Vec::new();
     for index in 0..exchanges {
@@ -485,8 +481,6 @@ fn write_event_log(dir: &TempDir, name: &str, exchanges: usize, body_bytes: usiz
     path
 }
 
-/// One exchange. `body_bytes` pads the assistant message so a fixture can set
-/// how big the turn each exchange folds into ends up being.
 fn exchange_events(index: usize, body_bytes: usize) -> Vec<Event> {
     let ts = 1_000 + index as u64 * 1_000;
     let turn = format!("turn-{index}");
@@ -569,8 +563,6 @@ fn append_exchange(path: &std::path::Path, index: usize) {
         .expect("exchange appends atomically");
     file.sync_all().expect("exchange append is durable");
 }
-
-// ── the timeline mirror, over the transaction seam ──────────────────────────
 
 #[tokio::test]
 async fn markdown_attachments_share_captured_bytes_between_chat_and_final_reply() {
@@ -727,9 +719,7 @@ async fn sync_writer_rebuilds_bounded_timeline_and_summary_projections() {
 
         store.writer.mirror_session_timeline(&record, false).await;
 
-        // every durable chat message is present, in order, with its text — the
-        // failure this guards reads to a user as "chat only loads the last few
-        // things", so the assertion is content and order over the whole log.
+        // every durable chat message is present, in order, with its text.
         let bodies: Vec<String> = store
             .rows(
                 "SELECT \"body\" FROM \"message\" WHERE \"session_id\" = 's-1' \
@@ -750,7 +740,6 @@ async fn sync_writer_rebuilds_bounded_timeline_and_summary_projections() {
             .collect();
         assert_eq!(bodies, expected);
 
-        // the tool activity between them survives as one bounded group per burst.
         assert_eq!(
             store
                 .count(
@@ -760,7 +749,6 @@ async fn sync_writer_rebuilds_bounded_timeline_and_summary_projections() {
                 .await,
             40
         );
-        // an unchanged event file must not re-fold or rewrite anything.
         let before = store.total_changes().await;
         store.writer.mirror_session_timeline(&record, false).await;
         assert_eq!(store.total_changes().await, before);
@@ -795,7 +783,6 @@ async fn sync_writer_rebuilds_bounded_timeline_and_summary_projections() {
     {
         let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
         let store = Store::open();
-        // a retired projection cache must not be part of the summary write path.
         store.rows("DROP TABLE \"turn\"", &[]).await;
         let logs = TempDir::new().unwrap();
         let events = write_event_log(&logs, "summary-zero", 1, 0);
@@ -932,9 +919,8 @@ async fn exited_replay_survives_restart_and_checks_both_stores() {
             );
         }
 
-        // "this class is genuinely empty" and "my scan failed" are indistinguishable
-        // here, and acting on the second reading deletes everything. `72b29284`
-        // records what that costs: 15 duplicate projects and ~1300 phantom sessions.
+        // "this class is genuinely empty" and "my scan failed" are indistinguishable here, and acting on
+        // the second reading deletes everything.
         assert!(!store.writer.write_projects_prune(&[], &[]).await);
         assert_eq!(
             store
@@ -971,8 +957,6 @@ async fn a_session_whose_messages_are_large_still_lands_every_chat_row() {
     let store = Store::open();
     let logs = TempDir::new().unwrap();
     let exchanges = 120;
-    // 50 KB per assistant message is large enough for row-count batching to
-    // overshoot the byte bound.
     let events = write_event_log(&logs, "wide", exchanges, 50 * 1024);
     let record = session_record("wide", events);
     store.writer.mirror_session_timeline(&record, false).await;
@@ -999,8 +983,6 @@ async fn a_session_whose_messages_are_large_still_lands_every_chat_row() {
         "the fixture has to produce messages wide enough for row-count batching to overshoot"
     );
 }
-
-// ── reconciles and prunes ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn session_liveness_reconcile_repairs_exited_rows_and_keeps_live_rows() {
@@ -1035,10 +1017,8 @@ async fn session_liveness_reconcile_repairs_exited_rows_and_keeps_live_rows() {
         3
     );
     let mut cloud_rows = cloud.cloud_projection().await;
-    // the projection now carries the session row and its roster mirror: this
-    // assertion selects the session rows, whose `live` flag the reconcile
-    // below repairs. the roster mirror rides the same mark through its own
-    // metadata (covered by the roster reconcile test).
+    // the projection carries the session row and its roster mirror; this selects the session rows,
+    // whose `live` flag the reconcile below repairs.
     let original_cloud_change_ms: BTreeMap<_, _> = cloud_rows
         .values()
         .filter(|row| !row.contains_key("metadata"))
@@ -1529,7 +1509,6 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
         record.machine_id = Some(cloud.machine_id.clone());
         assert!(cloud.store.writer.write_session_upsert(&record).await);
 
-        // local row exists
         let rows = cloud
             .store
             .rows(
@@ -1539,7 +1518,6 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
             .await;
         assert_eq!(rows.len(), 1);
 
-        // now dismiss the session
         assert!(
             cloud
                 .store
@@ -1549,7 +1527,6 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
                 .unwrap()
         );
 
-        // local row deleted
         let rows = cloud
             .store
             .rows(
@@ -1559,7 +1536,6 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
             .await;
         assert_eq!(rows.len(), 0);
 
-        // cloud outbox contains a deletion op for this session
         let ops = cloud.cloud_rows().await;
         let del_op = ops.iter().find(|row| match &row.op {
             crate::cloud_row::CloudRowOp::Del { table, key, .. } => {
@@ -1590,11 +1566,9 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
         assert_eq!(row["machine_id"], json!("machine-self"));
         assert_eq!(row["state"], json!("running"));
         assert_eq!(row["kind"], json!("worker"));
-        // a working row's transition time is bucketed to the presence tick.
         assert_eq!(row["last_state_change_ms"], json!(0));
 
         let metadata = roster_metadata(&row);
-        // the hot detail columns are null even though the record carries them.
         for omitted in [
             "activity_status",
             "agent_commands",
@@ -1610,7 +1584,6 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
                 "{omitted} must be nulled in roster metadata"
             );
         }
-        // hierarchy, lifecycle, launch and attention fields survive exactly.
         assert_eq!(metadata["id"], json!("s-roster-1"));
         assert_eq!(metadata["machine_id"], json!("machine-self"));
         assert_eq!(metadata["project_id"], json!("project-1"));
@@ -1746,7 +1719,6 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
     }
 }
 
-// ── session roster projection ─────────────────────────────────────────────
 // one canonical producer: every lifecycle path that writes the `session` row
 // derives the `session_roster` row from the same values, so the roster reads
 // filter and sort on scalars while the metadata blob mirrors the session.
@@ -1806,8 +1778,6 @@ fn roster_launch_account() -> crate::accounts::LaunchAccountMetadata {
     }
 }
 
-/// A record carrying every roster-relevant shape: detail fields that must be
-/// nulled, and included fields that must survive exactly.
 fn roster_record(id: &str, events_path: PathBuf) -> SessionRecord {
     let mut record = session_record(id, events_path);
     record.activity_status = Some(SessionActivityStatus::Coding);
@@ -1940,7 +1910,10 @@ async fn an_inbox_answer_seeds_the_row_and_a_reprojection_restores_it() {
         .pop()
         .expect("the answer draws a bubble in the asking chat");
     assert_eq!(bubble["session_id"], json!("p1"));
-    assert_eq!(bubble["body"], json!("inbox answer ask-1 (t): Authorize"));
+    assert_eq!(
+        bubble["body"],
+        json!("The user answered your question \"t\" (ask-1): Authorize")
+    );
     assert_eq!(bubble["status"], json!("sending"));
 
     let read_back = writer.read_inbox_items().await;

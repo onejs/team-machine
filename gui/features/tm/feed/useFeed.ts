@@ -8,6 +8,7 @@ import { migrateFeedPins, setFeedPinned, useFeedPins } from './pins'
 import { markInboxRead } from '../inbox/inboxActions'
 import { setFeedCleared } from './cleared'
 import { useFeedInboxItems } from '../inbox/useInbox'
+import { useMacStartupSettled } from '../macLaunchState'
 import type { ShareItem } from '../types'
 import type { InboxItemRow } from '../zeroSchema'
 import { deepEqual } from '../storeModel'
@@ -24,8 +25,9 @@ type FeedState = {
 const FeedContext = createSliceStoreContext<FeedState>()
 
 function useFeedValue() {
-  const { rows: inbox, result, since, loadMore, focusLoaded } = useFeedInboxItems()
-  const { sharesById, settled: sharesSettled } = useFeedShares(inbox)
+  const startupSettled = useMacStartupSettled()
+  const { rows: inbox, result, since, loadMore, focusLoaded } = useFeedInboxItems(startupSettled)
+  const { sharesById, settled: sharesSettled } = useFeedShares(inbox, startupSettled)
   const pins = useFeedPins()
   const entries = useMemo(
     () => buildFeedEntries({
@@ -45,15 +47,16 @@ function useFeedValue() {
 
 // the share rows behind the feed's inbox rows, read by id so the feed does not
 // hold the share screen's whole window.
-function useFeedShares(inbox: readonly InboxItemRow[]) {
+function useFeedShares(inbox: readonly InboxItemRow[], enabled: boolean) {
   const ids = useMemo(() => {
+    if (!enabled) return []
     const out = new Set<string>()
     for (const row of inbox) {
       const id = row.payload?.share_id
       if (id && (row.kind === 'share' || row.kind === 'question')) out.add(id)
     }
     return [...out].sort()
-  }, [inbox])
+  }, [enabled, inbox])
   const { items, result } = useSharesByIds(ids)
   const sharesById: ReadonlyMap<string, ShareItem> = useMemo(() => new Map(items.map((item) => [item.id, item])), [items])
   return { sharesById, settled: items.length === ids.length || result.type !== 'unknown' }

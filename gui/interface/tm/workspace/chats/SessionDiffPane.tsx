@@ -25,20 +25,19 @@ const quietFill = {
   hover: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.07))',
   active: 'light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.12))',
 }
-const rule = '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))'
 const root = style(column, fill, { minHeight: 0, minWidth: 0 })
 const identity = style(row, { alignItems: 'center', gap: 8, minWidth: 0, marginLeft: -8 })
 const line = style(row, { alignItems: 'center', gap: 8, minHeight: ROW, paddingInline: INSET, minWidth: 0, flexShrink: 0 })
 const fileHeader = style(line, {
-  userSelect: 'none', borderBottom: rule,
+  userSelect: 'none',
   backgroundColor: {
     default: 'light-dark(rgba(0, 0, 0, 0.025), rgba(255, 255, 255, 0.03))',
     hover: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.06))',
   },
 })
 const linkRow = style(line, { userSelect: 'none', backgroundColor: quietFill })
-const sectionHeader = style(line, { borderBottom: rule })
-const fileBody = style(column, { minWidth: 0, borderBottom: rule })
+const sectionHeader = style(line, {})
+const fileBody = style(column, { minWidth: 0 })
 const fileName = style(row, { gap: 6, alignItems: 'baseline', minWidth: 0, flexGrow: 1, flexShrink: 1 })
 const label = style(textSize[3], singleLine, { color: 'var(--color12)', fontWeight: '500', flexShrink: 0, maxWidth: '70%' })
 const sectionTitle = style(textSize[2], { fontWeight: '600', color: 'var(--color11)' })
@@ -50,11 +49,11 @@ const quietButton = style(row, {
   userSelect: 'none', backgroundColor: quietFill, color: 'var(--color11)', fontSize: 13, fontWeight: '500',
 })
 const iconButton = style(quietButton, { width: 28, paddingInline: 0, justifyContent: 'center' })
-const footer = style(line, { minHeight: 44, borderTop: rule, paddingInline: INSET - 4 })
+const footer = style(line, { minHeight: 44, paddingInline: INSET - 4 })
 const commitField = style(textSize[3], {
   flexGrow: 1, minWidth: 0, height: 28, paddingInline: 10, borderRadius: 6, outline: 'none', fontFamily: 'inherit',
-  borderWidth: 0.5, borderStyle: 'solid', borderColor: 'light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.14))',
-  backgroundColor: 'light-dark(#ffffff, rgba(255, 255, 255, 0.05))', color: 'var(--color12)',
+  borderWidth: 0,
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06))', color: 'var(--color12)',
 })
 // files open until this many diff lines are on screen; the rest start collapsed
 const OPEN_LINE_BUDGET = 1500
@@ -227,7 +226,7 @@ function Review({ sessionId, header }: { sessionId: string; header: PaneHeader }
               const result = check.conclusion ?? check.state ?? 'failed'
               const link = httpsUrl(check.detailsUrl ?? check.targetUrl)
               return (
-                <div key={`${name}:${index}`} {...line} style={{ borderBottom: rule }}>
+                <div key={`${name}:${index}`} {...line}>
                   <span {...errorText} style={{ flex: 1 }}>{name} ({result.toLowerCase().replaceAll('_', ' ')})</span>
                   {link ? <UI.Button {...quietButton} onClick={() => void openExternalUrl(link)}>Open check</UI.Button> : null}
                   <UI.Button {...quietButton} style={{ marginRight: -10 }} onClick={() => askAgent(
@@ -248,8 +247,15 @@ function Review({ sessionId, header }: { sessionId: string; header: PaneHeader }
           const askHunk = (hunk: string) => askAgent(`What should we do about this change in ${file.path}?\n\n\`\`\`diff\n${hunk.trimEnd().slice(0, 16_000)}\n\`\`\``)
           return (
             <div key={file.path} {...column}>
-              <div {...fileHeader} role="button" aria-expanded={open} aria-label={file.path}
-                onClick={() => setToggled((paths) => paths.includes(file.path) ? paths.filter((item) => item !== file.path) : [...paths, file.path])}>
+              <div {...fileHeader} role="button" tabIndex={0} aria-expanded={open} aria-label={file.path}
+                onClick={() => setToggled((paths) => paths.includes(file.path) ? paths.filter((item) => item !== file.path) : [...paths, file.path])}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    setToggled((paths) => paths.includes(file.path) ? paths.filter((item) => item !== file.path) : [...paths, file.path])
+                  }
+                }}>
                 {open ? <ChevronDown size={13} color="color10" /> : <ChevronRight size={13} color="color10" />}
                 <div {...fileName}>
                   <span {...label}>{file.path.slice(slash + 1)}</span>
@@ -283,8 +289,15 @@ function Review({ sessionId, header }: { sessionId: string; header: PaneHeader }
           <>
             <div {...sectionHeader}><span {...sectionTitle}>Changes from other chats</span></div>
             {contributions.map((item) => (
-              <div key={item.session_id} {...linkRow} role="button"
-                onClick={() => router.navigate(chatHref(item.session_id), { scroll: false })}>
+              <div key={item.session_id} {...linkRow} role="button" tabIndex={0}
+                onClick={() => router.navigate(chatHref(item.session_id), { scroll: false })}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    router.navigate(chatHref(item.session_id), { scroll: false })
+                  }
+                }}>
                 <div {...fileName}><span {...label}>{names?.get(item.session_id) ?? item.session_id}</span></div>
                 <span {...mutedLine} style={{ flexShrink: 0 }}>{item.files.length} {item.files.length === 1 ? 'file' : 'files'}</span>
               </div>

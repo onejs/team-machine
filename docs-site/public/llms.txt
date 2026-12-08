@@ -1,13 +1,14 @@
 # Team Machine
 
-> Open-source app for running coding agents on your own machines: one `tm` binary per machine (daemon, web app and a real-time sync engine on SQLite), native apps for Mac, Linux, iPhone and web, nothing hosted.
+> Open-source platform for running coding agents across all your machines and accounts: one `tm` binary per machine (daemon, web app and a real-time sync engine on SQLite), native apps for Mac, Linux, iPhone and web, self-hosted on your own hardware.
 
 ## Install
 - Shell installer: `curl -fsSL https://teammachine.sh | sh`
 - Setup: `tm setup`
-- Configuration: one folder of `define*` TypeScript files, https://teammachine.sh/concepts/the-tree
+- Configuration: one drop-in folder of `define*` TypeScript files (`~/.team-machine/config/`), https://teammachine.sh/concepts/the-tree
 - Docs overview: https://teammachine.sh/overview
 - Getting started: https://teammachine.sh/getting-started/install
+- Source: https://github.com/onejs/team-machine
 
 ## Supported Coding Providers
 - Claude Code (`claude`)
@@ -21,17 +22,19 @@
 - Raw PTY shells
 
 ## Platforms
-- macOS: native AppKit desktop app (Liquid Glass, Ghostty terminals, RoyalVNC screen sharing, split view, Cmd+K palette)
-- Linux: native GTK4 and Wayland desktop app (VTE terminals, libsecret keyring, split view, Flatpak packaging)
-- Web: live browser workspace embedded in the binary
-- iOS: native UIKit app (Liquid Glass PiP cards, voice dictation, Face ID secrets, interactive share cards, hardware skins)
-- CLI & Daemon: neutral Rust core (`tm`) with editable TypeScript scripts synced fleet-wide
+- macOS: native AppKit desktop app (Liquid Glass, Ghostty terminals, screen sharing, split view, Cmd+K palette)
+- Linux: native GTK4 and Wayland desktop app (VTE terminals, system keyring, split view, Flatpak packaging)
+- Web: live browser workspace embedded in the `tm` binary
+- iOS: native UIKit app (floating PiP cards, docked bottom sheet for fast multi-chat/machine/account checks, voice dictation, Face ID secrets, interactive share cards, tactile skins)
+- CLI & Daemon: neutral Rust core (`tm`) with drop-in TypeScript rules, schedules, events and scripts synced fleet-wide
 
 ## Key Capabilities
-- Fast native apps: live session and task state, real-time terminal streams, diffs and media loaded on demand
+- Multi-machine load-aware placement, heavy build windows, quiet profiling windows, and CPU load governing
 - Active multi-subscription quota pooling (5-hour, weekly headroom and active-seat scoring; human launches never blocked)
-- Multi-machine capacity placement, heavy and quiet execution windows, macOS QoS clamps and remote shell execution targets (`--execution-target`)
-- Easy self-hosting on Cloudflare (named tunnels and end-to-end encrypted Cloudflare Workers + Durable Objects sync with XChaCha20-Poly1305)
+- Remote shell execution (`--execution-target` / `tm session shell`) keeping agent and login on Mac while running builds on a synced Linux host
+- Cross-machine session moves (`tm session respawn --resume --machine`) carrying managed Git worktrees, uncommitted edits, child trees (`--tree`) and warm prompt cache
+- Mid-task model switching (`tm session respawn --handoff`) with per-provider native thread delta-resume
+- Drop-in `~/.team-machine/config/` folder convention (`fleet.ts`, `models/`, `agents/`, `rules/`, `schedules/`, `events/`, `scripts/`, `skills/`) synced by Git
+- Self-hosted remote access on your own Cloudflare account (named tunnels and end-to-end encrypted Workers + Durable Objects sync)
 - Zero-polling coordination via detached `tm wait`, coalesced inbox throttling, claim-fenced task trees and auto-filling slots
-- Lossless mid-task provider handoff (`tm session respawn --handoff`) with per-provider native thread delta-resume
 - Full commit and line provenance (`tm git why line`, `tm git why commit`, `tm search`)

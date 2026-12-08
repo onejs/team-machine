@@ -258,15 +258,7 @@ pub fn synced_summary_path() -> Result<std::path::PathBuf> {
 
 pub fn read_synced_summary() -> Result<Option<PolicySummary>> {
     let path = synced_summary_path()?;
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let summary = serde_json::from_slice(&bytes)
-                .with_context(|| format!("decode {}", path.display()))?;
-            Ok(Some(summary))
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
+    crate::paths::read_json_opt(&path)
 }
 
 pub fn write_synced_summary(summary: &PolicySummary) -> Result<()> {

@@ -2,22 +2,15 @@ import { style, useGlobalSearchParams, useIsFocused, useRouter, useSplit } from 
 import * as UI from 'one/ui'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { startPendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
-import { IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
+import { IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { effortOptionsForAgent, modelOptionsForAgent } from '~/features/tm/spawnModel'
 import { useTeamMachineCommands, useTeamMachineConnection, useTeamMachineOverviewRowData } from '~/features/tm/store'
 import { ArrowLeft, ChevronDown, Folder, GitBranch, Monitor } from '~/interface/icons/lucide'
 import { column, fill, row, textSize } from '~/interface/layout'
-import { ComposerSendButton, ComposerSurface, ComposerVoiceButton } from '../../ComposerChrome'
-import {
-  composerActions,
-  composerError,
-  composerField,
-  composerSendActions,
-  composerSpacer,
-  ComposerTextArea,
-} from '../../composerParts'
+import { ComposerFrame, composerColumn } from '../../Composer'
+import { ComposerSurface } from '../../ComposerChrome'
+import { composerActions } from '../../composerParts'
 import { toolbarPill, toolbarStaticPill, toolbarValue } from '../../composerToolbar'
-import { commandShortcut } from '../../desktopCommands'
 import { LaunchWhoPicker } from '../../LaunchWhoPicker'
 import { useNewChatProjectPref } from '../../mobile/launchRecipePref'
 import { checkoutChoices, checkoutSelection, chooseCheckout, shortRef } from '~/features/launch/launchCheckout'
@@ -26,7 +19,7 @@ import { machineLaunchNotice } from '~/features/launch/machinePicker'
 import { MachineAdmissionNotice } from '../../mobile/MachineStatusIndicators'
 import { useSpawnMenuItemsForRows } from '../../mobile/useSpawnMenuItems'
 import { confirmSessionSpeed } from '../../SessionSpeedMark'
-import { COMPOSER_CONTROL, COMPOSER_CONTROL_GAP, COMPOSER_GLYPH, COMPOSER_GLYPH_STROKE, COMPOSER_LINE_HEIGHT, COMPOSER_PILL_HEIGHT, COMPOSER_TEXT_INSET, CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from '../../style'
+import { COMPOSER_CONTROL, COMPOSER_CONTROL_GAP, COMPOSER_GLYPH, COMPOSER_GLYPH_STROKE, COMPOSER_PILL_HEIGHT, COMPOSER_TEXT_INSET } from '../../style'
 import { useComposer } from '../../useComposer'
 import { WorkspaceMenu, type WorkspaceMenuItem } from '../../WorkspaceMenu'
 import { SidebarControls } from '../SidebarControls'
@@ -35,13 +28,9 @@ import { WorkspaceContent } from '../WorkspaceSurface'
 import { chatHref, NEW_CHAT_DRAFT } from './chatUrl'
 import { folderBasename, useSelfLocalStatus, WelcomeSection } from './WelcomeSection'
 
-const pane = style(column, fill, { position: 'relative', minHeight: 0, alignItems: 'center', justifyContent: 'center' })
+const pane = style(column, fill, { position: 'relative', minHeight: 0, overflowY: 'auto', alignItems: 'center', justifyContent: 'center' })
 const corner = style(row, { position: 'absolute', left: 16, top: 0, height: 52, alignItems: 'center', gap: 'var(--c-space-2)' })
-const stack = style(column, {
-  width: '100%', maxWidth: CONVERSATION_MAX_WIDTH + CONVERSATION_GUTTER * 2, gap: 'var(--c-space-3)', marginTop: '-12vh',
-})
-const heading = style(textSize[7], { fontWeight: '600', textAlign: 'center' })
-const hint = style(textSize[2], { color: 'var(--color9)', textAlign: 'center' })
+const stack = style(composerColumn, { alignSelf: undefined, gap: 'var(--c-space-3)', marginTop: '-12vh' })
 const admission = style(column, {
   paddingInline: COMPOSER_TEXT_INSET,
   paddingBottom: 'var(--c-space-2)',
@@ -121,7 +110,7 @@ export function NewChatPane() {
       const event = raw as KeyboardEvent
       if (event.key !== 'Escape' || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return
       // an open menu, select or popover takes this Escape to close itself
-      if (document.querySelector(':popover-open, dialog[open]')) return
+      if (document.querySelector('[role="dialog"], [role="menu"]:popover-open, .tm-menu:popover-open, [data-testid$="-popover"]:popover-open, dialog[open]')) return
       if (editingFolder) {
         event.preventDefault()
         setEditingFolder(false)
@@ -142,14 +131,14 @@ export function NewChatPane() {
     const existingPaths = new Set(rows.worktreeRows.map((item) => item.path).filter(Boolean))
     const recentItems: WorkspaceMenuItem[] = recentFolders
       .filter((path) => !existingPaths.has(path))
-      .map((path) => ({ id: `folder:${path}`, title: folderBasename(path), subtitle: path }))
+      .map((path) => ({ id: `folder:${path}`, title: folderBasename(path), subtitle: path, checked: checkout.folder === path }))
     return [
-      ...form.workspaces,
+      ...form.workspaces.map((item) => ({ ...item, checked: checkout.folder === undefined && item.id === form.workspaceId })),
       ...recentItems,
       { id: 'folder:add', title: 'Add a Folder…' },
-      { id: 'folder:none', title: 'Start Without a Project' },
+      { id: 'folder:none', title: 'Start Without a Project', checked: checkout.folder === '~' },
     ]
-  }, [form.workspaces, recentFolders, rows.worktreeRows])
+  }, [checkout.folder, form.workspaceId, form.workspaces, recentFolders, rows.worktreeRows])
   const projectLabel = checkout.folder !== undefined
     ? (checkout.folder.trim() ? folderBasename(checkout.folder) : 'Choose folder')
     : (project?.title ?? 'Choose folder')
@@ -208,96 +197,92 @@ export function NewChatPane() {
               checkout.useFolder('')
             }}
           />
-        ) : (
-          <h1 {...heading}>What should it work on?</h1>
-        )}
+        ) : null}
         <ComposerSurface>
-          <div {...composerField}>
-            <ComposerTextArea
-              composer={{ ...composer, placeholder: connection.status === 'live' ? 'Describe the task' : composer.placeholder }}
-              style={{ minHeight: COMPOSER_LINE_HEIGHT * 3 }}
-            />
-          </div>
-          {checkout.folder !== undefined && checkout.folder !== '~' && (editingFolder || !checkout.folder.trim()) ? (
-            <div {...checkoutFields}>
-              <input {...checkoutInput} aria-label="Folder path" placeholder="/path/to/folder"
-                value={checkout.folder} onChange={(event) => checkout.onFolderChange(event.currentTarget.value)} />
-            </div>
-          ) : null}
-          <div {...composerActions}>
-            <ChoiceChip
-              icon={<Folder size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
-              label={projectLabel}
-              title="Project"
-              items={projectItems}
-              onSelect={handleProjectSelect}
-            />
-            {project || checkout.folder !== undefined ? (
-              <ChoiceChip
-                icon={<GitBranch size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
-                label={checkoutChoice === 'current' ? 'This checkout' : checkoutChoice === 'new' ? 'New worktree'
-                  : checkoutChoice === 'folder' ? 'Folder' : checkout.tree?.branch || 'Existing worktree'}
-                title="Checkout"
-                items={checkoutChoices(form)}
-                onSelect={(id) => {
-                  setEditingFolder(id === 'folder')
-                  chooseCheckout(form, id)
+          <ComposerFrame
+            composer={{ ...composer, placeholder: connection.status === 'live' ? '' : composer.placeholder }}
+            minLines={3}
+            error={error}
+            send={launchBlocked ? { ...composer.send, available: false, enabled: false } : composer.send}
+            fields={checkout.folder !== undefined && checkout.folder !== '~' && (editingFolder || !checkout.folder.trim()) ? (
+              <div {...checkoutFields}>
+                <input {...checkoutInput} aria-label="Folder path" placeholder="/path/to/folder"
+                  value={checkout.folder} onChange={(event) => checkout.onFolderChange(event.currentTarget.value)} />
+              </div>
+            ) : null}
+            leading={
+              <>
+                <ChoiceChip
+                  icon={<Folder size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
+                  label={projectLabel}
+                  title="Project"
+                  items={projectItems}
+                  onSelect={handleProjectSelect}
+                />
+                {project || checkout.folder !== undefined ? (
+                  <ChoiceChip
+                    icon={<GitBranch size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
+                    label={checkoutChoice === 'current' ? 'This checkout' : checkoutChoice === 'new' ? 'New worktree'
+                      : checkoutChoice === 'folder' ? 'Folder' : checkout.tree?.branch || 'Existing worktree'}
+                    title="Checkout"
+                    items={checkoutChoices(form).map((item) => ({ ...item, checked: item.id === checkoutChoice }))}
+                    onSelect={(id) => {
+                      setEditingFolder(id === 'folder')
+                      chooseCheckout(form, id)
+                    }}
+                  />
+                ) : null}
+                {form.createTree ? (
+                  <ChoiceChip label={`From ${shortRef(checkout.base)}`} title="Base branch" showSingle
+                    items={checkout.bases.map((ref) => ({ id: ref, title: shortRef(ref), checked: ref === checkout.base }))}
+                    onSelect={checkout.onBaseChange} />
+                ) : null}
+                {machines.length > 1 || form.machineNotice ? (
+                  <ChoiceChip
+                    icon={<Monitor size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
+                    label={machine?.label ?? 'Machine'}
+                    title="Machine"
+                    items={machines.map((item) => {
+                      const notice = machineLaunchNotice(item)
+                      return {
+                        id: item.id,
+                        title: item.label,
+                        checked: item.id === form.selectedMachineId,
+                        disabled: item.disabled,
+                        subtitle: notice?.reason,
+                        subtitleWarning: notice?.status === 'warn',
+                      }
+                    })}
+                    onSelect={(id) => form.onMachineChange(id)}
+                    showSingle={!!form.machineNotice}
+                  />
+                ) : null}
+              </>
+            }
+            model={
+              <LaunchWhoPicker
+                chip
+                providers={providers}
+                provider={form.agent}
+                model={form.model}
+                efforts={effortOptionsForAgent(form.catalog, form.agent, form.model)}
+                effort={form.effort}
+                speeds={form.speedOptions}
+                speed={form.serviceTier}
+                onModel={(provider, model) => form.onModelChange(model, provider === form.agent ? undefined : provider)}
+                onEffort={(effort) => form.onEffortChange(effort)}
+                onSpeed={(speed) => {
+                  if (speed !== form.serviceTier) confirmSessionSpeed(speed, () => form.onSpeedChange(speed))
                 }}
               />
+            }
+            below={form.machineNotice ? (
+              <div {...admission}><MachineAdmissionNotice notice={form.machineNotice} /></div>
+            ) : providerRefusal ? (
+              <div {...admission}><span {...providerHint}>{providerRefusal}</span></div>
             ) : null}
-            {form.createTree ? (
-              <ChoiceChip label={`From ${shortRef(checkout.base)}`} title="Base branch" showSingle
-                items={checkout.bases.map((ref) => ({ id: ref, title: shortRef(ref) }))}
-                onSelect={checkout.onBaseChange} />
-            ) : null}
-            <LaunchWhoPicker
-              chip
-              providers={providers}
-              provider={form.agent}
-              model={form.model}
-              efforts={effortOptionsForAgent(form.catalog, form.agent, form.model)}
-              effort={form.effort}
-              speeds={form.speedOptions}
-              speed={form.serviceTier}
-              onModel={(provider, model) => form.onModelChange(model, provider === form.agent ? undefined : provider)}
-              onEffort={(effort) => form.onEffortChange(effort)}
-              onSpeed={(speed) => {
-                if (speed !== form.serviceTier) confirmSessionSpeed(speed, () => form.onSpeedChange(speed))
-              }}
-            />
-            {machines.length > 1 || form.machineNotice ? (
-              <ChoiceChip
-                icon={<Monitor size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
-                label={machine?.label ?? 'Machine'}
-                title="Machine"
-                items={machines.map((item) => {
-                  const notice = machineLaunchNotice(item)
-                  return {
-                    id: item.id,
-                    title: item.label,
-                    disabled: item.disabled,
-                    subtitle: notice?.reason,
-                    subtitleWarning: notice?.status === 'warn',
-                  }
-                })}
-                onSelect={(id) => form.onMachineChange(id)}
-                showSingle={!!form.machineNotice}
-              />
-            ) : null}
-            <div {...composerSpacer} />
-            {error ? <span {...composerError}>{error}</span> : null}
-            <div {...composerSendActions}>
-              <ComposerVoiceButton voice={composer.voice} />
-              <ComposerSendButton action={launchBlocked ? { ...composer.send, available: false, enabled: false } : composer.send} />
-            </div>
-          </div>
-          {form.machineNotice ? (
-            <div {...admission}><MachineAdmissionNotice notice={form.machineNotice} /></div>
-          ) : providerRefusal ? (
-            <div {...admission}><span {...providerHint}>{providerRefusal}</span></div>
-          ) : null}
+          />
         </ComposerSurface>
-        {IS_MACOS ? null : <span {...hint}>{commandShortcut('workspace.palette')} for commands and shortcuts</span>}
       </div>
       </div>
     </WorkspaceContent>
@@ -316,8 +301,8 @@ function ChoiceChip({ icon, label, title, items, onSelect, showSingle }: {
 }) {
   const many = items.length > 1 || (items.length === 1 && !!showSingle)
   return (
-    <WorkspaceMenu items={items} title={title} onSelect={onSelect} showSingle={showSingle}>
-      <div {...(many ? toolbarPill : toolbarStaticPill)} aria-label={`${title}: ${label}`}>
+    <WorkspaceMenu items={items} title={title} triggerLabel={`${title}: ${label}`} onSelect={onSelect} showSingle={showSingle} fixed>
+      <div {...(many ? toolbarPill : toolbarStaticPill)} style={{ flexShrink: 0 }}>
         {icon}
         <span {...toolbarValue}>{label}</span>
         {many ? <ChevronDown size={12} color="color10" /> : null}

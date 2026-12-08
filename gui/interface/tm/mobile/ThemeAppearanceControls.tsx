@@ -1,7 +1,7 @@
 import { style } from 'one'
 import * as UI from 'one/ui'
 import { useState } from 'react'
-import { IS_MACOS } from '~/features/tm/platform'
+import { IS_MOBILE } from '~/features/tm/platform'
 import { column, row, smallButton, textSize } from '~/interface/layout'
 import {
   parseVscodeThemeJson,
@@ -13,10 +13,11 @@ import {
   type AppThemeId,
 } from '~/theme/tintThemes'
 import { NativeChoice } from '~/ui/NativeChoice'
+import { PreferenceChoices } from '~/screens/settings/SettingsScreenRows'
 
-// the Mac choice row brings its own 12pt inset; 2 more meets the 14pt of the rows beside it
-const wrap = style(column, IS_MACOS ? { paddingInline: 2, paddingBottom: 8, gap: 2 } : { paddingInline: 16, paddingBlock: 12, gap: 10 })
-const importBlock = style(column, { gap: 8, paddingInline: IS_MACOS ? 12 : 0 })
+// desktop's theme row brings the settings rows' own 14pt inset
+const wrap = style(column, IS_MOBILE ? { paddingInline: 16, paddingBlock: 12, gap: 10 } : { paddingBottom: 12, gap: 2 })
+const importBlock = style(column, { gap: 8, paddingInline: IS_MOBILE ? 0 : 14 })
 const actionsRow = style(row, { alignItems: 'center', gap: 8, flexWrap: 'wrap' })
 const quietBtn = style(smallButton, {
   height: 30,
@@ -34,10 +35,8 @@ const jsonInput = style({
   minHeight: 96,
   padding: 10,
   borderRadius: 8,
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14))',
-  backgroundColor: 'transparent',
+  borderWidth: 0,
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06))',
   color: 'var(--color12)',
   fontFamily: 'var(--f-mono, monospace)',
   fontSize: 12,
@@ -71,13 +70,20 @@ export function ThemeAppearanceControls() {
 
   return (
     <div {...wrap} data-testid="settings-theme-picker">
-      <NativeChoice
-        label="Theme"
-        menu
-        options={options}
-        selection={activeId}
-        onSelect={(next) => setAppThemeId(next as AppThemeId)}
-      />
+      {IS_MOBILE ? (
+        <NativeChoice
+          label="Theme"
+          menu
+          options={options}
+          selection={activeId}
+          onSelect={(next) => setAppThemeId(next as AppThemeId)}
+        />
+      ) : (
+        <PreferenceChoices
+          label="Theme"
+          options={options.map((option) => ({ title: option.label, selected: option.value === activeId, onPress: () => setAppThemeId(option.value) }))}
+        />
+      )}
 
       <div {...importBlock}>
         <div {...actionsRow}>

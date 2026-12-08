@@ -66,12 +66,9 @@ fn prompt_paths(prompt: &str) -> Vec<(std::ops::Range<usize>, &str)> {
         .collect()
 }
 
-/// Whether a home-relative prompt reference names an account credential rather
-/// than a plain input. Credential bytes travel through the encrypted vault;
-/// copying them as prompt inputs would overwrite the target's own login or
-/// refuse on content mismatch. Only hidden config roots are treated as
-/// credentials so a plain `~/myapp/auth.json` reference still carries. dotenv
-/// secret files are credentials under any parent, hidden or not.
+/// whether a home-relative prompt reference names an account credential. credential bytes travel
+/// through the encrypted vault; only hidden config roots count, so a plain `~/myapp/auth.json` still
+/// carries. dotenv secret files are credentials under any parent.
 fn is_prompt_credential_path(relative: &str) -> bool {
     let file = relative.rsplit('/').next().unwrap_or(relative);
     if is_dotenv_secret_file(file) {
@@ -95,8 +92,7 @@ fn is_prompt_credential_path(relative: &str) -> bool {
     )
 }
 
-/// `.env`, `.env.local`, `.env.production`, `.env.example`, `prod.env` and the
-/// like are all treated as holding secrets, whatever the suffix.
+/// `.env`, `.env.local`, `prod.env` and the like hold secrets, whatever the suffix.
 fn is_dotenv_secret_file(file: &str) -> bool {
     let file = file.to_ascii_lowercase();
     file == ".env" || file.starts_with(".env.") || file.ends_with(".env")
@@ -125,11 +121,8 @@ pub(crate) fn collect(
     let mut files = Vec::new();
     let mut seen = BTreeSet::new();
     let mut replacements = Vec::new();
-    // account credentials travel through the encrypted vault, never as prompt
-    // inputs: carrying a referenced auth file would overwrite the target's own
-    // login or refuse on content mismatch (e.g. an unrelated grok auth carried
-    // during a fixed muse launch). leave the reference rewritten so the prompt
-    // still resolves under the target home, but do not copy the bytes.
+    // credentials never travel as prompt inputs (they would overwrite the target's own login). rewrite
+    // the reference so the prompt still resolves under the target home, but do not copy the bytes.
     for (range, reference) in prompt_paths(prompt) {
         let path = reference
             .strip_prefix("~/")
@@ -199,7 +192,6 @@ pub(crate) fn collect(
             content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         });
     }
-    // replace only extracted references, from the end to preserve offsets.
     let mut rewritten = prompt.to_string();
     for (range, replacement) in replacements.into_iter().rev() {
         rewritten.replace_range(range, &replacement);
@@ -304,10 +296,8 @@ pub(crate) fn materialize(files: &[CarriedFile], home: &Path, project_root: &Pat
 #[derive(Debug, PartialEq, Eq)]
 enum Admission {
     Writable,
-    /// the destination is the target's own checkout. a brief that names a
-    /// file there is pointing at the checkout's copy, which the caller cannot
-    /// see (worktree and checkout paths differ per machine), so it is context
-    /// rather than an input to carry and the checkout is never written.
+    /// the destination is the target's own checkout: the brief points at the checkout's copy, which the
+    /// caller cannot see, so it is context rather than an input and the checkout is never written.
     InsideCheckout,
 }
 
@@ -387,15 +377,9 @@ fn existing_content_matches(path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(existing == bytes)
 }
 
-/// Read-only preflight for the home-relative prompt references a federated
-/// dry-run would carry: the same shape and target-checkout admission the real
-/// launch's `materialize` enforces, without bytes, writes, or an existence
-/// requirement (a missing file is created at launch; a differing one refuses
-/// there). The dry-run caller collects the same `collect` set the launch
-/// would carry and the preview target runs this against its own checkout, so
-/// a reference that would refuse at launch refuses the dry-run instead and
-/// one the launch skips as inside the checkout is left out of the report.
-/// t-mv06z916-1zxt0: the preview never sees prompt bytes, only these paths.
+/// read-only preflight for the home-relative prompt references a federated dry-run would carry: the
+/// same shape and target-checkout admission `materialize` enforces, without bytes or writes, so a
+/// reference that would refuse at launch refuses the dry-run too.
 pub(crate) fn preview_carried_paths(
     home: &Path,
     project_root: &Path,
@@ -550,8 +534,6 @@ mod tests {
             assert!(!repo.join("input").exists());
             let files: Vec<_> = (0..9).map(|i| file(&format!("file{i}"))).collect();
             assert!(materialize(&files, home.path(), &repo).is_err());
-            // a large file named in the brief is a reference: the launch goes
-            // ahead without carrying it.
             fs::write(home.path().join("big"), vec![0; MAX_FILE_BYTES + 1]).unwrap();
             fs::write(home.path().join("small"), "input").unwrap();
             let (carried, _) = collect(Some("see ~/big and ~/small"), home.path(), &repo).unwrap();

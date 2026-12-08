@@ -1,11 +1,4 @@
-//! Exactly-one finish notice per child lifecycle.
-//!
-//! A child's finish reaches its parent exactly once, live or queued, never
-//! both. Regression coverage for the duplicate every manager saw: `tm finish`
-//! wrote durable mail *and* injected live, so the parent woke for the live
-//! notice and then got the durable copy as queued mail a few seconds later.
-//! The daemon's finish backstop must also treat a session with an open
-//! `tm wait` as live and never mark it finished.
+//! exactly one finish notice per child lifecycle, live or queued, never both; the daemon's finish backstop must treat a session with an open `tm wait` as live.
 
 #[path = "support/daemon.rs"]
 mod daemon_support;
@@ -142,8 +135,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // stop every disposable worker when an assertion unwinds, including
-        // detached launches that have no Child handle in the test.
+        // stop every disposable worker when an assertion unwinds, including detached launches without a Child handle.
         if std::thread::panicking() {
             for entry in fs::read_dir(self.home.join("sessions"))
                 .into_iter()
@@ -189,7 +181,6 @@ echo "child ready"
 while IFS= read -r line; do :; done
 "#;
 
-/// Session id for the record carrying `slug`, or `None` until it appears.
 fn session_id_for_slug(home: &Path, slug: &str) -> Option<String> {
     let dir = home.join("sessions");
     for entry in fs::read_dir(&dir).ok()?.flatten() {
@@ -231,8 +222,6 @@ fn spawn_agent(
     )
 }
 
-/// `spawn_agent` with an explicit agent key and working directory, for the
-/// opt-out and worktree cases. Logs and record lookup stay home-based.
 #[allow(clippy::too_many_arguments)]
 fn spawn_agent_full(
     home: &Path,
@@ -337,7 +326,6 @@ fn session_record(home: &Path, session_id: &str) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("parse session record")
 }
 
-/// Scope dir holding this session's pty log.
 fn scope_dir_for(home: &Path, session_id: &str) -> PathBuf {
     let scopes = home.join("scopes");
     let started = Instant::now();
@@ -362,10 +350,7 @@ fn scope_dir_for(home: &Path, session_id: &str) -> PathBuf {
     }
 }
 
-/// Submitted prompts the parent's worker actually consumed, counted by the
-/// echo worker's `RX:` lines carrying `marker`. Kernel echo of the injected
-/// bytes also lands in the log, so only `RX:` lines count as deliveries —
-/// one per turn the parent spends on the notice.
+/// only `RX:` lines count as deliveries (one per turn the parent spends on the notice); kernel echo of injected bytes also lands in the log.
 fn rx_deliveries(home: &Path, parent_id: &str, marker: &str) -> usize {
     let log = scope_dir_for(home, parent_id)
         .join("logs")
@@ -377,9 +362,7 @@ fn rx_deliveries(home: &Path, parent_id: &str, marker: &str) -> usize {
         .count()
 }
 
-/// Durable finish copies still waiting in the parent's mailbox. A consumed row
-/// is delivered history (the `RX:` count already bills that turn); a pending
-/// row is a second copy the idle nudge has yet to submit.
+/// a consumed row is delivered history (counted by `RX:`); a pending row is a second copy the idle nudge has yet to submit.
 fn durable_copies(home: &Path, parent_id: &str) -> usize {
     let scopes = home.join("scopes");
     let mut count = 0;
@@ -395,8 +378,6 @@ fn durable_copies(home: &Path, parent_id: &str) -> usize {
     count
 }
 
-/// Wait for the first delivery, then hold still long enough for the old bug's
-/// second copy (live now, queued mail a few seconds later) to show up.
 fn settle_deliveries(home: &Path, parent_id: &str, marker: &str) -> usize {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(25) {
@@ -458,7 +439,6 @@ fn child_token(home: &Path, child_slug: &str) -> String {
         .to_string()
 }
 
-/// `launch_tree` with the child's agent key and working directory overridden.
 fn launch_tree_with_agent(
     home: &Path,
     parent_slug: &str,
@@ -500,7 +480,6 @@ fn launch_tree_with_agent(
     (parent_child, parent_id, child_proc, child_id)
 }
 
-/// Wait until the session's control socket is gone: the wrapper exited.
 fn wait_for_socket_gone(home: &Path, session_id: &str, timeout: Duration) {
     let socket = session_record(home, session_id)["socket_path"]
         .as_str()
@@ -743,8 +722,6 @@ fn self_finish_checks_series_steps_and_mails_unowned_work_once() {
     let _ = parent_proc.wait();
 }
 
-/// A child's own `tm finish` wakes its live parent exactly once: the notice is
-/// delivered live or queued, never both.
 #[test]
 fn self_finish_notifies_live_parent_exactly_once() {
     let tmp = fresh_home("team-machine-finish-once-it-");
@@ -865,7 +842,6 @@ fn self_finish_notifies_live_parent_exactly_once() {
     );
 }
 
-/// moving a worker transfers finish delivery while preserving launch attribution.
 #[test]
 fn moved_worker_notifies_current_parent_instead_of_spawner() {
     let tmp = fresh_home("team-machine-finish-moved-it-");
@@ -889,7 +865,6 @@ fn moved_worker_notifies_current_parent_instead_of_spawner() {
     wait_for_send_ready(&home, &current_id);
     wait_for_token(&token_path);
 
-    // the internal fixture launch lacks the external launcher's attribution.
     let record_path = home.join("sessions").join(format!("{child_id}.json"));
     let mut record: serde_json::Value =
         serde_json::from_slice(&fs::read(&record_path).expect("child record")).unwrap();
@@ -962,7 +937,6 @@ fn moved_worker_notifies_current_parent_instead_of_spawner() {
     );
 }
 
-/// Stopping an already-finished child adds no second finish notice.
 #[test]
 fn stop_of_finished_child_sends_no_second_notice() {
     let tmp = fresh_home("team-machine-finish-stop-it-");
@@ -1017,15 +991,13 @@ fn stop_of_finished_child_sends_no_second_notice() {
     );
 }
 
-/// The backstop finishes an abandoned idle child with exactly one notice.
 #[test]
 fn backstop_finishes_idle_child_with_exactly_one_notice() {
     let tmp = fresh_home("team-machine-finish-backstop-it-");
     let home = tmp.path().join("home");
     let _daemon = Daemon::spawn_with_finish_policy(&home, 4_000, 4_000, &[]);
 
-    // the backstop's notice carries the child's slug (no result is recorded),
-    // so that is the marker the parent's turns are counted by.
+    // the backstop's notice carries the child's slug (no result is recorded), so that is the counting marker.
     let marker = "finish-backstop-child";
     let (mut parent_proc, parent_id, mut child_proc, child_id) =
         launch_tree(&home, "finish-backstop-parent", marker);
@@ -1068,7 +1040,6 @@ fn backstop_finishes_idle_child_with_exactly_one_notice() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let deliveries = settle_deliveries(&home, &parent_id, marker);
-    // A later sweep must not add a second copy of the same notice.
     std::thread::sleep(Duration::from_secs(35));
     let again = rx_deliveries(&home, &parent_id, marker);
     let durable = durable_copies(&home, &parent_id);
@@ -1088,8 +1059,6 @@ fn backstop_finishes_idle_child_with_exactly_one_notice() {
     assert_eq!(durable, 0, "backstop left {durable} durable copies behind");
 }
 
-/// A prompt-idle worker can still be running a CPU-heavy child it started.
-/// The ordinary backstop window must wait for that child to go quiet.
 #[test]
 fn backstop_spares_prompt_idle_worker_with_busy_child() {
     let tmp = fresh_home("team-machine-finish-busy-child-it-");
@@ -1139,7 +1108,6 @@ fn backstop_spares_prompt_idle_worker_with_busy_child() {
         );
         std::thread::sleep(Duration::from_secs(1));
     }
-    // Allow one further sweep so the busy worker has crossed the same gate.
     std::thread::sleep(Duration::from_secs(35));
     let busy_record = session_record(&home, &busy_id);
     let quiet_record = session_record(&home, &quiet_id);
@@ -1163,8 +1131,6 @@ fn backstop_spares_prompt_idle_worker_with_busy_child() {
     );
 }
 
-/// a provisional mark stays private and cannot consume the worker's later
-/// real result. the parent gets only that result, with no false withdrawal.
 #[test]
 fn real_finish_after_backstop_reaches_parent() {
     let tmp = fresh_home("team-machine-finish-after-backstop-it-");
@@ -1228,8 +1194,7 @@ fn real_finish_after_backstop_reaches_parent() {
     assert!(!record["finish_backstop"].as_bool().unwrap_or(false));
 }
 
-/// the agent's reply, appended to the child's transcript the way a harness
-/// log reader records one: an early finish needs the agent to have spoken last.
+/// an early finish needs the agent to have spoken last.
 fn record_reply(home: &Path, session_id: &str) {
     use std::io::Write;
     let events_path = session_record(home, session_id)
@@ -1268,7 +1233,6 @@ fn record_reply(home: &Path, session_id: &str) {
     }
 }
 
-/// The backstop never marks a session with an open `tm wait` finished.
 #[test]
 fn backstop_spares_session_with_open_wait() {
     let tmp = fresh_home("team-machine-finish-wait-it-");
@@ -1290,8 +1254,7 @@ fn backstop_spares_session_with_open_wait() {
         String::from_utf8_lossy(&wait.stderr)
     );
 
-    // Past the idle window and several sweep ticks: the session is waiting,
-    // not abandoned, so it must stay unmarked.
+    // past the idle window and several sweep ticks the session is waiting, not abandoned.
     std::thread::sleep(Duration::from_secs(45));
     let record = session_record(&home, &child_id);
     let finished = record
@@ -1308,9 +1271,7 @@ fn backstop_spares_session_with_open_wait() {
     );
 }
 
-/// REVIEW PROBE (s46830): a descendant that burned CPU and then went quiet must
-/// not pin the session forever. While it burns, the backstop waits; after a
-/// full quiet window it marks the idle worker.
+/// a descendant that burned CPU then went quiet must not pin the session forever.
 #[test]
 fn descendant_work_that_goes_quiet_is_backstopped() {
     let tmp = fresh_home("team-machine-finish-after-burn-it-");
@@ -1358,8 +1319,7 @@ fn descendant_work_that_goes_quiet_is_backstopped() {
         .parse()
         .expect("numeric pid");
 
-    // Mid-burn (past the 4s backstop window, before the kill at 8s): the busy
-    // descendant must keep the worker open.
+    // mid-burn the busy descendant must keep the worker open.
     std::thread::sleep(Duration::from_secs(5));
     let mid = session_record(&home, &child_id);
     let burn_cpu = Command::new("ps")
@@ -1370,7 +1330,6 @@ fn descendant_work_that_goes_quiet_is_backstopped() {
     let mid_finished = mid
         .get("finished_at_ms")
         .and_then(serde_json::Value::as_u64);
-    // Once the burn ends, a full quiet window plus a sweep must finish it.
     let started = Instant::now();
     while session_record(&home, &child_id)
         .get("finished_at_ms")
@@ -1398,9 +1357,7 @@ fn descendant_work_that_goes_quiet_is_backstopped() {
     );
 }
 
-/// REVIEW PROBE (s46830): a waiter armed with `tm wait --reply` on a child the
-/// backstop marks must wake and return promptly (the watcher treats a finish
-/// mark as terminal) instead of hanging to its deadline.
+/// a waiter armed with `tm wait --reply` on a backstop-marked child must wake promptly (a finish mark is terminal).
 #[test]
 fn wait_reply_wakes_on_backstop_finish() {
     let tmp = fresh_home("team-machine-finish-reply-wait-it-");
@@ -1455,8 +1412,6 @@ fn wait_reply_wakes_on_backstop_finish() {
         "precondition: child reply turn is closed: {turns}"
     );
 
-    // `tm wait --reply` arms a detached reply watcher and returns; the waiter
-    // is woken by the job, not by polling it.
     let armed = isolated_tm_command(&home)
         .args(["wait", "--reply", &child_id, "--timeout", "90s"])
         .env("TM_SESSION", &parent_id)
@@ -1475,9 +1430,7 @@ fn wait_reply_wakes_on_backstop_finish() {
         .map(|word| word.trim_end_matches('.').to_string())
         .unwrap_or_else(|| panic!("no wait job id in: {armed_out}"));
 
-    // The backstop marks the idle child; the watcher treats a finish mark as
-    // terminal and exits. The job must leave `running` well before its 90s
-    // deadline rather than hang on the child's silence.
+    // the job must leave `running` well before its 90s deadline.
     let started = Instant::now();
     let mut state = String::from("running");
     while started.elapsed() < Duration::from_secs(75) {
@@ -1520,10 +1473,7 @@ fn wait_reply_wakes_on_backstop_finish() {
     );
 }
 
-/// A headless worker that finishes itself ends now instead of lingering
-/// through the grace: one parent notice, then its socket is gone.
-/// The daemon's grace is long on purpose — without the exit rule the socket
-/// would still be live at the assertion deadline, which is the fail-before.
+/// a headless worker that finishes itself ends now: one parent notice, then its socket is gone. the daemon's grace is long, so without the exit rule the socket would still be live at the deadline.
 #[test]
 fn self_finish_ends_headless_worker_immediately() {
     let tmp = fresh_home("team-machine-finish-exit-it-");
@@ -1534,7 +1484,6 @@ fn self_finish_ends_headless_worker_immediately() {
     let (mut parent_proc, parent_id, mut child_proc, child_id) =
         launch_tree(&home, "finish-exit-parent", "finish-exit-child");
 
-    // an answered earlier app message must not veto an explicit self-finish.
     let record = session_record(&home, &child_id);
     let events = PathBuf::from(record["events_path"].as_str().expect("events path"));
     let now = std::time::SystemTime::now()
@@ -1623,12 +1572,7 @@ fn self_finish_ends_headless_worker_immediately() {
     let _ = parent_proc.wait();
 }
 
-/// Sweep close preserves dirty worktree state first: the WIP lands under
-/// `refs/recovery/<id>` in the session's repo. Eligible self-finish ends the
-/// leader immediately and never reaches that path, so this fixture keeps an
-/// explicit short grace so the live record is still present when the sweep
-/// calls finish_close_session. The daemon default is long on purpose: without
-/// the explicit grace the socket would still be live at the wait deadline.
+/// sweep close preserves dirty worktree state under `refs/recovery/<id>`; the fixture keeps a short grace so the live record is still present when the sweep calls finish_close_session.
 #[test]
 fn self_finish_close_preserves_worktree_wip() {
     let tmp = fresh_home("team-machine-finish-wip-it-");

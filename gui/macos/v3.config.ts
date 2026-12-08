@@ -3,7 +3,9 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { guiRoot, resolveSharedMacAppModule } from './sharedAppModules'
 
 const nativeDependencies = process.env.TM_MAC_V3_NATIVE_DEPENDENCIES
-const macHost = resolve(process.env.ONE_V3_ROOT ?? join(homedir(), 'contrast'), 'packages/peach-engine/core-abi/macos')
+const contrastRoot = resolve(process.env.ONE_V3_ROOT ?? join(homedir(), 'contrast'))
+const macHost = join(contrastRoot, 'packages/peach-engine/core-abi/macos')
+const macRuntime = join(contrastRoot, 'packages/one-runtime/src/macos')
 const nativeRoot = join(guiRoot, 'native')
 const desktopHosts = new Set(['TerminalHost/Terminal.swift', 'ScreenShareHost/ScreenShare.swift'])
 const ghostty = nativeDependencies && join(nativeDependencies, 'ghostty/macos/GhosttyKit.xcframework/macos-arm64')
@@ -25,7 +27,7 @@ export default {
         if (specifier === '@tm/mac-glass')
           return { kind: 'file', path: join(macHost, 'layout.tsx') }
         if (specifier === '@tm/mac-split')
-          return { kind: 'file', path: join(macHost, 'split-container.tsx') }
+          return { kind: 'file', path: join(macRuntime, 'split-container.tsx') }
         if (specifier === 'tm-native')
           return { kind: 'file', path: join(guiRoot, 'modules/tm-native/src/index.ios.tsx') }
         if (specifier === 'tm-local-token')

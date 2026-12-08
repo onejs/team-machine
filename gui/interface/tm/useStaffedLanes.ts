@@ -14,9 +14,9 @@ type StaffedLanes = {
 const emptyStaffedLanes: StaffedLanes = { tasks: [], lanes: [] }
 
 export function useStaffedLanes(sessions: readonly SessionRow[], enabled = true) {
-  // keep iOS Zero queries warm across chat push/pop while holding derived
+  // keep native Zero queries warm across route switches while holding derived
   // lane recomputation offscreen via useHeldValue.
-  const keepQueries = One.platform === 'ios' || enabled
+  const keepQueries = One.platform === 'ios' || One.platform === 'macos' || enabled
   const topology = useLiveSessionTopology(sessions)
   const { rows: tasks } = useLaunchTasks(keepQueries)
   const previews = useTaskSlotPreviews(topology, keepQueries)

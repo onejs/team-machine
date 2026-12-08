@@ -1,15 +1,13 @@
-//! Shared test environment isolation and serialization.
-//!
-//! Process environment variables (like `TM_HOME`, `HOME`, and provider keys)
-//! are process-global. Cargo runs library tests in parallel by default, so any
-//! test mutating the process environment must serialize against other tests
-//! and must unconditionally restore the previous environment on drop (including
-//! when the test panics).
+//! process env vars are global and cargo runs tests in parallel, so a test mutating them must
+//! serialize and restore the previous environment on drop, even on panic.
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
+
+#[path = "../tests/support/tree_fixture.rs"]
+pub mod tree_fixture;
 
 pub fn live_socket(path: &std::path::Path) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, BufReader, Write};
@@ -37,8 +35,7 @@ pub fn close_socket(path: &std::path::Path) {
     BufReader::new(stream).read_line(&mut reply).unwrap();
 }
 
-/// seed the delegable read bounds required by the repository's sweeper.
-/// this parent is not assigned to the fixture caller; its worker role stays separate.
+/// seed the delegable read bounds the sweeper requires; the worker role stays separate.
 pub fn seed_sweeper_parent(home: &Path) {
     std::fs::create_dir_all(home.join("config/permissions")).expect("fixture permissions dir");
     std::fs::write(
@@ -61,14 +58,13 @@ thread_local! {
     static IN_ENV_LOCK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// run the current test without other tests' forks inheriting its descriptors.
-/// returns true in the parent after asserting that the isolated test passed.
+/// run the current test without other tests' forks inheriting its descriptors; true in the
+/// parent after asserting the isolated test passed.
 pub fn run_in_isolated_process() -> bool {
     const FIXTURE: &str = "TM_TEST_ISOLATED_CASE";
     let thread = std::thread::current();
     let name = thread.name().expect("named test thread");
     let child = {
-        // snapshot the environment after other tests restore their temporary values.
         let _guard = EnvGuard::new();
         if std::env::var_os(FIXTURE).as_deref() == Some(OsStr::new(name)) {
             return false;
@@ -114,8 +110,6 @@ pub struct EnvGuard {
 }
 
 impl EnvGuard {
-    /// Acquire the process-wide environment lock and prepare to mutate environment variables.
-    /// If the current thread already holds the lock (nested guard), re-entry is permitted.
     pub fn new() -> Self {
         let lock = if IN_ENV_LOCK.get() {
             None
@@ -133,14 +127,12 @@ impl EnvGuard {
         }
     }
 
-    /// Convenience to acquire the lock and set an environment variable.
     pub fn set<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) -> Self {
         let mut guard = Self::new();
         guard.set_var(key, value);
         guard
     }
 
-    /// Set an environment variable, recording its previous value for restoration on drop.
     pub fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, key: K, value: V) -> &mut Self {
         let key = key.as_ref();
         // a test that moves HOME means the owner's home, even under an agy session.
@@ -154,7 +146,6 @@ impl EnvGuard {
         self
     }
 
-    /// Remove an environment variable, recording its previous value for restoration on drop.
     pub fn remove_var<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
         let key = key.as_ref();
         if !self.saved.iter().any(|(k, _)| k == key) {
@@ -164,8 +155,6 @@ impl EnvGuard {
         self
     }
 
-    /// Point an environment variable (e.g. `TM_HOME` or `CODEX_HOME`) at a fresh temporary directory.
-    /// The temporary directory is kept alive for the lifetime of this guard.
     pub fn set_temp_dir<K: AsRef<OsStr>>(&mut self, key: K) -> TempStateDir {
         let temp = tempfile::tempdir().expect("tempdir for env");
         let path = temp.path().to_path_buf();
@@ -174,12 +163,10 @@ impl EnvGuard {
         TempStateDir::new(path)
     }
 
-    /// Retain a temporary directory to be cleaned up when this guard drops.
     pub fn keep_tempdir(&mut self, dir: tempfile::TempDir) {
         self._tempdirs.push(dir);
     }
 
-    /// Convenience to set `TM_HOME` to a fresh temporary directory.
     pub fn set_temp_state_home(&mut self) -> TempStateDir {
         for key in crate::machine::tm_environment_keys() {
             self.remove_var(key);
@@ -189,22 +176,19 @@ impl EnvGuard {
         root
     }
 
-    /// Convenience to acquire the lock and set `TM_HOME` to a fresh temporary directory.
     pub fn temp_state_home() -> (Self, TempStateDir) {
         let mut guard = Self::new();
         let path = guard.set_temp_state_home();
         (guard, path)
     }
 
-    /// Points both `TM_HOME` and `HOME` at a fresh temporary directory.
     pub fn set_isolated_home(&mut self) -> TempStateDir {
         for key in crate::machine::tm_environment_keys() {
             self.remove_var(key);
         }
         let temp = tempfile::tempdir().expect("tempdir for isolated home");
         let path = temp.path().to_path_buf();
-        // mise keeps config trust under HOME; without it a shimmed python3 or
-        // node fails on the real user's config above the crate.
+        // mise keeps config trust under HOME; without it a shimmed python3 or node fails on the real config.
         if std::env::var_os("MISE_STATE_DIR").is_none()
             && let Some(home) = std::env::var_os("HOME")
         {
@@ -217,7 +201,6 @@ impl EnvGuard {
         TempStateDir::new(path)
     }
 
-    /// Convenience to acquire the lock and point both `TM_HOME` and `HOME` at a fresh temporary directory.
     pub fn isolated_home() -> (Self, TempStateDir) {
         let mut guard = Self::new();
         let path = guard.set_isolated_home();
@@ -225,8 +208,6 @@ impl EnvGuard {
     }
 }
 
-/// A temporary state directory wrapper that behaves like both a Path/PathBuf and TempDir
-/// for ergonomic test assertions and path construction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TempStateDir(PathBuf);
 
@@ -318,7 +299,6 @@ impl std::fmt::Display for TempStateDir {
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        // Restore environment variables in reverse order of mutation.
         for (key, prior) in self.saved.drain(..).rev() {
             unsafe {
                 match prior {
@@ -327,10 +307,8 @@ impl Drop for EnvGuard {
                 }
             }
         }
-        // Drop temp directories after environment variables have been restored,
-        // so no thread sees an environment variable pointing to a deleted directory.
+        // drop temp directories after the environment is restored, so no thread sees a deleted directory.
         self._tempdirs.clear();
-        // Release the process-wide lock if this guard was the top-level lock holder.
         if self._lock.is_some() {
             IN_ENV_LOCK.set(false);
             self._lock.take();
@@ -338,8 +316,6 @@ impl Drop for EnvGuard {
     }
 }
 
-/// Run a closure with `TM_HOME` set to an isolated temporary directory, holding the env lock.
-/// Restores the environment on return or panic.
 pub fn with_temp_team_machine_home<T>(body: impl FnOnce(&Path) -> T) -> T {
     let mut env = EnvGuard::new();
     let home = env.set_temp_state_home();

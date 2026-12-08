@@ -16,9 +16,7 @@ pub struct CompactSessionId<'a> {
     pub serial: u64,
 }
 
-/// compact ids have one unambiguous grammar: lowercase ASCII letters through
-/// the first digit are the machine prefix, and every remaining character is a
-/// decimal serial. Neither side may borrow characters from the other.
+/// lowercase letters through the first digit are the machine prefix; the rest is a decimal serial. neither side borrows from the other.
 pub fn parse(value: &str) -> Option<CompactSessionId<'_>> {
     let digit_at = value.find(|ch: char| ch.is_ascii_digit())?;
     let (machine_prefix, serial) = value.split_at(digit_at);
@@ -35,9 +33,7 @@ pub fn parse(value: &str) -> Option<CompactSessionId<'_>> {
     })
 }
 
-/// true for either generation of canonical Team Machine session id. Legacy ids
-/// stay canonical forever; compact ids use [`parse`] so every caller enforces
-/// the same letters-then-digits boundary.
+/// legacy ids stay canonical forever; compact ids go through [`parse`].
 pub fn is_canonical(value: &str) -> bool {
     if parse(value).is_some() {
         return true;
@@ -81,8 +77,6 @@ pub fn mnemonic_prefix(label: &str) -> String {
         .unwrap_or_else(|| "a".to_string())
 }
 
-/// excel-style lowercase codes: a..z, aa..zz, aaa... The sequence has no
-/// fixed width, so the 703rd machine naturally receives `aaa`.
 fn prefix_at(mut index: u64) -> String {
     index += 1;
     let mut bytes = Vec::new();
@@ -177,8 +171,7 @@ fn has_local_records_in_dir(
     Ok(false)
 }
 
-/// serials covered by one durable counter advance. Spawns that start together
-/// share one pair of fsyncs instead of each paying its own.
+/// spawns that start together share one pair of fsyncs.
 const LEASE_SIZE: u64 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,8 +195,7 @@ impl LeaseState {
         }
     }
 
-    /// fnv-1a over the fields. A cursor torn by a dying writer fails the tag
-    /// and is discarded, which only skips ids.
+    /// a cursor torn by a dying writer fails the tag and is discarded, which only skips ids.
     fn tag(boot_id: &str, machine_prefix: &str, next: u64, end: u64) -> u64 {
         let mut hash = 0xcbf29ce484222325u64;
         let text = format!("{boot_id}|{machine_prefix}|{next}|{end}");
@@ -214,7 +206,6 @@ impl LeaseState {
     }
 }
 
-/// Identity of the current OS boot, `None` where the platform offers none.
 fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -249,23 +240,12 @@ fn boot_id() -> Option<String> {
     }
 }
 
-/// Shared hand-out of ids from a range the durable sequence already covers.
+/// hands out ids from a range the durable sequence already covers. a refill advances `session-sequence.json` by [`LEASE_SIZE`] with the full fsync protocol, then records the unissued range in `session-lease.json` with a plain write. every id is below the durable counter, so a lost or stale cursor can only skip ids:
+/// - process death: the cursor is in the page cache and survives it.
+/// - os crash: the cursor carries its boot id, so a later boot discards it.
+/// - older binaries advance the counter themselves, so the cursor is trusted only while its end equals the current counter.
 ///
-/// A refill advances `session-sequence.json` by [`LEASE_SIZE`] with the full
-/// temp+fsync+rename+dir-fsync protocol and only then records the unissued
-/// range in `session-lease.json` with a plain write. Every id handed out is
-/// below the durable counter, so a lost or stale cursor can only skip ids:
-///   - process death: the cursor lives in the page cache and survives it; ids
-///     whose cursor update did not complete were never returned;
-///   - OS crash or power loss: the cursor carries the boot id of the boot that
-///     wrote it, so a later boot discards it and refills past the counter;
-///   - older binaries: they ignore this file and advance the counter itself, so
-///     the cursor is trusted only while its end is exactly the current counter;
-///     any other writer's advance discards the leftover range, which keeps ids
-///     increasing over time.
-///
-/// The lease lock is taken before the machine and sequence locks, never after,
-/// so waiters queue here and share the refill's fsyncs.
+/// the lease lock is taken before the machine and sequence locks, never after, so waiters share the refill's fsyncs.
 pub struct Lease {
     _lock: FileLock,
     boot_id: Option<String>,
@@ -283,13 +263,10 @@ impl Lease {
         })
     }
 
-    /// next id from a valid cursor, or `None` when a refill is needed.
     pub fn issue(&self, machine_prefix: &str) -> Result<Option<String>> {
         self.issue_with(machine_prefix, &|| {})
     }
 
-    /// `between` runs after the counter check and before the cursor write,
-    /// the window the sequence lock must cover.
     fn issue_with(&self, machine_prefix: &str, between: &dyn Fn()) -> Result<Option<String>> {
         let Some(boot_id) = self.boot_id.as_deref() else {
             return Ok(None);
@@ -309,11 +286,7 @@ impl Lease {
         {
             return Ok(None);
         }
-        // the sequence lock is the one every legacy allocator takes around its
-        // read-advance-return, so holding it from this check through the
-        // cursor write orders the ids: a legacy allocation either committed
-        // first (the counter then differs from the cursor's end and the cursor
-        // is discarded) or comes after this id and is numerically greater.
+        // every legacy allocator takes the sequence lock around read-advance-return, so holding it from this check through the cursor write orders ids: a legacy allocation either committed first (the cursor is discarded) or comes after this id.
         let _sequence = FileLock::acquire(&paths::session_sequence_lock_path()?)?;
         let counter_path = paths::session_sequence_path()?;
         let Ok(counter) = fs::read(&counter_path) else {
@@ -334,9 +307,7 @@ impl Lease {
         Ok(Some(format_id(machine_prefix, serial)))
     }
 
-    /// advance the durable counter past a fresh range and issue its first id.
-    /// The caller holds the machine update lock and passes the prefix it
-    /// reloaded under it, so pairing and minting keep their one order.
+    /// the caller holds the machine update lock and passes the prefix it reloaded under it.
     pub fn reserve(&self, machine_prefix: &str, progress: &dyn Fn(&str)) -> Result<String> {
         if !valid_machine_prefix(machine_prefix) {
             bail!("session machine prefix must contain only lowercase ASCII letters");
@@ -395,8 +366,6 @@ fn format_id(machine_prefix: &str, serial: u64) -> String {
     )
 }
 
-/// plain overwrite with no sync: the cursor needs no durability, and an
-/// unreadable one is discarded.
 fn write_lease(path: &Path, lease: &LeaseState) -> Result<()> {
     let bytes = serde_json::to_vec(lease).context("serializing session id lease")?;
     let mut options = OpenOptions::new();
@@ -416,7 +385,6 @@ fn write_lease(path: &Path, lease: &LeaseState) -> Result<()> {
     Ok(())
 }
 
-/// one id without a machine lock, for callers that hold no machine identity.
 pub fn allocate(machine_prefix: &str) -> Result<String> {
     allocate_for_boot(boot_id(), machine_prefix)
 }
@@ -429,9 +397,7 @@ fn allocate_for_boot(boot_id: Option<String>, machine_prefix: &str) -> Result<St
     }
 }
 
-/// recover only when the sequence file has never existed. This one-time scan
-/// prevents a missing counter from reusing compact ids already present in live
-/// records or archives; a malformed existing counter fails instead of reset.
+/// a one-time scan, only when the sequence file never existed, keeps a missing counter from reusing ids already in records or archives; a malformed counter fails instead.
 fn discover_next_serial(machine_prefix: &str) -> Result<u64> {
     let mut max_serial = None;
     let live = paths::sessions_dir()?;
@@ -480,15 +446,11 @@ fn scan_record_names(dir: &Path, machine_prefix: &str, max_serial: &mut Option<u
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PrefixRegistry {
-    /// stable machine id -> prefix. Entries are permanent tombstones: revoking
-    /// a peer never removes the assignment.
+    /// permanent tombstones: revoking a peer never removes the assignment.
     assignments: BTreeMap<String, String>,
 }
 
-/// claim a fleet-unique prefix once. `locked` means this machine has already
-/// minted compact ids, so choosing a different prefix would invalidate its
-/// history and must fail. An unlocked joining machine may accept the next free
-/// code when its mnemonic choice is occupied.
+/// `locked` means this machine already minted compact ids, so changing prefix must fail. an unlocked joining machine takes the next free code if its choice is taken.
 pub fn claim_machine_prefix(machine_id: &str, requested: &str, locked: bool) -> Result<String> {
     paths::validate_machine_id(machine_id)?;
     if !valid_machine_prefix(requested) {
@@ -533,13 +495,7 @@ pub fn claim_machine_prefix(machine_id: &str, requested: &str, locked: bool) -> 
     Ok(assigned)
 }
 
-/// An exclusive advisory lock on a path, released on drop. Shared so a
-/// read-modify-write of a small state file has one implementation rather than
-/// one per module.
-///
-/// NOT reentrant: `flock` is per descriptor, so a second `acquire` of the same
-/// path inside the same thread deadlocks. Acquire at the public entry point and
-/// pass unlocked inner helpers down.
+/// shared so a read-modify-write of a small state file has one implementation. not reentrant: `flock` is per descriptor, so acquiring the same path twice in a thread deadlocks.
 pub struct FileLock {
     file: File,
 }
@@ -549,8 +505,6 @@ impl FileLock {
         Self::lock(path, true, false)?.context("blocking lock returned without the lock")
     }
 
-    /// `None` when another holder has the lock, so a caller that must not queue
-    /// behind a long-running holder can report it instead of hanging.
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
         Self::lock(path, false, false)
     }
@@ -570,8 +524,7 @@ impl FileLock {
             .truncate(false)
             .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        // a chmod is an fsevent even when the mode is unchanged, and locks are
-        // taken on every poll; only a file without owner-only mode needs one.
+        // a chmod is an fsevent even when the mode is unchanged, and locks are taken on every poll.
         if !owner_only(&file)? {
             set_owner_only(path)?;
         }
@@ -641,7 +594,6 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempfile::tempdir().expect("tempdir");
         let previous = std::env::var_os("TM_HOME");
-        // safety: ENV_LOCK serializes process-wide environment mutation.
         unsafe { std::env::set_var("TM_HOME", dir.path()) };
         let result = body();
         match previous {
@@ -665,7 +617,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(FileLock::acquire(&path).unwrap());
         let again = fs::metadata(&path).unwrap();
-        // no chmod: the inode change time is exactly as the first acquire left it.
         assert_eq!(
             (again.ctime(), again.ctime_nsec()),
             (fixed.ctime(), fixed.ctime_nsec())
@@ -706,8 +657,6 @@ mod tests {
                 let lease = Lease::acquire_for_boot(Some("test-boot".into())).unwrap();
                 let id = lease
                     .issue_with("p", &|| {
-                        // a legacy allocator needs this lock to read and advance
-                        // the counter, so it cannot interleave in this window.
                         let legacy =
                             FileLock::try_acquire(&paths::session_sequence_lock_path().unwrap())
                                 .unwrap();
@@ -721,7 +670,6 @@ mod tests {
         {
             with_temp_home(|| {
                 assert_eq!(leased("p"), "p000");
-                // an older binary committed serial LEASE_SIZE first
                 write_json_atomic(
                     &paths::session_sequence_path().unwrap(),
                     &SequenceState {
@@ -750,8 +698,6 @@ mod tests {
                 assert_eq!(issued, [0, 1, 2]);
                 assert_eq!(counter(), LEASE_SIZE);
 
-                // a cursor written by another boot is discarded, so the unissued
-                // ids of the old range are skipped rather than trusted.
                 let lease_path = paths::session_lease_path().unwrap();
                 let mut lease: LeaseState =
                     serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
@@ -761,7 +707,6 @@ mod tests {
                 write_lease(&lease_path, &lease).unwrap();
                 assert_eq!(parse(&leased("p")).unwrap().serial, LEASE_SIZE);
 
-                // a torn or tampered cursor fails its tag and is discarded.
                 let mut lease: LeaseState =
                     serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
                 lease.next -= 1;

@@ -1,34 +1,21 @@
-//! opencode live activity transport — injected local plugin + JSONL tail.
-//!
-//! OpenCode v2 loads plugin directories from config. Team Machine writes a
-//! per-session plugin directory, appends it to OpenCode's inline config, and
-//! tails the JSONL rows that plugin writes. This gives exact tool-call
-//! boundaries, user messages, and edit metadata without scraping the TUI.
-//!
-//! The plugin translates the v2 hook/event vocabulary back into the v1 row
-//! shapes [`OpenCodeNativeAdapter`] decodes, so the turn logic is unchanged:
-//! the `prompt` hook becomes `chat.message`, text deltas become
-//! `message.part.updated` rows carrying running totals, step boundaries
-//! become `message.updated` rows, and execution boundaries close turns.
+//! opencode live activity transport: an injected per-session local plugin appended to OpenCode's inline config, plus a JSONL tail of the rows it writes.
+//! the plugin translates the v2 hook/event vocabulary back into the v1 row shapes [`OpenCodeNativeAdapter`] decodes, so turn logic is unchanged.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value as Json;
 
+use super::session_log_tail::{LogDecoder, TAIL_INTERVAL, TailThread, read_new_lines};
 use super::{Activity, ActivitySink, OpenCodeNativeAdapter, TurnTracker};
 use crate::events::{TurnStatus, TurnTrigger};
 
-/// W1a row-level `source` for every opencode plugin activity / turn row.
 const OPENCODE_SOURCE: &str = "opencode_plugin";
 
-/// One row [`opencode_process_row`] decided to emit. Data, not direct sink
-/// calls, so the turn logic is unit-testable without an event log.
+/// data, not sink calls, so the turn logic is unit-testable without an event log.
 #[derive(Debug, PartialEq)]
 enum OpenCodeEmit {
     TurnStart {
@@ -39,7 +26,6 @@ enum OpenCodeEmit {
     TurnEnd {
         turn_id: String,
         status: TurnStatus,
-        /// The failure reason on an errored turn, from the close event.
         error: Option<String>,
     },
     Activity {
@@ -79,13 +65,7 @@ impl OpenCodeEmit {
     }
 }
 
-/// Decode one opencode plugin-capture row into the turn-lifecycle and
-/// activity rows it implies, advancing `tracker` and `adapter`.
-///
-/// OpenCode signals turn boundaries explicitly: a `chat.message` opens a
-/// turn (the user message rides it); a `session.idle` / `session.error`
-/// event closes it. Tool calls and file changes in between carry the open
-/// turn id.
+/// a `chat.message` opens a turn (the user message rides it); `session.idle` / `session.error` closes it; tool calls and file changes between carry the open turn id.
 fn opencode_process_row(
     tracker: &mut TurnTracker,
     adapter: &mut OpenCodeNativeAdapter,
@@ -94,8 +74,6 @@ fn opencode_process_row(
     let mut out = Vec::new();
     let kind = value.get("kind").and_then(Json::as_str).unwrap_or("");
 
-    // turn-open: a user chat message starts a fresh turn, closing any
-    // previous one. The opencode message id is the native turn id.
     if kind == "chat.message" {
         let native = value
             .pointer("/input/messageID")
@@ -118,10 +96,7 @@ fn opencode_process_row(
         });
     }
 
-    // turn-close: the session went idle (turn done) or errored. Flush the
-    // final assistant text first so it rides the turn it belongs to.
-    // OpenCode v2 reports the same boundaries as execution events; the v1
-    // names ride through for any server that still emits them.
+    // flush the final assistant text first so it rides its turn; v1 names ride through for servers that still emit them.
     if kind == "event" {
         let end_status = match value.pointer("/event/type").and_then(Json::as_str) {
             Some("session.idle") | Some("session.execution.succeeded") => {
@@ -155,7 +130,6 @@ fn opencode_process_row(
         }
     }
 
-    // decode activities and ride them on the current turn.
     let turn_ref = tracker.current();
     for activity in adapter.decode_capture(value) {
         out.push(OpenCodeEmit::Activity {
@@ -170,8 +144,7 @@ pub struct OpenCodeTransport {
     plugin_dir: PathBuf,
     capture_path: PathBuf,
     data_dir: PathBuf,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    tail: TailThread,
 }
 
 impl OpenCodeTransport {
@@ -184,8 +157,6 @@ impl OpenCodeTransport {
         let (plugin_dir, capture_path) = write_capture_plugin_file(session_id)?;
         std::fs::write(&capture_path, b"")
             .with_context(|| format!("failed to initialize {}", capture_path.display()))?;
-        // OpenCode keeps snapshots, shell output and logs under
-        // XDG_DATA_HOME, apart from the database bound to the durable session.
         let data_dir = crate::paths::opencode_data_dir(session_id)?;
         if data_dir.exists() {
             std::fs::remove_dir_all(&data_dir)
@@ -194,9 +165,7 @@ impl OpenCodeTransport {
         let opencode_dir = data_dir.join("opencode");
         std::fs::create_dir_all(&opencode_dir)
             .with_context(|| format!("create {}", opencode_dir.display()))?;
-        // opencode appends its name to XDG_DATA_HOME. Team Machine
-        // passes the Go key through OPENCODE_API_KEY, but other providers still
-        // read auth.json, so keep a private copy for this session.
+        // opencode appends its name to XDG_DATA_HOME; the Go key goes through OPENCODE_API_KEY but other providers read auth.json, so keep a private copy.
         let shared_auth = PathBuf::from(crate::paths::expand_home(
             "~/.local/share/opencode/auth.json",
         ));
@@ -217,31 +186,21 @@ impl OpenCodeTransport {
             "XDG_DATA_HOME".to_string(),
             OsString::from(data_dir.to_string_lossy().to_string()),
         ));
-        let stop = Arc::new(AtomicBool::new(false));
-        let handle = spawn_capture_tailer(
-            session_id.to_string(),
-            capture_path.clone(),
-            Arc::clone(&stop),
-            sink,
-        );
+        let tail = spawn_capture_tailer(session_id.to_string(), capture_path.clone(), sink)?;
 
         Ok((
             OpenCodeTransport {
                 plugin_dir,
                 capture_path,
                 data_dir,
-                stop,
-                handle: Some(handle),
+                tail,
             },
             env,
         ))
     }
 
-    pub fn shutdown(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    pub fn shutdown(self) {
+        self.tail.shutdown();
         let _ = std::fs::remove_dir_all(&self.plugin_dir);
         let _ = std::fs::remove_file(&self.capture_path);
         let _ = std::fs::remove_dir_all(&self.data_dir);
@@ -255,8 +214,6 @@ pub fn write_capture_plugin_file(session_id: &str) -> Result<(PathBuf, PathBuf)>
         .with_context(|| format!("failed to create {}", plugin_dir.display()))?;
     let capture_json = serde_json::to_string(&capture_path.to_string_lossy())
         .context("serialize opencode capture path")?;
-    // the Team Machine binary the plugin shells out to for a policy verdict
-    // (roles.md §4), using the same path that launched this session.
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::paths::BINARY_NAME));
     let exe_json = serde_json::to_string(&exe.to_string_lossy())
         .context("serialize Team Machine binary path")?;
@@ -504,14 +461,7 @@ export default {{
     Ok((plugin_dir, capture_path))
 }
 
-/// Merge the capture plugin into the config the child would otherwise get:
-/// the launch plan's `OPENCODE_CONFIG_CONTENT` when the runner sets one (the
-/// opencode model lives there), else the ambient value, else an empty object.
-/// The merged value replaces the launch value at spawn, so both the model and
-/// the plugin reach the child. Reading ambient only silently drops the model
-/// from the merged value, and letting the raw launch value clobber the merged
-/// one silently unloads the capture plugin — either way no turn rows flow and
-/// every spawn gate false-negatives.
+/// reading only the ambient value drops the model from the merged config, and letting the raw launch value clobber it unloads the capture plugin; either way no turn rows flow and spawn gates false-negative.
 fn build_opencode_env(
     plugin_dir: &Path,
     base_config_content: Option<&str>,
@@ -566,9 +516,6 @@ fn build_opencode_env(
     Ok(env)
 }
 
-/// Why a launch with this `OPENCODE_CONFIG_CONTENT` cannot start on this
-/// machine, so runner selection skips it and a group falls through instead of
-/// handing out a session that fails at launch.
 pub(crate) fn launch_blocker(config_content: &str) -> Option<String> {
     let config = serde_json::from_str::<Json>(config_content).ok()?;
     required_go_api_key(&config)
@@ -576,14 +523,7 @@ pub(crate) fn launch_blocker(config_content: &str) -> Option<String> {
         .map(|error| format!("{error:#}"))
 }
 
-/// The Go key a launch must inject, `None` when it needs none.
-///
-/// v2.0.11 ignores auth.json and honors `OPENCODE_API_KEY` instead. A Go
-/// model without it does not error — opencode silently substitutes a free
-/// contributor model — so a configured Go model requires the key and fails
-/// closed without one. An ambient key (operator export, explicit runner env)
-/// wins; the child inherits it. Anything else (bare TUI, free Zen model) is
-/// untouched.
+/// v2.0.11 ignores auth.json and honors `OPENCODE_API_KEY`; a Go model without it silently becomes a free contributor model, so it fails closed without a key. an ambient key wins.
 fn required_go_api_key(config: &Json) -> Result<Option<String>> {
     let needs_go_auth = config
         .get("model")
@@ -600,9 +540,7 @@ fn required_go_api_key(config: &Json) -> Result<Option<String>> {
         .map(Some)
 }
 
-/// opencode types its provider errors, so a quota refusal needs no banner
-/// matching: v2 closes the turn with `session.execution.failed` whose
-/// `error.type` is `provider.quota` (e.g. "Go usage limit exceeded").
+/// opencode types its provider errors: v2 closes the turn with `session.execution.failed` whose `error.type` is `provider.quota`.
 fn quota_refusal_message(value: &Json) -> Option<&str> {
     if value.pointer("/event/type").and_then(Json::as_str) != Some("session.execution.failed") {
         return None;
@@ -614,11 +552,7 @@ fn quota_refusal_message(value: &Json) -> Option<&str> {
     error.get("message").and_then(Json::as_str)
 }
 
-/// The failure reason a turn-close event carries, so an errored turn names
-/// its cause instead of reading as a bare failure. v2 reports
-/// `session.execution.failed` with `data.error` (`{type, message}`); the v1
-/// `session.error` shape is unversioned, so its payload is probed
-/// defensively and an unknown shape stays reason-less.
+/// v2 reports `data.error` (`{type, message}`); the v1 `session.error` shape is unversioned, so it is probed defensively and an unknown shape stays reason-less.
 fn turn_failure_reason(value: &Json) -> Option<String> {
     let event_type = value.pointer("/event/type").and_then(Json::as_str)?;
     if !matches!(event_type, "session.error" | "session.execution.failed") {
@@ -657,9 +591,6 @@ fn turn_failure_reason(value: &Json) -> Option<String> {
     None
 }
 
-/// The Go API key from the machine-local v1 auth store every fleet machine
-/// seeded (`{"opencode"|"opencode-go": {"type": "api", "key": ...}}`). One key
-/// serves both catalogs; the `opencode` entry is read first.
 fn read_opencode_api_key() -> Result<String> {
     let path = PathBuf::from(crate::paths::expand_home(
         "~/.local/share/opencode/auth.json",
@@ -684,68 +615,20 @@ fn read_opencode_api_key() -> Result<String> {
     );
 }
 
-fn spawn_capture_tailer(
-    session_id: String,
-    capture_path: PathBuf,
-    stop: Arc<AtomicBool>,
-    sink: ActivitySink,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut offset = 0_u64;
-        let mut adapter = OpenCodeNativeAdapter::new();
-        let mut tracker = TurnTracker::new(&session_id);
-        loop {
-            drain_capture_file(
-                &session_id,
-                &capture_path,
-                &mut offset,
-                &mut adapter,
-                &mut tracker,
-                &sink,
-            );
-            if stop.load(Ordering::SeqCst) {
-                drain_capture_file(
-                    &session_id,
-                    &capture_path,
-                    &mut offset,
-                    &mut adapter,
-                    &mut tracker,
-                    &sink,
-                );
-                // the session is ending — close any still-open turn.
-                if let Some(turn_id) = tracker.close() {
-                    sink.emit_turn_end(&turn_id, TurnStatus::Unknown, OPENCODE_SOURCE);
-                }
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    })
+/// decodes the plugin's capture rows; one per session, owned by the tail thread.
+struct CaptureDecoder {
+    adapter: OpenCodeNativeAdapter,
+    tracker: TurnTracker,
 }
 
-fn drain_capture_file(
-    session_id: &str,
-    capture_path: &Path,
-    offset: &mut u64,
-    adapter: &mut OpenCodeNativeAdapter,
-    tracker: &mut TurnTracker,
-    sink: &ActivitySink,
-) {
-    let bytes = match std::fs::read(capture_path) {
-        Ok(bytes) => bytes,
-        Err(_) => return,
-    };
-    let len = bytes.len() as u64;
-    let start = if *offset > len { 0 } else { *offset } as usize;
-    *offset = len;
-    let slice = &bytes[start..];
-    for line in String::from_utf8_lossy(slice).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Json>(trimmed) else {
-            continue;
+impl LogDecoder for CaptureDecoder {
+    fn native_session_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn decode_line(&mut self, session_id: &str, line: &str, sink: &ActivitySink) {
+        let Ok(value) = serde_json::from_str::<Json>(line.trim()) else {
+            return;
         };
         if let Some(message) = quota_refusal_message(&value)
             && let Err(error) =
@@ -759,10 +642,36 @@ fn drain_capture_file(
         {
             crate::note!("opencode runner hold not cleared: {error:#}");
         }
-        for emit in opencode_process_row(tracker, adapter, &value) {
+        for emit in opencode_process_row(&mut self.tracker, &mut self.adapter, &value) {
             emit.send_to(sink);
         }
     }
+
+    fn close_open_turn(&mut self, sink: &ActivitySink) {
+        if let Some(turn_id) = self.tracker.close() {
+            sink.emit_turn_end(&turn_id, TurnStatus::Unknown, OPENCODE_SOURCE);
+        }
+    }
+}
+
+fn spawn_capture_tailer(
+    session_id: String,
+    capture_path: PathBuf,
+    sink: ActivitySink,
+) -> Result<TailThread> {
+    TailThread::spawn("opencode-capture", move |stop| {
+        let mut offset = 0_u64;
+        let mut decoder = CaptureDecoder {
+            adapter: OpenCodeNativeAdapter::new(),
+            tracker: TurnTracker::new(&session_id),
+        };
+        while !stop.load(Ordering::SeqCst) {
+            read_new_lines(&session_id, &capture_path, &mut offset, &mut decoder, &sink);
+            thread::sleep(TAIL_INTERVAL);
+        }
+        read_new_lines(&session_id, &capture_path, &mut offset, &mut decoder, &sink);
+        decoder.close_open_turn(&sink);
+    })
 }
 
 fn file_uri(path: &Path) -> String {
@@ -786,11 +695,7 @@ mod tests {
 
     #[test]
     fn opencode_transport_decodes_turns_and_preserves_database_ownership() {
-        // A full v2 turn through the translated rows: prompt hook opens the
-        // turn, step/text rows stream the assistant reply, the tool call rides
-        // it, step tokens become usage, and the execution boundary closes it.
-        // Row shapes are captured from a live v2.0.11 `run` (two steps, one
-        // shell call), not hand-written.
+        // row shapes captured from a live v2.0.11 `run` (two steps, one shell call), not hand-written.
         {
             let rows = [
                 serde_json::json!({
@@ -965,8 +870,6 @@ mod tests {
             resumed.shutdown();
         }
 
-        // a Go model with no usable key fails closed instead of launching into
-        // a silent contributor-model fallback.
         {
             let mut _guard = crate::test_env::EnvGuard::new();
             let home = tempfile::tempdir().expect("home");
@@ -984,7 +887,6 @@ mod tests {
                 "error must name the fallback it prevents: {err}"
             );
 
-            // an auth file with no usable key fails the same way.
             write_auth_json(home.path(), r#"{"opencode": {"type": "api"}}"#);
             let err = build_opencode_env(
                 Path::new("/tmp/tm-test-opencode-plugin"),

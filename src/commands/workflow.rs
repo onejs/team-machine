@@ -1,4 +1,4 @@
-//! `tm workflow` resolves global and project workflow definitions and runs them
+//! `tm run <workflow>` resolves global and project workflow definitions and runs them
 //! in a Bun subprocess.
 //!
 //! each standardized workflow directory contains `workflow.yaml` plus
@@ -37,44 +37,22 @@ use crate::commands::spawn::{self, SpawnRequest};
 use crate::state::State;
 use crate::{authorization, session};
 
-/// how long we wait for a worker to write its output file before giving up.
 const DEFAULT_AGENT_TIMEOUT_MS: u64 = 20 * 60 * 1000;
-/// output file must be non-empty and size-stable for this long to count done.
 const OUTPUT_STABLE_MS: u64 = 800;
-/// one worker result must stay small enough to pass through the workflow safely.
 const MAX_WORKER_OUTPUT_BYTES: u64 = 1024 * 1024;
-/// grace after a worker goes idle with no output before we declare it silent.
 const IDLE_GRACE_MS: u64 = 5000;
-/// poll cadence while waiting on a worker.
 const POLL_MS: u64 = 400;
 
 const WORKFLOW_RUNNER: &str = include_str!("workflow_runner.ts");
 
 #[derive(Debug, Clone)]
 pub enum WorkflowRequest {
-    List {
-        cwd: PathBuf,
-        json: bool,
-    },
-    Show {
-        cwd: PathBuf,
-        workflow: String,
-        json: bool,
-    },
-    Validate {
-        cwd: PathBuf,
-        json: bool,
-    },
     Run {
         cwd: Option<PathBuf>,
         workflow: String,
         source_session: Option<String>,
         composer_text: Option<String>,
         set: Vec<(String, String)>,
-        json: bool,
-    },
-    Stop {
-        run_id: String,
         json: bool,
     },
 }
@@ -198,9 +176,7 @@ struct AgentOpts {
 
 struct Engine {
     sem: tokio::sync::Semaphore,
-    /// per-run scratch dir for assigned output files (`$TMPDIR/team-machine-workflow/<run>`).
     out_dir: PathBuf,
-    /// directory workers run in when opts omit `cwd` — the workflow's launch cwd.
     default_cwd: PathBuf,
     parent_id: Option<String>,
     workflow: crate::session::SessionWorkflow,
@@ -220,8 +196,8 @@ struct Engine {
     worker_history: Mutex<Vec<String>>,
     commit_shas: Mutex<Vec<String>>,
     latest_progress: Mutex<Option<String>>,
-    /// serialize the spawn step so many workers don't fork + boot at once and
-    /// trip the child's 30-second session-start deadline; work stays concurrent.
+    /// serialize the spawn step so many workers don't fork and boot at once and trip the child's 30-second
+    /// session-start deadline; work stays concurrent.
     spawn_lock: tokio::sync::Mutex<()>,
 }
 
@@ -265,7 +241,6 @@ impl Engine {
         );
     }
 
-    /// stop every worker still tracked (best effort, called on run teardown).
     fn stop_all(&self) {
         let ids: Vec<String> = std::mem::take(&mut *self.workers.lock().unwrap());
         for id in ids {
@@ -273,13 +248,10 @@ impl Engine {
         }
     }
 
-    /// whether the run was stopped out from under the engine.
     fn stop_requested(&self) -> bool {
         stop_requested(&self.run_dir)
     }
 
-    /// spawn one worker for `prompt`, wait for it to write its output file,
-    /// stop it, and return the file contents.
     async fn run_agent(self: Arc<Self>, prompt: String, opts: AgentOpts) -> Result<String, String> {
         if !self.host_calls.contains("agent.spawn") {
             return Err("workflow did not declare the `agent.spawn` host call".to_string());
@@ -287,10 +259,8 @@ impl Engine {
         if self.stop_requested() {
             return Err("workflow run stopped".to_string());
         }
-        // the agent timeout bounds the whole call — slot wait, spawn, and the
-        // output wait — from one deadline. spawn used to run outside it, so a
-        // worker stuck in startup (process alive, no session record, no prompt
-        // activity) hung agent() forever and `timeoutMs` never fired.
+        // the agent timeout bounds the whole call (slot wait, spawn, output wait) from one deadline, so a
+        // worker stuck in startup cannot hang agent() past `timeoutMs`.
         let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_AGENT_TIMEOUT_MS));
         let deadline = Instant::now() + timeout;
         let remaining = || deadline.saturating_duration_since(Instant::now());
@@ -304,7 +274,6 @@ impl Engine {
             .await
             .map_err(|_| timed_out("waiting for a worker slot"))?
             .map_err(|e| e.to_string())?;
-        // re-check after the semaphore: the wait can outlast the run.
         if self.stop_requested() {
             return Err("workflow run stopped".to_string());
         }
@@ -382,7 +351,6 @@ impl Engine {
                 .map_err(|e| e.to_string())?;
         }
         let output_path = self.out_dir.join(format!("{n}.txt"));
-        // clear any stale file so the join can't read a previous run's output.
         let _ = fs::remove_file(&output_path);
         std::fs::OpenOptions::new()
             .create_new(true)
@@ -396,9 +364,8 @@ impl Engine {
                 .map_err(|e| e.to_string())?;
         }
 
-        // keep the appended instruction on ONE line: PTY prompt injection is
-        // far more reliable submitting a single line than a large multiline
-        // paste. the caller's `prompt` may still be multiline.
+        // keep the appended instruction on one line: PTY prompt injection is far more reliable with a single
+        // line than a large multiline paste. the caller's `prompt` may still be multiline.
         let full_prompt = format!(
             "{prompt}  [workflow] REQUIRED: your chat reply is discarded. Write your complete \
              final result to the file at {path} (create it), then stop. Nothing else is read back.",
@@ -415,11 +382,9 @@ impl Engine {
             serde_json::to_string(&self.workflow).map_err(|error| error.to_string())?,
         );
 
-        // per-attempt fence: a spawn that outlives the deadline is dropped
-        // below, but its launch thread keeps running. the receipt refuses a
-        // wrapper that arrives after the attempt settled, and the token names
-        // the worker for a best-effort stop when it registered in time to
-        // boot (see reap_fenced_attempt_best_effort).
+        // per-attempt fence: a spawn that outlives the deadline is dropped but its launch thread keeps
+        // running. the receipt refuses a wrapper arriving after the attempt settled, and the token names the
+        // worker for a best-effort stop (see reap_fenced_attempt_best_effort).
         let launch_token = crate::session::mint_launch_token();
         let attempt = crate::launch_attempt::begin(&launch_token)
             .map_err(|error| format!("spawn: {error:#}"))?;
@@ -440,8 +405,6 @@ impl Engine {
                 runner,
                 group,
                 options,
-                // the spawn path waits for the harness to reach its idle prompt
-                // before injecting, so a spawn-time prompt is delivered reliably.
                 prompt_override: Some(full_prompt),
                 slug: opts.slug.clone(),
                 ..Default::default()
@@ -465,8 +428,7 @@ impl Engine {
             command: Vec::new(),
             inline_mode: None,
             inline_capture_provider_raw: None,
-            // output is a file, so we don't need the summary sidecar's activity
-            // decode — skip it to save a per-worker model call.
+            // output is a file, so skip the summary sidecar's activity decode and its per-worker model call.
             sidecars_off: true,
             throttle_interval_ms: None,
             lifecycle_managed: false,
@@ -485,14 +447,10 @@ impl Engine {
             launch_token: Some(launch_token.clone()),
         };
 
-        // spawn the worker directly from this process (not the daemon), so its
-        // `tm _session` wrapper and the task we inject use this binary, and the
-        // worker is a child of the workflow run for lifecycle. serialize only
-        // resolution so concurrent workers don't all resolve at once; the
-        // harnesses then boot side by side, since a Muse boot alone is ~40s.
-        // a spawn that outlives the deadline is dropped here; its settled
-        // receipt refuses the late wrapper, and a wrapper that registered in
-        // time is stopped by token so it cannot run untracked.
+        // spawn the worker directly from this process (not the daemon), so its `tm _session` wrapper and the
+        // injected task use this binary and the worker is a child of the run. serialize only resolution so
+        // harnesses boot side by side (a Muse boot alone is ~40s). a spawn outliving the deadline is dropped;
+        // its settled receipt refuses the late wrapper, and a registered wrapper is stopped by token.
         let worker_id = match tokio::time::timeout(remaining(), async {
             let resolved = {
                 let _spawn = self.spawn_lock.lock().await;
@@ -535,8 +493,7 @@ impl Engine {
 
         let result = await_output(&worker_id, &output_path, remaining()).await;
 
-        // reap the worker regardless of outcome (a one-shot TUI would otherwise
-        // sit idle until the reaper); stop cascades to anything it spawned.
+        // reap the worker regardless of outcome; stop cascades to anything it spawned.
         let wid = worker_id.clone();
         let _ = tokio::task::spawn_blocking(move || control_verbs::stop(&wid)).await;
         self.unregister(&worker_id);
@@ -545,16 +502,10 @@ impl Engine {
     }
 }
 
-/// the worker's turn state, sampled from its session record the same way `list`
-/// derives idle/running.
 enum WorkerStatus {
-    /// still processing its turn.
     Working,
-    /// finished its turn (idle, not awaiting an answer).
     Idle,
-    /// blocked asking a question — fatal for a headless workflow worker.
     Blocked,
-    /// process gone / record unloadable.
     Dead,
 }
 
@@ -565,17 +516,14 @@ fn sample_worker(worker_id: &str) -> WorkerStatus {
     if !session::is_record_live(&record) {
         return WorkerStatus::Dead;
     }
-    // refresh the pending-question flag from the event tail (same read `list` does).
     session::enrich_pending_question_from_events(&mut record);
     if record.awaiting_answer {
         return WorkerStatus::Blocked;
     }
     match record.state {
-        // an `idle` scrape is not turn truth for a native harness: its TUI
-        // keeps repainting after a turn ends and can read idle mid-tool-call,
-        // only a settled transcript counts as finished. Codex also supplies
-        // an authoritative native turn close; commentary alone cannot end
-        // its work. non-turn harnesses keep the old read.
+        // an `idle` scrape is not turn truth for a native harness: its TUI keeps repainting after a turn ends
+        // and can read idle mid-tool-call, so only a settled transcript counts as finished. Codex also
+        // supplies an authoritative native turn close; non-turn harnesses keep the plain read.
         State::Idle if !record.harness.has_conversation_turns() => WorkerStatus::Idle,
         State::Idle if worker_turn_settled(&record) => WorkerStatus::Idle,
         State::Idle => WorkerStatus::Working,
@@ -583,9 +531,8 @@ fn sample_worker(worker_id: &str) -> WorkerStatus {
     }
 }
 
-/// Codex must close its latest native turn before idle can mean finished.
-/// other conversational harnesses retain the reply/tool predicate because
-/// some close their turn on the next prompt. read only on the idle path.
+/// Codex must close its latest native turn before idle can mean finished; other conversational
+/// harnesses keep the reply/tool predicate. read only on the idle path.
 fn worker_turn_settled(record: &session::SessionRecord) -> bool {
     let Ok(events) = crate::events::read_all(&record.events_path) else {
         return false;
@@ -606,7 +553,6 @@ fn worker_turn_settled(record: &session::SessionRecord) -> bool {
     crate::turns::last_activity_is_reply(&turns) && !crate::turns::has_open_tool_call(&turns)
 }
 
-/// read a non-empty worker result without trusting its size or encoding.
 fn read_if_present(path: &Path) -> Result<Option<String>, String> {
     match fs::metadata(path) {
         Ok(m) if m.len() > 0 => {
@@ -648,8 +594,8 @@ fn restrict_output_permissions(path: &Path) {
     let _ = path;
 }
 
-/// why a worker stopped producing, carried across polls so the grace window
-/// reports the reason we last observed rather than the first one.
+/// why a worker stopped producing, carried across polls so the grace window reports the reason last
+/// observed.
 #[derive(Clone, Copy)]
 enum Stall {
     Question,
@@ -657,19 +603,15 @@ enum Stall {
     Gone,
 }
 
-/// wait until `path` is non-empty and size-stable (success), or the worker
-/// finishes its turn / dies / blocks without writing, or we time out.
 async fn await_output(worker_id: &str, path: &Path, timeout: Duration) -> Result<String, String> {
     let start = Instant::now();
     let mut last_size: u64 = 0;
     let mut last_change = Instant::now();
-    // how long the worker has stopped producing, and why we last thought so — a
-    // small grace lets the file appear (worker writes, then its turn ends)
-    // before we give up.
+    // how long the worker has stopped producing, and why: a small grace lets the file appear (worker
+    // writes, then its turn ends) before we give up.
     let mut stalled_since: Option<(Instant, Stall)> = None;
-    // a freshly spawned harness sits idle at its prompt while it boots and picks
-    // up the injected task. that startup idle is NOT turn completion, so only
-    // treat idle as "finished" once we've actually seen the worker running.
+    // a freshly spawned harness sits idle at its prompt while it boots, which is not turn completion:
+    // treat idle as finished only once the worker has been seen running.
     let mut worked = false;
     loop {
         if start.elapsed() > timeout {
@@ -679,7 +621,6 @@ async fn await_output(worker_id: &str, path: &Path, timeout: Duration) -> Result
             ));
         }
 
-        // success fast-path: output present and its size has settled.
         if let Ok(m) = fs::metadata(path)
             && m.len() > 0
         {
@@ -703,7 +644,6 @@ async fn await_output(worker_id: &str, path: &Path, timeout: Duration) -> Result
             continue;
         }
 
-        // no output yet — consult the worker's turn state.
         let wid = worker_id.to_string();
         let status = tokio::task::spawn_blocking(move || sample_worker(&wid))
             .await
@@ -717,28 +657,20 @@ async fn await_output(worker_id: &str, path: &Path, timeout: Duration) -> Result
                 if let Some(out) = read_if_present(path)? {
                     return Ok(out);
                 }
-                // a dead read before the worker ever ran is a failed start and
-                // stays immediate. past that, dead is one more single-poll
-                // scrape that can flip under load (linux ci dropped one probe
-                // for a live worker and ended its wait at once), so it holds
-                // the same grace as the other stalls instead of ending the
-                // wait on one sample.
+                // a dead read before the worker ever ran is a failed start and stays immediate. past that, dead is
+                // one more single-poll scrape that can flip under load, so it holds the same grace as the other stalls.
                 if !worked {
                     return Err(format!("agent {worker_id} ended without writing output"));
                 }
                 Some(Stall::Gone)
             }
             WorkerStatus::Blocked => Some(Stall::Question),
-            // ignore idle until the worker has actually run, so we never kill it
-            // during startup before it picks up the task.
             WorkerStatus::Idle if !worked => None,
             WorkerStatus::Idle => Some(Stall::TurnEnded),
         };
-        // both stalls mean "stopped producing", and both are read off a
-        // terminal-scrape heuristic that can flip for a single poll while the
-        // worker is mid-tool-call. So neither ends the wait on one sample: hold
-        // the same grace, then report whichever we saw last. Killing a healthy
-        // worker on a one-frame question misread is how m1498 died.
+        // both stalls mean "stopped producing" and are read off a terminal-scrape heuristic that can flip for
+        // one poll while the worker is mid-tool-call, so neither ends the wait on one sample: hold the same
+        // grace, then report whichever was seen last.
         match (stall, stalled_since) {
             (None, _) => stalled_since = None,
             (Some(stall), None) => stalled_since = Some((Instant::now(), stall)),
@@ -775,21 +707,18 @@ fn new_run_id() -> String {
     )
 }
 
-/// Stop marker: presence in a run dir means "end this run, spawn nothing
-/// more". Written by `tm stop <run>` / `tm workflow stop` (any process); the
-/// engine watches for it and winds down to Canceled, and workers refuse to
-/// boot past it. A file, not a socket call, so a CLI can stop a
-/// daemon-hosted run and vice versa. Content is best-effort JSON
-/// (`{"by": <actor>, "at_ms": <t>}`) for the run event log.
+/// stop marker: presence in a run dir means "end this run, spawn nothing more". written by
+/// `tm stop <run>` from any process; the engine winds down to Canceled and workers
+/// refuse to boot past it. a file, not a socket call, so a CLI can stop a daemon-hosted run and vice
+/// versa. content is best-effort JSON (`{"by": <actor>, "at_ms": <t>}`).
 pub(crate) const WORKFLOW_STOP_MARKER: &str = "stop-requested";
 
 fn stop_requested(run_dir: &Path) -> bool {
     run_dir.join(WORKFLOW_STOP_MARKER).exists()
 }
 
-/// Watch for the stop marker, returning once it appears. Races the script
-/// future so a stop unwinds the whole run even if the script would catch a
-/// per-call error and keep spawning.
+/// watch for the stop marker, returning once it appears. races the script future so a stop unwinds the
+/// whole run even if the script would catch a per-call error and keep spawning.
 async fn stop_watcher(run_dir: PathBuf) {
     loop {
         if stop_requested(&run_dir) {
@@ -799,13 +728,9 @@ async fn stop_watcher(run_dir: PathBuf) {
     }
 }
 
-/// Locate every run dir for `run_id` by sweeping all scopes for
-/// `workflow-runs/<run_id>/state.json`. The run id is unique, so the state
-/// file is authoritative — including for runs that never spawned or whose
-/// records are gone. Reads only — never creates dirs, and never reads
-/// session records: narrowing the scopes through the archive first cost a
-/// full archive scan (tens of thousands of files) to save a few thousand
-/// directory stats.
+/// locate every run dir for `run_id` by sweeping all scopes for `workflow-runs/<run_id>/state.json`,
+/// which is authoritative since the id is unique. reads only, and never reads session records:
+/// narrowing scopes through the archive first cost a full archive scan to save a few thousand stats.
 fn find_workflow_run_dirs(run_id: &str) -> Result<Vec<PathBuf>> {
     crate::paths::validate_session_id(run_id)?;
     let mut dirs = Vec::new();
@@ -833,21 +758,8 @@ pub(crate) fn workflow_run_exists(run_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Best-effort current status for stop reporting (advisory: a live engine
-/// may finish between this read and the signal, whose teardown write is the
-/// final word).
-pub(crate) fn workflow_run_status(run_id: &str) -> Option<WorkflowRunStatus> {
-    let dirs = find_workflow_run_dirs(run_id).ok()?;
-    let bytes = std::fs::read(dirs.first()?.join("state.json")).ok()?;
-    serde_json::from_slice::<WorkflowRunRecord>(&bytes)
-        .ok()
-        .map(|record| record.status)
-}
-
-/// Flip a Queued/Running run record to Canceled (atomic write), returning the
-/// previous status when the run was already terminal. A live engine converges
-/// to the same status when it observes the marker, so both writers agree; an
-/// already-dead engine leaves this flip as the final word.
+/// flip a Queued/Running run record to Canceled (atomic write), returning the previous status when
+/// the run was already terminal. a live engine converges to the same status, so both writers agree.
 fn cancel_run_state(dir: &Path) -> Result<Option<WorkflowRunStatus>> {
     let path = dir.join("state.json");
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
@@ -876,10 +788,9 @@ fn cancel_run_state(dir: &Path) -> Result<Option<WorkflowRunStatus>> {
     Ok(None)
 }
 
-/// Signal a workflow run to end: write the stop marker (no future spawns)
-/// and flip Queued/Running state to Canceled for engines that are already
-/// gone. Worker stops flow through the normal stop path (authorized,
-/// cascaded), signaled first so the engine cannot respawn during the reap.
+/// signal a workflow run to end: write the stop marker (no future spawns) and flip Queued/Running
+/// state to Canceled for engines already gone. worker stops flow through the normal stop path,
+/// signaled first so the engine cannot respawn during the reap.
 pub fn signal_workflow_run(run_id: &str) -> Result<()> {
     let dirs = find_workflow_run_dirs(run_id)?;
     let actor = crate::events::ActionActor::current_or_local();
@@ -895,18 +806,14 @@ pub fn signal_workflow_run(run_id: &str) -> Result<()> {
                 dir.join(WORKFLOW_STOP_MARKER).display()
             );
         }
-        // the engine (if alive) converges to Canceled on its own teardown;
-        // this flip is the final word for engines that are already gone.
         let _ = cancel_run_state(dir);
     }
     Ok(())
 }
 
-/// The stopped workflow run this process was spawned into, if any. Workers
-/// check this at boot (before creating any record) and refuse to start past
-/// a stop, so a spawn that was already in flight when the run ended can never
-/// come up as an orphan. Fail-open: any unreadable state boots normally
-/// rather than stranding a session.
+/// the stopped workflow run this process was spawned into, if any. workers check this at boot and
+/// refuse to start past a stop, so an in-flight spawn cannot come up as an orphan. fail-open: unreadable
+/// state boots normally rather than stranding a session.
 pub(crate) fn stopped_run_id_from_env() -> Option<String> {
     let workflow = std::env::var(crate::session::WORKFLOW_ENV).unwrap_or_default();
     if workflow.trim().is_empty() {
@@ -1460,79 +1367,6 @@ fn commit_selected_paths(
 
 pub fn run(request: WorkflowRequest) -> Result<i32> {
     match request {
-        WorkflowRequest::List { cwd, json } => {
-            let catalog = crate::config_engine::runtime_snapshot(&cwd)?.workflow_catalog();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&catalog)?);
-            } else if catalog.workflows.is_empty() {
-                println!("no workflows configured");
-            } else {
-                for workflow in catalog.workflows {
-                    println!(
-                        "{:<24} {:<8} {}",
-                        workflow.name,
-                        workflow.source.qualifier(),
-                        workflow.title
-                    );
-                }
-            }
-            Ok(0)
-        }
-        WorkflowRequest::Show {
-            cwd,
-            workflow,
-            json,
-        } => {
-            let snapshot = crate::config_engine::runtime_snapshot(&cwd)?;
-            let resolved = snapshot
-                .resolve_workflow(&workflow)
-                .with_context(|| format!("workflow `{workflow}` is not configured"))?;
-            if json {
-                let entry = snapshot
-                    .workflow_catalog()
-                    .workflows
-                    .into_iter()
-                    .find(|entry| entry.id == resolved.qualified_id)
-                    .context("resolved workflow is absent from catalog")?;
-                println!("{}", serde_json::to_string_pretty(&entry)?);
-            } else {
-                println!("# {}", resolved.value.definition.title);
-                println!("source: {}", resolved.path.display());
-                println!("script sha256: {}", resolved.value.script_sha256);
-                println!();
-                print!("{}", serde_yaml::to_string(&resolved.value.definition)?);
-            }
-            Ok(0)
-        }
-        WorkflowRequest::Validate { cwd, json } => {
-            let report = crate::config_engine::load(&cwd)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "valid": report.errors.is_empty(),
-                        "errors": report.errors,
-                    }))?
-                );
-            } else if report.errors.is_empty() {
-                let count = report
-                    .snapshot
-                    .as_ref()
-                    .map(|snapshot| snapshot.effective_workflows.len())
-                    .unwrap_or(0);
-                println!("workflow configuration valid ({count} configured)");
-            } else {
-                for error in &report.errors {
-                    println!(
-                        "{}{}: {}",
-                        error.path.display(),
-                        error.pointer,
-                        error.message
-                    );
-                }
-            }
-            Ok(i32::from(!report.errors.is_empty()))
-        }
         WorkflowRequest::Run {
             cwd,
             workflow,
@@ -1563,44 +1397,6 @@ pub fn run(request: WorkflowRequest) -> Result<i32> {
                 );
             }
             Ok(i32::from(record.status != WorkflowRunStatus::Succeeded))
-        }
-        WorkflowRequest::Stop { run_id, json } => {
-            // advisory pre-read: a live engine may finish between here and
-            // the signal, in which case the delegation below is a straggler
-            // reap and the engine's teardown write stands.
-            let was_finished = workflow_run_status(&run_id).filter(|status| {
-                matches!(
-                    status,
-                    WorkflowRunStatus::Succeeded
-                        | WorkflowRunStatus::Failed
-                        | WorkflowRunStatus::Canceled
-                )
-            });
-            let outcome = control_verbs::stop_target(
-                &control_verbs::Target::Session(run_id.clone()),
-                control_verbs::Cascade::Descendants,
-            )?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "run_id": run_id,
-                        "already_finished": was_finished,
-                        "workers_stopped": outcome.stopped,
-                    }))?
-                );
-            } else if let Some(status) = was_finished {
-                println!("workflow run {run_id} already finished ({})", status.name());
-                for worker in &outcome.stopped {
-                    println!("stopped {worker}");
-                }
-            } else {
-                println!("stopped workflow run {run_id} (canceled; it will spawn nothing more)",);
-                for worker in &outcome.stopped {
-                    println!("stopped {worker}");
-                }
-            }
-            Ok(0)
         }
     }
 }
@@ -1944,8 +1740,6 @@ fn execute_prepared_workflow(prepared: PreparedWorkflowRun) -> Result<WorkflowRu
         Stopped,
     }
     let outcome = (|| -> Result<RunOutcome> {
-        // a stop can land before the engine starts watching (or before the
-        // thread even runs): a pre-existing marker cancels without spawning.
         if stop_requested(&run_dir) {
             return Ok(RunOutcome::Stopped);
         }
@@ -1977,17 +1771,14 @@ fn execute_prepared_workflow(prepared: PreparedWorkflowRun) -> Result<WorkflowRu
         }))
     })();
     let outcome = outcome.unwrap_or_else(|error| RunOutcome::Completed(Err(error)));
-    // fence the run before the sweep for every outcome: a launch that outlived
-    // a timed-out agent() is untracked, so it must refuse to boot past this
-    // marker rather than appear after the sweep as an orphan.
+    // fence the run before the sweep for every outcome: a launch that outlived a timed-out agent() is
+    // untracked, so it must refuse to boot past this marker rather than appear after the sweep.
     if !stop_requested(&run_dir) {
         let _ = std::fs::write(run_dir.join(WORKFLOW_STOP_MARKER), b"{}");
     }
     engine.stop_all();
-    // authoritative sweep: a stop can land mid-spawn after the worker exists
-    // but before the engine registered it, so teardown stops by run id, not
-    // just the tracked set. spawns still in flight when the run ended refuse
-    // to boot past the marker (see stopped_run_id_from_env).
+    // authoritative sweep: a stop can land mid-spawn after the worker exists but before the engine
+    // registered it, so teardown stops by run id, not just the tracked set.
     stop_run_workers_best_effort(&record.run_id);
 
     record.worker_session_ids = engine.worker_ids();
@@ -2020,11 +1811,8 @@ fn execute_prepared_workflow(prepared: PreparedWorkflowRun) -> Result<WorkflowRu
     Ok(record)
 }
 
-/// Stop every live session carrying `run_id`, tracked or not. Best effort,
-/// for run teardown: a stop can land mid-spawn after the worker exists but
-/// before the engine registered it. Live only: an archived worker already
-/// exited, so stopping it is a no-op, and the archived lookup reads every
-/// archived record on the machine.
+/// stop every live session carrying `run_id`, tracked or not, for run teardown. live only: an
+/// archived worker already exited, and the archived lookup reads every archived record on the machine.
 fn stop_run_workers_best_effort(run_id: &str) {
     let workers = control_verbs::live_workers_for_workflow_run(run_id).unwrap_or_default();
     for worker in workers {
@@ -2032,12 +1820,9 @@ fn stop_run_workers_best_effort(run_id: &str) {
     }
 }
 
-/// Reap the worker of a spawn attempt that never produced a tracked id (an
-/// agent() deadline, or a resolution or launch failure). The settled receipt
-/// already refuses a wrapper that arrives after it; a wrapper that registered
-/// first boots untracked, so stop it by launch token. Only waits when the
-/// receipt is still pending — a live registered wrapper — and only briefly:
-/// run teardown sweeps by run id anyway.
+/// reap the worker of a spawn attempt that never produced a tracked id. the settled receipt already
+/// refuses a late wrapper; a wrapper that registered first boots untracked, so stop it by launch
+/// token. only waits briefly, and only while the receipt is pending: run teardown sweeps by run id anyway.
 async fn reap_fenced_attempt_best_effort(launch_token: &str) {
     if stop_token_worker(launch_token) {
         return;
@@ -2057,7 +1842,6 @@ async fn reap_fenced_attempt_best_effort(launch_token: &str) {
     }
 }
 
-/// Stop the live session carrying `launch_token`, if its record is visible yet.
 fn stop_token_worker(launch_token: &str) -> bool {
     let id = crate::session::find_live_by_launch_token(launch_token)
         .ok()
@@ -2077,7 +1861,6 @@ async fn workflow_shell(cmd: &str, cwd: &Path) -> std::io::Result<std::process::
     impl Drop for ShellGroup {
         fn drop(&mut self) {
             if let Some(pid) = self.0 {
-                // an unfinished child still owns the group while this guard drops.
                 unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
             }
         }
@@ -2268,9 +2051,8 @@ pub(crate) struct ScriptBatchItem<'a> {
     pub cwd: &'a Path,
 }
 
-/// Run a TypeScript module script through the shared Bun workflow runner with
-/// typed JSON in and out. Always returns captured stderr and exit status so
-/// callers (such as scheduled hooks) retain diagnostics on script failures.
+/// run a TypeScript module script through the shared Bun workflow runner with typed JSON in and out.
+/// always returns captured stderr and exit status so callers keep diagnostics on script failures.
 pub(crate) fn run_bun_module(
     path: &Path,
     export_name: Option<&str>,
@@ -2290,9 +2072,8 @@ pub(crate) fn run_bun_module(
     run_bun_protocol(start, &label, opts, window)
 }
 
-/// Run multiple TypeScript module calls sequentially inside one Bun process so
-/// batch checks (such as account pool identity deduplication) never spawn one
-/// Bun process per candidate.
+/// run multiple TypeScript module calls sequentially inside one Bun process, so batch checks never
+/// spawn one Bun process per candidate.
 pub(crate) fn run_bun_batch(
     items: &[ScriptBatchItem<'_>],
     opts: &ScriptRunOptions<'_>,
@@ -2372,6 +2153,7 @@ pub(crate) fn bun_script_command(opts: &ScriptRunOptions<'_>) -> Result<std::pro
     command.envs(opts.env);
     command
         .env("BUN_RUNTIME_TRANSPILER_CACHE_PATH", "0")
+        .env_remove("TM_STANDING_SCRIPT")
         .env_remove("TM_ROLE_TOKEN");
     if let Some(hook_id) = opts.hook_id {
         command.env("TM_HOOK_ID", hook_id);
@@ -2440,7 +2222,6 @@ fn run_bun_protocol(
         .stderr(stderr_file.try_clone()?)
         .spawn()
         .with_context(|| format!("start Bun script {label}"))?;
-    // admission only covers launch. a running schedule may need its own window.
     let scheduled = window.is_some() || opts.scheduled_id.is_some();
     drop(window);
 
@@ -2561,8 +2342,6 @@ mod tests {
     fn selected_path_commit_preserves_unrelated_staged_work() {
         let mut env = crate::test_env::EnvGuard::new();
         let path = std::env::var_os("PATH").expect("test PATH");
-        // Agent sessions prepend the mutable git-guard shim. This test checks
-        // selected-path commits, so use the stable Git binary behind the shim.
         let git_dir = std::env::split_paths(&path)
             .find(|dir| !dir.ends_with("git-guard") && dir.join("git").is_file())
             .expect("Git binary behind the session shim");

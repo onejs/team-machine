@@ -1,7 +1,7 @@
 import { requestMachineChats } from '../machineChatFilter'
 import { onTabReselect } from '../tabReselect'
 import { openFocusedChat, showShellChats } from './openFocusedChat'
-import { type Href, One, Stack, style, systemColor, useIsFocused, useRouter, useSafeAreaInsets, type VirtualListHandle } from 'one'
+import { type Href, One, type ScrollEvent, Stack, style, systemColor, useIsFocused, useRouter, useSafeAreaInsets, type VirtualListHandle } from 'one'
 import { Skinned } from 'one/skin'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
@@ -13,6 +13,7 @@ import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspac
 import { machineResourceHistory } from '~/features/tm/data/machine/queries'
 import { useQuery } from '~/features/tm/zeroClient'
 import { useZeroReadState } from '~/features/tm/zero/zeroReadState'
+import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import {
   PROVIDER_MARKS,
   accountAgentOptions,
@@ -394,12 +395,43 @@ const DashboardContent = memo(function DashboardContent({
     [handlePullRefresh, inTab, insets.top, pullRefreshing],
   )
   const listRef = useRef<VirtualListHandle>(null)
+  const trackZeroScroll = useZeroScrollActivity(active)
+  const onListScroll = useCallback((event: ScrollEvent) => {
+    trackZeroScroll(event.phase)
+  }, [trackZeroScroll])
   useEffect(() => {
     if (!inTab) return
     return onTabReselect('dashboard', () => {
       listRef.current?.scrollTo({ y: -listContentInset.top, animated: true })
     })
   }, [inTab, listContentInset.top])
+  const listHeader = useMemo(
+    () => (inTab || chat) ? (
+      <div {...dashboardOverview}>
+        {chat ? (
+          <ChatOverview
+            session={chat}
+            machines={machines}
+            accounts={all}
+            requested={requested}
+            requestedAgents={requestedAgents}
+            now={now}
+            onOpenMachine={openMachine}
+            onOpenAccount={openAccount}
+          />
+        ) : null}
+        {inTab ? (
+          <OverviewStats>
+            <OverviewStat value={machines.length ? `${online.length}/${machines.length}` : '–'} label="Online" tint={online.length < machines.length ? 'systemOrange' : undefined} />
+            <OverviewStat value={machines.length ? `${activeSessions}/${sessions}` : '–'} label="Active" />
+            <OverviewStat value={averageLoad == null ? '–' : `${Math.round(averageLoad)}%`} label="Avg CPU" tint={averageLoad != null && averageLoad >= 85 ? 'systemRed' : undefined} />
+            <OverviewStat value={all.length ? `${usable}/${all.length}` : '–'} label="Accounts" tint={all.length && usable === 0 ? 'systemRed' : undefined} />
+          </OverviewStats>
+        ) : null}
+      </div>
+    ) : undefined,
+    [activeSessions, all, averageLoad, chat, inTab, machines, now, online.length, openAccount, openMachine, requested, requestedAgents, sessions, usable],
+  )
   const list = (
     <UI.VirtualList
       ref={listRef}
@@ -410,33 +442,11 @@ const DashboardContent = memo(function DashboardContent({
       estimatedRowHeight={90}
       // keep the viewport ready for tab switches; only scrolling needs the extra rows.
       overscan={inTab && !active ? 0 : undefined}
+      onScroll={active ? onListScroll : undefined}
       contentInset={listContentInset}
       contentStyle={listContentStyle}
       refresh={listRefresh}
-      header={(inTab || chat) ? (
-        <div {...dashboardOverview}>
-          {chat ? (
-            <ChatOverview
-              session={chat}
-              machines={machines}
-              accounts={all}
-              requested={requested}
-              requestedAgents={requestedAgents}
-              now={now}
-              onOpenMachine={openMachine}
-              onOpenAccount={openAccount}
-            />
-          ) : null}
-          {inTab ? (
-            <OverviewStats>
-              <OverviewStat value={machines.length ? `${online.length}/${machines.length}` : '–'} label="Online" tint={online.length < machines.length ? 'systemOrange' : undefined} />
-              <OverviewStat value={machines.length ? `${activeSessions}/${sessions}` : '–'} label="Active" />
-              <OverviewStat value={averageLoad == null ? '–' : `${Math.round(averageLoad)}%`} label="Avg CPU" tint={averageLoad != null && averageLoad >= 85 ? 'systemRed' : undefined} />
-              <OverviewStat value={all.length ? `${usable}/${all.length}` : '–'} label="Accounts" tint={all.length && usable === 0 ? 'systemRed' : undefined} />
-            </OverviewStats>
-          ) : null}
-        </div>
-      ) : undefined}
+      header={listHeader}
     />
   )
   const addAccountSheet = (
@@ -486,10 +496,7 @@ const DashboardContent = memo(function DashboardContent({
   return (
     <TabStack
       title={title}
-      headerRightItems={fetching ? () => [{
-        type: 'custom',
-        element: <Swift.ProgressView testID="dashboard-fetching" swiftStyle={FETCHING} />,
-      }] : undefined}
+      headerRightItems={fetching ? fetchingHeaderItems : undefined}
     >
       {list}
       {addAccountSheet}
@@ -607,18 +614,29 @@ function TileRow({ testID, columns = TILE_COLUMNS, children }: { testID?: string
   )
 }
 
+// flat 4pt capsule bar matching iOS linear ProgressView without hosting a
+// SwiftUI UIHostingController inside every scrolling dashboard tile.
+function TileBar({ value, tint, fullWidth }: {
+  value: number | null
+  tint: (typeof STATUS)[string]['color']
+  fullWidth?: boolean
+}) {
+  const clamped = value == null ? 0 : Math.max(0, Math.min(100, value))
+  return (
+    <div {...(fullWidth ? progressTrackFull : progressTrackFlex)} style={value == null ? PROGRESS_MUTED : undefined}>
+      {clamped > 0 ? (
+        <div {...progressFill} style={{ width: `${clamped}%`, backgroundColor: TONE[tint] }} />
+      ) : null}
+    </div>
+  )
+}
+
 // a tile's bar and its figure side by side; an unknown value leaves the bar
-// empty. bars are linear progress views, since the capacity gauge insets its
-// bar from the leading edge of its text column.
+// empty.
 function Meter({ value, tint, figure }: { value: number | null; tint: (typeof STATUS)[string]['color']; figure: string }) {
   return (
     <div {...meterRow}>
-      <Swift.ProgressView
-        value={value ?? 0}
-        total={100}
-        style={METER_BAR_BOX}
-        swiftStyle={{ labelsHidden: true, tint, opacity: value == null ? 0.4 : 1 }}
-      />
+      <TileBar value={value} tint={tint} />
       <div {...meterFigure} style={{ color: value == null ? systemColor.secondaryLabel : TONE[tint] }}>
         {figure}
       </div>
@@ -675,13 +693,14 @@ const MachineTile = memo(function MachineTile({ machine, zoom, onOpen }: {
 }) {
   const cubeEnabled = useCubeTransitionEnabled()
   const transitionName = useActiveViewTransition(zoom && cubeEnabled ? machineTransitionName(machine.machineId) : undefined)
+  const handlePress = useCallback(() => onOpen(machine.machineId), [machine.machineId, onOpen])
   return (
     <Tile
       testID={`machine-row-${machine.machineId}`}
       accessibilityLabel={`${machine.label}, ${summary(machine)}`}
       zoomSource={zoom && !cubeEnabled ? machineTransitionName(machine.machineId) : undefined}
       viewTransitionName={transitionName}
-      onPress={() => onOpen(machine.machineId)}
+      onPress={handlePress}
     >
       <MachineTileBody machine={machine} />
     </Tile>
@@ -781,13 +800,14 @@ const AccountCard = memo(function AccountCard({
   const mark = PROVIDER_MARKS[account.provider]
   const reset = quota ? tileResetClock(quota, now) : undefined
   const hourReset = quota ? tileHourResetClock(quota, now) : undefined
+  const handlePress = useCallback(() => onOpen(key), [key, onOpen])
   return (
     <Tile
       testID={`account-card-${id}`}
       accessibilityLabel={`${accountLabel(account)}, ${status.label}${disabledCount ? `, disabled for ${disabledCount} agents` : ''}`}
       zoomSource={zoom ? accountTransitionName(key) : undefined}
       compact
-      onPress={() => onOpen(key)}
+      onPress={handlePress}
     >
       <div {...tileHeader}>
         {mark ? (
@@ -810,12 +830,7 @@ const AccountCard = memo(function AccountCard({
           {quota ? `${Math.round(quota.left)}%` : '–'}
         </div>
       </div>
-      <Swift.ProgressView
-        value={quota?.left ?? 0}
-        total={100}
-        style={ACCOUNT_BAR_BOX}
-        swiftStyle={{ labelsHidden: true, tint: status.color, opacity: quota == null ? 0.4 : 1 }}
-      />
+      <TileBar value={quota?.left ?? null} tint={status.color} fullWidth />
       <div {...tileStatsRow}>
         {!reset ? (
           <div {...tileReset} style={{ color: status === STATUS.active ? systemColor.secondaryLabel : TONE[status.color] }}>{status.label}</div>
@@ -840,12 +855,19 @@ const AccountCard = memo(function AccountCard({
 })
 
 const FETCHING = { controlSize: 'small', frameWithWidthAndHeightAndAlignment: { width: 36, height: 36, alignment: 'center' } } as const
+const fetchingHeaderItems = () => [{
+  type: 'custom' as const,
+  element: <Swift.ProgressView testID="dashboard-fetching" swiftStyle={FETCHING} />,
+}]
 const TILE_GAP = 8
 const TILE_COLUMNS = 3
 const ACCOUNT_COLUMNS = 2
 const TILE_MARK_BOX = { width: 14, height: 14, flexShrink: 0 } as const
-const METER_BAR_BOX = { flex: 1, minWidth: 0, height: 4 } as const
-const ACCOUNT_BAR_BOX = { width: '100%', height: 4 } as const
+const PROGRESS_MUTED = { opacity: 0.4 } as const
+const progressTrack = style({ height: 4, borderRadius: 2, backgroundColor: systemColor.tertiarySystemFill, overflow: 'hidden' })
+const progressTrackFlex = style(progressTrack, { flex: 1, minWidth: 0 })
+const progressTrackFull = style(progressTrack, { width: '100%' })
+const progressFill = style({ height: '100%', borderRadius: 2 })
 const tileRow = style(row, { alignItems: 'stretch', gap: TILE_GAP, paddingBottom: TILE_GAP })
 const tileCell = style(row, { alignItems: 'stretch', flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 })
 const tileSpacer = style({ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 })

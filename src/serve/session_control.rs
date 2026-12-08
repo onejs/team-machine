@@ -3,28 +3,21 @@ use aws_lc_rs::digest::{Context as HashContext, SHA256};
 use std::io::{Read, Seek};
 use tokio::io::AsyncReadExt;
 
-// --- /api/sessions/<id>/stop -----------------------------------------------
-
 #[derive(Default, Deserialize)]
 pub(super) struct StopQuery {
     #[serde(default)]
     pub(super) reason: Option<String>,
     #[serde(default)]
     pub(super) preserve_children: bool,
-    /// Explicit intent for the orphaning guard (control_verbs): stop even
-    /// though the session owns open tasks or live children.
+    /// allow stopping even while owning open tasks or live children
     #[serde(default)]
     pub(super) orphan_ok: bool,
-    /// Explicit intent for the orphaning guard: move the session's open
-    /// tasks and live children to this live session before stopping.
+    /// transfer open tasks and live children to this session before stopping
     #[serde(default)]
     pub(super) successor: Option<String>,
 }
 
-/// Hang up the session's live PTY leader (`remote.md` §3 — 204 on
-/// success). Idempotent: a session whose owned process is already gone
-/// returns 204 too. Remote (peer-mirrored) sessions route the stop to the
-/// owning peer via the federation `Lifecycle::Stop` action (roles.md §7).
+/// stops the session's live PTY leader (204 idempotently, routing remote sessions via federation)
 fn remote_stop_error(error: PeerRequestError) -> ApiError {
     let status = match &error {
         PeerRequestError::Answered { status, .. } => {
@@ -47,18 +40,14 @@ pub(super) async fn stop_handler(
     Path(id): Path<String>,
     Query(query): Query<StopQuery>,
 ) -> Result<StatusCode, FleetHandlerError> {
-    // exact run: a stop is process cleanup, and internal callers (a
-    // predecessor retiring itself after its successor took over) name the
-    // physical run. the successor holds the slug, so a human stops the live
-    // agent by its slug or current id.
+    // resolve exact run so retiring predecessors can target a physical id without hitting their successor
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
         crate::authorization::Action::SessionStop,
         &session_authorization_resource(&state, &id).await,
     )?;
-    // a peer-owned session stops over its federation link below; only a
-    // session with no link needs the cloud command lane.
+    // peer-owned sessions stop over federation; only linkless sessions use cloud
     if query.preserve_children
         && !local_session_exists(&id).await
         && peer_for_session(&state, &id).await.is_err()
@@ -94,9 +83,7 @@ pub(super) async fn stop_handler(
                     return Ok(StatusCode::NO_CONTENT);
                 }
                 Err(error) => {
-                    // an owner refusal is authoritative. preservation also
-                    // needs the owner's receipt: an exited mirror says nothing
-                    // about whether its children were detached.
+                    // owner refusals and child preservation require an authoritative owner answer
                     if !query.preserve_children
                         && error.is_retryable()
                         && remote_session_already_stopped(&peer, &id).await
@@ -137,9 +124,7 @@ pub(super) async fn stop_handler(
     };
     let authority = stop_successor_authority(state.clone());
     let stop_result = tokio::task::spawn_blocking(move || {
-        // the ordinary-stop guard runs here so a CLI fallthrough to a remote
-        // owner cannot bypass it: the owner refuses orphaning stops without
-        // explicit intent the same way the CLI does for local targets.
+        // run the same orphaning guard here so remote callers cannot bypass CLI checks
         let cascade = if query.preserve_children {
             crate::commands::control_verbs::Cascade::PreserveChildren
         } else {
@@ -227,17 +212,12 @@ pub(super) struct FinishBody {
     pub(super) grace: Option<String>,
     #[serde(default)]
     pub(super) force: bool,
-    /// The invoking session, when the caller authenticates as a machine rather
-    /// than carrying its own session actor (a CLI reaching the paired
-    /// coordinator). A verified session actor always wins over this claim.
+    /// caller claimed by machine-authenticated CLI; a verified session actor always overrides
     #[serde(default)]
     pub(super) caller: Option<String>,
 }
 
-/// Run `tm finish` against one session. A local session runs the CLI's own
-/// finish logic here; a session a peer owns is routed to that peer over the
-/// federation lifecycle lane, carrying the result and the caller so the owner
-/// notifies and records exactly as the caller's local finish would.
+/// Finish a session locally or forward the request to its owning peer.
 #[utoipa::path(post, path = "/api/sessions/{id}/finish", tag = "control",
     params(("id" = String, Path, description = "session id")),
     request_body = FinishBody,
@@ -249,8 +229,6 @@ pub(super) async fn finish_handler(
     axum::Json(body): axum::Json<FinishBody>,
 ) -> Result<axum::Json<Json>, ApiError> {
     let id = resolve_operational_ref(&state, &id).await?;
-    // the local finish gates on `session.control`; the same action and check
-    // apply here, and again on the owner for a routed finish.
     require_actor(
         &actor,
         crate::authorization::Action::SessionControl,
@@ -258,9 +236,7 @@ pub(super) async fn finish_handler(
     )?;
     let caller = crate::commands::finish::caller_actor(&actor, body.caller.as_deref());
     if is_remote_session(&state, &id).await {
-        // no cloud-side finish: the cloud lane has no command for it, and a
-        // finish that never reaches its owner must say so rather than report
-        // success. A paired federation link is the only carrier.
+        // paired federation is the only carrier for finish; fail if no peer link exists
         if let Err(message) = peer_for_session(&state, &id).await {
             return Err(ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
@@ -377,8 +353,7 @@ pub(super) async fn validate_reparent(
             )));
         }
         let Some(next) = session_record_for_placement(state, actor, &next_id).await? else {
-            // a session launched by a global agent records the agent's name as
-            // its parent, and an agent has no parent, so the chain ends there.
+            // global agent names terminate the parent chain
             if crate::config_engine::runtime_global_snapshot()
                 .is_ok_and(|snapshot| snapshot.resolve_agent(&next_id).is_some())
             {
@@ -393,9 +368,7 @@ pub(super) async fn validate_reparent(
     }
 }
 
-/// move one session under another. every CLI routes this mutation through the
-/// fleet coordinator, whose lock covers both the cross-machine ancestry check
-/// and the durable write on the child's owning daemon.
+/// Reparent one session under another through the coordinator's serialized ancestry/write lock.
 #[utoipa::path(post, path = "/api/sessions/{id}/organize", tag = "control",
     params(("id" = String, Path, description = "session id")),
     request_body = OrganizeBody,
@@ -572,9 +545,7 @@ pub(super) async fn withdraw_local(
     Ok(withdrawal == crate::mailbox::Withdrawal::Withdrawn)
 }
 
-/// Holding or taking back a send needs a federation link to a peer that
-/// speaks it: an older peer drops a hold and delivers at once, and the cloud
-/// command path cannot tell which kind of peer it reaches.
+/// requires a direct federation link to a peer supporting held/unheld sends
 pub(super) async fn require_held_send_peer(
     state: &AppState,
     session_id: &str,
@@ -611,8 +582,6 @@ pub(super) async fn detach_local_session(
     Ok(record)
 }
 
-// --- POST /api/sessions/<id>/{send,answer} ---------------------------------
-
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub(super) struct ControlBody {
     pub(super) text: String,
@@ -622,20 +591,16 @@ pub(super) struct ControlBody {
     pub(super) source_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) client_message_id: Option<String>,
-    /// Explicit GUI chat sends are already a human action in the attached
-    /// terminal view, so they may inject even when that same GUI is attached.
-    /// Default false keeps CLI/WS/federated send on the conservative path.
+    /// Allow injection while GUI terminal views are attached.
     #[serde(default)]
     pub(super) bypass_attached_human: bool,
-    /// Mail delivery priority. Ignored for command and answer.
+    /// Mail delivery priority (ignored for command and answer).
     #[serde(default)]
     pub(super) priority: SendPriority,
-    /// Deliver an agent's send to a session idle past the prompt-cache
-    /// window (`tm send --wake-cold`). Without it such a send is refused as
-    /// `cold_target`. Ignored for command/answer.
+    /// Deliver agent mail even if the target is past the prompt-cache window.
     #[serde(default)]
     pub(super) wake_cold: bool,
-    /// A person's choice to hold the send in the mailbox (`SendHold`).
+    /// Hold policy for mailbox queuing instead of immediate delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) hold: Option<crate::delivery::SendHold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -644,8 +609,7 @@ pub(super) struct ControlBody {
 
 impl ControlBody {
     pub(super) fn service_digest(&self) -> Result<String, ApiError> {
-        // the owner sidecar supplies client_message_id from the authenticated
-        // envelope. bind it too so a proof cannot authorize another command.
+        // bind sidecar-supplied client_message_id so proofs cannot authorize another command
         let fields = (
             &self.text,
             self.enter,
@@ -842,9 +806,7 @@ pub(super) async fn reproject_session(state: &AppState, id: &str) {
     publish_session_identity(state, &record, None).await;
 }
 
-/// a remote owner acknowledged a chat controls change. the mirror rewrites the
-/// row from the cached peer record every tick, so that record takes the change
-/// too, or the row snaps back until the owner next republishes.
+/// updates the cached peer mirror record so the next tick does not snap chat controls back
 pub(super) async fn apply_remote_chat_controls(
     state: &AppState,
     patch: &crate::sync::mutation::SessionChatControls,
@@ -1044,10 +1006,7 @@ async fn update_remote_session_identity(
             ApiError::internal(format!("renamed peer session vanished: {message}"))
         })?;
     let mut sessions = peer.sessions.write().await;
-    // the owner applied the rename and returned its own record, so that record
-    // is the authority. the mirror carries a peer's live sessions only, so an
-    // ended session has no entry to refresh, and a missing one must not fail a
-    // rename the owner already committed.
+    // ignore missing entries since the mirror only retains live sessions
     if let Some(mirrored) = sessions.get_mut(&renamed.id) {
         mirrored.slug.clone_from(&renamed.slug);
         mirrored.title.clone_from(&renamed.title);
@@ -1104,8 +1063,7 @@ pub(super) struct CommandBody {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub(super) struct AnswerBody {
     pub(super) request_id: Option<String>,
-    /// Free-form answer text. Exactly one of `text`, `option_index`, or
-    /// `option_label` must be present.
+    /// Free-form answer text (mutually exclusive with `option_index` and `option_label`).
     #[schema(example = "blue")]
     pub(super) text: Option<String>,
     /// Zero-based index into the current `pending_question.options` array.
@@ -1213,8 +1171,7 @@ pub(super) async fn send_handler(
         .map_err(|error| ApiError::forbidden(format!("{error:#}")))?;
         body.source_session = Some(actor.id.clone());
     }
-    // registration belongs to this host. a joined daemon without a cloud
-    // writer has no remote session catalog, so its coordinator owns delivery.
+    // joined daemons without a cloud writer delegate remote catalog resolution to coordinator
     if registered_here
         && state.participant
         && !state.reads_fleet_from_cloud()
@@ -1284,9 +1241,7 @@ pub(super) async fn service_send_handler(
     Extension(carrier): Extension<crate::authorization::Actor>,
     axum::Json(request): axum::Json<ServiceSend>,
 ) -> Result<axum::Json<crate::delivery::SendDelivery>, ApiError> {
-    // the authenticated paired machine may name only its own service. both
-    // actors must authorize the send; a supplied grant never expands the
-    // machine's authority or turns a service into a human caller.
+    // both carrier machine and service grant must authorize; supplied grants never escalate to human
     let source = carrier.machine_id.as_deref();
     if !state.coordinator
         || state.participant
@@ -1420,8 +1375,6 @@ pub(super) async fn input_handler(
             peer_for_session(&state, &id).await.is_ok(),
             crate::commands::cloud_writer::command_transport_available(),
         ) {
-            // the peer runs this against the live control socket it owns, the
-            // same way a local `input` reaches the PTY.
             RemoteTransport::Federation => {
                 route_remote_command(
                     &state,
@@ -1686,9 +1639,7 @@ pub(super) async fn continue_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        // the federation ack carries the owner's own receipt; only a
-        // confirmed submission answers continued. the envelope keeps
-        // ok/session_id so older readers still parse it.
+        // preserve ok/session_id envelope fields for older readers
         if peer_for_session(&state, &id).await.is_ok() {
             let payload = route_remote_lifecycle_continue(&state, &id, &actor, body.text.clone())
                 .await
@@ -1698,11 +1649,7 @@ pub(super) async fn continue_handler(
                 })?;
             return Ok(axum::Json(continue_response_from_owner(&id, payload)?));
         } else if crate::commands::cloud_writer::command_transport_available() {
-            // the cloud lane carries the same owner receipt: the owner's
-            // daemon answers its own /continue and the sidecar returns that
-            // body as the command result, so re-emit it exactly like the
-            // federation branch instead of answering a resume no one
-            // confirmed.
+            // re-emit owner's receipt rather than synthesizing a response
             let payload = cloud_session_command(
                 &state,
                 &id,
@@ -1723,9 +1670,6 @@ pub(super) async fn continue_handler(
             return Ok(axum::Json(continue_response_from_owner(&id, payload)?));
         }
     }
-    // local resume reports the owner's own receipt: only a confirmed
-    // submission is continued, parked composer text carries the owner's
-    // reason, and a refusal errors instead of answering success.
     let sid = id.clone();
     let text = body.text.clone();
     let receipt = tokio::task::spawn_blocking(move || {
@@ -1739,9 +1683,7 @@ pub(super) async fn continue_handler(
     ))
 }
 
-/// Re-emit an owner's continuation receipt inside this daemon's HTTP
-/// envelope. The payload is validated, not passed through: a missing or
-/// unknown receipt is a 502, never a silent continued.
+/// validates and wraps owner continuation receipts (returns 502 on missing/unknown receipt)
 fn continue_response_from_owner(id: &str, payload: Json) -> Result<Json, ApiError> {
     let receipt =
         crate::commands::control_verbs::parse_continue_receipt(id, payload).map_err(|error| {
@@ -1819,8 +1761,6 @@ pub(super) struct AttachmentType {
     pub(super) ext: std::borrow::Cow<'static, str>,
 }
 
-// any other file is stored as opaque bytes under its own extension, so the agent
-// reading the path sees what it is, and is only ever served as a download.
 pub(super) const OPAQUE_ATTACHMENT_MIME: &str = "application/octet-stream";
 
 fn opaque_attachment_type(name: Option<&str>) -> AttachmentType {
@@ -2015,8 +1955,7 @@ async fn stage_attachment(
         if let Some(chunk) = chunk {
             payload["chunk"] = Json::String(chunk);
         }
-        // a participant holds no federation link to another participant, so
-        // it reaches that owner over the cloud capability lane.
+        // participants reach peer owners over the cloud lane since they lack direct peer links
         match select_remote_transport(
             peer_for_session(state, &session_id).await.is_ok(),
             crate::commands::cloud_writer::command_transport_available(),
@@ -2051,7 +1990,7 @@ async fn stage_attachment(
                 })?
             }
             RemoteTransport::Cloud => {
-                // the owner's upload grant is machine-scoped; the session rides in the body
+                // owner upload grant is machine-scoped; session travels in the body
                 let mut target = remote_capability_target(state, &session_id).await?;
                 target.session_id = None;
                 payload["session_id"] = Json::String(session_id.clone());
@@ -2082,13 +2021,7 @@ async fn stage_attachment(
         .map_err(|error| ApiError::internal(format!("attachment staging task failed: {error}")))?
         .map_err(ApiError::from)?
     };
-    // Which machine an attachment landed on was previously unknowable after the
-    // fact: a successful upload wrote no record anywhere, and every machine
-    // stores under the same `/Users/<user>/.team-machine/attachments/` prefix, so the
-    // returned path cannot identify its host. "attachments go to the wrong
-    // machine" was therefore unfalsifiable and cost a day of argument. INFO, not
-    // DEBUG: uploads are user-initiated and rare, and the routine-success DEBUG
-    // tier is exactly what hid this.
+    // log destination host at info since attachment prefixes match across machines
     if let Some(staged) = &staged {
         tracing::info!(
             session = %session_id,
@@ -2540,12 +2473,7 @@ fn read_attachment(
     Read::take(file, (MAX_IMAGE_ATTACHMENT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .context("read attachment")?;
-    // Schema 2 is the only schema the write path emits, and it always writes
-    // mime type, size, and checksum. So on read those fields are REQUIRED, not
-    // advisory: an absent field used to skip its check entirely, which meant
-    // deleting `sha256` from the metadata file bought the same pass as a
-    // matching one. Schema 1 predates the fields and can only be checked for
-    // what it carries.
+    // schema 2 always writes mime, size, and sha256; schema 1 only verifies present fields
     let integrity_required = metadata.schema >= 2;
     let matches_or_absent = |present: Option<bool>| match present {
         Some(matched) => matched,
@@ -2733,22 +2661,12 @@ fn detect_isobmff_image_type(bytes: &[u8]) -> Option<AttachmentType> {
     None
 }
 
-// --- /api/sessions/<id>/handoff ---------------------------------------------
-//
-// Renders the handoff prompt for a session without delivering it anywhere. The
-// caller (the app's "Handoff to a new chat" flow) spawns the recipient itself
-// and passes this back as the new session's prompt override. The prompt text
-// lives in `commands::handoff` only — clients must never rebuild it.
-
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct HandoffPromptBody {
-    /// `summary` (default) carries the rolling summary + a tail of recent
-    /// activity. `full` additionally exports the source's complete denoised
-    /// transcript to a file and points the recipient at it.
+    /// `summary` includes summary + tail; `full` also exports the complete denoised transcript.
     #[serde(default)]
     fidelity: HandoffFidelity,
-    /// Recent denoised PTY lines to inline. Ignored beyond the inline tail in
-    /// full mode, where the whole transcript goes to the exported file.
+    /// Recent denoised PTY lines to inline.
     #[serde(default = "default_handoff_lines")]
     pub(super) lines: usize,
     /// Operator note appended to the prompt.
@@ -2770,13 +2688,11 @@ pub(super) fn default_handoff_lines() -> usize {
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub(super) struct HandoffPromptResponse {
-    /// The rendered prompt to hand the recipient as its first turn.
     pub(super) prompt: String,
     summary_headline: Option<String>,
-    /// Full mode only: where the complete transcript was written.
+    /// Exported transcript path when `fidelity` is `full`.
     transcript_path: Option<String>,
     transcript_rows: Option<usize>,
-    /// The source's uncommitted-work snapshot ref, when one exists.
     recovery_ref: Option<String>,
 }
 
@@ -2851,8 +2767,6 @@ pub(super) async fn handoff_prompt_handler(
             .map(axum::Json)
             .map_err(ApiError::from_serde);
     }
-    // build_payload reads the PTY log and (in full mode) writes the transcript
-    // export, so it runs on the blocking pool.
     let rendered = tokio::task::spawn_blocking(move || {
         build_handoff_prompt_response(&id, lines, full, message)
     })
@@ -3029,7 +2943,6 @@ async fn proxy_control_text(
         }
         return match route_remote_command(&state, &id, &actor, command).await {
             Ok(_) => Ok(axum::Json(control_response(id, kind, text, enter))),
-            // a 503-shaped error rather than dropping silently.
             Err(e) => Err(ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 message: format!("remote command failed: {e}"),
@@ -3086,12 +2999,7 @@ pub(super) struct SafeSendRequest<'a> {
     pub(super) actor: crate::authorization::Actor,
 }
 
-/// The single safe-send decision + execution point. CLI `send`, REST `/send`,
-/// WS `Send`, and federated send all route here. It decides the delivery
-/// status and injects **only** when it is safe: never into a target that is
-/// asking a question (a send could answer it), never behind non-empty human
-/// input unless the caller is an explicit GUI chat send, and never into a
-/// session that is not live. A passive terminal attachment is safe.
+/// single safe-send decision and injection path shared by CLI, REST, WS, and federation
 pub(super) async fn safe_send(
     state: &AppState,
     request: SafeSendRequest<'_>,
@@ -3125,26 +3033,14 @@ async fn safe_send_with_carrier(
         delivery = Ok(queued);
     }
 
-    // The content claim is held for exactly as long as the system owns the
-    // message. An outcome the sender has to act on themselves — the target is
-    // gone, they addressed their own session, the transport refused the write —
-    // must leave them free to send the same words again right now.
+    // release content claim when caller must retry or resolve the failure itself
     if let Some(claim) = claimed_send
         && !matches!(delivery.as_ref(), Ok(outcome) if outcome.exit_code() == 0)
     {
         claim.release();
     }
 
-    // Tell the client what happened to the row it drew. A delivered send is
-    // already acknowledged by the wrapper's own injection row, which is durable
-    // and also covers a message the idle nudge submits long after this returns;
-    // emitting here too would be a second authority for the same fact. Every
-    // other local outcome never reaches a PTY, so this is the only place that
-    // knows.
-    // The owning daemon records remote outcomes itself. Attempt the local write
-    // before returning so the ordinary event tail can broadcast it and a
-    // reconnect can replay it from the caller's last event cursor. Failure to
-    // write this advisory row must not turn an already accepted send into a 500.
+    // emit advisory delivery row for local outcomes that did not reach a PTY; delivered sends come from wrapper injection
     if let Some((_requested_session_id, client_message_id)) = addressed_row
         && let Some(events_path) = local_events_path
         && let Ok(outcome) = delivery.as_ref()
@@ -3190,7 +3086,7 @@ async fn queue_standing_send(
     request: &SafeSendRequest<'_>,
     carrier: Option<crate::authorization::Actor>,
 ) -> Result<Option<crate::delivery::SendDelivery>, ApiError> {
-    // explicit session ids always address that session, including its end.
+    // canonical session ids address that specific run, even after exit
     if crate::session_id::is_canonical(request.id) {
         return Ok(None);
     }
@@ -3254,7 +3150,6 @@ async fn queue_standing_send(
     }))
 }
 
-/// A standing agent whose queued sends found no live session this pass.
 pub(super) struct StandingWait {
     pub(super) agent: String,
     oldest_seq: u64,
@@ -3262,10 +3157,7 @@ pub(super) struct StandingWait {
     pub(super) queued: usize,
 }
 
-/// One coordinator alert per stalled queue head: a role that has had mail
-/// waiting past the configured threshold with no live session (stopped, out of quota, or failing
-/// to launch) is otherwise silent. The oldest seq identifies the stall, so the
-/// alert repeats only after the queue drains and stalls again.
+/// sends one coordinator alert per stalled queue head (keyed by oldest seq so repeats stay suppressed until drained)
 pub(super) async fn alert_stale_standing_mail(state: &AppState, waits: &[StandingWait]) {
     if waits.is_empty() {
         return;
@@ -3337,8 +3229,6 @@ pub(super) async fn standing_replay_handler(
     axum::Json(request): axum::Json<StandingReplayRequest>,
 ) -> Result<axum::Json<StandingReplay>, ApiError> {
     let source = relay.machine_id.as_deref();
-    // the paired source vouches for its original actor. both machines' grants
-    // still constrain delivery to the resolved session.
     if !state.coordinator
         || state.participant
         || !headers.contains_key(federation::MACHINE_ID_HEADER)
@@ -3407,8 +3297,7 @@ async fn send_standing_to_session(
             body.bypass_attached_human,
         )?;
     }
-    // the accepted send outlives its original envelope, but the grants still
-    // need to authorize delivery to the successor.
+    // re-check grants against successor at replay time
     let now_ms = session::now_ms();
     for principal in std::iter::once(&mut actor).chain(carrier.iter_mut()) {
         let ttl = principal
@@ -3615,7 +3504,6 @@ async fn resume_for_send(
             pending.insert(key.clone(), reply.clone());
             let state = state.clone();
             let id = record.id.clone();
-            // the executor and its other senders outlive the request that started it.
             tokio::spawn(async move {
                 let outcome = execute_local_respawn(&state, id, body, actor)
                     .await
@@ -3658,21 +3546,17 @@ async fn safe_send_inner(
     if text.is_empty() {
         return Err(ApiError::bad_request("`text` must not be empty"));
     }
-    // the verified caller and original source identify agent mail through relays.
     let origin = crate::delivery::SendOrigin::from_actor_kind(actor.kind);
 
     let mut source_session = match source_session {
         Some(source) => Some(resolve_source_session_ref(state, source, &actor).await?),
-        // No source means the words came directly from the human-facing app.
-        // Keep those words raw. The `tm send` CLI always supplies either
-        // its current agent session or an explicit `cli@<machine>` source.
+        // None means human app send; CLI sends supply agent or cli@<machine>
         None => None,
     };
     if actor.kind == crate::authorization::ActorKind::AgentSession {
         if let Some(source) = source_session.as_deref()
             && source.split('@').next() != Some(actor.id.as_str())
-            // the origin verified this exec reply source from its own record.
-            // carry that evidence with the actor through authorized peer relays.
+            // preserve origin-verified exec reply source across peer relays
             && actor.reply_source_session.as_deref() != Some(source)
         {
             return Err(ApiError::forbidden(
@@ -3681,7 +3565,6 @@ async fn safe_send_inner(
         }
         source_session.get_or_insert_with(|| actor.id.clone());
     }
-    // a relay is a service actor, but the attributed agent still owns this send.
     let origin = if crate::delivery::is_agent_send(origin, source_session.as_deref()) {
         crate::delivery::SendOrigin::Agent
     } else {
@@ -3703,13 +3586,10 @@ async fn safe_send_inner(
     } else {
         id.to_string()
     };
-    // Resolve aliases / slugs / `latest` to a canonical id. The daemon owns
-    // this one send path for CLI, REST, WS, and federation callers.
     let resolved = resolve_operational_ref(state, &requested_id).await?;
     let id = resolved.as_str();
     let authorization_resource = session_authorization_resource(state, id).await;
     require_actor(&actor, priority.required_action(), &authorization_resource)?;
-    // use the final resolved recipient for both principals, including replay.
     if let Some(carrier) = carrier {
         require_send_carrier(
             carrier,
@@ -3731,8 +3611,6 @@ async fn safe_send_inner(
         return Ok(SendDelivery::self_rejection(id));
     }
 
-    // remote session: hand to the owning peer's daemon, which runs its own
-    // safe_send against the live socket it owns, including its throttle window.
     if is_remote_session(state, id).await {
         if hold.is_some() {
             require_held_send_peer(state, id).await?;
@@ -3773,12 +3651,7 @@ async fn safe_send_inner(
                 }
             }
             RemoteTransport::Cloud => {
-                // a cloud command waits up to a day for its owner to come back,
-                // which is the durable queue for a temporarily unreachable
-                // owner. only a projection that positively reads dead refuses;
-                // an expired lease (or one we cannot read) leaves the send to
-                // the command path, and an unacknowledged enqueue below
-                // reports queued rather than failing the sender.
+                // only refuse when cloud projection positively shows dead; expired/missing leases queue on the command lane
                 let lease_note = match cloud_projected_session(state, id).await {
                     Ok(projected) => {
                         if let Some(offline) = lease_lost_offline(&projected.liveness) {
@@ -3859,7 +3732,6 @@ async fn safe_send_inner(
         };
     }
 
-    // local: load the record + enrich its pending-question state off-thread.
     let load_id = id.to_string();
     let record = match tokio::task::spawn_blocking(move || {
         let mut r = session::load_record(&load_id)?;
@@ -3909,22 +3781,7 @@ async fn safe_send_inner(
     let urgent = priority == SendPriority::Urgent;
     let wrapper_urgent = urgent && session::wrapper_honors_urgent(&record);
 
-    // Retry dedupe stays HERE for now, even though the wrapper
-    // (`control::handle_stream`) now also answers retries from an O(1) receipt
-    // index. Removing this scan is a separate, later change, and it cannot land
-    // until the whole fleet runs a wrapper that carries the receipt index.
-    //
-    // Why the sequencing matters: a wrapper is an already-running process, so a
-    // new daemon routinely talks to wrappers started from an older binary
-    // (`tm _session` keeps its in-memory binary for the life of the session).
-    // If this scan were removed while such a wrapper is live, NEITHER side would
-    // dedupe and a retried send would be delivered twice. Double delivery is
-    // worse than the O(n) read it costs to prevent it.
-    //
-    // Deleting this is gated on `WRAPPER_PROTOCOL_MIN_SUPPORTED >= 3`, i.e. once
-    // no protocol-2 wrapper can still be live. Running both checks until then is
-    // safe because the dedupe is idempotent: whichever side sees the receipt
-    // first, the message is delivered exactly once.
+    // keep daemon-side retry dedupe until WRAPPER_PROTOCOL_MIN_SUPPORTED >= 3 (live older wrappers lack receipt index)
     if let Some(message_id) = client_message_id.as_deref() {
         match session_event_send_receipt(&record, message_id).await {
             Ok(Some(delivery)) => return Ok(delivery),
@@ -3935,8 +3792,7 @@ async fn safe_send_inner(
         }
     }
 
-    // an immediate message from a person can resume an ended session. held
-    // messages must wait for a wake initiated elsewhere.
+    // unheld human messages can resume exited sessions
     let record = if hold.is_none()
         && record.state == crate::state::State::Exited
         && record.kind == session::SessionKind::Worker
@@ -3949,10 +3805,7 @@ async fn safe_send_inner(
                     .is_some_and(|message_id| message_id.starts_with("local:"))))
         && !session::is_record_live_fresh(&record)
     {
-        // fresh per attempt: a failed resume records its error under its
-        // request id forever, so deriving the id from the message alone
-        // wedged every retry of that bubble on the first failure. message
-        // delivery itself stays deduped by client_message_id above.
+        // fresh attempt nonce prevents a failed resume from wedging retries while message delivery stays deduped by client_message_id
         let attempt = format!("{}-{:016x}", session::now_ms(), rand::random::<u64>());
         let request_id = match client_message_id.as_deref() {
             Some(message_id) => format!("send-resume-{message_id}-{attempt}"),
@@ -3978,7 +3831,6 @@ async fn safe_send_inner(
             stop_first: false,
             target_machine: None,
         };
-        // the respawn path enforces SessionStop and the managed-agent stop rules.
         if let Err(error) = resume_for_send(state, &record, resume, actor.clone()).await {
             return Ok(SendDelivery::Offline {
                 reason: format!("could not resume the finished session: {}", error.message),
@@ -4006,8 +3858,7 @@ async fn safe_send_inner(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
 
-    // the same app row sent again without a hold ("Send Now" on a waiting
-    // bubble) takes the waiting copy back first, so it goes in exactly once.
+    // withdraw matching held bubble first on "Send Now" so it goes in once
     if hold.is_none()
         && crate::delivery::is_app_composer_row(client_message_id.as_deref())
         && let Some(message_id) = client_message_id.clone()
@@ -4028,9 +3879,6 @@ async fn safe_send_inner(
         }
     }
 
-    // a person held this send: it waits in the mailbox for the session's next
-    // wake (or its deadline) instead of going in now. a retry of the same row
-    // finds it already there.
     if let Some(hold) = hold {
         if origin == crate::delivery::SendOrigin::Agent {
             return Err(ApiError::bad_request("`hold` is for a person's send"));
@@ -4057,19 +3905,7 @@ async fn safe_send_inner(
         return Ok(hold.delivery(queued));
     }
 
-    // That id is a fresh nonce per invocation, so the check above only ever
-    // catches a retry of one in-flight request. The duplicate that actually
-    // reaches a recipient is the whole command run again, carrying a new id
-    // each time, and every copy costs the recipient a full turn. Claim the
-    // message's own identity — sender, recipient, body — so the re-run is told
-    // the words already landed.
-    //
-    // Two kinds of send are deliberately never claimed. The human app's own
-    // words carry no source session and are never suppressed. And an urgent
-    // send is asking for an interrupt, not for the words: the first copy can be
-    // sitting unread in a composer for the rest of a long turn, so swallowing
-    // the escalation because the text matches would drop the only part of it
-    // that mattered.
+    // deduplicate repeated non-urgent agent sends across separate CLI invocations by content identity
     let marked_blocker =
         crate::tasks::board::is_blocker(original_text, client_message_id.as_deref());
     let bypass_cold_hold = urgent || marked_blocker;
@@ -4206,75 +4042,16 @@ async fn safe_send_inner(
         None
     };
 
-    // a blocker, an explicit wake or a priority send is never collected,
-    // whatever the rule decides
-    let chat_throttle_interval = if enter && automated && !bypass_window {
-        match policy_decision.as_ref() {
-            Some(decision) => match decision.action {
-                crate::delivery_policy::MailDeliveryAction::Immediate => None,
-                crate::delivery_policy::MailDeliveryAction::Throttle
-                    if record.chat_controls.throttle_ms.is_some_and(|ms| ms > 0) =>
-                {
-                    decision
-                        .interval_ms
-                        .or(record.chat_controls.throttle_ms)
-                        .filter(|ms| *ms > 0)
-                }
-                _ => None,
-            },
-            None => record.chat_controls.throttle_ms.filter(|ms| *ms > 0),
-        }
-    } else {
-        None
-    };
-
-    if let Some(chat_interval) = chat_throttle_interval {
-        if origin == crate::delivery::SendOrigin::Agent
-            && crate::delivery::is_ack_only(original_text)
-        {
-            return Ok(SendDelivery::AckRefused);
-        }
-        let target = record.id.clone();
-        let sender_slug = match source_session.as_deref() {
-            Some(from) => mail_sender_slug(state, from).await,
-            None => None,
-        };
-        let sender = source_session.clone().unwrap_or_else(|| actor.id.clone());
-        let body = text.to_string();
-        let key = client_message_id.clone();
-        let queued = tokio::task::spawn_blocking(move || {
-            crate::mailbox::queue_chat_automation(
-                &target,
-                &sender,
-                sender_slug.as_deref(),
-                &body,
-                key.as_deref(),
-                Some(chat_interval),
-            )
-        })
-        .await
-        .map_err(|error| ApiError::internal(format!("automation queue join: {error}")))?
-        .map_err(|error| ApiError::internal(format!("queue automated message: {error:#}")))?;
-        if let Some(delivery) = queued {
-            if matches!(delivery, SendDelivery::Paused { .. }) {
-                reproject_session(state, &record.id).await;
-            }
-            return Ok(delivery);
-        }
-    }
-
+    // blockers, explicit wakes, and priority sends bypass throttling
     let window_record = record.clone();
     let window_source = source_session.clone();
     let window_policy = policy_decision.clone();
     let throttle_window = tokio::task::spawn_blocking(move || {
-        if priority.bypasses_throttle() {
+        if !enter || !automated || bypass_window {
             return Ok(None);
         }
         if let Some(decision) = window_policy.as_ref() {
             return crate::delivery::throttle_window_for_decision(&window_record, decision);
-        }
-        if bypass_window {
-            return Ok(None);
         }
         crate::delivery::throttle_window(&window_record, inbox_origin, window_source.as_deref())
     })
@@ -4326,9 +4103,7 @@ async fn safe_send_inner(
             bypass_attached_human,
         );
     if live && session::startup_prompt_pending(&record.id).unwrap_or(true) {
-        // a recorded failure keeps the gate while its stop is unconfirmed: the
-        // first prompt will not start, so "not started" alone reads as a wait
-        // that ends. name the failure instead and keep the do-not-relaunch.
+        // surface startup failure explicitly while keeping do-not-relaunch gate
         let failed_startup = record.failed_to_start().then(|| {
             let reason = record.exit_reason.as_deref().unwrap_or("startup failed");
             reason.lines().next().unwrap_or(reason).to_string()
@@ -4359,8 +4134,7 @@ async fn safe_send_inner(
         .await?;
         return Ok(delivery);
     }
-    // a staged respawn successor refuses input until its link commits; hold
-    // the message for the idle nudge instead of failing the sender.
+    // hold input for staged respawn successors until custody links
     if live && crate::commands::respawn::staged_candidate_pending(&record).unwrap_or(false) {
         let delivery = SendDelivery::PendingStartup {
             reason: "the target is a respawn successor whose custody is still settling; stored durably and submitted once it settles".to_string(),
@@ -4380,9 +4154,6 @@ async fn safe_send_inner(
         return Ok(delivery);
     }
 
-    // acknowledgement, confirmation and progress mail is forbidden by the
-    // global contract and costs the recipient a turn; refuse it mechanically.
-    // answers and blocker reports carry content the classifier lets through.
     if !bypass_cold_hold
         && !explicit_wake
         && crate::delivery::is_agent_send(origin, source_session.as_deref())
@@ -4391,10 +4162,7 @@ async fn safe_send_inner(
         return Ok(SendDelivery::AckRefused);
     }
 
-    // an agent's message to a session idle past the prompt-cache window
-    // re-reads its whole context at full price, so it needs `--wake-cold`.
-    // only agent traffic is checked: a person's own send and a service wake
-    // are the reason the session should run.
+    // enforce `--wake-cold` only on agent mail past the prompt-cache window
     let wake_now = session::now_ms();
     let wake_idle_ms = crate::delivery::cold_idle_ms(&record, wake_now, wake_now);
     let cold_idle_ms = if crate::delivery::is_agent_send(origin, source_session.as_deref())
@@ -4428,9 +4196,7 @@ async fn safe_send_inner(
             .await
         }
         SendPlan::Held(delivery @ SendDelivery::PendingQuestion { .. }) => {
-            // queued, not dropped: the idle mail nudge delivers it once the
-            // question/dialog clears (the nudge is suppressed while
-            // awaiting_answer is set, so it can never answer the dialog).
+            // delivered by idle nudge once awaiting_answer clears
             record_pending_delivery(
                 state,
                 &record,
@@ -4446,10 +4212,7 @@ async fn safe_send_inner(
             Ok(delivery)
         }
         SendPlan::Held(delivery @ SendDelivery::PendingStartup { .. }) => {
-            // The control socket exists before a spawned TUI can accept input.
-            // Queue durably; the headless worker's idle nudge submits this
-            // after the first input-ready state and consumes it only when the
-            // PTY write succeeds.
+            // queue durably until spawned TUI finishes startup and idle nudge drains it
             record_pending_delivery(
                 state,
                 &record,
@@ -4541,14 +4304,8 @@ async fn safe_send_inner(
             })
         }
         SendPlan::Inject => {
-            // The urgent interrupt is NOT issued here. It happens in the
-            // wrapper, under the same PTY writer lock as the paste and Enter
-            // and downstream of the wrapper's human-input check, so a turn can
-            // never be interrupted for a send that is then held.
-
-            // terminal input and send share one per-session lane. re-check after
-            // acquiring it so a keystroke accepted after the advisory plan but
-            // before the control write cannot be reordered behind this send.
+            // urgent interrupts and human-input guards run together under the wrapper's PTY lock;
+            // hold input_order here so keystrokes accepted after planning cannot reorder behind this send
             let _input_guard = match term.as_ref() {
                 Some(term) => Some(term.input_order.lock().await),
                 None => None,
@@ -4569,16 +4326,7 @@ async fn safe_send_inner(
                 )
                 .await;
             }
-            // Queued agent mail rides along: this session is about to take a
-            // turn regardless, so its throttled queue goes in the same prompt
-            // instead of waking it again when the window closes. The rows are
-            // claimed (consumed) before the write, so no concurrent send,
-            // release or nudge can deliver them twice, and restored if the
-            // write does not land. Only a send that submits carries them; the
-            // app composer's own row stays its own prompt so the row resolves
-            // against exactly the words it drew. Every other send (a `tm wait`
-            // wake, a CLI send, parent mail) carries them, or the window close
-            // delivers mail the session already read a second time.
+            // flush queued throttled mail with this prompt (except human app bubbles which keep exact text)
             let ride_along =
                 if enter && !crate::delivery::is_app_composer_row(client_message_id.as_deref()) {
                     let scope = record.scope.clone();
@@ -4646,10 +4394,6 @@ async fn safe_send_inner(
                 .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
             drop(_input_guard);
             match reply {
-                // the wrapper proves submission under the same PTY writer
-                // lock that wrote the paste, for urgent and ordinary sends
-                // alike, and reports `not_submitted:` when it cannot. a
-                // Delivered reply here is already confirmed.
                 crate::control::SendReply::Delivered => {
                     if let Some(idle_ms) = wake_idle_ms {
                         let metric_record = record.clone();
@@ -4686,10 +4430,7 @@ async fn safe_send_inner(
                     .await?;
                     Ok(SendDelivery::QueuedMidTurn { reason })
                 }
-                // the composer holds the text and no turn started. it is
-                // accepted mail whose submission is unproven: consumed so the
-                // idle nudge cannot paste it again, answered 200 so the CLI's
-                // re-run advice never fires, and named for what it is.
+                // accepted into composer without submitting; consume to prevent nudge re-paste
                 crate::control::SendReply::ParkedUnsubmitted(reason) => {
                     record_consumed_delivery(
                         &record,
@@ -4718,8 +4459,7 @@ async fn safe_send_inner(
                     )
                     .await
                 }
-                // race: a question appeared between our check and the write.
-                // queue it exactly like the planned hold above.
+                // question appeared after planning check; queue as pending
                 crate::control::SendReply::QuestionRejected(delivery) => {
                     record_pending_delivery(
                         state,
@@ -4802,7 +4542,6 @@ async fn hold_for_human_input(
     Ok(crate::delivery::SendDelivery::human_input_hold())
 }
 
-/// Find a delivery already accepted under this client message id.
 async fn session_event_send_receipt(
     record: &session::SessionRecord,
     message_id: &str,
@@ -4841,29 +4580,7 @@ async fn session_event_send_receipt(
     .map_err(|e| ApiError::internal(format!("read session events: {e}")))
 }
 
-/// record a held send as a durable,
-/// visible pending delivery: persisted so it survives detach/reconnect and
-/// is never lost, plus an immediate WS notice so attached clients see it now.
-/// This is the out-of-band surface — deliberately *not* "mail to read".
-/// Record a held send as durable pending mail. Fallible on purpose: a
-/// caller that reports "queued" (PendingQuestion / PendingHumanAttached,
-/// both exit 0) must only do so after the message actually reached disk —
-/// swallowing an I/O failure here would silently drop the message while
-/// telling the sender the system took responsibility for it.
-/// Write a held send into the recipient's durable mailbox.
-///
-/// `deliver_after_ms` is set only for a throttled message. Anything else is due
-/// immediately, and queuing one RELEASES the recipient's whole pending queue:
-/// the session is about to be woken for this message regardless, so holding
-/// throttled mail back would delay it for no saving, and a human's message must
-/// never wait behind an agent's coalescing window. That release also preserves
-/// the invariant the nudge depends on — due messages are always a prefix of the
-/// queue — so this is the one place both facts are enforced.
-/// Write a live-injected send directly into the recipient's consumed mailbox.
-///
-/// Because the message reached the recipient's input directly (mid-turn or idle
-/// injection), it lands directly in `consumed/` as durable evidence without
-/// ever appearing in `pending/`.
+/// writes a live-injected send directly into `consumed/` without entering `pending/`
 async fn record_consumed_delivery(
     record: &SessionRecord,
     from: &str,
@@ -4887,9 +4604,7 @@ async fn record_consumed_delivery(
             client_id_owned.as_deref(),
             source_slug.as_deref(),
         )?;
-        // the human's app row keeps its own prompt for optimistic matching.
-        // after it lands, release a next-wake backlog or a person's timed hold
-        // to the existing nudge; ordinary interval mail alone keeps its timer.
+        // keep human bubble prompt unmerged; flush any queued backlog to the nudge afterwards
         if human_composer
             && crate::mailbox::read_unread(&scope, &to)?
                 .iter()
@@ -4905,8 +4620,7 @@ async fn record_consumed_delivery(
     Ok(())
 }
 
-/// Put claimed ride-along mail back in the queue after the send it was to
-/// ride did not land, so the window close or the next wake still delivers it.
+/// returns unclaimed ride-along messages to pending queue if the host send fails
 async fn restore_ride_along(record: &SessionRecord, claimed: Vec<crate::mailbox::Message>) {
     let scope = record.scope.clone();
     let to = record.id.clone();
@@ -4935,8 +4649,7 @@ async fn hold_for_pause(
     let from_slug = from_slug.map(str::to_string);
     let body = body.to_string();
     let client_id = client_message_id.map(str::to_string);
-    // resume flips the state and drains the held rows under this same lock, so
-    // a send that raced it sees the session running and delivers normally.
+    // record lock serializes against concurrent resume draining held rows
     let held = tokio::task::spawn_blocking(move || {
         crate::session::with_record_lock(&to, || {
             if !crate::pause::is_paused(&crate::session::load_record_readonly(&to)?)? {
@@ -4987,16 +4700,20 @@ async fn record_pending_delivery(
     let to = record.id.clone();
     let body_owned = crate::mail_nudge::preserve_held_attachment_references(body)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    // the client identity rides the durable mail so the idle nudge can
-    // acknowledge this exact row when it finally submits the message. without
-    // it a held send is delivered for real and the sender is never told.
+    // propagate client_message_id so idle nudge can ack this row upon submission
     let client_id_owned = client_message_id.map(str::to_string);
     tokio::task::spawn_blocking(move || {
         let deliver_after_ms = match deliver_after_ms {
             Some(deadline) => Some(deadline),
             None if bypass_window => None,
             None => {
-                let policy = if origin == crate::delivery::SendOrigin::Agent {
+                let automated = origin == crate::delivery::SendOrigin::Agent
+                    || (queued_record
+                        .chat_controls
+                        .throttle_ms
+                        .is_some_and(|ms| ms > 0)
+                        && crate::delivery::is_automated_mail_sender(&from));
+                let policy = if automated {
                     crate::delivery_policy::evaluate(
                         &queued_record,
                         origin,
@@ -5008,7 +4725,9 @@ async fn record_pending_delivery(
                 } else {
                     None
                 };
-                if let Some(decision) = policy.as_ref() {
+                if !automated {
+                    None
+                } else if let Some(decision) = policy.as_ref() {
                     crate::delivery::throttle_window_for_decision(&queued_record, decision)?
                         .map(|window| window.deliver_at_ms)
                 } else {

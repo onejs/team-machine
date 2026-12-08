@@ -1,14 +1,9 @@
-//! One refresh owner for every vault-synced Codex login.
-//!
-//! Codex rotates its ChatGPT refresh token on every refresh, and the provider
-//! revokes the whole chain when an already rotated token is presented again.
-//! A login synced to several machines therefore must never refresh upstream
-//! from more than one place. Every Team Machine launch of a vault-synced codex
-//! account points `CODEX_REFRESH_TOKEN_URL_OVERRIDE` at the local daemon, which
-//! asks the context writer. The writer holds the chain head, refreshes upstream
-//! only when the caller presents that head, and answers a caller holding any
-//! earlier token of the chain with the current head. Callers get the head as a
-//! vault envelope, so plaintext tokens never leave a machine.
+//! codex rotates its refresh token on every refresh and the provider revokes the
+//! chain when a rotated token is presented again, so a vault-synced login must
+//! refresh upstream from one place. launches point `CODEX_REFRESH_TOKEN_URL_OVERRIDE`
+//! at the local daemon, which asks the context writer; it refreshes upstream only for
+//! the chain head and answers older tokens with the current head, as a vault
+//! envelope so plaintext tokens never leave a machine.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -22,19 +17,14 @@ use crate::accounts::{AccountAdapter, AccountConfiguration, AccountProvider};
 
 pub(crate) const UPSTREAM_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 
-/// What the writer keeps per account, outside the context checkout.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Chain {
     head: CredentialFile,
-    /// sha256 of every refresh token this chain has handed out.
     known: BTreeSet<String>,
-    /// the provider's refusal of the head; nothing refreshes until a new login is saved.
     revoked: Option<String>,
 }
 
-/// A codex refresh as the local daemon forwards it: the caller's request
-/// fields with the refresh token hashed and sealed for the writer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RefreshRequest {
@@ -48,11 +38,8 @@ pub(crate) struct RefreshRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RefreshOutcome {
-    /// the chain's current login, sealed with the vault key.
     Head { credential: Box<CredentialFile> },
-    /// the provider refused the head; relay its answer.
     Refused { status: u16, body: String },
-    /// the token is not part of a fleet chain: an independent local login.
     Unknown,
 }
 
@@ -61,7 +48,6 @@ pub(crate) struct Upstream {
     pub body: Vec<u8>,
 }
 
-/// The refresh never reached the provider, so the head is still current.
 #[derive(Debug)]
 pub(crate) struct NotSent;
 
@@ -77,7 +63,6 @@ impl std::fmt::Display for NotSent {
 /// a local caller adds stays here.
 const FORWARDED_PARAMS: &[&str] = &["client_id", "grant_type", "scope", "refresh_reason"];
 
-/// Provider codes that end a refresh chain for good.
 const CHAIN_ENDING_CODES: &[&str] = &[
     "refresh_token_reused",
     "refresh_token_expired",
@@ -93,18 +78,14 @@ fn refusal(code: &str, message: &str) -> RefreshOutcome {
     }
 }
 
-/// Whether this machine's `account` login is the fleet chain: a vault snapshot
-/// exists and the vault is unlocked, so the broker can open what it is handed.
 pub(crate) fn fleet_chain(provider: &AccountProvider, account: &str) -> bool {
     provider.adapter() == AccountAdapter::Codex
         && crate::account_credentials::vault_unlocked()
         && crate::account_credentials::snapshot_present(provider, account)
 }
 
-/// Point a codex launch at the local broker when its home is a fleet chain.
-/// The configured daemon port is used even while the daemon is down: a
-/// refused connection is a transient refresh failure, while a direct refresh
-/// would rotate the chain behind the writer's back.
+/// the configured daemon port is used even while the daemon is down: a refused
+/// connection is a transient failure, a direct refresh would rotate the chain behind the writer.
 pub(crate) fn insert_env(home: &str, env: &mut BTreeMap<String, String>) {
     let Ok(config) = crate::config_engine::runtime_global_snapshot() else {
         return;
@@ -173,13 +154,7 @@ fn lock_chain(account: &str) -> Result<std::fs::File> {
 
 fn load_chain(account: &str) -> Result<Option<Chain>> {
     let path = chain_path(account)?;
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?,
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
+    crate::paths::read_json_opt(&path)
 }
 
 fn save_chain(account: &str, chain: &Chain) -> Result<()> {
@@ -187,10 +162,8 @@ fn save_chain(account: &str, chain: &Chain) -> Result<()> {
     crate::paths::atomic_write_private(&chain_path(account)?, &bytes)
 }
 
-/// A codex login saved to the vault on the writer. A token the chain already
-/// handed out is an older copy of the fleet login, and taking it as a new root
-/// would refresh a rotated token and revoke everything; the head stays.
-/// Anything else is a fresh login and starts a new chain.
+/// a token the chain already handed out is an older copy of the fleet login; taking it as a new
+/// root would revoke everything.
 #[cfg(test)]
 fn adopt_saved_login(envelope: &CredentialFile) -> Result<()> {
     adopt_saved_login_with(envelope, crate::account_credentials::write_codex_snapshot)
@@ -222,9 +195,8 @@ pub(crate) fn adopt_saved_login_with<T>(
     write(envelope)
 }
 
-/// Answer one refresh on the writer. The chain lock is held across the
-/// upstream call, so concurrent callers queue and the later ones receive the
-/// head the first one minted.
+/// the chain lock is held across the upstream call, so later callers receive the head the first
+/// minted.
 pub(crate) fn writer_refresh(
     request: &RefreshRequest,
     upstream: &dyn Fn(&[u8]) -> Result<Upstream>,
@@ -272,8 +244,6 @@ pub(crate) fn writer_refresh(
         }
     };
     if !chain.known.contains(&request.refresh_sha256) {
-        // handing a stale copy the head refreshes nothing upstream, and a
-        // refusal left that machine's sessions dead until a manual restore.
         if chain.revoked.is_none() {
             return Ok(RefreshOutcome::Head {
                 credential: Box::new(chain.head),
@@ -360,15 +330,12 @@ pub(crate) fn writer_refresh(
         .insert(sha256_hex(refresh_token(&next)?.as_bytes()));
     chain.head = credential.clone();
     save_chain(account, &chain)?;
-    // carried by the next context publish, so a fresh restore starts near the head.
     crate::account_credentials::write_codex_snapshot(&credential)?;
     Ok(RefreshOutcome::Head {
         credential: Box::new(credential),
     })
 }
 
-/// Stop refreshing a chain the provider ended or may have rotated unseen; every
-/// machine reads it signed out until a new login is saved.
 fn end_chain(account: &str, chain: &mut Chain, reason: &str) -> Result<RefreshOutcome> {
     chain.revoked = Some(reason.to_string());
     save_chain(account, chain)?;
@@ -401,8 +368,6 @@ pub(crate) fn upstream_http(body: &[u8]) -> Result<Upstream> {
     })
 }
 
-/// Serve a refresh a local codex process sent to its broker URL. Returns the
-/// HTTP status and body codex reads as the token endpoint's answer.
 pub(crate) fn local_refresh(
     account: &str,
     body: &[u8],
@@ -457,8 +422,6 @@ pub(crate) fn local_refresh(
     }
 }
 
-/// The writer route for this machine: answered in process on the writer,
-/// otherwise through the fleet route the way account measurements travel.
 pub(crate) fn ask_fleet_writer(request: &RefreshRequest) -> Result<RefreshOutcome> {
     let writer = crate::global_context::credential_writer()?;
     if writer == crate::machine::Machine::load_or_init()?.id() {
@@ -482,8 +445,6 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashSet;
 
-    /// The provider's token endpoint: each refresh rotates the head, and
-    /// presenting a rotated token revokes the chain.
     struct FakeProvider {
         head: String,
         minted: usize,
@@ -528,8 +489,6 @@ mod tests {
         }
     }
 
-    /// One machine's codex: it holds its own copy of auth.json and refreshes
-    /// the way codex does, persisting whatever the token endpoint returns.
     struct Machine {
         auth: Json,
     }
@@ -592,41 +551,33 @@ mod tests {
                 })
                 .collect();
 
-            // every machine starts from the same synced copy and each refreshes
-            // twice, interleaved, the order that revoked the chain before.
             for machine in [0, 1, 2, 0, 2, 1] {
                 assert_eq!(machines[machine].refresh(&ask_writer, &upstream), 200);
             }
             let provider_state = provider.borrow();
             assert!(!provider_state.revoked);
-            // only a caller holding the head reaches the provider; the rest catch up.
             assert_eq!(provider_state.calls, 2);
             drop(provider_state);
             for machine in &machines {
                 assert_eq!(machine.auth["tokens"]["refresh_token"], "rt-2");
             }
 
-            // a re-save of an older copy keeps the head instead of rooting a rotated token.
             adopt_saved_login(&saved).unwrap();
             assert_eq!(machines[1].refresh(&ask_writer, &upstream), 200);
             assert!(!provider.borrow().revoked);
             assert_eq!(machines[1].auth["tokens"]["refresh_token"], "rt-3");
 
-            // an unrelated 401 (a caller's odd client id) is relayed but keeps the chain.
             provider.borrow_mut().reject_next = true;
             assert_eq!(machines[1].refresh(&ask_writer, &upstream), 401);
             assert_eq!(machines[1].refresh(&ask_writer, &upstream), 200);
             assert_eq!(machines[1].auth["tokens"]["refresh_token"], "rt-4");
 
-            // a token the saved chain never issued gets the head, never sent upstream.
             let calls = provider.borrow().calls;
             machines[2].auth["tokens"]["refresh_token"] = Json::String("stale-copy".into());
             assert_eq!(machines[2].refresh(&ask_writer, &upstream), 200);
             assert_eq!(machines[2].auth["tokens"]["refresh_token"], "rt-4");
             assert_eq!(provider.borrow().calls, calls);
 
-            // a reply lost after the provider may have rotated ends the chain rather
-            // than presenting the old head again.
             let lost = |_: &[u8]| -> Result<Upstream> { bail!("timed out reading the reply") };
             let ask_lost = |request: &RefreshRequest| writer_refresh(request, &lost);
             assert_eq!(machines[1].refresh(&ask_lost, &lost), 401);

@@ -1,17 +1,4 @@
-//! `tm show mail`, read the durable pending-message queue.
-//!
-//! Every held `send` (busy turn, pending question, unsubmitted human input,
-//! still-starting harness) becomes a durable file under
-//! `<scope>/mailbox/<session>/`, and the recipient's wrapper consumes it into
-//! `consumed/` only once submission is proven. Until this command existed the
-//! queue had no reader: a message could sit undelivered for a session's entire
-//! life while its sender was told it was "stored durably and will be delivered
-//! after the current turn", and nothing anywhere would say otherwise. On
-//! 2026-07-24 that hid 4011 stranded messages.
-//!
-//! Default view is what is actually actionable — pending mail for live
-//! sessions. `--all` includes exited recipients, whose mail will never be
-//! delivered by anything.
+//! `tm show mail`: the durable pending-message queue. every held `send` becomes a durable file under `<scope>/mailbox/<session>/`, and the recipient's wrapper consumes it into `consumed/` only once submission is proven. the default view is actionable mail for live sessions; `--all` includes exited recipients, whose mail nothing will deliver.
 
 use std::collections::BTreeMap;
 
@@ -22,15 +9,9 @@ use crate::{mailbox, paths, session};
 
 #[derive(Debug, Clone)]
 pub struct MailRequest {
-    /// Inspect one recipient instead of summarizing every mailbox.
     pub session: Option<String>,
-    /// Include recipients that are no longer live.
     pub all: bool,
     pub json: bool,
-    /// Single-recipient view only: include messages already submitted to the
-    /// recipient (kept under `consumed/` as evidence) alongside the pending
-    /// queue, so a watcher can tell a reply the parent already received from
-    /// one it has not.
     pub history: bool,
 }
 
@@ -40,22 +21,12 @@ struct QueuedMessage {
     from: String,
     ts_ms: u64,
     age_ms: u64,
-    /// True once the message was submitted to the recipient's input. The
-    /// durable file is kept as evidence, so delivered mail is visible here
-    /// rather than vanishing the moment it lands.
     consumed: bool,
-    /// True when this read was the delivery: the recipient ran it on its own
-    /// queue, so the message was consumed here and will not be injected again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pulled: bool,
-    /// Set when the recipient throttles and this message is waiting out its
-    /// coalescing window rather than the recipient's readiness.
     #[serde(skip_serializing_if = "Option::is_none")]
     deliver_after_ms: Option<u64>,
-    /// Set when the idle nudge exhausted its delivery attempts for this
-    /// message without an acknowledgement. The mail stays pending
-    /// (`consumed: false`) but will not be retried — this names that instead
-    /// of leaving it silent.
+    /// the idle nudge exhausted its delivery attempts without an acknowledgement; the mail stays pending but will not be retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,12 +43,9 @@ struct Mailbox {
     session: String,
     scope: String,
     live: bool,
-    /// `None` when no session record survives for the recipient.
     state: Option<String>,
     pending: usize,
     delivered: usize,
-    /// Pending messages the nudge gave up on after its delivery attempts.
-    /// They stay in the mailbox for inspection but will not be retried.
     undeliverable: usize,
     oldest_age_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,10 +57,7 @@ pub fn run(mut request: MailRequest) -> Result<i32> {
     if let Some(session) = request.session.as_mut() {
         *session = session::resolve_id(session).unwrap_or_else(|_| session.clone());
     }
-    // a session reading its own queue is the delivery: the bodies print here,
-    // so the idle nudge must not inject them again as queued user turns.
-    // json and history are machine and debugging reads (reply watchers run
-    // them inside the waiting session); they stay read-only.
+    // a session reading its own queue is the delivery: bodies print here, so the idle nudge must not inject them again. json and history are machine and debugging reads and stay read-only.
     let pull = !request.json
         && !request.history
         && request.session.is_some()
@@ -218,14 +183,8 @@ pub fn run(mut request: MailRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// Gather pending mail. Reads the mailbox tree directly rather than the daemon
-/// so it still answers when the daemon is the thing under suspicion.
-///
-/// `pull` consumes the recipient's pending mail through the same step as
-/// `tm session inbox throttle <self> --flush` before listing it; rows an in-flight idle nudge
-/// already claimed stay pending for that nudge to deliver once.
+/// reads the mailbox tree directly, not the daemon, so it still answers when the daemon is under suspicion. `pull` consumes the recipient's pending mail like `tm session inbox throttle <self> --flush` before listing; rows an in-flight idle nudge already claimed stay pending for it.
 fn collect(request: &MailRequest, now: u64, pull: bool) -> Result<Vec<Mailbox>> {
-    // recipient -> record, for liveness and the scope a session actually ran in
     let mut records: BTreeMap<String, session::SessionRecord> = BTreeMap::new();
     if let Some(id) = request.session.as_deref() {
         if let Ok(record) = session::load_record(id) {
@@ -268,8 +227,6 @@ fn collect(request: &MailRequest, now: u64, pull: bool) -> Result<Vec<Mailbox>> 
             let pulled_seqs: std::collections::HashSet<u64> =
                 pulled.iter().map(|message| message.seq).collect();
             let unread = mailbox::read_unread(&scope, &id).unwrap_or_default();
-            // history is a single-recipient debugging view: the summary stays
-            // pending-only so fleet-wide polling never pays for evidence.
             let visible = if request.history && request.session.is_some() {
                 mailbox::read_all(&scope, &id).unwrap_or_default()
             } else {
@@ -288,9 +245,7 @@ fn collect(request: &MailRequest, now: u64, pull: bool) -> Result<Vec<Mailbox>> 
             }
             let pending_seqs: std::collections::HashSet<u64> =
                 unread.iter().map(|message| message.seq).collect();
-            // exhausted rows the nudge will not retry. filtered to still-pending:
-            // a self-flush may have consumed exhausted mail through another
-            // channel, and consumed rows read as delivered, never undeliverable.
+            // exhausted rows the nudge will not retry, filtered to still-pending: a self-flush may have consumed them through another channel, and consumed rows read as delivered.
             let marker = mailbox::read_undeliverable(&scope, &id).unwrap_or(None);
             let exhausted: std::collections::HashSet<u64> = marker
                 .as_ref()

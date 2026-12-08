@@ -28,7 +28,24 @@ const listBody = style(column, { minWidth: 220, maxWidth: 360, maxHeight: 420, o
 // the Mac presents an NSPopover, which draws its own surface, arrow and shadow, and
 // shows one chip's content at a time, so it takes neither the web surface nor its glide
 const popupClass = IS_MACOS ? undefined : 'tm-menu tm-chip-popover'
+const flushPopupClass = IS_MACOS ? undefined : 'tm-menu tm-chip-popover tm-chip-popover-flush'
 const viewportClass = IS_MACOS ? undefined : 'tm-chip-viewport'
+
+function handlePopoverListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+  const { key } = event
+  if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return
+  const buttons = Array.from(event.currentTarget.querySelectorAll('button:not(:disabled)')) as HTMLElement[]
+  if (!buttons.length) return
+  event.preventDefault()
+  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const active = activeEl ? buttons.indexOf(activeEl) : -1
+  let next = 0
+  if (key === 'ArrowDown') next = active < 0 ? 0 : (active + 1) % buttons.length
+  else if (key === 'ArrowUp') next = active < 0 ? buttons.length - 1 : (active - 1 + buttons.length) % buttons.length
+  else if (key === 'Home') next = 0
+  else if (key === 'End') next = buttons.length - 1
+  buttons[next]?.focus()
+}
 
 // web and the Mac: the chips share one popover, so with one open, the pointer
 // moving to another chip carries the popover over to it
@@ -47,7 +64,7 @@ export function ChipGroup({ children }: { children: ReactNode }) {
         onOpenChange={contentMounted ? undefined : setContentMounted}
       >
         {({ payload }) => (
-          <UI.Popover.Popup className={popupClass} side="top" sideOffset={6}>
+          <UI.Popover.Popup className={payload?.kind === 'tasks' ? flushPopupClass : popupClass} side="top" sideOffset={6}>
             <UI.Popover.Arrow className="tm-menu-arrow" />
             <UI.Popover.Viewport className={viewportClass}>
               {contentMounted && payload ? <ChipContent payload={payload} close={() => actions.current?.close()} /> : null}
@@ -78,26 +95,31 @@ function ChipContent({ payload, close }: { payload: ChipPayload; close: () => vo
   }
   if (payload.kind === 'sections') {
     return (
-      <div {...listBody} role="group" aria-label={payload.label}>
+      <div {...listBody} role="group" aria-label={payload.label} onKeyDown={handlePopoverListKeyDown}>
         {payload.sections.map((section) => (
           <div key={section.id}>
             <div className="tm-menu-label">{section.title}</div>
-            {section.items.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="tm-menu-item tm-chip-row"
-                disabled={!section.onSelect}
-                data-disabled={section.onSelect ? undefined : ''}
-                onClick={section.onSelect && (() => {
-                  close()
-                  section.onSelect!(item.id)
-                })}
-              >
-                <span>{item.label}</span>
-                {item.subtitle ? <span className="tm-menu-subtitle">{item.subtitle}</span> : null}
-              </button>
-            ))}
+            {section.items.map((item) =>
+              section.onSelect ? (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="tm-menu-item tm-chip-row"
+                  onClick={() => {
+                    close()
+                    section.onSelect!(item.id)
+                  }}
+                >
+                  <span>{item.label}</span>
+                  {item.subtitle ? <span className="tm-menu-subtitle">{item.subtitle}</span> : null}
+                </button>
+              ) : (
+                <div key={item.id} className="tm-menu-item tm-menu-info">
+                  <span>{item.label}</span>
+                  {item.subtitle ? <span className="tm-menu-subtitle">{item.subtitle}</span> : null}
+                </div>
+              ),
+            )}
           </div>
         ))}
       </div>
@@ -105,24 +127,29 @@ function ChipContent({ payload, close }: { payload: ChipPayload; close: () => vo
   }
   const { title, items, onSelect } = payload
   return (
-    <div {...listBody} role="group" aria-label={title}>
+    <div {...listBody} role="group" aria-label={title} onKeyDown={handlePopoverListKeyDown}>
       <div className="tm-menu-label">{title}</div>
-      {items.map((item) => (
-        <button
-          key={item.id}
-          type="button"
-          className="tm-menu-item tm-chip-row"
-          disabled={!onSelect}
-          data-disabled={onSelect ? undefined : ''}
-          onClick={onSelect && (() => {
-            close()
-            onSelect(item.id)
-          })}
-        >
-          <span>{item.label}</span>
-          {item.subtitle ? <span className="tm-menu-subtitle">{item.subtitle}</span> : null}
-        </button>
-      ))}
+      {items.map((item) =>
+        onSelect ? (
+          <button
+            key={item.id}
+            type="button"
+            className="tm-menu-item tm-chip-row"
+            onClick={() => {
+              close()
+              onSelect(item.id)
+            }}
+          >
+            <span>{item.label}</span>
+            {item.subtitle ? <span className="tm-menu-subtitle">{item.subtitle}</span> : null}
+          </button>
+        ) : (
+          <div key={item.id} className="tm-menu-item tm-menu-info">
+            <span>{item.label}</span>
+            {item.subtitle ? <span className="tm-menu-subtitle">{item.subtitle}</span> : null}
+          </div>
+        ),
+      )}
     </div>
   )
 }

@@ -522,7 +522,7 @@ function useTeamMachineStoreRuntime({
     [discardSessionDraft, sendWs]
   )
 
-  useTeamMachineLivenessPoll({
+  const probeLiveness = useTeamMachineLivenessPoll({
     fixtureOnly: FIXTURE_ONLY,
     fixtureModelOverride: conformanceFixtureModel,
     allowFixture: ALLOW_FIXTURE,
@@ -605,6 +605,7 @@ function useTeamMachineStoreRuntime({
     let closed = false
     let ws: WebSocket | null = null
     let retry: ReturnType<typeof setTimeout> | undefined
+    let probeTimer: ReturnType<typeof setTimeout> | undefined
 
     function connect() {
       const socket = new WebSocket(activeClient.wsUrl())
@@ -613,6 +614,10 @@ function useTeamMachineStoreRuntime({
 
       socket.onopen = () => {
         if (closed) return
+        if (probeTimer !== undefined) {
+          clearTimeout(probeTimer)
+          probeTimer = undefined
+        }
         recordDiagnosticEvent('ws.open', { baseUrl: activeClient.baseUrl })
         setConnection((c) => ({
           status: 'live',
@@ -662,9 +667,13 @@ function useTeamMachineStoreRuntime({
           reason: event.reason,
           wasClean: event.wasClean,
         })
-        // the REST overview poll is the connection authority. the event stream
-        // can fail independently on mobile networks, so retry it without making
-        // a reachable daemon look disconnected.
+        // when the daemon stream drops while Zero still thinks it is connected,
+        // nudge one debounced /api/version check so a dead tunnel fails over in
+        // seconds instead of waiting up to Zero's fallback pull interval.
+        probeTimer ??= setTimeout(() => {
+          probeTimer = undefined
+          if (!closed) probeLiveness()
+        }, 1000)
         retry = setTimeout(connect, 1500)
       }
     }
@@ -674,6 +683,7 @@ function useTeamMachineStoreRuntime({
     return () => {
       closed = true
       if (retry) clearTimeout(retry)
+      if (probeTimer) clearTimeout(probeTimer)
       const currentSessionId = subscribedSessionRef.current
       if (currentSessionId && ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ op: 'unsubscribe', session: currentSessionId }))
@@ -690,6 +700,7 @@ function useTeamMachineStoreRuntime({
     discardSessionDraft,
     flushTerminalInputs,
     handleTerminalInputControl,
+    probeLiveness,
     syncWsSubscription,
   ])
 

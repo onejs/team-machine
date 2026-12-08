@@ -1,25 +1,12 @@
-//! Multi-machine federation — `plans/remote.md` §7.
-//!
-//! Federation turns N Team Machine daemons into one unified view. One daemon
-//! is the **coordinator**; the others are **participants** that dial out
-//! to it. A participant is still fully usable locally — the federation
-//! client is just an extra task inside `serve`.
-//!
-//! This module owns:
-//!   - the `/federation` wire envelope (`FedClientMsg` / `FedServerMsg`)
-//!   - on-disk state (`network.json`, `peers/`, `federation/queue/`)
-//!   - pairing (`PairToken`, `PairRequest`, `PairResponse`)
-//!   - the participant federation client (`run_participant_client`)
-//!   - the coordinator-side `PeerFanout` + the inbound `/federation` loop
-//!
-//! R6 scope: federation `hello` is **always signed**. The participant
-//! signs a canonical challenge (`machine_id:token:signed_at_ms`) with its
-//! ed25519 private key; the coordinator verifies it against the peer's
-//! stored pubkey. The bearer is no longer long-lived — the coordinator
-//! periodically issues a fresh token via the `rotate` frame, the
-//! participant adopts it on the next reconnect, and stale tokens stop
-//! matching the stored hash. Revocation (`kick`) drops the peer's record +
-//! token + pubkey server-side and tears down its federation client.
+//! federation: N Team Machine daemons as one unified view (`plans/remote.md` §7). one daemon is the
+//! coordinator; participants dial out to it and stay fully usable locally.
+//! owns the `/federation` wire envelope, on-disk state (`network.json`, `peers/`,
+//! `federation/queue/`), pairing, the participant client (`run_participant_client`) and the
+//! coordinator-side `PeerFanout` and inbound loop.
+//! `hello` is always signed: the participant signs `machine_id:token:signed_at_ms` with its ed25519
+//! key and the coordinator verifies it against the stored pubkey. the bearer is short-lived: the
+//! coordinator issues a fresh one via `rotate` and stale tokens stop matching. `kick` drops the
+//! peer's record, token and pubkey and tears down its client.
 
 use std::collections::HashMap;
 use std::fs;
@@ -38,18 +25,14 @@ use crate::paths;
 use crate::session::SessionRecord;
 
 pub const ENCRYPTION_ENROLLMENT_VERSION: u8 = 1;
-/// Federation protocol 1 is the unstamped legacy wire shape. Protocol 2 adds
-/// explicit range negotiation while retaining every v1 frame shape. Protocol
-/// 3 adds the fleet endpoint request and coordinator-pushed endpoint catalog.
-/// Protocol 4 adds the coordinator-pushed fleet share snapshot.
+/// protocol 1 is the unstamped legacy shape; 2 adds range negotiation; 3 the fleet endpoint request
+/// and catalog; 4 the fleet share snapshot.
 pub const FEDERATION_PROTOCOL_LEGACY: u32 = 1;
 pub const FEDERATION_PROTOCOL_FLEET_ENDPOINTS: u32 = 3;
 pub const FEDERATION_PROTOCOL_SHARE_SNAPSHOT: u32 = 4;
 pub const FEDERATION_PROTOCOL_SESSION_CENSUS: u32 = 5;
 pub const FEDERATION_PROTOCOL_PAGED_HISTORY: u32 = 6;
-/// `send.hold` and `withdraw`: an older peer drops a hold and delivers at once.
 pub const FEDERATION_PROTOCOL_HELD_SEND: u32 = 7;
-/// Protocol 8 adds coordinator-pushed fleet policy snapshots.
 pub const FEDERATION_PROTOCOL_FLEET_POLICIES: u32 = 8;
 pub const FEDERATION_PROTOCOL_TASK_SLOT_PREVIEW: u32 = 9;
 pub const FEDERATION_PROTOCOL_FLEET_ACCOUNTS: u32 = 10;
@@ -72,38 +55,23 @@ pub fn federation_protocols_overlap(
         && remote_min <= local_current
 }
 
-// ===========================================================================
-// on-disk records
-// ===========================================================================
-
-/// The network this machine joined as a participant. Lives at
-/// `~/.team-machine/network.json`, mode 0600 (holds the bearer).
+/// lives at `~/.team-machine/network.json`, mode 0600 (holds the bearer).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Network {
     pub network_id: String,
     pub name: String,
     pub coordinator_url: String,
-    /// The plaintext bearer this participant presents on `/federation`
-    /// and `/pair`-derived calls. R6 makes this a short-lived token.
     pub machine_token: FederationBearer,
     pub joined_at_ms: u64,
-    /// sha256 of the coordinator's ed25519 pubkey — a trust anchor the
-    /// participant can pin (R6 verifies it; R5 just records it).
     pub trust_fingerprint: String,
-    /// Public enrollment metadata returned by pairing. Private and content
-    /// keys remain exclusively in their device key stores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_enrollment: Option<EncryptionEnrollmentRecordV1>,
-    /// Full base URLs for the coordinator over the LAN, learned from its
-    /// advertisements (REST header / HelloAck) or seeded at join. Tried
-    /// before `coordinator_url`, which stays the roaming-safe fallback.
-    /// Absent on machines that joined before LAN advertisement.
+    /// full base URLs for the coordinator over the LAN, learned from its advertisements or seeded
+    /// at join. tried before `coordinator_url`, the roaming-safe fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coordinator_lan_urls: Vec<String>,
 }
 
-/// A federation credential that can be read from the private on-disk config
-/// but cannot be serialized or rendered through `Debug` by accident.
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct FederationBearer(String);
@@ -141,22 +109,11 @@ struct PersistedNetwork<'a> {
 }
 
 impl Network {
-    /// Load the participant network config, or `None` if this machine is
-    /// not a participant (no `network.json`).
     pub fn load() -> Result<Option<Network>> {
         let path = paths::network_path()?;
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let net: Network = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                Ok(Some(net))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        crate::paths::read_json_opt(&path)
     }
 
-    /// Persist the network config mode 0600 — the bearer must never leak.
     pub fn persist(&self) -> Result<()> {
         let path = paths::network_path()?;
         let persisted = PersistedNetwork {
@@ -174,7 +131,6 @@ impl Network {
         paths::atomic_write_private(&path, &json)
     }
 
-    /// Remove `network.json`, used by `tm machine network leave`.
     pub fn remove() -> Result<bool> {
         let path = paths::network_path()?;
         match fs::remove_file(&path) {
@@ -184,14 +140,10 @@ impl Network {
         }
     }
 
-    /// Load, mutate, and persist `network.json` under an exclusive lock.
-    ///
-    /// Two writers share this file: the daemon adopts rotated bearer tokens
-    /// and both the daemon and short-lived CLIs learn LAN URLs. A plain
-    /// load-modify-persist lets one writer's persist silently drop the
-    /// other's field — a dropped rotation revokes the daemon on its next
-    /// restart. The lock spans the whole read-modify-write so the loser
-    /// re-reads the winner's state instead.
+    /// two writers share this file: the daemon adopts rotated tokens and both daemon and
+    /// short-lived CLIs learn LAN URLs. a plain load-modify-persist drops the other's field, and a
+    /// dropped rotation revokes the daemon on its next restart. the lock spans the whole
+    /// read-modify-write.
     pub fn update_locked(update: impl FnOnce(&mut Network)) -> Result<()> {
         let root = paths::state_dir()?;
         let lock_path = root.join("network.lock");
@@ -220,9 +172,8 @@ impl Network {
     }
 }
 
-/// This machine's LAN IPv4s, for advertising to participants that may
-/// share the network. Tailnet addresses are excluded: the participant
-/// already reaches the coordinator over the tailnet via `coordinator_url`.
+/// tailnet addresses are excluded: the participant already reaches the coordinator over the tailnet
+/// via `coordinator_url`.
 pub fn current_lan_ips() -> Vec<std::net::Ipv4Addr> {
     crate::netif::reachable_ipv4s()
         .into_iter()
@@ -231,8 +182,6 @@ pub fn current_lan_ips() -> Vec<std::net::Ipv4Addr> {
         .collect()
 }
 
-/// The `COORDINATOR_LAN_HEADER` value for this machine, or `None` when it
-/// has no LAN address to advertise.
 pub fn lan_header_value() -> Option<String> {
     let ips = current_lan_ips();
     if ips.is_empty() {
@@ -246,9 +195,7 @@ pub fn lan_header_value() -> Option<String> {
     )
 }
 
-/// Parse advertised LAN IPs, dropping anything that is not a plain IPv4
-/// address. At most 8 survive; a coordinator has at most a few interfaces
-/// and a corrupt advertisement must not become a long probe list.
+/// at most 8 survive: a corrupt advertisement must not become a long probe list.
 pub fn parse_lan_ips(value: &str) -> Vec<std::net::Ipv4Addr> {
     let mut kept = Vec::new();
     for part in value.split(',') {
@@ -262,11 +209,7 @@ pub fn parse_lan_ips(value: &str) -> Vec<std::net::Ipv4Addr> {
     kept
 }
 
-/// Cache advertised coordinator LAN URLs when they carry news.
-/// Shared by the CLI (REST header) and the daemon (HelloAck). An empty
-/// advertisement never clears the cache: a stale route that might work
-/// beats no route, and the next successful contact refreshes it anyway.
-/// Returns `Ok(true)` when the cache changed.
+/// an empty advertisement never clears the cache: a stale route that might work beats no route.
 pub fn note_coordinator_lan_advertisement(
     coordinator_url: &str,
     advertised: &[String],
@@ -288,13 +231,9 @@ pub fn note_coordinator_lan_advertisement(
     Ok(true)
 }
 
-/// The cached coordinator LAN routes worth dialing: every cached URL except
-/// one whose host this machine holds itself. VM and container bridges hand
-/// every Mac the same private address (OrbStack's 192.168.139.3 exists on
-/// primary-64 and primary-128 alike), so such a route reaches this machine's own
-/// daemon, which answers /health and then rejects the paired credential with a
-/// 401. Filtered at dial time, so a cache poisoned before this, or a join seed,
-/// can never be dialed; the cache itself is only a hint.
+/// VM and container bridges hand every Mac the same private address, so such a route reaches this
+/// machine's own daemon, which answers /health and then 401s the paired credential. filtered at
+/// dial time, so a poisoned cache or join seed can never be dialed.
 pub fn dialable_lan_urls(cached: &[String], own: &[std::net::Ipv4Addr]) -> Vec<String> {
     cached
         .iter()
@@ -309,16 +248,13 @@ pub fn dialable_lan_urls(cached: &[String], own: &[std::net::Ipv4Addr]) -> Vec<S
 }
 
 impl Network {
-    /// [`dialable_lan_urls`] for this machine's own addresses.
     pub fn coordinator_lan_routes(&self) -> Vec<String> {
         dialable_lan_urls(&self.coordinator_lan_urls, &current_lan_ips())
     }
 }
 
-/// Seed LAN URLs at join: when the invite URL itself is a LAN address,
-/// the participant provably shares the coordinator's network, so that URL
-/// doubles as the first cached LAN route. Anything else starts empty and
-/// learns from the first advertisement.
+/// when the invite URL is itself a LAN address, the participant provably shares the coordinator's
+/// network, so it doubles as the first cached route.
 pub fn seed_lan_urls(coordinator_url: &str) -> Vec<String> {
     let is_lan = reqwest::Url::parse(coordinator_url)
         .ok()
@@ -332,9 +268,6 @@ pub fn seed_lan_urls(coordinator_url: &str) -> Vec<String> {
     }
 }
 
-/// Full coordinator base URLs for `ips`, reusing `coordinator_url`'s
-/// scheme and port: the daemon serves one port on every interface, so the
-/// only thing that varies per route is the host.
 pub fn lan_urls_for(coordinator_url: &str, ips: &[std::net::Ipv4Addr]) -> Vec<String> {
     let mut urls = Vec::new();
     for ip in ips {
@@ -352,45 +285,30 @@ pub fn lan_urls_for(coordinator_url: &str, ips: &[std::net::Ipv4Addr]) -> Vec<St
     urls
 }
 
-/// A coordinator-side record of a paired peer. Lives at
-/// `peers/<machine-id>.json`. Holds only the pubkey + a hash of the
-/// current short-lived bearer — never the bearer plaintext, never the
-/// private key.
+/// lives at `peers/<machine-id>.json`; holds the pubkey and a hash of the current bearer, never the
+/// bearer or private key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerRecord {
     pub machine_id: String,
     pub label: String,
-    /// Permanent lowercase namespace for this machine's compact session ids.
     #[serde(default)]
     pub session_prefix: String,
-    /// base64 of the peer's ed25519 public key. R6 verifies the signed
-    /// `hello` against this — it is the cryptographic identity anchor.
+    /// the signed `hello` is verified against this: the cryptographic identity anchor.
     pub pubkey: String,
-    /// sha256 hex of the *current* short-lived bearer issued to this peer.
-    /// The `/federation` handshake hashes the presented bearer and
-    /// compares; a `rotate` updates this, and the prior token keeps working
-    /// only until the peer presents the new one (`previous_token_hash`).
+    /// a `rotate` updates this; the prior token keeps working only until the peer presents the new
+    /// one (`previous_token_hash`).
     pub token_hash: String,
-    /// Unix-ms when `token_hash`'s token was issued. The coordinator
-    /// rotates a token once it is older than [`MAX_PEER_TOKEN_AGE_MS`].
     #[serde(default)]
     pub token_issued_at_ms: u64,
-    /// sha256 hex of the bearer the peer held before the last `rotate`. It
-    /// keeps authenticating until the peer presents the new one: a `rotate`
-    /// frame lost to a disconnect must not lock the peer out for good.
+    /// a `rotate` frame lost to a disconnect must not lock the peer out for good.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_token_hash: Option<String>,
     pub paired_at_ms: u64,
-    /// Public X25519 enrollment metadata. Legacy peer records omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_enrollment: Option<Box<EncryptionEnrollmentRecordV1>>,
 }
 
 impl PeerRecord {
-    /// Replace this peer's bearer: store the new token's hash + issue time
-    /// and persist. The bearer the peer is known to hold stays valid as
-    /// `previous_token_hash` until [`Self::settle_presented_token`] sees the
-    /// new one; an unconfirmed earlier rotation is simply replaced.
     pub fn rotate_token(&mut self, new_token: &str) -> Result<()> {
         if self.token_issued_at_ms != 0 || self.previous_token_hash.is_none() {
             self.previous_token_hash = Some(std::mem::take(&mut self.token_hash));
@@ -400,10 +318,8 @@ impl PeerRecord {
         self.persist()
     }
 
-    /// After an authenticated `hello`, record which bearer the peer
-    /// presented. The current one confirms the rotation and retires the
-    /// previous bearer. The previous one means the `rotate` never landed, so
-    /// the token is marked stale and the rotation loop re-sends a fresh one.
+    /// the current bearer confirms the rotation and retires the previous one; the previous one
+    /// means the `rotate` never landed, so the token is marked stale and re-sent.
     pub fn settle_presented_token(&mut self, token: &str) -> Result<()> {
         let Some(previous) = &self.previous_token_hash else {
             return Ok(());
@@ -419,8 +335,6 @@ impl PeerRecord {
         self.persist()
     }
 
-    /// Whether this peer's bearer is old enough that the coordinator
-    /// should rotate it.
     fn token_is_stale(&self, now_ms: u64, rotate_after_ms: u64) -> bool {
         now_ms.saturating_sub(self.token_issued_at_ms) >= rotate_after_ms
     }
@@ -442,21 +356,11 @@ impl PeerRecord {
         Ok(Some(record))
     }
 
-    /// The record as persisted, without the configured label. Enough for
-    /// decisions about the bearer, and it skips the configuration refresh.
     fn load_stored(machine_id: &str) -> Result<Option<PeerRecord>> {
         let path = paths::peer_record_path(machine_id)?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        crate::paths::read_json_opt(&path)
     }
 
-    /// Whether the persisted bearer is due for rotation; `None` when the
-    /// peer has no record.
     pub fn stored_token_is_stale(
         machine_id: &str,
         now_ms: u64,
@@ -466,7 +370,6 @@ impl PeerRecord {
             .map(|record| record.token_is_stale(now_ms, rotate_after_ms)))
     }
 
-    /// Every paired peer on this coordinator.
     pub fn load_all() -> Result<Vec<PeerRecord>> {
         let dir = paths::peers_dir()?;
         let mut out = Vec::new();
@@ -482,9 +385,8 @@ impl PeerRecord {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            // only `<id>.json` is a peer record; siblings such as
-            // `<id>.cursor.json` and `<id>.shares.json` (megabytes on a hub)
-            // would be read and parsed on every call just to be rejected.
+            // only `<id>.json` is a peer record; siblings such as `<id>.cursor.json` (megabytes on
+            // a hub) would be parsed on every call just to be rejected.
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name
                 .strip_suffix(".json")
@@ -503,9 +405,7 @@ impl PeerRecord {
         Ok(out)
     }
 
-    /// Seed config-backed labels from peer records created before labels moved
-    /// into config. Existing config always wins; this is an idempotent startup
-    /// migration for operator labels that already survived on disk.
+    /// idempotent startup migration; existing config always wins.
     pub fn ensure_configured_labels() -> Result<()> {
         let peers = Self::load_all()?;
         if peers.is_empty() {
@@ -534,8 +434,6 @@ impl PeerRecord {
         })
     }
 
-    /// Revoke a peer: drop its record + cursor + retained shares. Returns
-    /// whether anything was removed.
     pub fn revoke(machine_id: &str) -> Result<bool> {
         let rec = paths::peer_record_path(machine_id)?;
         let cursor = paths::peer_cursor_path(machine_id)?;
@@ -567,9 +465,8 @@ fn apply_configured_peer_label(record: &mut PeerRecord, network: &NetworkSetting
     }
 }
 
-/// federation event sequence mode. old peers omit this field and use a
-/// machine-wide counter; new peers use the raw 1-based `events.jsonl` line seq
-/// for each session.
+/// old peers omit this and use a machine-wide counter; new peers use the raw per-session
+/// `events.jsonl` line seq.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FedEventSeqMode {
@@ -582,21 +479,16 @@ fn is_default_event_seq_mode(mode: &FedEventSeqMode) -> bool {
     *mode == FedEventSeqMode::LegacyMachine
 }
 
-/// Per-peer resume cursors on the coordinator (`peers/<id>.cursor.json`):
-/// `{ session_id -> last_seq_seen }`. Sent back to the participant in
-/// `hello`'s `resume_from`. Moved cursors append to `peers/<id>.cursor.log`
-/// between rewrites: the map holds every session the peer ever ran, and
-/// rewriting it each flush cost a busy coordinator ~11 MB of writes a minute.
+/// sent back in `hello`'s `resume_from`. moved cursors append to `peers/<id>.cursor.log` between
+/// rewrites: rewriting the whole map each flush cost a busy coordinator ~11 MB of writes a minute.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerCursors {
     #[serde(default)]
     pub event_seq_mode: FedEventSeqMode,
     #[serde(default)]
     pub sessions: HashMap<String, u64>,
-    /// Sessions whose cursor moved since the last flush.
     #[serde(skip)]
     changed: std::collections::HashSet<String>,
-    /// The file no longer describes memory, so the next flush rewrites it.
     #[serde(skip)]
     rewrite: bool,
     #[serde(skip)]
@@ -625,8 +517,7 @@ impl PeerCursors {
             Ok(text) => {
                 for line in text.lines() {
                     cursors.journal_lines += 1;
-                    // a torn final line parses short or not at all; either
-                    // costs re-delivery only.
+                    // a torn final line costs re-delivery only.
                     let Some((session_id, seq)) = line.split_once('\t') else {
                         continue;
                     };
@@ -643,8 +534,6 @@ impl PeerCursors {
         Ok(cursors)
     }
 
-    /// What the next flush writes: the moved cursors, or the whole map once
-    /// the journal has grown as large as the map or memory diverged from it.
     pub fn take_write(&mut self) -> Option<CursorWrite> {
         if self.rewrite || self.journal_lines + self.changed.len() > self.sessions.len().max(1024) {
             self.rewrite = false;
@@ -668,8 +557,8 @@ impl PeerCursors {
     }
 
     pub fn persist(&self, machine_id: &str) -> Result<()> {
-        // the journal goes first: a crash before the map lands costs
-        // re-delivery, while a journal outliving a cleared map would skip events.
+        // the journal goes first: a crash before the map lands costs re-delivery, while a journal
+        // outliving a cleared map would skip events.
         let journal = peer_cursor_journal_path(machine_id)?;
         match fs::remove_file(&journal) {
             Ok(()) => {}
@@ -696,12 +585,7 @@ impl PeerCursors {
     }
 }
 
-// ===========================================================================
-// the /federation wire envelope (remote.md §7 "federation channel")
-// ===========================================================================
-
-/// A machine's public identity, shipped in `hello`. The keypair private
-/// half is never sent — only the id, label, hostname, and pubkey.
+/// the keypair's private half is never sent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineSummary {
     pub id: String,
@@ -720,16 +604,12 @@ pub struct MachineSummary {
     pub team_machine_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<crate::machine::MachineLoad>,
-    /// Public, owner-computed PTY retention health. No paths or corpus bytes
-    /// cross the federation boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<crate::retention::RetentionReport>,
 }
 
-/// This machine's currently answering routes. The same payload is returned by
-/// `/api/endpoints` and `MachineAction::Endpoints`, so the participant cannot
-/// accidentally advertise a broader set to the coordinator than to a paired
-/// phone.
+/// the same payload as `/api/endpoints` and `MachineAction::Endpoints`, so a participant cannot
+/// advertise a broader set to the coordinator than to a paired phone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineEndpointsV1 {
     pub version: u8,
@@ -756,8 +636,7 @@ pub struct FleetMachineEndpointsV1 {
     pub urls: Vec<String>,
     pub tunnel_url: Option<String>,
     pub refreshed_at: u64,
-    /// Compact session-id prefix for this machine. Missing on a catalog
-    /// pushed by an older coordinator; attach then keeps the relay.
+    /// missing on a catalog pushed by an older coordinator; attach then keeps the relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_prefix: Option<String>,
 }
@@ -770,8 +649,6 @@ pub struct FleetEndpointsV1 {
     pub machines: Vec<FleetMachineEndpointsV1>,
 }
 
-/// One sibling's public identity, pushed so a participant can authenticate
-/// a direct terminal socket. Never contains the bearer itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectPeerView {
     pub machine_id: String,
@@ -810,8 +687,6 @@ impl DirectPeerSnapshot {
     }
 }
 
-/// Local negative cache for a direct terminal upgrade that returned 401.
-/// A newer snapshot generation drops every skip.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DirectDialSkip {
     pub generation: u64,
@@ -850,9 +725,7 @@ impl DirectDialSkip {
     }
 }
 
-/// True when `direct-peers.json` holds this machine and the presented hello
-/// matches its stored pubkey and bearer hash. A miss stays a miss: this does
-/// not promote the sibling into `peers/`.
+/// a miss stays a miss: this does not promote the sibling into `peers/`.
 pub fn direct_peer_hello_ok(
     machine_id: &str,
     token: &str,
@@ -911,67 +784,41 @@ fn hello_verdict(
     Ok(())
 }
 
-/// participant -> coordinator frames.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FedClientMsg {
-    /// First frame on every (re)connect. `resume_from` carries the
-    /// participant's view of per-session last-seq; the coordinator may
-    /// override it with its own cursors.
-    ///
-    /// R6: the frame is signed. `signature` is the base64 ed25519
-    /// signature of [`hello_signing_payload`] over `machine.id`, `token`,
-    /// and `signed_at_ms`. The coordinator verifies it against the peer's
-    /// stored pubkey before trusting the bearer.
+    /// `resume_from` is the participant's view of per-session last-seq; the coordinator may
+    /// override it. `signature` is the base64 ed25519 signature of [`hello_signing_payload`],
+    /// verified against the stored pubkey before the bearer is trusted.
     Hello {
         machine: Box<MachineSummary>,
         token: String,
-        /// The sender's newest wire generation. Missing means the v1 shape
-        /// from before negotiation existed.
         #[serde(default = "legacy_federation_protocol")]
         protocol_version: u32,
-        /// Oldest generation this sender can still receive.
         #[serde(default = "legacy_federation_protocol")]
         protocol_min_supported: u32,
-        /// Unix-ms the participant produced this `hello` — bound into the
-        /// signed payload, checked against the coordinator clock for skew.
+        /// bound into the signed payload; checked against the coordinator clock for skew.
         signed_at_ms: u64,
-        /// base64 ed25519 signature of [`hello_signing_payload`].
         signature: String,
         #[serde(default, skip_serializing_if = "is_default_event_seq_mode")]
         event_seq_mode: FedEventSeqMode,
         #[serde(default)]
         resume_from: HashMap<String, u64>,
     },
-    /// Mirrors one new session up to the coordinator, and carries its refreshed
-    /// runtime identity (model, retention) as it resolves.
-    ///
-    /// This frame is announce-once per connection: the participant records the
-    /// session in its `announced` set and does not re-offer it, so a frame the
-    /// coordinator drops (an id-availability rejection) or that dies in the pipe
-    /// is not recovered by this path. [`FedClientMsg::SessionSync`] is what makes
-    /// a peer's sessions eventually visible; this frame is the fast path.
+    /// announce-once per connection: a frame the coordinator drops or that dies in the pipe is not
+    /// recovered here. [`FedClientMsg::SessionSync`] is what makes a peer's sessions eventually
+    /// visible; this is the fast path.
     SessionStart {
         machine_id: String,
         session: Box<SessionRecord>,
     },
-    /// Full snapshot of the participant's live sessions, resent on a timer so a
-    /// missed [`FedClientMsg::SessionStart`] eventually heals.
-    ///
-    /// The coordinator uses this strictly to BACKFILL sessions it is missing
-    /// entirely; a session it already mirrors is left alone. That asymmetry is
-    /// deliberate. The coordinator holds authoritative state the peer's snapshot
-    /// does not know about — `mark_remote_session_exited` retires a mirror on a
-    /// coordinator-driven stop even when the peer never sends its own
-    /// `SessionExit`, and inbound `Event` frames mutate mirrored records in
-    /// place. Letting a snapshot overwrite live records would revive those
-    /// retired mirrors and regress event-applied state, trading one bug for two.
-    ///
-    /// Sent unconditionally on its timer rather than only when the peer's
-    /// session set changes: the loss this repairs happens on the coordinator, so
-    /// the peer's own state looks unchanged and a change-gated resend would never
-    /// fire. (`ShareSync` gates on change and therefore does not self-heal a
-    /// dropped frame the same way.)
+    /// full snapshot of live sessions, resent on a timer so a missed [`FedClientMsg::SessionStart`]
+    /// heals. the coordinator uses it strictly to backfill sessions it is missing; a mirrored
+    /// session is left alone, because the coordinator holds authoritative state the snapshot does
+    /// not know (`mark_remote_session_exited` retires a mirror on a coordinator-driven stop, and
+    /// inbound `Event` frames mutate mirrors), and overwriting would revive retired mirrors. sent
+    /// on a timer, not on change: the loss happens on the coordinator, so the peer's own state
+    /// looks unchanged.
     SessionSync {
         machine_id: String,
         sessions: Vec<SessionRecord>,
@@ -981,41 +828,34 @@ pub enum FedClientMsg {
         session_id: String,
         code: i32,
     },
-    /// An existing JSONL event row lifted onto the wire, envelope added.
     Event {
         machine_id: String,
         session_id: String,
         seq: u64,
         event: Json,
     },
-    /// durable owner alert forwarded to the coordinator's connected apps.
     Alert {
         machine_id: String,
         alert_id: String,
         request: crate::commands::alert::AlertRequest,
     },
-    /// Full snapshot of the participant's live explicit-share metadata.
-    /// The server-only canonical `source_path` never crosses the federation
-    /// boundary; the coordinator uses the authenticated data-request lane for
-    /// on-demand browse/view payloads.
+    /// the server-only `source_path` never crosses the federation boundary.
     ShareSync {
         machine_id: String,
         shares: Vec<crate::share::ShareItem>,
     },
-    /// One question from a participant's inbox. The coordinator stores a
-    /// replica under the same `item_id` so `tm session inbox list` on the coordinator
-    /// and the reader's app see it; the origin waiter still polls its local
-    /// row. An old coordinator fails to parse this frame and drops it.
+    /// the coordinator stores a replica under the same `item_id`; the origin waiter still polls its
+    /// local row. an old coordinator drops this frame.
     InboxItem {
         machine_id: String,
         item: Box<crate::inbox::InboxItem>,
     },
-    /// The participant recorded the reader's answer. The coordinator drops its
-    /// pending copy the same way it drops a confirmed alert.
-    InboxAnswerAck { item_id: String },
-    /// The participant recorded the reader's read mark. The coordinator drops
-    /// its pending read receipt the same way it drops a confirmed answer.
-    InboxReadAck { item_id: String },
+    InboxAnswerAck {
+        item_id: String,
+    },
+    InboxReadAck {
+        item_id: String,
+    },
     Ping {
         ts_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1023,12 +863,9 @@ pub enum FedClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retention: Option<Box<crate::retention::RetentionReport>>,
     },
-    /// federated terminal lens returns one fully formed `/ws` frame (term.state /
-    /// term.output / term.history.chunk / term.resize / notice), already redacted and
-    /// machine-stamped by the participant, addressed to exactly one attached
-    /// coordinator client (`client_id` from the `TermCtl` attach). An old
-    /// coordinator fails to parse this frame and drops it, which is the
-    /// correct degradation: its clients can never have attached remotely.
+    /// one fully formed `/ws` frame (term.state / term.output / term.history.chunk / term.resize /
+    /// notice), already redacted and machine-stamped, addressed to exactly one attached coordinator
+    /// client. an old coordinator drops it, which is the correct degradation.
     TermStream {
         client_id: String,
         session_id: String,
@@ -1036,46 +873,34 @@ pub enum FedClientMsg {
     },
 }
 
-/// coordinator -> participant frames.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FedServerMsg {
-    /// The coordinator accepted the `hello`. `resume_from` is the
-    /// coordinator's authoritative per-session cursor — the participant
-    /// replays everything strictly after these.
+    /// `resume_from` is the coordinator's authoritative cursor: the participant replays everything
+    /// strictly after it.
     HelloAck {
         network_id: String,
-        /// The coordinator's newest wire generation. Missing means a legacy
-        /// v1 coordinator.
         #[serde(default = "legacy_federation_protocol")]
         protocol_version: u32,
-        /// Oldest generation the coordinator still accepts.
         #[serde(default = "legacy_federation_protocol")]
         protocol_min_supported: u32,
         #[serde(default)]
         resume_from: HashMap<String, u64>,
-        /// The coordinator's current LAN IPv4s, for direct routing on a
-        /// shared network. Missing/empty from a coordinator that predates
-        /// LAN advertisement; the participant then keeps using
-        /// `coordinator_url` exactly as before.
+        /// missing from a coordinator that predates LAN advertisement; the participant then keeps
+        /// using `coordinator_url`.
         #[serde(default)]
         coordinator_lan: Vec<String>,
     },
-    /// the coordinator accepted a durable participant alert. the participant
-    /// keeps its pending file until this frame arrives, so a socket loss cannot
-    /// turn the one crash-loop notification into a silent loss.
+    /// the participant keeps its pending file until this arrives, so a socket loss cannot silently
+    /// lose the one crash-loop notification.
     AlertAck {
         alert_id: String,
         delivered: bool,
     },
-    /// The coordinator stored the participant's question (or rejected it).
-    /// The participant keeps its pending file until `delivered` is true.
     InboxItemAck {
         item_id: String,
         delivered: bool,
     },
-    /// The reader answered a question that originated on this participant, or
-    /// belongs to a session hosted on this participant (remote execution target).
     InboxAnswer {
         item_id: String,
         answer: String,
@@ -1087,94 +912,62 @@ pub enum FedServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
-    /// The reader opened an item that originated on this participant. The
-    /// participant records the read mark locally so `tm session inbox list` on the
-    /// origin agrees with the reader's inbox. An old participant fails to
-    /// parse this frame and drops it, which degrades to the old behavior
-    /// (origin stays unread) rather than a new failure.
+    /// an old participant drops this frame, which degrades to the old behavior (origin stays
+    /// unread).
     InboxRead {
         item_id: String,
         read_at_ms: u64,
     },
-    /// A UI command targeting one of this participant's sessions.
     AuthorizedCommand {
         actor: crate::authorization::Actor,
         session_id: String,
         request_id: String,
         command: FedCommand,
-        /// Stable identity of the *logical* command, unlike `request_id` which
-        /// is fresh per delivery attempt. Every command here is a side effect
-        /// (inject text, answer a question, type a key), and the link to a peer
-        /// flaps often enough that a lost `CommandAck` is routine — so the
-        /// coordinator retries, and without this the peer would apply the same
-        /// injection two or three times. The participant remembers recently
-        /// applied ids and replays the original ack instead of re-injecting,
-        /// which makes a retry safe and turns a merely-late ack back into the
-        /// success it always was.
-        ///
-        /// Empty from a pre-idempotency coordinator: the participant then falls
-        /// back to applying every delivery, which is the old at-least-once
-        /// behavior rather than a new failure.
+        /// stable identity of the logical command, unlike `request_id`, which is fresh per delivery
+        /// attempt. the link flaps often enough that a lost `CommandAck` is routine, so the
+        /// coordinator retries; the participant remembers applied ids and replays the original ack
+        /// instead of re-injecting. empty from a pre-idempotency coordinator: the participant
+        /// applies every delivery (at-least-once).
         #[serde(default)]
         command_id: String,
     },
-    /// Ask the participant to spawn a new local agent (roles.md §7). The
-    /// participant runs `tm run` and returns the new session id in
-    /// the ack's `session_id`; the session then announces itself via the
-    /// normal `SessionStart` frame, so it mirrors up like any other. The
-    /// participant pre-records the attempt under the spec's launch token
-    /// before resolving, and refuses a token it already recorded, so a lost
-    /// reply never becomes a duplicate session.
+    /// the participant pre-records the attempt under the spec's launch token and refuses a token it
+    /// already recorded, so a lost reply never becomes a duplicate session. the session then
+    /// announces itself via `SessionStart`.
     Spawn {
         request_id: String,
         spec: Box<SpawnSpec>,
     },
-    /// Ask the participant which of its sessions carries a launch token, so a
-    /// coordinator whose `Spawn` reply was lost can tell whether that spawn
-    /// landed without asking it to run again. Only the machine that started the
-    /// session can answer: a mirrored record cannot carry the token, because
-    /// federated session payloads are redacted on their way up. Besides the
-    /// record answer (`session_id` plus `live`/`exit_reason`) and
-    /// `{"found": false, "settled_absent": true}` for a settled absence,
-    /// the target answers
-    /// `{"pending": true}` while the attempt is still resolving (keep asking,
-    /// never retry) and `{"found": false, "failed": reason}` when the attempt
-    /// ran and failed (a fresh retry is safe, but the failure is the verdict).
+    /// ask which of the participant's sessions carries a launch token, so a coordinator whose
+    /// `Spawn` reply was lost can tell whether it landed. only the starting machine can answer:
+    /// federated session payloads are redacted on the way up. answers: the record (`session_id`
+    /// plus `live`/`exit_reason`), `{"found": false, "settled_absent": true}`, `{"pending": true}`
+    /// while resolving (keep asking, never retry), or `{"found": false, "failed": reason}` (retry
+    /// is safe).
     SpawnLookup {
         request_id: String,
         launch_token: String,
-        /// answer from the record and any attempt already on disk. a missing
-        /// attempt stays missing. reconcile leaves this false so a lost reply
-        /// can still settle an attempt the target never recorded.
+        /// a missing attempt stays missing; reconcile leaves this false so a lost reply can still
+        /// settle an attempt the target never recorded.
         #[serde(default)]
         read_only: bool,
     },
-    /// Drive the lifecycle of one of the participant's sessions: stop
-    /// (PTY hangup), interrupt (ESC), or continue (resume typing) — roles.md §7.
     AuthorizedLifecycle {
         actor: crate::authorization::Actor,
         request_id: String,
         session_id: String,
         action: LifecycleAction,
     },
-    /// Adopt a worktree on the participant for `actor`, a session the
-    /// coordinator verified itself or took from its paired machine. The ack
-    /// payload is the `ManagedWorktree`.
     AuthorizedWorktreeAdopt {
         actor: crate::authorization::Actor,
         request_id: String,
         target: String,
     },
-    /// Release `actor`'s own attachment to a worktree on the participant,
-    /// authenticated like [`FedServerMsg::AuthorizedWorktreeAdopt`].
     AuthorizedWorktreeRelease {
         actor: crate::authorization::Actor,
         request_id: String,
         target: String,
     },
-    /// Ask a participant for one bounded session data operation. Reads and the
-    /// few structured writes share this authenticated request/ack lane without
-    /// pretending remote sessions are local files.
     AuthorizedDataRequest {
         actor: crate::authorization::Actor,
         request_id: String,
@@ -1183,17 +976,11 @@ pub enum FedServerMsg {
         #[serde(default)]
         params: Json,
     },
-    /// Ask a participant daemon to perform a machine-level management action.
-    /// This still rides the authenticated coordinator<->peer federation
-    /// channel; the CLI only talks to the local coordinator daemon.
     MachineRequest {
         actor: crate::authorization::Actor,
         request_id: String,
         action: MachineAction,
     },
-    /// Deliver one authenticated global-context snapshot to a participant.
-    /// The participant validates the signature and performs its normal local
-    /// ownership preflight before changing any managed file.
     ContextDeploy {
         actor: crate::authorization::Actor,
         request_id: String,
@@ -1201,66 +988,46 @@ pub enum FedServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reviews: Vec<crate::global_context::ReviewedOverwrite>,
     },
-    /// Deliver one context proposal to the context writer.
     ContextPropose {
         actor: crate::authorization::Actor,
         request_id: String,
         proposal: Box<crate::global_context::ContextProposal>,
     },
-    /// Complete coordinator-signed fleet membership. It rides the already
-    /// authenticated federation channel so peer authorization caches receive
-    /// additions and revocations without trusting Cloudflare or the phone that
-    /// may itself have been revoked.
+    /// rides the authenticated federation channel so peer authorization caches receive additions
+    /// and revocations without trusting Cloudflare or a possibly revoked phone.
     FleetMembership {
         signed: Box<crate::cloud_fleet::SignedFleetMembershipV1>,
     },
-    /// The coordinator's last-known answering routes for every machine. This
-    /// is protocol v3 and is sent only after the peer advertised v3 support.
-    /// A new participant connected to an older coordinator never receives the
-    /// frame and keeps an empty cache, preserving the old single-machine
-    /// behavior instead of making federation connectivity fail.
+    /// sent only after the peer advertised v3; an older coordinator never sends it and the
+    /// participant keeps an empty cache.
     FleetEndpoints {
         catalog: Box<FleetEndpointsV1>,
     },
-    /// Sibling pubkey and bearer hashes so a participant can open
-    /// `/federation/terminal` on the session owner. The raw bearer stays on
-    /// the coordinator. An older participant fails to parse this frame and
-    /// drops it, which leaves attach on the coordinator relay.
+    /// the raw bearer stays on the coordinator. an older participant drops this frame, leaving
+    /// attach on the coordinator relay.
     DirectPeers {
         generation: u64,
         peers: Vec<DirectPeerView>,
     },
-    /// The coordinator's fleet share view: its explicit shares plus every
-    /// peer share it knows, each stamped with its owning machine. This is
-    /// protocol v4 and is sent only after the peer advertised v4 support. An
-    /// older participant fails to parse this frame and ignores it, keeping
-    /// the old coordinator-only share list. The participant files each item
-    /// under its owning machine (same retained store as `ShareSync` rows) so
-    /// its local share list stays complete while the link is up and degrades
-    /// through the same grace window when it drops.
+    /// its explicit shares plus every peer share, each stamped with its owning machine (v4, sent
+    /// only after the peer advertised it). the participant files each item under its owning
+    /// machine, so its share list stays complete while the link is up and degrades through the same
+    /// grace window when it drops.
     ShareSnapshot {
         machine_id: String,
         shares: Vec<crate::share::ShareItem>,
     },
-    /// The coordinator's active fleet policies summary, pushed on connect and
-    /// after policy updates so participants can inject standing owner status
-    /// notes and serve policy views locally.
     FleetPolicies {
         summary: crate::fleet_policies::PolicySummary,
     },
-    /// Federated terminal lens — one terminal op from one coordinator-side
-    /// `/ws` client, forwarded to the owning participant. `client_id` names
-    /// the coordinator-side attachment; the participant maintains a synthetic
-    /// local client per id (own viewport slot, own stream baseline) so remote
-    /// viewers get exactly the local `/ws` terminal semantics. Frames flow
-    /// back as [`FedClientMsg::TermStream`]. An old participant fails to
-    /// parse this frame and ignores it; the mobile client then stays on its
-    /// REST snapshot floor — same behavior as before this frame existed.
+    /// one terminal op from one coordinator-side `/ws` client, forwarded to the owner. the
+    /// participant keeps a synthetic local client per `client_id`, so remote viewers get the local
+    /// terminal semantics. frames flow back as [`FedClientMsg::TermStream`]. an old participant
+    /// ignores it and mobile stays on its REST snapshot floor.
     AuthorizedTermCtl {
         actor: crate::authorization::Actor,
         client_id: String,
         session_id: String,
-        // `op` is taken by the enum's internal tag.
         term_op: FedTermOp,
     },
     CommandAck {
@@ -1268,19 +1035,14 @@ pub enum FedServerMsg {
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
-        /// The HTTP status the owner's handler answered a failed lifecycle
-        /// request with. A 4xx is a refusal that started nothing; anything else
-        /// may have started the operation. An old owner omits it, which the
-        /// coordinator reads as an unclassified, possibly started outcome.
+        /// a 4xx is a refusal that started nothing; anything else may have started the operation.
+        /// an old owner omits it, read as unclassified.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_status: Option<u16>,
-        /// For a `Spawn` request, the new session id the participant created.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
-        /// Structured command result. For `Send`, it carries the owning
-        /// daemon's [`crate::delivery::SendDelivery`] so the
-        /// caller surfaces the real status instead of treating a successful
-        /// transport write as delivery.
+        /// for `Send`, the owning daemon's [`crate::delivery::SendDelivery`], so the caller
+        /// surfaces the real status instead of treating a transport write as delivery.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -1293,10 +1055,8 @@ pub enum FedServerMsg {
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
-        /// The owner's structured reason for refusing, when it has one. The
-        /// coordinator routes by session-id ownership, so only the owner can
-        /// answer whether the session exists; this carries that answer instead
-        /// of leaving the boundary to guess a status from prose.
+        /// only the owner can answer whether the session exists; this carries that answer instead
+        /// of leaving the boundary to guess from prose.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_code: Option<DataErrorCode>,
         #[serde(
@@ -1322,11 +1082,9 @@ pub enum FedServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_id: Option<String>,
     },
-    /// The peer was revoked. The participant should stop dialing.
     Kick {
         reason: String,
     },
-    /// R6 token rotation. R5 just logs it.
     Rotate {
         new_token: String,
     },
@@ -1335,9 +1093,8 @@ pub enum FedServerMsg {
     },
 }
 
-/// The semantic flavor of a federation `send` control. `Send` remains the
-/// envelope type so older peers that do not know slash commands still
-/// deserialize the frame and inject the text as a normal send.
+/// `Send` remains the envelope type so older peers that do not know slash commands still inject the
+/// text as a normal send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FedSendKind {
@@ -1353,9 +1110,6 @@ fn is_default_fed_send_kind(kind: &FedSendKind) -> bool {
     *kind == FedSendKind::Send
 }
 
-/// The control half of a `command` frame — what a UI `send` /
-/// slash-command / `answer` / `term.input` looks like once routed
-/// coordinator -> participant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FedCommand {
@@ -1372,18 +1126,13 @@ pub enum FedCommand {
             skip_serializing_if = "is_default_fed_send_kind"
         )]
         control_kind: FedSendKind,
-        /// Mail delivery priority, preserved across the peer hop.
         #[serde(default)]
         priority: crate::delivery::SendPriority,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bypass_attached_human: bool,
-        /// The sender passed `--wake-cold`, so the owning peer delivers to a
-        /// session idle past the prompt-cache window. Older peers omit it and
-        /// read as no override.
+        /// older peers omit it and read as no override.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         wake_cold: bool,
-        /// A person's mailbox hold, carried to the owning peer. Older peers
-        /// omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hold: Option<crate::delivery::SendHold>,
     },
@@ -1411,10 +1160,7 @@ pub enum FedCommand {
     Pause {
         op: crate::pause::PauseOp,
     },
-    /// Remove a session from its parent so it becomes a root (the federated
-    /// twin of `tm session parent --root`, routed by the detach HTTP handler).
     Detach,
-    /// Take a person's still-waiting send back out of the session's mailbox.
     Withdraw {
         client_message_id: String,
     },
@@ -1428,8 +1174,6 @@ fn default_enter() -> bool {
     true
 }
 
-/// What `tm run` needs, marshalled for federation. Runner and agent
-/// resolution happens on the machine that launches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnSpec {
     #[serde(flatten)]
@@ -1438,30 +1182,21 @@ pub struct SpawnSpec {
     pub early_receipt: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_files: Vec<crate::commands::spawn_files::CarriedFile>,
-    /// Home-relative prompt reference paths (never bytes) for preview-only
-    /// checkout preflight. The real launch carries `carried_files` with bytes
-    /// and ignores this; the preview carries this and refuses `carried_files`.
+    /// the real launch carries `carried_files` with bytes and ignores this; the preview carries
+    /// this and refuses `carried_files`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_paths: Vec<String>,
     pub actor: crate::authorization::Actor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Session whose worker tree owns this launch. Preserved across federation
-    /// so remote spawns and resumed sessions remain in the original tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// launching session for finish notices, independent of stop ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_id: Option<String>,
-    /// Daemon-attested privilege facts about the originating session, for the
-    /// target's root gate. Attached by the routing daemon from the
-    /// authenticated actor or the spawner's daemon-owned record, never from
-    /// client input, and preserved across hops. Absent from older senders,
-    /// which keep today's deny-unknown behavior on the target.
+    /// attached by the routing daemon from the authenticated actor or the spawner's record, never
+    /// from client input. absent from older senders, which keep deny-unknown on the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privilege_origin: Option<crate::policy::PrivilegeOrigin>,
-    /// Re-adopt an ended Team Machine session id when the harness is relaunched
-    /// through its native resume command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_session_id: Option<String>,
     pub command: Vec<String>,
@@ -1475,78 +1210,54 @@ pub struct SpawnSpec {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub sidecars_off: bool,
-    /// suppress the automatic child completion message requested by its parent.
     #[serde(default)]
     pub finish_notice_muted: bool,
     #[serde(default)]
     pub lifecycle_managed: bool,
-    /// Extra env injected into the harness at launch (custom-harness spawns).
-    /// Values carry the `!cmd` indirection unresolved so a secret resolves on
-    /// the machine that runs the harness, not on the coordinator.
+    /// values carry the `!cmd` indirection unresolved so a secret resolves on the machine that runs
+    /// the harness.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub env: std::collections::BTreeMap<String, String>,
-    /// Machine-level model rules inherited from the daemon that originated
-    /// this request. The target enforces these after resolving its local
-    /// recipe, in addition to its own machine policy.
+    /// the target enforces these after resolving its local recipe, in addition to its own machine
+    /// policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_blocked_models: Vec<crate::policy::BlockedModelRule>,
-    /// Machine-level tier rules inherited from the originating daemon, like
-    /// `source_blocked_models`. The target enforces these after resolving its
-    /// local recipe; only a human actor bypasses on the target.
+    /// only a human actor bypasses on the target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_tier_rules: Vec<crate::policy::TierRule>,
-    /// The originating daemon's configured size ladder and the caller agent
-    /// session's rung on it, so the target applies the same relative
-    /// documented-authority cap the source applied. Absent from older
-    /// callers, whose rules carry no cap to apply here.
+    /// so the target applies the same relative documented-authority cap the source applied. absent
+    /// from older callers, whose rules carry no cap.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_tier_sizes: Vec<crate::policy::ModelSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_tier_caller_size: Option<usize>,
-    /// Home directory of the daemon that originated this request. The target
-    /// moves a cwd under it onto its own home, so a spawn from `~/project`
-    /// lands in the same project on a peer whose user home differs.
+    /// the target moves a cwd under it onto its own home, so a spawn from `~/project` lands in the
+    /// same project on a peer whose user home differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_home: Option<String>,
-    /// Caller-derived cross-machine project identity (root commit + path
-    /// inside the repo). The target maps it onto its own checkout of the
-    /// same project, so a spawn lands in the same project even when the
-    /// caller path exists nowhere on the target. Wins over the home-relative
-    /// mapping when it resolves; absent from older callers.
+    /// the target maps it onto its own checkout of the same project; wins over the home-relative
+    /// mapping when it resolves. absent from older callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<crate::projects::ProjectIdentity>,
-    /// The caller sent its own implicit cwd (no `--cwd`) rather than an
-    /// explicitly requested peer path. The target maps an implicit cwd onto
-    /// its own checkout by `project`, or onto its home when the caller cwd
-    /// is outside a project and the mapped path is missing here. An
-    /// explicit `--cwd` keeps exact semantics and a missing directory fails
-    /// loudly. Absent from older callers, which keep the strict behavior.
+    /// the caller sent its own implicit cwd (no `--cwd`). the target maps it by `project`, or onto
+    /// its home when the caller cwd is outside a project and the mapped path is missing. an
+    /// explicit `--cwd` keeps exact semantics and a missing directory fails loudly.
     #[serde(default)]
     pub cwd_implicit: bool,
-    /// The cwd came from `exec --cwd` and names a path on the target peer:
-    /// the target validates it literally, with no home-relative or project
-    /// mapping, and the sender carries no project identity for it. Absent
-    /// from older callers, which keep the previous mapping behavior.
+    /// names a path on the target peer: validated literally, with no home-relative or project
+    /// mapping. absent from older callers.
     #[serde(default)]
     pub exec_explicit_cwd: bool,
-    /// Piped caller stdin for an explicit exec command, base64-encoded and
-    /// capped at 1 MiB. The launching machine stages it to a temp file the
-    /// command's shell redirects its stdin from. Absent from older callers,
-    /// which keep the EOF behavior.
+    /// base64, capped at 1 MiB; staged to a temp file the command's shell redirects stdin from.
+    /// absent from older callers, which keep the EOF behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_b64: Option<String>,
-    /// The pty captures output bytes verbatim (no ONLCR translation) for a
-    /// waited inline command. Absent from older callers, which keep cooked
-    /// captures.
     #[serde(default)]
     pub pty_raw_output: bool,
-    /// The spawner's copy of the task record (its on-disk file form), carried
-    /// so a spawn resolves a task the spawner can see even before lane sync
-    /// pushes the ref to the peer. Ignored when the target lane already holds
-    /// the task, and validated (parsed, id-matched) before use.
+    /// carried so a spawn resolves a task the spawner can see before lane sync pushes it. ignored
+    /// when the target lane already holds the task; validated before use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_record: Option<String>,
-    /// Unique launch token for correlating lost spawn replies across network drops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_token: Option<String>,
 }
@@ -1565,21 +1276,16 @@ impl std::ops::DerefMut for SpawnSpec {
     }
 }
 
-/// A remote lifecycle action over federation (roles.md §7) — the federation
-/// twin of the local `interrupt`/`continue`/`stop`/`finish` control verbs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LifecycleAction {
     Stop,
-    /// Stop the session and leave its descendants running as roots: a
-    /// finished `tm exec` closes this way so a worker its command launched
-    /// survives. a separate variant, not a field on `Stop`: an older owner
-    /// drops the unknown frame instead of reading it as a cascading stop.
+    /// a finished `tm exec` closes this way so a worker its command launched survives. a separate
+    /// variant, not a field on `Stop`: an older owner drops the unknown frame instead of reading it
+    /// as a cascading stop.
     StopPreservingChildren,
-    /// Stop with the caller's explicit orphaning intent (`--successor` or
-    /// `--orphan-ok`), so the owner's guard sees what the caller approved
-    /// instead of refusing it. a separate variant for the same reason as
-    /// `StopPreservingChildren`; sent only when intent is present.
+    /// so the owner's guard sees what the caller approved. a separate variant for the same reason;
+    /// sent only when intent is present.
     StopWithIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -1589,7 +1295,6 @@ pub enum LifecycleAction {
         orphan_ok: bool,
     },
     Interrupt,
-    /// Respawn the session on its owner; the ack payload is the `RespawnResult`.
     Respawn {
         body: Box<crate::commands::respawn::RespawnDaemonRequest>,
     },
@@ -1597,10 +1302,6 @@ pub enum LifecycleAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
-    /// Run `tm finish` on the session's owner. `caller` is the invoking
-    /// session when the coordinator could not derive it from a forwarded
-    /// session actor (a machine-authenticated CLI), so the owner records and
-    /// notifies exactly as the caller's own local finish would.
     Finish {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
@@ -1615,12 +1316,9 @@ pub enum LifecycleAction {
     },
 }
 
-/// A structured refusal on the federated data lane, distinguishable from a
-/// transport failure without parsing the owner's message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataErrorCode {
-    /// The owner holds no session with this id, live or archived.
     SessionNotFound,
 }
 
@@ -1628,89 +1326,49 @@ pub enum DataErrorCode {
 #[serde(rename_all = "snake_case")]
 pub enum DataRequestKind {
     Context,
-    /// One session's metadata view, rendered by the daemon that owns it. The
-    /// coordinator's peer mirror carries only live sessions, so this is how an
-    /// ended remote session still resolves to a view.
+    /// the coordinator's peer mirror carries only live sessions, so this is how an ended remote
+    /// session still resolves to a view.
     SessionView,
-    /// Machine-local live + archived session projection. The coordinator uses
-    /// this instead of its intentionally-live-only peer mirror when a caller
-    /// explicitly targets one machine's history.
+    /// used instead of the live-only peer mirror when a caller targets one machine's history.
     SessionList,
-    /// Machine-local full-text projection. The owner reads its own session
-    /// stores and returns only bounded [`SearchHit`](crate::commands::search::SearchHit)
-    /// snippets; raw transcripts never cross the link.
+    /// raw transcripts never cross the link.
     Search,
-    /// Machine-local Git drift projection. The owner executes bounded Git
-    /// metadata commands and returns no diffs, file bodies, or repository data.
     Drift,
     Usage,
     Accounts,
     Transcript,
     Turns,
-    /// Owner-side final assistant output. The owner extracts [`crate::turns::FinalOutput`]
-    /// locally so full turn histories never cross the federation link.
     Output,
     Changes,
-    /// One session tree's uncommitted files and attributed commits, built by
-    /// the owner from its own descendant projection.
     SessionGit,
     Handoff,
     WorkflowCatalog,
     WorkflowStart,
     WorkflowStatus,
-    /// Change a live session's configured runner settings without replacing
-    /// the harness process.
     SessionSettings,
-    /// bind an existing live worker after coordinator-serialized fleet checks.
     AgentAdopt,
-    /// apply a coordinator-serialized parent change to a session record owned
-    /// by this machine. the coordinator has already validated the complete
-    /// fleet parent chain before this reaches the owner.
+    /// the coordinator has already validated the fleet parent chain before this reaches the owner.
     #[serde(rename = "move")]
     Reparent,
-    /// Internal durable-write into a peer's mailbox store — `handoff`'s remote
-    /// path recording the canonical handoff copy. Not a public mail surface.
     MailSend,
-    /// Store one mobile image attachment on the daemon that owns the target
-    /// session. `params` carries the original filename and base64 bytes. This
-    /// is a write on the authenticated data lane, and the returned path is
-    /// local to the session owner.
+    /// `params` carries the original filename and base64 bytes; the returned path is local to the
+    /// owner.
     AttachmentUpload,
     Timeline,
-    /// Resolve one compact transcript-part source range against the owner's
-    /// durable event log. The default projection carries only references.
     TranscriptDetail,
-    /// Render the owner's complete recognized conversation as deterministic,
-    /// redacted Markdown or JSON.
     ConversationExport,
     Diff,
-    /// a read-only terminal-grid snapshot for explicit snapshot requests.
-    /// live terminal streams use [`FedServerMsg::AuthorizedTermCtl`] and
-    /// [`FedClientMsg::TermStream`].
     TerminalSnapshot,
-    /// Resolve a selector-only spawn plan on the machine that would run it,
-    /// without launching. `params` is the target's `SpawnPreviewBody`. This
-    /// travels the same lane as the spawn it previews, so a dry-run reaches
-    /// every peer a real launch can.
+    /// travels the same lane as the spawn it previews, so a dry-run reaches every peer a real
+    /// launch can.
     SpawnPreview,
-    /// Whether the answering machine holds an open `tm wait` addressed to
-    /// `session_id`: a Running job whose supervisor is alive. The finish
-    /// backstop asks every machine this (fanned out by the coordinator) so
-    /// an idle session that is really waiting on slow work elsewhere is
-    /// never marked finished. Read-only, one boolean out.
+    /// the finish backstop asks every machine this so an idle session really waiting on slow work
+    /// elsewhere is never marked finished. read-only, one boolean out.
     WaitsOpen,
-    /// List one explicit folder share on its owning participant. `params`
-    /// carries the durable `share_id` and an optional relative `path`.
     ShareBrowse,
-    /// Read one explicit file share (or a file below a folder share) on its
-    /// owning participant. `params` may bound the read with `offset` and
-    /// `max_bytes`; the payload is MIME metadata plus one base64 chunk.
     ShareView,
 }
 
-/// One federated terminal-lens op (`FedServerMsg::AuthorizedTermCtl`). Mirrors the
-/// local `/ws` terminal ops one-to-one so the participant can drive the same
-/// handlers a local client does.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FedTermOp {
@@ -1759,9 +1417,7 @@ pub enum MachineAction {
         runtime_sha256: String,
         runtime_bytes: u64,
     },
-    /// Set one account's status or per-agent disables on this machine, or clear
-    /// every paused account when `all` is set. Account status is per-machine
-    /// state, so a change cleared on one box stays in force on every other one
+    /// account status is per-machine state, so a change on one box stays in force on every other
     /// until something carries it across.
     SetAccountStatus {
         provider: Option<String>,
@@ -1774,99 +1430,69 @@ pub enum MachineAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disabled_agents: Option<Vec<String>>,
     },
-    /// Store a quota refusal another machine's session just hit, so routing
-    /// here skips the account until its reset too. Stored, never re-shared.
     RecordQuotaRefusal {
         provider: String,
         account: String,
         refusal: crate::accounts::QuotaRefusal,
     },
-    /// Exchange paid-runner balance holds and account quota clears, including
-    /// updates a peer missed while disconnected.
     SyncRunnerBalance {
         #[serde(flatten)]
         quota: Box<crate::accounts::QuotaState>,
     },
-    /// Merge a peer's operator pause and unpause decisions, newest per account
-    /// winning, and answer with this machine's. The coordinator runs one with
-    /// every peer that connects, so a machine offline during a fleet pause
-    /// still converges.
+    /// the coordinator runs one with every peer that connects, so a machine offline during a fleet
+    /// pause still converges.
     SyncAccountPauses {
         decisions: Vec<crate::accounts::PauseDecision>,
     },
-    /// Answer a codex refresh for a vault-synced login on the context writer,
-    /// the one machine that refreshes it upstream (`crate::codex_refresh`).
     CodexRefresh {
         request: Box<crate::codex_refresh::RefreshRequest>,
     },
-    /// Store an account measurement another machine's refresh just took, so
-    /// routing here sees the same provider quota. Stored, never re-shared.
     RecordAccountMeasurement {
         provider: String,
         account: String,
-        // boxed: the snapshot would make it the largest variant of every
-        // machine request. serde writes a box as its contents.
+        // boxed so the snapshot does not make it the largest variant.
         snapshot: Box<crate::accounts::AccountStatusSnapshot>,
     },
-    /// Report this machine's project + worktree inventory so the coordinator
-    /// can mirror peer checkouts into Zero (machine picker, trees sidebar)
-    /// even while the peer has no live sessions.
+    /// lets the coordinator mirror peer checkouts into Zero even while the peer has no live
+    /// sessions.
     Inventory {
-        /// digest of the agent catalogs the coordinator already holds. an
-        /// owner whose catalogs still hash to it leaves them out: they are
-        /// ~700 KB of the answer, pulled every 30s per peer, and change only
-        /// with configuration. absent (an older coordinator) gets them always.
+        /// digest of the agent catalogs the coordinator already holds. an owner whose catalogs
+        /// still hash to it leaves them out (~700 KB pulled every 30s per peer). absent (an older
+        /// coordinator) gets them always.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known_catalogs_digest: Option<String>,
     },
-    /// Report only the routes this machine has just verified answer. Protocol
-    /// v3 coordinators send this only to peers that advertised v3 support, so
-    /// a pre-v3 participant never has to parse the unknown action.
+    /// v3 coordinators send this only to peers that advertised v3.
     Endpoints,
-    /// Resolve the active revision, candidate errors, and optional origin
-    /// explanation from one snapshot on this machine.
     ConfigStatus {
         cwd: Option<String>,
         path: Option<String>,
     },
-    /// resolve this machine's public runner catalog for one cwd.
     Runners {
         cwd: Option<String>,
     },
-    /// resolve this machine's canonical agent catalog for one cwd.
     Agents {
         cwd: Option<String>,
     },
-    /// Read one attachment from its owning machine. The participant resolves
-    /// the persisted owner metadata and authorizes the forwarded actor against
-    /// that session before returning any bytes.
     AttachmentRead {
         attachment_id: String,
     },
     TaskSlotPreview {
         lane: String,
-        /// an unsaved rule to preview instead of the lane's saved one
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         release_series: Vec<String>,
     },
-    /// Report this machine's own view of its managed context: which commit it
-    /// actually applied and whether its managed files still match. The
-    /// coordinator's deployment record says only what it believes it sent, so
-    /// a peer that was never deployed to, rolled back, or locally edited is
-    /// invisible without asking the peer itself.
+    /// the coordinator's deployment record says only what it believes it sent, so a peer never
+    /// deployed to, rolled back or locally edited is invisible without asking the peer.
     ContextState,
     ContextProposal {
         target: String,
     },
-    /// Deliver an encrypted account credential save to the context writer,
-    /// which validates and stores it. Any machine reaches the writer this way,
-    /// whether or not the cloud writer is on.
     AccountCredentialSave {
         change: Box<crate::account_credentials::CredentialChange>,
     },
-    /// One step of carrying a session to another machine (`tm session respawn --resume --machine`, `crate::session_move`).
     SessionMove {
         action: crate::session_move::SessionMoveAction,
     },
@@ -1879,12 +1505,6 @@ pub enum PeerUpdateArtifact {
     Runtime,
 }
 
-// ===========================================================================
-// pairing (remote.md §7 "pairing flow")
-// ===========================================================================
-
-/// A one-shot pairing token minted by `tm machine network invite`. The
-/// coordinator holds these in memory; `POST /pair/<token>` consumes one.
 #[derive(Debug, Clone)]
 pub struct PairToken {
     pub token: String,
@@ -1893,7 +1513,6 @@ pub struct PairToken {
 }
 
 impl PairToken {
-    /// Mint a one-shot token valid for `ttl`.
     pub fn mint(label: String, ttl: Duration) -> PairToken {
         let now = crate::session::now_ms();
         PairToken {
@@ -1908,37 +1527,27 @@ impl PairToken {
     }
 }
 
-/// The body a joining machine POSTs to `/pair/<token>`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PairRequestBody {
     pub machine_id: String,
     pub label: String,
-    /// The machine's mnemonic preference. The coordinator may replace it when
-    /// no compact ids exist yet and another machine permanently owns it.
     #[serde(default)]
     pub session_prefix: String,
     #[serde(default)]
     pub session_prefix_locked: bool,
-    /// base64 of the joiner's ed25519 public key.
     pub pubkey: String,
-    /// Versioned X25519 public-key request, bound to this pairing transcript
-    /// by the joiner's Ed25519 identity.
     pub encryption_enrollment: EncryptionEnrollmentRequestV1,
 }
 
-/// What the coordinator returns on a successful `/pair/<token>`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PairResponseBody {
     pub network_id: String,
     pub machine_token: String,
     pub trust_fingerprint: String,
     pub session_prefix: String,
-    /// Public pending/active enrollment state. This never contains a private
-    /// device key, plaintext content key, or wrapped content key.
     pub encryption_enrollment: EncryptionEnrollmentRecordV1,
 }
 
-/// The lifecycle state of one device's public encryption enrollment record.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionEnrollmentState {
@@ -1946,32 +1555,22 @@ pub enum EncryptionEnrollmentState {
     Active,
 }
 
-/// The signed encryption portion of a pairing request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct EncryptionEnrollmentRequestV1 {
     pub version: u8,
     pub algorithm: crate::machine::EncryptionKeyAlgorithm,
     pub network_id: String,
-    /// Unpadded base64url of the device's 32-byte X25519 public key.
     pub public_key: String,
-    /// Unpadded base64url SHA-256 of the one-shot pairing token. This can be
-    /// retained as transcript evidence without retaining the bearer itself.
     pub pairing_challenge: String,
-    /// Base64 Ed25519 signature over [`pairing_transcript_hash_v1`].
     pub identity_signature: String,
 }
 
-/// Stable public record shared by pair responses, participant network state,
-/// coordinator peer state, and the future client enrollment lane.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct EncryptionEnrollmentRecordV1 {
     pub version: u8,
     pub request_id: String,
     pub algorithm: crate::machine::EncryptionKeyAlgorithm,
-    /// Unpadded base64url of the device's 32-byte X25519 public key.
     pub public_key: String,
-    /// No current epoch exists until a content key has been created and
-    /// wrapped by an already-active client.
     pub current_epoch: Option<u64>,
     pub state: EncryptionEnrollmentState,
     pub pairing_challenge: String,
@@ -1979,8 +1578,6 @@ pub struct EncryptionEnrollmentRecordV1 {
 }
 
 impl EncryptionEnrollmentRequestV1 {
-    /// Verify protocol shape, pairing challenge, X25519 public key, and the
-    /// Ed25519 identity signature binding every transcript field.
     pub fn verify(
         &self,
         expected_network_id: &str,
@@ -2024,8 +1621,6 @@ impl EncryptionEnrollmentRequestV1 {
 }
 
 impl EncryptionEnrollmentRecordV1 {
-    /// Confirm that a pairing response describes the same signed device key
-    /// that the participant submitted.
     pub fn matches_request(&self, request: &EncryptionEnrollmentRequestV1) -> bool {
         self.version == request.version
             && self.algorithm == request.algorithm
@@ -2036,15 +1631,12 @@ impl EncryptionEnrollmentRecordV1 {
     }
 }
 
-/// The non-secret pairing challenge retained in enrollment records.
 pub fn pairing_challenge_v1(pairing_token: &str) -> String {
     URL_SAFE_NO_PAD.encode(
         aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, pairing_token.as_bytes()).as_ref(),
     )
 }
 
-/// Domain-separated, length-prefixed pairing transcript digest signed by the
-/// joining machine's existing Ed25519 identity.
 pub fn pairing_transcript_hash_v1(
     network_id: &str,
     machine_id: &str,
@@ -2085,11 +1677,6 @@ fn validate_x25519_public_key(public_key: &str) -> Result<()> {
     Ok(())
 }
 
-// ===========================================================================
-// crypto-lite helpers
-// ===========================================================================
-
-/// A lowercase-hex random string of `bytes` bytes of entropy.
 pub fn random_hex(bytes: usize) -> String {
     let mut out = String::with_capacity(bytes * 2);
     for _ in 0..bytes {
@@ -2099,33 +1686,27 @@ pub fn random_hex(bytes: usize) -> String {
     out
 }
 
-/// sha256 of `input`, lowercase hex. Used to store a token *hash* on the
-/// coordinator (never the bearer plaintext) and to derive the coordinator
-/// pubkey trust fingerprint.
+/// used to store a token hash on the coordinator (never the plaintext) and to derive the trust
+/// fingerprint.
 pub fn sha256_hex(input: &[u8]) -> String {
     crate::crypto::sha256_hex(input)
 }
 
-/// native os this binary was built for, e.g. `macos` or `linux`.
 pub fn native_target_os() -> &'static str {
     std::env::consts::OS
 }
 
-/// native cpu architecture this binary was built for, e.g. `aarch64` or `x86_64`.
 pub fn native_target_arch() -> &'static str {
     std::env::consts::ARCH
 }
 
-/// os family a compiled executable runs on, read from its magic bytes: ELF is
-/// `linux`, thin or fat Mach-O is `macos`. `None` for anything shorter than a
-/// header or in an unrecognized format; the target comparison refuses unknown
-/// rather than authorizing it.
+/// an unknown format returns `None`; the target comparison refuses unknown rather than authorizing
+/// it.
 pub fn executable_target_os(bytes: &[u8]) -> Option<&'static str> {
     let magic = bytes.get(..4)?;
     if magic == [0x7f, b'E', b'L', b'F'] {
         return Some("linux");
     }
-    // thin Mach-O (32/64-bit, either endianness) and fat binaries.
     if matches!(
         magic,
         [0xfe, 0xed, 0xfa, 0xce]
@@ -2141,11 +1722,8 @@ pub fn executable_target_os(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// cpu architecture a compiled executable runs on, currently recognized for
-/// ELF only via its `e_machine` field. Mach-O reports `None`: its arch stays
-/// with the receiver's `lipo` check, which also covers fat binaries carrying
-/// several architectures. the target comparison tolerates that one unknown
-/// and refuses every other.
+/// currently ELF only, via `e_machine`. Mach-O reports `None`: its arch stays with the receiver's
+/// `lipo` check, which covers fat binaries; the comparison tolerates that one unknown.
 pub fn executable_target_arch(bytes: &[u8]) -> Option<&'static str> {
     if bytes.get(..4)? != [0x7f, b'E', b'L', b'F'] {
         return None;
@@ -2162,14 +1740,10 @@ pub fn executable_target_arch(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// compare a peer's advertised os/arch against a candidate binary's os/arch.
-/// the peer must be fully known: a peer that predates target advertisement
-/// reports neither field, and its receiver predates the executable check too,
-/// so unknown peer identity refuses rather than passing through. the peer
-/// bootstraps natively once, then rejoins fleet updates with an advertised
-/// target. the one tolerated unknown is a Mach-O candidate's arch, which the
-/// receiver's `lipo` check verifies before anything executes; an ELF
-/// candidate with an unrecognized architecture still refuses.
+/// the peer must be fully known: a peer that predates target advertisement reports neither field
+/// and its receiver predates the executable check too, so unknown peer identity refuses. the one
+/// tolerated unknown is a Mach-O candidate's arch, which the receiver's `lipo` check verifies
+/// before anything executes.
 pub fn peer_target_refusal(
     peer_os: Option<&str>,
     peer_arch: Option<&str>,
@@ -2196,7 +1770,6 @@ pub fn peer_target_refusal(
         Some(arch) => Some(format!(
             "needs a {peer_os}/{peer_arch} artifact; the candidate was built for {candidate_os}/{arch}"
         )),
-        // Mach-O only: the receiver's lipo check owns this architecture.
         None if candidate_os == "macos" => None,
         None => Some(unknown_target_refusal(
             Some(peer_os),
@@ -2227,54 +1800,29 @@ fn unknown_target_refusal(
     )
 }
 
-// ===========================================================================
-// coordinator-side: PeerFanout
-// ===========================================================================
-
-/// The coordinator's in-memory mirror of one connected peer.
-///
-/// Holds an outbound channel to that peer's `/federation` WS (for routing
-/// UI commands back), the set of mirrored remote sessions, and liveness.
-/// `event` frames received from the peer are forwarded into the
-/// coordinator's broadcast bus.
+/// holds an outbound channel to the peer's `/federation` WS, the mirrored remote sessions, and
+/// liveness. `event` frames from the peer are forwarded into the coordinator's broadcast bus.
 pub struct PeerFanout {
     pub machine_id: String,
     pub session_prefix: String,
-    /// Display label, coordinator-authoritative. Mutable so a live rename
-    /// shows up without waiting for a reconnect.
     label: std::sync::Mutex<String>,
     pub team_machine_version: Option<String>,
-    /// Bulk outbound: data reads, snapshots, and other large frames.
     pub outbound: tokio::sync::mpsc::Sender<FedServerMsg>,
-    /// Control outbound: stop/move/spawn/command/lifecycle. A full bulk
-    /// queue must not delay these, or a remote stop hangs until the bulk
-    /// drain finishes and the CLI times out while the owner never saw it.
+    /// a full bulk queue must not delay stop/move/spawn/command/lifecycle, or a remote stop hangs
+    /// while the owner never saw it.
     pub control: tokio::sync::mpsc::Sender<FedServerMsg>,
-    /// Remote sessions mirrored from this peer, keyed by session id.
     pub sessions: RwLock<HashMap<String, SessionRecord>>,
-    /// Explicit share metadata mirrored from this peer. Bodies remain on the
-    /// peer and are fetched only through `DataRequestKind::Share*`.
     pub shares: RwLock<HashMap<String, crate::share::ShareItem>>,
-    /// Last-seq seen per remote session — persisted as the resume cursor.
     pub cursors: Mutex<PeerCursors>,
-    /// Last frame received from the peer; staleness marks it offline.
     pub last_seen_ms: std::sync::atomic::AtomicU64,
-    /// Latest peer load snapshot, seeded by hello and refreshed by ping.
     pub load: std::sync::Mutex<Option<crate::machine::MachineLoad>>,
-    /// Latest small owner-computed PTY retention report.
     pub retention: std::sync::Mutex<Option<crate::retention::RetentionReport>>,
-    /// sequence mode declared by this peer's hello frame.
     pub event_seq_mode: FedEventSeqMode,
-    /// Newest federation generation advertised by this connection. It starts
-    /// at legacy for constructors outside the handshake and is set from the
-    /// authenticated hello before the peer is registered.
     protocol_version: std::sync::atomic::AtomicU32,
-    /// Pending `command` request_ids -> a oneshot the REST handler awaits.
     pub pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<FedServerMsg>>>,
     connected: std::sync::atomic::AtomicBool,
-    /// Whether this connection has delivered a full `SessionSync`. Until it
-    /// has, `sessions` holds only what arrived since the reconnect, so rows
-    /// missing from it are not evidence those sessions ended.
+    /// until a full `SessionSync` arrives, `sessions` holds only what came since the reconnect, so
+    /// missing rows are not evidence those sessions ended.
     synced: std::sync::atomic::AtomicBool,
 }
 
@@ -2356,7 +1904,6 @@ impl PeerFanout {
         self.synced.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// A peer is considered offline if no frame has arrived recently.
     pub fn is_online(&self) -> bool {
         if !self.connected.load(std::sync::atomic::Ordering::SeqCst) {
             return false;
@@ -2444,8 +1991,8 @@ impl PeerFanout {
             >= FEDERATION_PROTOCOL_FLEET_POLICIES
     }
 
-    /// returns true when the peer's reported window summary changed so the
-    /// coordinator invalidates its cached fleet placement snapshot at once.
+    /// true when the reported window summary changed, so the coordinator invalidates its cached
+    /// placement snapshot.
     pub fn set_load(&self, load: Option<crate::machine::MachineLoad>) -> bool {
         let Ok(mut latest) = self.load.lock() else {
             return false;
@@ -2488,10 +2035,8 @@ impl PeerFanout {
         }
     }
 
-    /// Record the latest seq for a remote session. The update is in memory;
-    /// [`Self::flush_cursors`] makes it durable. The cursor is a resume hint
-    /// whose replay is idempotent per (session, seq), so batching the write
-    /// costs a little re-delivery after a hard crash and nothing otherwise.
+    /// in memory; [`Self::flush_cursors`] makes it durable. replay is idempotent per (session,
+    /// seq), so batching costs a little re-delivery after a hard crash.
     pub async fn note_seq(&self, session_id: &str, seq: u64) {
         let mut guard = self.cursors.lock().await;
         let cursors = &mut *guard;
@@ -2506,8 +2051,6 @@ impl PeerFanout {
         }
     }
 
-    /// Persist the cursors that moved since the last flush. The write runs on
-    /// the blocking pool: it is file I/O, and callers are async.
     pub async fn flush_cursors(&self) {
         let Some(write) = self.cursors.lock().await.take_write() else {
             return;
@@ -2519,16 +2062,15 @@ impl PeerFanout {
         })
         .await;
         if !matches!(persisted, Ok(Ok(()))) {
-            // a lost cursor only costs re-delivery, but a busy disk is no
-            // reason to drop it: the next flush rewrites the whole map.
+            // a lost cursor only costs re-delivery, but a busy disk is no reason to drop it: the
+            // next flush rewrites the whole map.
             self.cursors.lock().await.rewrite = true;
         }
     }
 }
 
-/// Bytes one peer sent per frame op, reported once a window. A link that
-/// carries more than [`RX_REPORT_MIN_BYTES`] in a window logs one line naming
-/// its heaviest ops; a quiet link logs nothing.
+/// a link carrying more than [`RX_REPORT_MIN_BYTES`] in a window logs one line naming its heaviest
+/// ops.
 pub const RX_REPORT_WINDOW: Duration = Duration::from_secs(60);
 pub const RX_REPORT_MIN_BYTES: u64 = 1_000_000;
 
@@ -2540,13 +2082,10 @@ pub struct RxTally {
 }
 
 impl RxTally {
-    /// Count one frame. Returns the finished window's summary when the window
-    /// has elapsed and it carried enough to be worth a line.
     pub fn note(&mut self, frame: &str, now_ms: u64) -> Option<String> {
         self.note_sized(frame_op(frame), frame.len() as u64, now_ms)
     }
 
-    /// Count `bytes` under `key`, for a caller that already knows what it sent.
     pub fn note_sized(&mut self, key: &str, bytes: u64, now_ms: u64) -> Option<String> {
         if self.window_started_ms == 0 {
             self.window_started_ms = now_ms;
@@ -2580,8 +2119,7 @@ impl RxTally {
     }
 }
 
-/// The `op` tag of a federation frame. serde writes the internal tag first,
-/// so this reads only the frame's head instead of parsing the whole body.
+/// serde writes the internal tag first, so this reads only the frame's head.
 fn frame_op(frame: &str) -> &str {
     let head = &frame[..frame.floor_char_boundary(64)];
     head.find("\"op\":\"")
@@ -2611,66 +2149,42 @@ pub fn is_peer_ack(frame: &str) -> bool {
         .is_ok_and(|envelope| !matches!(envelope.op, PeerOp::Client))
 }
 
-/// A peer with no frame within this window is treated as offline (greyed
-/// out in the UI). Generous enough that a `ping` every 15s keeps it alive.
+/// generous enough that a `ping` every 15s keeps it alive.
 pub const PEER_OFFLINE_MS: u64 = 45_000;
 
 pub(crate) const MAX_PEER_TOKEN_AGE_MS: u64 = 12 * 60 * 60 * 1_000;
 
-/// The signed-`hello` challenge is rejected if its `signed_at_ms` is more
-/// than this far from the coordinator's clock — a replay/skew guard.
 pub const HELLO_SKEW_TOLERANCE_MS: u64 = 5 * 60 * 1_000;
 
 pub const MACHINE_ID_HEADER: &str = "x-team-machine-machine-id";
 pub const MACHINE_TOKEN_HEADER: &str = "x-team-machine-machine-token";
 pub const MACHINE_SIGNED_AT_HEADER: &str = "x-team-machine-machine-signed-at";
 pub const MACHINE_SIGNATURE_HEADER: &str = "x-team-machine-machine-signature";
-/// Comma-separated LAN IPv4s of the coordinator, sent on paired-machine
-/// REST responses so a participant on the same network can route direct
-/// instead of through the tailnet. Same contents as `HelloAck`'s
-/// `coordinator_lan`, which serves the daemon's peer socket.
+/// sent on paired-machine REST responses so a participant on the same network can route direct
+/// instead of through the tailnet.
 pub const COORDINATOR_LAN_HEADER: &str = "x-team-machine-coordinator-lan";
-/// Budget per cached LAN URL when selecting a coordinator route. A live
-/// LAN answers in milliseconds; anything slower is a stale cache entry
-/// (DHCP move, left the network) and must fail fast to the tailnet URL.
+/// a live LAN answers in milliseconds; anything slower is a stale cache entry and must fail fast to
+/// the tailnet URL.
 pub const LAN_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-/// Budget per cached LAN URL when dialing the coordinator WebSocket: TCP
-/// connect plus the HTTP upgrade on a live LAN is milliseconds.
 pub const LAN_DIAL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// The canonical byte string a participant signs in its `hello` and the
-/// coordinator verifies. Binding the machine id, the presented token, and
-/// a timestamp means a captured signature cannot be replayed against a
-/// different identity, a rotated token, or a stale clock window.
+/// binding the machine id, the presented token and a timestamp means a captured signature cannot be
+/// replayed against a different identity, a rotated token or a stale clock window.
 pub fn hello_signing_payload(machine_id: &str, token: &str, signed_at_ms: u64) -> Vec<u8> {
     format!("team-machine-federation-hello\n{machine_id}\n{token}\n{signed_at_ms}").into_bytes()
 }
 
-/// The coordinator's registry of connected peers, keyed by machine id.
 pub type PeerRegistry = Arc<RwLock<HashMap<String, Arc<PeerFanout>>>>;
 
-// ===========================================================================
-// coordinator-side: handle one inbound /federation connection
-// ===========================================================================
-
-/// Outcome of authenticating a `hello` frame against the peers directory.
 pub enum HelloAuth {
-    /// Identity proven, bearer matched, timestamp fresh — the peer record.
     Ok(PeerRecord),
-    /// No `peers/<id>.json` — the machine was never paired, or was kicked.
     Unknown,
-    /// The presented bearer does not hash to the stored `token_hash`
-    /// (stale after a rotation, or simply wrong).
     BadToken,
-    /// The ed25519 signature did not verify against the peer's stored
-    /// pubkey — the `hello` was forged or tampered with.
     BadSignature,
-    /// `signed_at_ms` is too far from the coordinator clock (replay/skew).
     StaleHello,
 }
 
 impl HelloAuth {
-    /// Why the peer was rejected — a one-line reason for the `kick` frame.
     pub fn reject_reason(&self) -> &'static str {
         match self {
             HelloAuth::Ok(_) => "ok",
@@ -2682,18 +2196,10 @@ impl HelloAuth {
     }
 }
 
-/// Authenticate a signed `hello` (`plans/remote.md` §8, phase R6).
-///
-/// All four must hold, in order:
-///   1. the machine is a paired peer (`peers/<id>.json` exists),
-///   2. `signed_at_ms` is within [`HELLO_SKEW_TOLERANCE_MS`] of now,
-///   3. the ed25519 `signature` verifies against the peer's *stored*
-///      pubkey over [`hello_signing_payload`] — proving machine identity,
-///   4. the presented bearer hashes to the stored `token_hash`.
-///
-/// The pubkey carried inside the `hello` frame is deliberately ignored —
-/// only the pubkey recorded at pairing time is trusted, so a peer cannot
-/// re-key itself behind the operator's back.
+/// authenticate a signed `hello`. in order: the machine is a paired peer; `signed_at_ms` is within
+/// [`HELLO_SKEW_TOLERANCE_MS`]; the signature verifies against the peer's stored pubkey over
+/// [`hello_signing_payload`]; the bearer hashes to the stored `token_hash`. the pubkey carried
+/// inside the frame is deliberately ignored, so a peer cannot re-key itself.
 pub fn authenticate_hello(
     machine_id: &str,
     token: &str,
@@ -2719,11 +2225,6 @@ pub fn authenticate_hello(
     }
 }
 
-// ===========================================================================
-// participant-side: the offline event queue
-// ===========================================================================
-
-/// A single queued, not-yet-sent event (`federation/queue/<session-id>-<seq>.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedEvent {
     pub seq: u64,
@@ -2731,9 +2232,8 @@ pub struct QueuedEvent {
     pub event: Json,
 }
 
-/// the participant's on-disk offline queue. events land here whenever the
-/// federation client cannot reach the coordinator; on reconnect they are
-/// drained in a deterministic session/seq order.
+/// events land here whenever the client cannot reach the coordinator and drain in session/seq order
+/// on reconnect.
 pub struct OfflineQueue;
 
 impl OfflineQueue {
@@ -2751,7 +2251,6 @@ impl OfflineQueue {
         dir.join(format!("{safe_session_id}-{seq:020}.json"))
     }
 
-    /// append an event to the queue.
     pub fn push(ev: &QueuedEvent) -> Result<()> {
         let dir = paths::federation_queue_dir()?;
         let path = Self::event_path(&dir, &ev.session_id, ev.seq);
@@ -2760,7 +2259,6 @@ impl OfflineQueue {
         Ok(())
     }
 
-    /// read every queued event in deterministic filename order.
     pub fn drain_all() -> Result<Vec<QueuedEvent>> {
         let dir = paths::federation_queue_dir()?;
         let mut entries: Vec<_> = fs::read_dir(&dir)?
@@ -2780,7 +2278,6 @@ impl OfflineQueue {
         Ok(out)
     }
 
-    /// remove a queued event once it has been confirmed sent.
     pub fn ack(session_id: &str, seq: u64) -> Result<()> {
         let dir = paths::federation_queue_dir()?;
         let paths = [
@@ -2797,7 +2294,6 @@ impl OfflineQueue {
         Ok(())
     }
 
-    /// How many events are currently queued.
     pub fn depth() -> Result<usize> {
         let dir = paths::federation_queue_dir()?;
         Ok(fs::read_dir(&dir)?
@@ -2807,15 +2303,9 @@ impl OfflineQueue {
     }
 }
 
-// ===========================================================================
-// reconnect backoff (remote.md §7 "offline semantics")
-// ===========================================================================
-
-/// Backoff schedule for the participant federation client. a coordinator
-/// restart (every runtime deploy) is back within seconds, so the first half
-/// minute keeps dialing every few seconds, then every 10s: a refused dial
-/// costs nothing, while a 30s or 60s step leaves every peer offline up to a
-/// minute after a coordinator whose boot ran long.
+/// a coordinator restart is back within seconds, so the first half minute keeps dialing every few
+/// seconds, then every 10s: a refused dial costs nothing, while a longer step leaves every peer
+/// offline well after a slow coordinator boot.
 pub struct Backoff {
     step: usize,
 }
@@ -2825,7 +2315,6 @@ impl Backoff {
         Backoff { step: 0 }
     }
 
-    /// The next delay; advances the schedule. Saturates at 10s.
     pub fn next(&mut self) -> Duration {
         const SCHEDULE: [u64; 8] = [1, 2, 2, 3, 3, 5, 5, 10];
         let secs = SCHEDULE[self.step.min(SCHEDULE.len() - 1)];
@@ -2835,7 +2324,6 @@ impl Backoff {
         Duration::from_secs(secs)
     }
 
-    /// Reset after a successful connect.
     pub fn reset(&mut self) {
         self.step = 0;
     }
@@ -2847,13 +2335,7 @@ impl Default for Backoff {
     }
 }
 
-// ===========================================================================
-// pairing: coordinator-side token store
-// ===========================================================================
-
-/// In-memory store of live one-shot pairing tokens on the coordinator.
-/// Tokens are never persisted — a coordinator restart invalidates pending
-/// invites, which is the safe default.
+/// never persisted: a coordinator restart invalidates pending invites.
 #[derive(Clone, Default)]
 pub struct PairTokenStore {
     inner: Arc<Mutex<HashMap<String, PairToken>>>,
@@ -2864,7 +2346,6 @@ impl PairTokenStore {
         PairTokenStore::default()
     }
 
-    /// Mint and store a one-shot token.
     pub async fn mint(&self, label: String, ttl: Duration) -> PairToken {
         let token = PairToken::mint(label, ttl);
         self.inner
@@ -2874,12 +2355,9 @@ impl PairTokenStore {
         token
     }
 
-    /// Consume a token: returns it (and removes it) iff it exists and is
-    /// not expired. One-shot — a second consume of the same token fails.
     pub async fn consume(&self, token: &str) -> Option<PairToken> {
         let now = crate::session::now_ms();
         let mut guard = self.inner.lock().await;
-        // sweep expired entries opportunistically.
         guard.retain(|_, t| !t.is_expired(now));
         match guard.remove(token) {
             Some(t) if !t.is_expired(now) => Some(t),
@@ -2888,10 +2366,8 @@ impl PairTokenStore {
     }
 }
 
-/// An ack's payload as sent: a present `null` is the owner's answer (a
-/// session with no final output), so it decodes as `Some(Null)`; only an
-/// absent field is `None`. Plain `Option<Json>` folds the two together, which
-/// read every null answer as a malformed ack.
+/// a present `null` is the owner's answer (a session with no final output), so it decodes as
+/// `Some(Null)`; plain `Option<Json>` folds it into absent and read every null answer as malformed.
 fn answered_payload<'de, D>(deserializer: D) -> Result<Option<Json>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2979,8 +2455,6 @@ mod tests {
                     assert_eq!(machine_id, "mc-air");
                     assert_eq!(alert_id, "1700000000000-42-0");
                     assert_eq!(request.tier, crate::commands::alert::AlertTier::Strong);
-                    // the origin has to survive the hop, or the coordinator renders
-                    // a participant's alert with no idea which machine raised it
                     assert_eq!(request.machine.as_deref(), Some("alpha-24"));
                 }
                 _ => panic!("expected alert"),
@@ -3092,8 +2566,6 @@ mod tests {
                 FedClientMsg::InboxAnswerAck { item_id } if item_id == "i-1-2-3"
             ));
 
-            // Read receipts ride the same lane: the reader's mark must reach the
-            // origin verbatim so `tm session inbox list` agrees on both machines.
             let read = FedServerMsg::InboxRead {
                 item_id: "i-1-2-3".into(),
                 read_at_ms: 3_000,
@@ -3122,8 +2594,6 @@ mod tests {
             ));
         }
 
-        // Old mutation frames carry no actor proof, so an updated owner must
-        // reject them while read-only fleet connections continue to reconnect.
         {
             let old_command = serde_json::from_str::<FedServerMsg>(
                 r#"{"op":"command","session_id":"ab-1","request_id":"r1",
@@ -3267,7 +2737,6 @@ mod tests {
         assert!(!t.is_expired(crate::session::now_ms()));
         assert!(t.is_expired(t.expires_at_ms + 1));
         assert!(store.consume(&t.token).await.is_some());
-        // second consume fails — one-shot.
         assert!(store.consume(&t.token).await.is_none());
     }
 
@@ -3276,7 +2745,6 @@ mod tests {
         {
             let (_guard, _dir) = crate::test_env::EnvGuard::temp_state_home();
 
-            // a paired peer with a known keypair + token.
             let machine = crate::machine::Machine::load_or_init().expect("machine");
             let token = random_hex(16);
             let now = crate::session::now_ms();
@@ -3300,27 +2768,23 @@ mod tests {
                     .expect("sign")
             };
 
-            // a correctly signed, fresh, well-tokened hello authenticates.
             let sig = sign(machine.id(), &token, now);
             assert!(matches!(
                 authenticate_hello(machine.id(), &token, now, &sig),
                 HelloAuth::Ok(_)
             ));
 
-            // a tampered signature (signed payload != presented) is rejected.
             let forged = sign(machine.id(), "wrong-token", now);
             assert!(matches!(
                 authenticate_hello(machine.id(), &token, now, &forged),
                 HelloAuth::BadSignature
             ));
 
-            // an empty/garbage signature is rejected.
             assert!(matches!(
                 authenticate_hello(machine.id(), &token, now, ""),
                 HelloAuth::BadSignature
             ));
 
-            // a stale timestamp is rejected even with a valid signature.
             let stale = now - HELLO_SKEW_TOLERANCE_MS - 1;
             let stale_sig = sign(machine.id(), &token, stale);
             assert!(matches!(
@@ -3328,7 +2792,6 @@ mod tests {
                 HelloAuth::StaleHello
             ));
 
-            // a properly signed hello with the wrong bearer is BadToken.
             let bad_tok = "not-the-token";
             let bad_tok_sig = sign(machine.id(), bad_tok, now);
             assert!(matches!(
@@ -3336,15 +2799,14 @@ mod tests {
                 HelloAuth::BadToken
             ));
 
-            // an unknown machine (no peer record) is rejected outright.
             let other_sig = sign("mc-nobody", &token, now);
             assert!(matches!(
                 authenticate_hello("mc-nobody", &token, now, &other_sig),
                 HelloAuth::Unknown
             ));
 
-            // a rotate lost to a disconnect: the peer comes back with the bearer
-            // it held, which still authenticates and re-arms the rotation.
+            // a rotate lost to a disconnect: the peer returns with the bearer it held, which still
+            // authenticates and re-arms the rotation.
             let mut rec2 = PeerRecord::load(machine.id()).unwrap().unwrap();
             let lost_token = random_hex(16);
             rec2.rotate_token(&lost_token).expect("rotate");
@@ -3360,7 +2822,6 @@ mod tests {
                 "an unconfirmed rotation is re-sent"
             );
 
-            // the re-sent bearer replaces the lost one; the held bearer stays valid.
             let mut rec3 = back;
             let new_token = random_hex(16);
             rec3.rotate_token(&new_token).expect("rotate again");
@@ -3370,7 +2831,6 @@ mod tests {
                 HelloAuth::BadToken
             ));
 
-            // presenting the rotated-in bearer confirms it and retires the old one.
             let new_sig = sign(machine.id(), &new_token, now);
             let HelloAuth::Ok(mut confirmed) =
                 authenticate_hello(machine.id(), &new_token, now, &new_sig)
@@ -3416,7 +2876,6 @@ mod tests {
                     .expect("sign")
             };
 
-            // First rotation: token0 becomes previous, token1 becomes current.
             let token1 = random_hex(16);
             rec.rotate_token(&token1).expect("rotate 1");
             rec = PeerRecord::load(machine.id())
@@ -3425,22 +2884,17 @@ mod tests {
             assert_eq!(rec.token_hash, sha256_hex(token1.as_bytes()));
             assert_eq!(rec.previous_token_hash, Some(sha256_hex(token0.as_bytes())));
 
-            // Peer stays connected. Second rotation after token1 ages out normally:
             let token2 = random_hex(16);
             rec.rotate_token(&token2).expect("rotate 2");
             assert_eq!(rec.token_hash, sha256_hex(token2.as_bytes()));
-            // token1 MUST become previous_token_hash so a peer holding token1
-            // can authenticate if the connection drops!
             assert_eq!(rec.previous_token_hash, Some(sha256_hex(token1.as_bytes())));
 
-            // Authenticate with token1: must succeed!
             let sig1 = sign(&token1);
             assert!(matches!(
                 authenticate_hello(machine.id(), &token1, now, &sig1),
                 HelloAuth::Ok(_)
             ));
 
-            // The older token0 from 2 rotations ago is retired.
             let sig0 = sign(&token0);
             assert!(matches!(
                 authenticate_hello(machine.id(), &token0, now, &sig0),

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { One } from "one";
 import { TeamMachineClient, TeamMachineHttpError } from "./api";
 import { frozenDemo } from './frozenDemo'
@@ -18,7 +18,12 @@ import type { CloudConnectionMode, CloudSyncState } from "./cloud/cloudConnectio
 import { useZeroConnectionState } from "./zeroClient";
 
 const INITIAL_VERSION_TIMEOUT_MS = 2_000;
+const LIVE_VERSION_TIMEOUT_MS = 5_000;
 const LIVENESS_RETRY_MS = 8_000;
+
+function isForegroundState(state: ReturnType<typeof One.AppState.current>) {
+  return state === "active" || (One.platform === "macos" && state === "inactive");
+}
 
 export function useTeamMachineLivenessPoll({
   fixtureOnly,
@@ -62,6 +67,7 @@ export function useTeamMachineLivenessPoll({
   const readZeroConnected = useEffectEvent(() => zeroConnected);
   const readHasSessionRows = useEffectEvent(() => hasSessionRows);
   const updateRetryRef = useRef<() => void>(undefined);
+  const probeLivenessRef = useRef<() => void>(undefined);
   useEffect(() => {
     if (!recordingPerformance || !configReady || disconnected || fixtureOnly ||
         !baseUrl || cloudMode !== "daemon") return;
@@ -153,7 +159,7 @@ export function useTeamMachineLivenessPoll({
       try {
         const version = await client.version({
           ...request,
-          timeoutMs: hasLoadedLiveRef.current ? undefined : INITIAL_VERSION_TIMEOUT_MS,
+          timeoutMs: hasLoadedLiveRef.current ? LIVE_VERSION_TIMEOUT_MS : INITIAL_VERSION_TIMEOUT_MS,
         });
         if (cancelled) return;
         versionFailed = false;
@@ -220,7 +226,7 @@ export function useTeamMachineLivenessPoll({
       baseUrl: client.baseUrl,
       disconnected,
     });
-    let active = shouldPoll && One.AppState.current() === "active";
+    let active = shouldPoll && isForegroundState(One.AppState.current());
     let running = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     function updateRetry() {
@@ -245,9 +251,15 @@ export function useTeamMachineLivenessPoll({
     let unsubscribe: (() => void) | undefined;
     if (shouldPoll) {
       updateRetryRef.current = updateRetry;
+      probeLivenessRef.current = () => {
+        if (!active || running || cancelled) return;
+        clearTimeout(retry);
+        void runLoad();
+      };
       unsubscribe = One.AppState.subscribe((state) => {
-        const resumed = !active && state === "active";
-        active = state === "active";
+        const nextActive = isForegroundState(state);
+        const resumed = !active && nextActive;
+        active = nextActive;
         if (resumed && !running) {
           clearTimeout(retry);
           void runLoad();
@@ -261,6 +273,7 @@ export function useTeamMachineLivenessPoll({
       cancelled = true;
       controller.abort();
       updateRetryRef.current = undefined;
+      probeLivenessRef.current = undefined;
       unsubscribe?.();
       clearTimeout(retry);
     };
@@ -284,4 +297,7 @@ export function useTeamMachineLivenessPoll({
   useEffect(() => {
     updateRetryRef.current?.();
   }, [zeroConnected]);
+  return useCallback(() => {
+    probeLivenessRef.current?.();
+  }, []);
 }

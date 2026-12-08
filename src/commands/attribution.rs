@@ -1,5 +1,4 @@
-//! `tm git why commit <commit>`, `tm git why line <path:line>`, `tm git why commits <session>`:
-//! the M2 attribution CLI surface over [`crate::attribution`].
+//! `tm git why` attribution commands over [`crate::attribution`].
 
 use super::truncate_one_line as truncate;
 use std::io::{self, Write};
@@ -11,9 +10,7 @@ use crate::attribution::{self, SessionLink, WhyResult};
 use crate::cli::{CommitsRequest, ExplainRequest, WhyRequest};
 
 pub fn run_why(request: WhyRequest) -> Result<i32> {
-    // Resolve to the git toplevel so the session-scope filter (which compares
-    // absolute session cwds) works. Without this the default `.` never
-    // `starts_with` an absolute cwd and every session is dropped → "unknown".
+    // resolve to the git toplevel: the session-scope filter compares absolute session cwds.
     let start = request.repo.clone().unwrap_or_else(|| PathBuf::from("."));
     let repo = crate::git::toplevel(&start)
         .or_else(|| std::fs::canonicalize(&start).ok())
@@ -37,7 +34,6 @@ pub fn run_explain(request: ExplainRequest) -> Result<i32> {
 
     match explained {
         attribution::Explained::Uncommitted { path, line } => {
-            // Honest: the line is dirty, so blaming a commit would be a lie.
             println!("## explain {path}:{line} → working tree (uncommitted)");
             println!(
                 "line {line} is changed in the working tree (not yet committed) — \
@@ -68,8 +64,6 @@ pub fn run_explain(request: ExplainRequest) -> Result<i32> {
 }
 
 pub fn run_commits(request: CommitsRequest) -> Result<i32> {
-    // resolve live and archived records locally, then through the daemon.
-    // preserve the caller's reference until resolution chooses the record id.
     let record = crate::commands::federated::resolve_session_record(&request.session)?;
     let id = record.id.clone();
     let links = attribution::commits_for_record(&record, request.limit)?;
@@ -101,7 +95,6 @@ pub fn run_commits(request: CommitsRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// Render a [`WhyResult`] as text or JSON.
 fn emit_why(result: &WhyResult, json: bool) -> Result<i32> {
     if json {
         println!("{}", serde_json::to_string_pretty(result)?);
@@ -113,8 +106,7 @@ fn emit_why(result: &WhyResult, json: bool) -> Result<i32> {
     writeln!(out, "subject: {}", result.subject)?;
     writeln!(out, "repo: {}", result.repo_root)?;
     if let Some(identity) = &result.identity {
-        // both ids, intelligible in either direction: the authored original
-        // and the newest landed copy, never one silently standing for both.
+        // both ids stay intelligible: the authored original and the newest landed copy.
         if identity.originals.len() == 1 && identity.originals[0] == result.sha {
             writeln!(
                 out,
@@ -241,8 +233,7 @@ fn emit_why(result: &WhyResult, json: bool) -> Result<i32> {
 const MAX_LINKS: usize = 10;
 const MAX_PROMPTS: usize = 8;
 
-/// Split a `path:line` target. The path may itself contain colons on some
-/// platforms, so the line number is taken from the final `:` segment.
+/// the path may contain colons, so the line is the final `:` segment.
 fn parse_target(target: &str) -> Result<(PathBuf, usize)> {
     let (path, line) = target
         .rsplit_once(':')

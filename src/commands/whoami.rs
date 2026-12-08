@@ -8,8 +8,9 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct WhoamiRequest {
+    #[arg(long, help = "Output identity as JSON")]
     pub json: bool,
 }
 

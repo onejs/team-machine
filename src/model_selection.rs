@@ -1,7 +1,5 @@
-//! Model selection: the report a launch records about its runner, and the repo
-//! check that keeps contributor models out of private work. The tier walk by
-//! pool pace is the launch decide command's `runner_select`. The contract and its
-//! worked examples live in specs/model-selection.md.
+//! model selection: the report a launch records about its runner, and the repo check that keeps contributor models out of private work.
+//! the contract lives in specs/model-selection.md.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,9 +27,7 @@ impl SelectionHints {
     }
 }
 
-/// `host/owner/name` for a git remote URL, lowercased, or `None` for text with
-/// no host and path. Credentials, scheme, port and `.git` are dropped, so the
-/// scp, https and ssh spellings of one repository compare equal.
+/// credentials, scheme, port and `.git` are dropped so scp, https and ssh spellings of one repo compare equal.
 pub fn normalize_origin(url: &str) -> Option<String> {
     let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -81,7 +77,6 @@ pub fn classify_repo(origin_url: Option<&str>, repos: &[ContributorRepo]) -> Rep
     RepoClass { origin, scope }
 }
 
-/// Why a contributor model may not run in this repo, or `None` when it may.
 pub fn contributor_refusal(hints: &SelectionHints, repo: &RepoClass) -> Option<&'static str> {
     if hints.private {
         return Some("contributor, launch is --private");
@@ -95,7 +90,6 @@ pub fn contributor_refusal(hints: &SelectionHints, repo: &RepoClass) -> Option<&
     }
 }
 
-/// The `repo:` line of the selection block.
 pub fn repo_summary(hints: &SelectionHints, repo: &RepoClass) -> String {
     let origin = repo.origin.as_deref().unwrap_or("no origin");
     let cleared = contributor_refusal(hints, repo).is_none();
@@ -144,7 +138,6 @@ pub struct SelectionReport {
 }
 
 impl SelectionReport {
-    /// The block `tm run` and `--dry-run` print above the skip lines.
     pub fn render(&self) -> String {
         let odds = self
             .odds
@@ -164,7 +157,6 @@ impl SelectionReport {
     }
 }
 
-/// One `provider ...` cell of the pace line.
 pub fn pace_cell(label: &str, pace: PoolPace) -> String {
     match pace {
         PoolPace::Unmeasured => format!("{label} unmeasured"),

@@ -18,9 +18,7 @@ pub enum State {
     ToolCall,
     Idle,
     LimitWedged,
-    /// The last native turn ended `errored` and no newer turn has started. The
-    /// process may still be alive at its prompt, so this is not `exited` — but
-    /// it is not working, and must not read as `running` (r40084, 2026-09-18).
+    /// the last native turn ended `errored` and no newer turn started; the process may still sit at its prompt, so not `exited`, but it must not read as `running`.
     Errored,
     Exited,
 }
@@ -39,39 +37,22 @@ impl State {
     }
 }
 
-/// Window of recent decoded text kept for marker matching + question
-/// extraction. Bounded so long sessions don't grow unbounded.
+/// recent decoded text kept for marker matching and question extraction, bounded.
 const RECENT_WINDOW: usize = 8 * 1024;
 const IDLE_AFTER_MS: u64 = 1_500;
 
-/// How long a limit-banner sighting from unstructured text must survive with
-/// no model work before it confirms into a wedge. A real refusal stalls the
-/// session, so the candidate sits untouched; an echo — a test literal, a file
-/// view, a grep hit, a quoted banner in tool output — is always followed by
-/// model work within seconds, which clears the candidate first. See
-/// [`StateMachine::consider_provider_limit_candidate`].
+/// a limit-banner sighting from unstructured text must survive this long with no model work before it confirms into a wedge: a real refusal stalls the session, while an echo (test literal, file view, grep hit) is followed by model work within seconds. See [`StateMachine::consider_provider_limit_candidate`].
 const PROVIDER_LIMIT_CONFIRM_AFTER_MS: u64 = 30_000;
 
-/// How long a session holding an open native turn must go without producing a
-/// single byte of terminal output before the quiet-time heuristic overrides
-/// that turn. A live agent TUI repaints its spinner several times a second, so
-/// silence this long means the harness is parked whatever the last native
+/// how long an open native turn may go without terminal output before the quiet-time heuristic overrides it: a live agent TUI repaints its spinner several times a second, so this much silence means the harness is parked.
 const NATIVE_TURN_IDLE_AFTER_MS: u64 = 60_000;
 
-/// The same override while a native tool call is still running. Antigravity's
-/// TUI paints nothing while a long command runs, so a minute of silence read a
-/// session mid-`find` as idle and the coordinator kicked it (t-mv3x4sfp). The
-/// bound still ends a turn whose tool never reported back.
+/// the same override while a native tool call runs: Antigravity's TUI paints nothing during a long command, so a minute of silence read a session mid-`find` as idle. the bound still ends a turn whose tool never reported back.
 const NATIVE_TOOL_IDLE_AFTER_MS: u64 = 30 * 60_000;
-/// Stripped-text carry between codex chunks so a dialog-footer trigger phrase
-/// split across a chunk boundary still matches. Longer than the phrase.
+/// stripped-text carry between codex chunks so a footer trigger phrase split across a chunk boundary still matches; longer than the phrase.
 const TRIGGER_TAIL_BYTES: usize = 48;
 
-/// A send injected into an agent composer while a previous turn was active.
-/// If the harness drops the submit Enter during that turn (for example,
-/// dropping input during a redraw), the text sits in the composer unsubmitted
-/// when the turn ends. The state ticker tracks these and retries Enter when the
-/// session reaches a stable Idle state without the user-message appearing.
+/// a send injected while a previous turn was active: if the harness drops the submit Enter (a redraw), the text sits unsubmitted when the turn ends. the ticker retries Enter at a stable Idle without the user message appearing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingQueuedSend {
     pub text: String,
@@ -107,74 +88,37 @@ struct Inner {
     awaiting_answer: bool,
     pending_question: Option<PendingQuestion>,
     provider_limit_wedge: Option<ProviderLimitWedge>,
-    /// Turn id where `provider_limit_wedge` was observed, so grace-allowance
-    /// activity on that same turn cannot clear the wedge before a new turn.
+    /// turn id where `provider_limit_wedge` was observed, so grace-allowance activity on that turn cannot clear the wedge before a new turn.
     wedged_turn_id: Option<String>,
     pending_limit_candidate: Option<PendingLimitCandidate>,
     provider_limit_alert_emitted: bool,
     activity_question: Option<PendingQuestion>,
     answered_screen_request: Option<String>,
-    /// A codex TUI selection dialog, or Claude's safeguards pause dialog,
-    /// detected on the rendered screen (`codex_modal.rs`). Screen truth: set while the dialog is visible,
-    /// cleared when a render no longer shows it. Never cleared by
-    /// `clear_question` — an injected answer only resolves it once the
-    /// repaint actually removes the dialog.
+    /// a codex selection dialog or Claude's safeguards pause dialog detected on the rendered screen (`codex_modal.rs`): set while visible, cleared when a render no longer shows it, never by `clear_question`; an injected answer resolves it only once the repaint removes the dialog.
     screen_question: Option<PendingQuestion>,
-    /// The same detected dialog classified as a model-downgrade prompt (the
-    /// rate-limit "switch to a mini model" nudge or the "additional safety
-    /// checks / retry with a faster model" prompt), when it is one. The state
-    /// ticker reads this off the snapshot and auto-declines it, keeping the
-    /// capable model. Tracked in lockstep with `screen_question`.
+    /// the same dialog classified as a model-downgrade prompt, which the ticker auto-declines to keep the capable model; tracked in lockstep with `screen_question`.
     screen_downgrade: Option<crate::codex_modal::DowngradeDialog>,
-    /// Whether the ticker has already been handed the auto-decline for the
-    /// CURRENT `screen_downgrade` sighting. Armed (`false`) only on a genuine
-    /// dialog appearance (absent→present); set `true` once
-    /// `take_downgrade_decline` consumes it, and re-armed only when a fresh
-    /// render re-detects the dialog after it cleared. Keeps the decline
-    /// exactly-once per appearance so the ticker never injects keystrokes off a
-    /// stale/dismissed screen (they would land in the composer).
+    /// armed only on a genuine appearance (absent to present), set by `take_downgrade_decline`, re-armed when a fresh render re-detects the dialog: the decline fires once per appearance so the ticker never injects keystrokes off a stale screen.
     downgrade_emitted: bool,
-    /// Shared witness stamped with `now_ms` whenever a codex downgrade PROMPT
-    /// (the safety-buffering / rate-limit dialog) appears. The codex transport
-    /// reads it to tell an INVOLUNTARY model downgrade (a tier drop shortly after
-    /// a prompt — the "slipped past prevention" case) from a deliberate `/model`
-    /// switch (a drop with no recent prompt), so the alert never cries wolf. Only
-    /// codex sessions wire this in (`set_downgrade_witness`).
+    /// stamped with `now_ms` when a codex downgrade prompt appears; the codex transport uses it to tell an involuntary model downgrade (a tier drop shortly after a prompt) from a deliberate `/model` switch. only codex sessions wire it (`set_downgrade_witness`).
     downgrade_witness: Option<Arc<AtomicU64>>,
-    /// Bounded ring of raw codex or Claude PTY bytes for dialog rendering.
     dialog_ring: Vec<u8>,
-    /// Chunks left to keep re-rendering after a dialog trigger fired but no
-    /// dialog has been confirmed on screen yet (draws straddle chunks).
+    /// chunks left to keep re-rendering after a dialog trigger fired with no dialog confirmed yet (draws straddle chunks).
     dialog_watch: u8,
-    /// Consecutive renders that showed no dialog since the last one that did,
-    /// while `screen_question` is held. Codex repaints continuously, so a lone
-    /// mid-repaint frame misses the dialog; the hold only clears after
-    /// `DIALOG_CLEAR_MISSES` consecutive misses so a single transient frame
-    /// can't briefly drop `awaiting_answer` (which a send/nudge would ride onto
-    /// the dialog default). See `codex_modal::DIALOG_CLEAR_MISSES`.
+    /// consecutive renders without a dialog while `screen_question` is held: codex repaints continuously, so a lone mid-repaint frame misses it; the hold clears only after `DIALOG_CLEAR_MISSES` misses so one frame cannot drop `awaiting_answer`.
     dialog_miss_streak: u8,
-    /// Tail of the previous chunk's stripped text for trigger matching.
     trigger_tail: String,
     native_turn: NativeTurn,
-    /// Monotonic count of transitions *into* `Idle`. The mail nudge consumes
-    /// this as an edge instead of sampling `state == Idle`, because an actively
-    /// working agent passes through idle in windows far shorter than the
-    /// ticker's 500ms poll — measured at 0ms on live sessions p4343/p4474
-    /// (2026-07-24), where `idle` and the following `running` carry the same
-    /// millisecond. Sampling a zero-width level is a race nothing can win, so
-    /// every durable message stranded for the life of the session.
+    /// transitions into `Idle`, consumed by the mail nudge as an edge: a working agent passes through idle in windows far shorter than the 500ms poll (0ms measured, `idle` and the next `running` share a millisecond), so sampling the level strands every durable message.
     idle_epoch: u64,
-    /// Whether the last emitted state was `Idle`, so `idle_epoch` counts real
-    /// entries and not a question/answer change while already idle.
+    /// whether the last emitted state was `Idle`, so `idle_epoch` counts real entries.
     has_reached_prompt: bool,
     agy_trust_prompt: bool,
     agy_trust_confirmed: bool,
     chunks_received: usize,
     last_emit_was_idle: bool,
     recent_text: String,
-    /// incomplete trailing utf-8 bytes (at most three) from the previous read.
     pending_utf8: Vec<u8>,
-    /// ansi decoder state carried across reads, so split escapes stay hidden.
     stripper: ansi::Stripper,
     last_chunk_at: Instant,
     last_chunk_ms: u64,
@@ -185,9 +129,7 @@ struct Inner {
     queued_sends: Vec<PendingQueuedSend>,
 }
 
-/// A limit-banner sighting from unstructured text that has not yet confirmed
-/// into a wedge. `first_seen_ms` never moves once set: a retry loop reprinting
-/// the banner must not postpone confirmation forever.
+/// `first_seen_ms` never moves once set: a retry loop reprinting the banner must not postpone confirmation forever.
 #[derive(Debug, Clone)]
 struct PendingLimitCandidate {
     reason: String,
@@ -195,7 +137,6 @@ struct PendingLimitCandidate {
 }
 
 impl StateMachine {
-    /// A captured command is running until its child exits.
     pub(crate) fn for_command(harness: Harness, events: EventLog) -> Self {
         let mut machine = Self::new(harness, events);
         machine.command_only = true;
@@ -204,10 +145,7 @@ impl StateMachine {
 
     pub fn new(harness: Harness, events: EventLog) -> Self {
         let now = events::now_ms();
-        // shells prove input readiness with a prompt or a completed line
-        // (see `Harness::is_prompt_ready`): an initializer banner must not
-        // latch readiness the way first output used to. unknown harnesses
-        // stay optimistic — no evidence rule exists for them.
+        // shells prove input readiness with a prompt or completed line (see `Harness::is_prompt_ready`), so an initializer banner must not latch readiness; unknown harnesses stay optimistic.
         let has_reached_prompt = !harness.has_conversation_turns() && harness != Harness::Shell;
         StateMachine {
             command_only: false,
@@ -260,9 +198,7 @@ impl StateMachine {
             return;
         }
 
-        // append decoded + ANSI-stripped tail of recent window
-        // pty reads split anywhere: hold an unfinished trailing utf-8 sequence
-        // for the next read, and keep the stripper state across reads.
+        // pty reads split anywhere: hold an unfinished trailing utf-8 sequence for the next read and keep the stripper state across reads.
         let stripped = if inner.pending_utf8.is_empty() {
             let end = crate::transcript::complete_utf8_prefix(bytes);
             let stripped = inner.stripper.push(&String::from_utf8_lossy(&bytes[..end]));
@@ -281,8 +217,7 @@ impl StateMachine {
         };
         inner.recent_text.push_str(&stripped);
         if inner.recent_text.len() > RECENT_WINDOW {
-            // Trim to a char boundary — naive byte slicing panics on
-            // multi-byte UTF-8 (e.g. box-drawing chars in Claude's TUI).
+            // trim to a char boundary; byte slicing panics on multi-byte UTF-8 (box-drawing in Claude's TUI).
             let cut = inner.recent_text.len() - RECENT_WINDOW;
             let safe = round_up_to_char_boundary(&inner.recent_text, cut);
             inner.recent_text = inner.recent_text[safe..].to_string();
@@ -316,17 +251,10 @@ impl StateMachine {
             consider_limit_candidate_inner(&mut inner, &reason, now);
         }
 
-        // codex TUI selection dialogs (rate-limit switch nudge, trust prompt,
-        // /model picker) and Claude's safeguards "Session paused" dialog never
-        // reach the structured transport and their rows get squashed in the
-        // stripped stream, so they are detected on the RENDERED screen
-        // instead. The render is gated behind a cheap trigger (and re-runs
-        // while a dialog is visible) so the hot path stays regex-only. See
-        // `codex_modal.rs`.
+        // codex selection dialogs and Claude's "Session paused" dialog never reach the structured transport and their rows squash in the stripped stream, so they are detected on the rendered screen, gated behind a cheap trigger (re-run while visible) to keep the hot path regex-only. See `codex_modal.rs`.
         if matches!(inner.harness, Harness::Codex | Harness::Claude) {
             crate::codex_modal::append_ring(&mut inner.dialog_ring, bytes);
-            // match the trigger across the previous chunk's stripped tail so a
-            // dialog footer straddling a chunk boundary still fires.
+            // match across the previous chunk's tail so a footer straddling a chunk boundary still fires.
             let mut trigger_text = std::mem::take(&mut inner.trigger_tail);
             trigger_text.push_str(&stripped);
             let may_open = if inner.harness == Harness::Codex {
@@ -353,19 +281,10 @@ impl StateMachine {
                 };
                 match dialog {
                     Some((downgrade, mut question)) => {
-                        // dialog visible this frame: (re)assert the hold. A
-                        // known model-downgrade prompt is also flagged for the
-                        // ticker to auto-decline (keep the capable model). Arm a
-                        // fresh decline only on a genuine appearance
-                        // (absent→present) so the ticker injects exactly once per
-                        // dialog and never into a stale/dismissed screen.
+                        // dialog visible: (re)assert the hold. a known downgrade prompt is flagged for the ticker to auto-decline, armed only on a genuine appearance so it injects once per dialog.
                         if downgrade.is_some() && inner.screen_downgrade.is_none() {
                             inner.downgrade_emitted = false;
-                            // stamp the shared witness: a downgrade prompt just
-                            // appeared, so a model tier drop in the next couple of
-                            // minutes is an INVOLUNTARY downgrade (prevention was
-                            // bypassed), not a deliberate /model switch. The codex
-                            // transport reads this to decide whether to alert.
+                            // a downgrade prompt just appeared, so a model tier drop in the next couple of minutes is involuntary (prevention bypassed), not a `/model` switch; the codex transport reads this to decide whether to alert.
                             if let Some(witness) = &inner.downgrade_witness {
                                 witness.store(now, Ordering::Relaxed);
                             }
@@ -385,12 +304,7 @@ impl StateMachine {
                         inner.dialog_watch = 0;
                     }
                     None if inner.screen_question.is_some() => {
-                        // hold is active but this render missed. Codex repaints
-                        // continuously; a frame captured mid-repaint misses the
-                        // dialog for one chunk. Keep the hold until misses
-                        // persist — dropping it on a lone transient frame would
-                        // flicker awaiting_answer false and let a send/nudge
-                        // accept the dialog default. See DIALOG_CLEAR_MISSES.
+                        // the hold is active but this render missed: keep it until misses persist, since dropping on a transient frame would flicker awaiting_answer false and let a send accept the dialog default. See DIALOG_CLEAR_MISSES.
                         inner.dialog_miss_streak = inner.dialog_miss_streak.saturating_add(1);
                         if inner.dialog_miss_streak >= crate::codex_modal::DIALOG_CLEAR_MISSES {
                             inner.screen_question = None;
@@ -402,32 +316,20 @@ impl StateMachine {
                     None if inner.harness == Harness::Claude
                         && crate::codex_modal::claude_pause_in_progress(&rendered.screen) =>
                     {
-                        // the pause title is drawn but its flag row and
-                        // options are still arriving; keep watching however
-                        // many chunks the draw spans.
+                        // the pause title is drawn but its flag row and options are still arriving; keep watching however many chunks the draw spans.
                         inner.dialog_watch = crate::codex_modal::DIALOG_WATCH_CHUNKS;
                     }
                     None => {
-                        // still in the initial watch window, no hold yet.
                         inner.dialog_watch = inner.dialog_watch.saturating_sub(1);
                     }
                 }
             }
 
-            // Footer-model downgrade detection is NOT done here or from the PTY
-            // at all: the safety net reads codex's authoritative
-            // `turn_context.model` in `activity/codex_transport.rs`, correlating a
-            // tier drop with the `downgrade_witness` stamped above.
+            // footer-model downgrade detection is not done from the PTY: the safety net reads codex's `turn_context.model` in `activity/codex_transport.rs` and correlates a tier drop with `downgrade_witness`.
         }
 
         let before = state_question_tuple(&inner);
-        // A native harness's structured transport owns the run/idle edge via
-        // `mark_native_turn_started`/`mark_native_turn_ended`. Its TUI keeps
-        // repainting spinner frames and cursor moves after a turn ends, and the
-        // coarse marker classifier answers `running` for any byte it does not
-        // recognize, so a finished or errored session latched `running` for
-        // hours (r40084, 2026-09-18). Raw PTY output may only move the state
-        // while a native turn is actually open.
+        // a native harness's structured transport owns the run/idle edge via `mark_native_turn_started`/`mark_native_turn_ended`. its TUI keeps repainting after a turn ends and the marker classifier answers `running` for unrecognized bytes, which latched finished sessions `running` for hours; raw PTY output may only move state while a native turn is open.
         let native_transport =
             crate::activity::source_for(inner.harness) == crate::activity::ActivitySource::Native;
         inner.state = if inner.activity_question.is_some() {
@@ -477,8 +379,6 @@ impl StateMachine {
         }
     }
 
-    /// an accepted native thread can receive input even while its tui keeps
-    /// repainting. publish the first idle edge without waiting for pty silence.
     pub(crate) fn mark_native_input_ready(&self) {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if matches!(inner.state, State::Exited) {
@@ -541,11 +441,7 @@ impl StateMachine {
         }
     }
 
-    /// Close the open native turn. A turn that ended `errored` leaves the
-    /// session `Errored` (the process may still be parked at its prompt) so the
-    /// roster says the turn failed instead of claiming the session is running;
-    /// every other outcome returns it to `Idle`. A later
-    /// [`StateMachine::mark_native_turn_started`] clears it.
+    /// an `errored` turn leaves the session `Errored` (the process may still sit at its prompt) so the roster says the turn failed; every other outcome returns to `Idle`. a later [`StateMachine::mark_native_turn_started`] clears it.
     pub fn mark_native_turn_ended(&self, status: TurnStatus) {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if matches!(inner.state, State::Exited) {
@@ -571,15 +467,8 @@ impl StateMachine {
         }
     }
 
-    /// mark a provider refusal with a structured frame: a quota-refusal event
-    /// from the harness transport or a provider API error. wedges immediately
-    /// because the source is the provider, not a substring of the scrollback.
-    /// raw terminal sightings on harnesses without structured errors go through
-    /// [`StateMachine::consider_provider_limit_candidate`]. claude and codex
-    /// require their structured error path; silence cannot authenticate prose.
-    /// the wedge is sticky across later bounced prompts and idle transitions. a
-    /// later non-zero model invocation is the only runtime proof that service
-    /// resumed, so only that clears it.
+    /// wedges immediately because the source is the provider (a structured quota-refusal event or API error), not scrollback text. raw sightings on harnesses without structured errors go through [`StateMachine::consider_provider_limit_candidate`]; claude and codex require the structured path.
+    /// sticky across bounced prompts and idle transitions: only a later non-zero model invocation proves service resumed.
     pub fn mark_provider_limit_wedged(&self, reason: &str) {
         self.mark_provider_limit_wedged_for_turn(reason, None);
     }
@@ -600,11 +489,7 @@ impl StateMachine {
         mark_provider_limit_wedged_inner(&mut inner, reason, now, true);
     }
 
-    /// Record a limit-banner sighting from unstructured text. The candidate
-    /// confirms into a wedge on [`StateMachine::tick`] once it has survived
-    /// `PROVIDER_LIMIT_CONFIRM_AFTER_MS` with no model work. claude and codex
-    /// ignore these sightings because echoed terminal text is not evidence of
-    /// their own provider refusing a request, even after a completed turn.
+    /// confirms into a wedge on [`StateMachine::tick`] after `PROVIDER_LIMIT_CONFIRM_AFTER_MS` with no model work. claude and codex ignore these: echoed terminal text is no evidence of their own provider refusing.
     pub fn consider_provider_limit_candidate(&self, reason: &str) {
         let reason = reason.trim();
         if reason.is_empty() {
@@ -615,17 +500,12 @@ impl StateMachine {
         consider_limit_candidate_inner(&mut inner, reason, now);
     }
 
-    /// Drop a pending sighting without touching a confirmed wedge. Model work
-    /// (tool calls, assistant text, usage, user prompts) calls this: output
-    /// after the sighting proves the provider is answering.
+    /// model work (tool calls, assistant text, usage, user prompts) calls this: output after the sighting proves the provider is answering.
     pub fn clear_provider_limit_candidate(&self) {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         inner.pending_limit_candidate = None;
     }
 
-    /// Age a pending sighting past the confirmation threshold, the way a
-    /// stalled session reaches it. Panics when nothing is pending, so calling
-    /// it also asserts the sighting was recorded.
     #[cfg(test)]
     pub fn backdate_limit_candidate_for_test(&self) {
         let mut inner = self.inner.lock().expect("state machine poisoned");
@@ -651,8 +531,6 @@ impl StateMachine {
         mark_provider_limit_recovered_inner(&mut inner);
     }
 
-    /// Clear a wedge from model activity only when that activity is not part
-    /// of the same turn that hit a wrap-up usage limit.
     pub(crate) fn mark_provider_limit_recovered_for_turn(&self, turn_id: Option<&str>) {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if inner.wedged_turn_id.is_some()
@@ -663,9 +541,7 @@ impl StateMachine {
         mark_provider_limit_recovered_inner(&mut inner);
     }
 
-    /// returns true once for each detected wedge. the ticker calls this only
-    /// after persisting the snapshot, so the alert can name the account reset
-    /// stored on the durable record.
+    /// the ticker calls this only after persisting the snapshot, so the alert can name the account reset stored on the durable record.
     pub fn take_provider_limit_alert(&self) -> bool {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if inner.provider_limit_wedge.is_none() || inner.provider_limit_alert_emitted {
@@ -684,9 +560,7 @@ impl StateMachine {
         }
     }
 
-    /// Whether the rendered Claude screen is the settings panel rather than
-    /// the composer. Rendered on demand from the dialog ring, so it costs one
-    /// render per delivery and nothing on the output hot path.
+    /// rendered on demand from the dialog ring: one render per delivery, nothing on the output hot path.
     pub fn claude_settings_panel_open(&self) -> bool {
         let inner = self.inner.lock().expect("state machine poisoned");
         inner.harness == Harness::Claude
@@ -771,9 +645,7 @@ impl StateMachine {
         Ok(Some(keys))
     }
 
-    /// Background tick — promote to Idle after quiet time, refresh
-    /// awaiting_answer based on the recent window, and confirm a pending
-    /// limit sighting that has survived with no model work.
+    /// promote to Idle after quiet time, refresh awaiting_answer, and confirm a pending limit sighting that survived with no model work.
     pub fn tick(&self) {
         if self.command_only {
             return;
@@ -806,16 +678,7 @@ impl StateMachine {
             return;
         }
         let since_chunk = now.saturating_sub(inner.last_chunk_ms);
-        // A native turn-start outranks the 1.5s quiet heuristic, because a live
-        // turn routinely pauses longer than that while the model thinks. It
-        // does not outrank it forever. The signal is advisory: Claude Code
-        // fires its Stop hook when a turn finishes but not when the user
-        // interrupts one, so an interrupted session latched `running` until it
-        // exited — and since the mail nudge only injects into an idle session,
-        // every durable message to it strands behind that latch. Observed on
-        // p2006 (2026-07-23): parked on "Interrupted · What should Claude do
-        // instead?" with an empty composer, reported `running` for 20 minutes,
-        // four undelivered messages queued.
+        // a native turn-start outranks the 1.5s quiet heuristic since a live turn pauses longer while the model thinks, but not forever: Claude Code fires Stop on finish but not on interrupt, so an interrupted session latched `running` and every durable message stranded behind the idle-only mail nudge.
         if let NativeTurn::Active {
             last_progress_ms,
             tool_running,
@@ -845,10 +708,7 @@ impl StateMachine {
                 && inner.has_reached_prompt))
             && !matches!(inner.state, State::Idle | State::Errored)
         {
-            // an inactive native harness can take input once its composer
-            // appears, even while it repaints. muse resume emits cursor-only
-            // frames continuously, so waiting for silence strands its first
-            // send. an open native turn still takes the branch above.
+            // an inactive native harness can take input once its composer appears even while it repaints (muse resume emits cursor-only frames continuously, so waiting for silence strands its first send).
             let ready =
                 inner.has_reached_prompt || inner.harness.is_prompt_ready(&inner.recent_text);
             if ready {
@@ -886,10 +746,7 @@ impl StateMachine {
         emit_state(&mut inner, now);
     }
 
-    /// Wire in the shared witness the codex transport reads to correlate a model
-    /// tier drop with a recently-seen downgrade PROMPT (so an involuntary
-    /// downgrade alerts but a deliberate `/model` switch does not). Only codex
-    /// sessions call this; other harnesses leave it unset and never stamp it.
+    /// lets the codex transport correlate a model tier drop with a recently seen downgrade prompt; other harnesses leave it unset.
     pub fn set_downgrade_witness(&self, witness: Arc<AtomicU64>) {
         self.inner
             .lock()
@@ -897,13 +754,7 @@ impl StateMachine {
             .downgrade_witness = Some(witness);
     }
 
-    /// Hand the ticker the auto-decline for a codex model-downgrade prompt, at
-    /// most once per dialog appearance. Returns `Some` only while a freshly
-    /// detected downgrade dialog is on screen and has not yet been declined;
-    /// returns `None` once consumed (until the dialog clears and a new one is
-    /// detected). This is what makes the auto-decline safe: the ticker can only
-    /// inject when a live render currently shows the dialog, never off a stale
-    /// flag that a dismissal has not yet cleared.
+    /// at most once per dialog appearance, only while a freshly detected downgrade dialog is on screen: the ticker can only inject when a live render shows the dialog, never off a stale flag.
     pub fn take_downgrade_decline(&self) -> Option<crate::codex_modal::DowngradeDialog> {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if inner.downgrade_emitted {
@@ -914,9 +765,6 @@ impl StateMachine {
         Some(dialog)
     }
 
-    /// Whether agy is displaying its initial workspace trust confirmation dialog
-    /// ("Do you trust the contents of this project?"). Returns true at most once
-    /// so the ticker can auto-confirm by sending Enter.
     pub fn take_agy_trust_confirmation(&self) -> bool {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if inner.agy_trust_prompt && !inner.agy_trust_confirmed {
@@ -927,17 +775,12 @@ impl StateMachine {
         }
     }
 
-    /// Milliseconds since the harness last produced any terminal output.
-    ///
-    /// Callers that send a key which is destructive against an idle composer
-    /// need terminal freshness even when recent native activity says running.
+    /// callers sending a key that is destructive against an idle composer need terminal freshness even when native activity says running.
     pub fn ms_since_last_chunk(&self) -> u64 {
         let inner = self.inner.lock().expect("state machine poisoned");
         events::now_ms().saturating_sub(inner.last_chunk_ms)
     }
 
-    /// Backdate the last-output stamp so a test can produce the real hazard:
-    /// a busy state label with no recent output behind it.
     #[cfg(test)]
     pub fn set_last_chunk_ms(&self, value: u64) {
         self.inner
@@ -946,9 +789,7 @@ impl StateMachine {
             .last_chunk_ms = value;
     }
 
-    /// How many times this session has entered `Idle`. Callers latch the value
-    /// and act when it moves, so a turn boundary narrower than their poll
-    /// interval is still observed exactly once.
+    /// callers latch the value and act when it moves, so a turn boundary narrower than their poll interval is observed exactly once.
     pub fn idle_epoch(&self) -> u64 {
         self.inner
             .lock()
@@ -956,8 +797,6 @@ impl StateMachine {
             .idle_epoch
     }
 
-    // keep a maintenance write inside the idle decision, so a native turn edge
-    // cannot change the state between checking it and pasting the command.
     pub(crate) fn with_idle<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
         let inner = self.inner.lock().expect("state machine poisoned");
         if inner.state != State::Idle || inner.native_turn.is_active() || inner.awaiting_answer {
@@ -1014,9 +853,7 @@ impl StateMachine {
             .retain(f);
     }
 
-    /// Retire exactly the send that was just retried, by message identity.
-    /// `injected_at_ms` alone is not unique: two sends accepted in the same
-    /// millisecond share it, so filtering on it drops the sibling retry too.
+    /// `injected_at_ms` alone is not unique (two sends in one millisecond share it), so retire by message identity.
     pub fn remove_queued_send(&self, send: &PendingQueuedSend) {
         let mut inner = self.inner.lock().expect("state machine poisoned");
         if let Some(pos) = inner.queued_sends.iter().position(|p| p == send) {
@@ -1039,9 +876,6 @@ pub struct StateSnapshot {
     pub awaiting_answer: bool,
     pub pending_question: Option<PendingQuestion>,
     pub provider_limit_wedge: Option<ProviderLimitWedge>,
-    /// Set when `pending_question` is a codex model-downgrade prompt the ticker
-    /// should auto-decline (keep the capable model). `None` for every other
-    /// dialog and harness.
     pub downgrade_dialog: Option<crate::codex_modal::DowngradeDialog>,
     pub last_change_ms: u64,
 }
@@ -1074,8 +908,6 @@ fn consider_limit_candidate_inner(inner: &mut Inner, reason: &str, now: u64) {
         return;
     }
     match inner.pending_limit_candidate.as_mut() {
-        // re-sightings refresh the text but never the clock: a retry loop
-        // reprinting the banner must not postpone confirmation forever.
         Some(candidate) => candidate.reason = reason.to_string(),
         None => {
             inner.pending_limit_candidate = Some(PendingLimitCandidate {
@@ -1092,10 +924,7 @@ fn mark_provider_limit_recovered_inner(inner: &mut Inner) {
     if inner.provider_limit_wedge.take().is_none() {
         return;
     }
-    // the raw screen banner remains in the rolling marker window after a
-    // successful model invocation. discard that stale render so the next
-    // ordinary repaint cannot immediately recreate the wedge we just
-    // proved recovered.
+    // the raw screen banner stays in the rolling marker window after a successful model invocation; discard it so the next repaint cannot recreate the wedge just proved recovered.
     inner.recent_text.clear();
     inner.provider_limit_alert_emitted = false;
     if inner.state == State::LimitWedged {
@@ -1148,8 +977,6 @@ fn state_question_tuple(inner: &Inner) -> (State, bool, Option<PendingQuestion>)
 }
 
 fn classify(recent: &str, markers: &Markers) -> State {
-    // Inspect a short tail of the recent buffer. Round to a char boundary
-    // — naive byte slicing panics on multi-byte UTF-8.
     let tail_len = recent.len().min(2048);
     let start = recent.len() - tail_len;
     let safe = round_up_to_char_boundary(recent, start);
@@ -1177,10 +1004,7 @@ fn recompute_question(inner: &mut Inner) {
         inner.pending_question = Some(question);
         return;
     }
-    // a codex selection dialog visible on the rendered screen. Screen truth
-    // outranks the stream-tail scan and ignores the post-answer suppression
-    // window: as long as the dialog is on screen, injecting anything could
-    // accept its default (the rate-limit dialog defaults to a mini model).
+    // screen truth outranks the stream-tail scan and the post-answer suppression window: while the dialog is on screen, injecting anything could accept its default (the rate-limit dialog defaults to a mini model).
     if let Some(question) = inner.screen_question.clone()
         && question.request_id != inner.answered_screen_request
     {
@@ -1192,10 +1016,7 @@ fn recompute_question(inner: &mut Inner) {
     inner.pending_question = None;
 }
 
-/// Move `idx` forward until it lands on a valid UTF-8 char boundary in `s`.
-/// Used to clip windows of decoded transcript without panicking when the
-/// raw byte offset lands inside a multi-byte char (e.g. `─` in Claude's
-/// TUI box-drawing).
+/// used to clip transcript windows without panicking when a byte offset lands inside a multi-byte char.
 fn round_up_to_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i < s.len() && !s.is_char_boundary(i) {
@@ -1205,13 +1026,7 @@ fn round_up_to_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 pub fn persist_state_to_record(record: &SessionRecord, snapshot: &StateSnapshot) {
-    // Under the record's write lock for the whole load-compare-write. This
-    // runs constantly for a live session, so it is the writer most likely to
-    // sit between another mutation's load and write and revert it — a detached
-    // session silently re-linked to its old parent, for one. It keeps its own
-    // load (rather than `mutate_record`) because the ticker already owns a
-    // durable startup copy. a missing live record means finalization archived
-    // the session, so the ticker must stop writing instead of recreating it.
+    // under the record's write lock for the whole load-compare-write: this constantly running writer is the likeliest to revert another mutation (a detached session silently re-linked to its old parent). keeps its own load because the ticker already owns a durable startup copy; a missing live record means finalization archived the session, so stop writing instead of recreating it.
     let _ = crate::session::with_record_lock(&record.id, || {
         persist_state_to_record_locked(record, snapshot);
     });
@@ -1245,10 +1060,7 @@ fn persist_state_to_record_locked(record: &SessionRecord, snapshot: &StateSnapsh
         updated.input_ready_at_ms = Some(snapshot.last_change_ms);
         crate::commands::wait::release_held_wakes(&updated.id);
     }
-    // a control send samples state before the harness starts the turn, then
-    // writes that snapshot after the turn has already published a newer one.
-    // embedded grok has no pty ticker to correct it, so the older write left
-    // every live grok turn `idle` while its state event said `running`.
+    // a control send samples state before the turn starts and writes after the turn published a newer one; embedded grok has no pty ticker to correct it, so the older write left live turns `idle`.
     let stale = snapshot.last_change_ms < updated.last_state_change_ms;
     if !stale {
         updated.awaiting_answer = snapshot.awaiting_answer;
@@ -1269,16 +1081,7 @@ fn persist_state_to_record_locked(record: &SessionRecord, snapshot: &StateSnapsh
         };
         updated.last_state_change_ms = snapshot.last_change_ms;
     }
-    // a completed failure can be marked while the wrapper is still alive.
-    // its last state tick must not erase the result before archival. same
-    // for a reaped child's published code: once the supervised process is
-    // gone the wrapper is finalizing, so a tick carries that receipt instead
-    // of clearing it back to a codeless live record. a startup abort is
-    // recorded the same way while its child is still being stopped, so it
-    // carries no exit timestamp yet: only a stale completed exit (the
-    // previous attempt's timestamp on a live record) is cleared, and a fresh
-    // abort survives to archival instead of going silent (r155501 recorded
-    // "startup aborted" and still archived exit_reason null).
+    // a completed failure can be marked while the wrapper is alive: the last state tick must not erase it, nor a reaped child's published code once the wrapper is finalizing. a startup abort carries no exit timestamp yet, so only a stale completed exit is cleared and a fresh abort survives to archival.
     if updated.finished_at_ms.is_none()
         && updated.command_exit_observed_at_ms.is_none()
         && updated.exited_at_ms.is_some()
@@ -1345,9 +1148,7 @@ mod tests {
 
     #[test]
     fn claude_screen_parser_distinguishes_questions_and_limits() {
-        // the pause dialog can arrive in any number of chunks: the title first, the
-        // flag row word by word, then the options. Detection must not depend on how
-        // many chunks the draw spans.
+        // the pause dialog arrives over any number of chunks (title, flag row word by word, options); detection must not depend on how many.
         {
             let home = tempfile::tempdir().expect("home");
             let mut env = crate::test_env::EnvGuard::new();
@@ -1410,7 +1211,6 @@ mod tests {
                 ["Switch to Opus 4.8", "Edit prompt and retry with Opus 5.5"]
             );
 
-            // a choice brings the input box back: the dialog is history.
             let composer = "\u{2500}\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\u{2500}\u{2500}\u{2500}\u{2500}\r\n";
             for _ in 0..(crate::codex_modal::DIALOG_CLEAR_MISSES as usize + 2) {
                 state_machine.handle_chunk(composer.as_bytes());

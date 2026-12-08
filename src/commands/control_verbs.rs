@@ -1,14 +1,8 @@
-//! `tm session interrupt` / `tm session continue`, pause and resume agents
-//! (roles.md §3).
-//!
-//! These ride the raw-input plane the terminal lens already owns: no
-//! `SIGSTOP`, no process-group machinery. `interrupt` injects the harness's
-//! native interrupt key (ESC/ESC-ESC/^C, `Harness::interrupt_sequence`);
-//! `continue` submits the resume text (`continue` by default, or a
-//! manager-authored line) through the canonical owner submission contract
-//! (`control::inject_send`), so only the listener's confirmed receipt counts
-//! as a resume. Both can target one session, a whole scope, or every live
-//! worker (pause/resume-the-world).
+//! `tm session interrupt` / `tm session continue`: pause and resume agents (roles.md §3).
+//! these ride the raw-input plane the terminal lens owns, with no `SIGSTOP`. `interrupt` injects
+//! the harness's native interrupt key; `continue` submits the resume text through the canonical
+//! owner submission contract (`control::inject_send`), so only the listener's confirmed receipt
+//! counts as a resume. both can target one session, a scope, or every live worker.
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -18,14 +12,10 @@ use std::time::{Duration, Instant};
 use crate::scope;
 use crate::session::{self, ScopeFilter, SessionRecord};
 
-/// What a control verb targets.
 #[derive(Debug, Clone)]
 pub enum Target {
-    /// One session by id or alias.
     Session(String),
-    /// Every live worker in a scope (defaults to the cwd scope).
     Scope(Option<String>),
-    /// Every live worker on this machine.
     All,
 }
 
@@ -39,7 +29,6 @@ pub struct InterruptRequest {
 pub struct ContinueRequest {
     pub target: Target,
     pub machine: Option<String>,
-    /// Resume text; defaults to `continue`.
     pub text: Option<String>,
 }
 
@@ -51,12 +40,8 @@ pub struct StopRequest {
     pub idle_headless: bool,
     pub older_than: Option<String>,
     pub yes: bool,
-    /// End only the named session, leaving its spawned tree running.
     pub preserve_children: bool,
-    /// Move the stopped sessions' open tasks and live children to this live
-    /// session before stopping.
     pub successor: Option<String>,
-    /// Stop even though the session owns open tasks or live children.
     pub orphan_ok: bool,
 }
 
@@ -79,19 +64,14 @@ pub struct OrganizeResult {
     pub previous_parent: Option<String>,
 }
 
-/// What ending a session does to the sub-agents it spawned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cascade {
-    /// End the whole spawned tree with it. The default, and what every
-    /// lifecycle path other than an explicit `--preserve-children` uses.
     Descendants,
-    /// End only the target. Its sub-agents are reparented to the top of the
-    /// session tree first, so they survive as roots instead of pointing at a
-    /// session that no longer exists.
+    /// end only the target; its sub-agents are reparented to the top of the session tree first so
+    /// they survive as roots.
     PreserveChildren,
 }
 
-/// Resolve a target to the set of worker records it names.
 fn resolve_targets(target: &Target) -> Result<Vec<SessionRecord>> {
     match target {
         Target::Session(id) => {
@@ -99,9 +79,7 @@ fn resolve_targets(target: &Target) -> Result<Vec<SessionRecord>> {
             match session::load_record(&resolved) {
                 Ok(rec) => Ok(vec![rec]),
                 Err(err) => {
-                    // live only: stop and interrupt land here for every id
-                    // that is not a local session, and a run's exited workers
-                    // need no signal (see live_workers_for_workflow_run).
+                    // live only: a run's exited workers need no signal.
                     let workflow_records = live_workers_for_workflow_run(id)?;
                     if !workflow_records.is_empty() {
                         return Ok(workflow_records);
@@ -128,11 +106,8 @@ fn resolve_targets(target: &Target) -> Result<Vec<SessionRecord>> {
     }
 }
 
-/// Live sessions carrying `run_id`. Run teardown uses this, not
-/// [`workers_for_workflow_run`]: an archived worker's leader is dead by
-/// construction, so stopping it is a no-op — and the archived fallback reads
-/// every archived record on the machine (tens of thousands of files) on
-/// every workflow run.
+/// run teardown uses this, not [`workers_for_workflow_run`]: the archived fallback reads every
+/// archived record on the machine on every workflow run.
 pub(crate) fn live_workers_for_workflow_run(run_id: &str) -> Result<Vec<SessionRecord>> {
     Ok(session::list_records(ScopeFilter {
         scope: None,
@@ -144,10 +119,6 @@ pub(crate) fn live_workers_for_workflow_run(run_id: &str) -> Result<Vec<SessionR
     .collect())
 }
 
-/// Every session carrying `run_id`, live preferred, archived included.
-/// Shared by run-targeted stops; run teardown uses the live-only lookup
-/// above so a scheduled workflow never scans the whole archive to stop
-/// workers that already exited.
 pub(crate) fn workers_for_workflow_run(run_id: &str) -> Result<Vec<SessionRecord>> {
     let matching = live_workers_for_workflow_run(run_id)?;
     if !matching.is_empty() {
@@ -164,9 +135,6 @@ pub(crate) fn workers_for_workflow_run(run_id: &str) -> Result<Vec<SessionRecord
         .collect())
 }
 
-/// Whether `id` addresses a workflow run rather than a session: no session
-/// record loads, but workers carry it as their run id or a run dir exists
-/// for it (a run that never spawned still cancels).
 fn resolve_run_target(id: &str) -> bool {
     if session::resolve_id(id)
         .ok()
@@ -175,10 +143,8 @@ fn resolve_run_target(id: &str) -> bool {
     {
         return false;
     }
-    // cheap checks only: this runs for every stop or interrupt of an id that
-    // is not a local session, federated stops for a peer's sessions included,
-    // and reading the whole archive here cost seconds per call on a machine
-    // with a large one. a run's exited workers do not need stopping.
+    // cheap checks only: this runs for every stop or interrupt of an id that is not a local
+    // session, and reading the whole archive here cost seconds per call.
     crate::commands::workflow::workflow_run_exists(id)
         || live_workers_for_workflow_run(id).is_ok_and(|workers| !workers.is_empty())
 }
@@ -190,7 +156,6 @@ fn live_workers(filter: ScopeFilter) -> Result<Vec<SessionRecord>> {
         .collect())
 }
 
-/// Write raw bytes into a session's PTY master via its control socket.
 fn inject_bytes(record: &SessionRecord, bytes: &[u8]) -> Result<()> {
     let socket = session::live_socket_path(&record.id)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -209,10 +174,6 @@ fn authorize_targets(
     Ok(())
 }
 
-/// Interrupt every live agent named by `target`. Returns the set of
-/// session ids actually interrupted, used by the `tm session interrupt` CLI.
-/// Records an interrupt receipt per interrupted session so audits can see
-/// who interrupted whom and through which entry path.
 pub fn interrupt(target: &Target) -> Result<Vec<String>> {
     let actor = crate::events::ActionActor::current_or_local();
     interrupt_with_actor(
@@ -231,11 +192,9 @@ pub fn interrupt_with_actor(
     interrupt_records(target, &targets, actor, origin)
 }
 
-/// Inject the interrupt key into already-resolved `targets`. A named session
-/// whose bytes cannot be delivered errors naming the target, so the caller
-/// never reads a delivery failure as "no live agents"; a broadcast skips
-/// undeliverable sessions the way it always has. Only a delivered injection
-/// records a receipt. Mirrors `resume_records`.
+/// a named session whose bytes cannot be delivered errors naming the target, so a delivery failure
+/// is never read as "no live agents"; a broadcast skips undeliverable sessions. only a delivered
+/// injection records a receipt.
 fn interrupt_records(
     target: &Target,
     targets: &[SessionRecord],
@@ -268,15 +227,9 @@ fn interrupt_records(
     Ok(hit)
 }
 
-/// Resume every live agent named by `target` with `text` (default
-/// `continue`). Returns the session ids whose continuation the owner
-/// confirmed as a submitted turn. Text that parked in a busy composer
-/// without starting a turn is reported through `run_continue`, not here.
-/// What one resume actually established: sessions whose continuation the
-/// owner confirmed as a submitted turn, and sessions whose text parked in
-/// a busy composer without starting one. A refused or otherwise
-/// unconfirmed submission is neither: for a single-session target it is an
-/// error, for a broadcast it is skipped the way a failed injection was.
+/// sessions whose continuation the owner confirmed as a submitted turn, and sessions whose text
+/// parked in a busy composer without starting one. a refused or unconfirmed submission is neither:
+/// an error for a single session, skipped in a broadcast.
 #[derive(Debug, Default)]
 struct ResumeOutcome {
     continued: Vec<String>,
@@ -293,15 +246,10 @@ fn resume_records(
     let source_session = crate::authorization::current_session();
     let mut outcome = ResumeOutcome::default();
     for record in targets {
-        // `continue` rides the canonical owner submission contract, not the
-        // raw TermInput plane: only the listener's confirmed receipt proves
-        // the provider accepted a new turn. A socket that took the bytes
-        // proves nothing when the provider refused or errored, so a refused
-        // session must never read back as continued. The raw text goes in
-        // with `source_session`; the listener prefixes the team-machine
-        // attribution itself, exactly like `send`. No interrupt (a continue
-        // must not stop the current turn) and no human-input bypass (a
-        // continue must not submit a human's draft along with it).
+        // `continue` rides the canonical owner submission contract, not the raw TermInput plane:
+        // only the listener's confirmed receipt proves the provider accepted a new turn. the
+        // listener prefixes attribution itself, like `send`. no interrupt (a continue must not stop
+        // the current turn) and no human-input bypass (it must not submit a human's draft).
         let reply = crate::control::inject_send(
             &record.id,
             text,
@@ -315,8 +263,8 @@ fn resume_records(
             Ok(crate::control::SendReply::Delivered) => {
                 outcome.continued.push(record.id.clone());
             }
-            // parked composer text is already saved: report the owner's
-            // reason as queued so a sender never re-runs and pastes twice
+            // parked composer text is already saved: report it as queued so a sender never re-runs
+            // and pastes twice.
             Ok(
                 crate::control::SendReply::QueuedMidTurn(reason)
                 | crate::control::SendReply::ParkedUnsubmitted(reason),
@@ -342,10 +290,7 @@ fn resume_records(
     Ok(outcome)
 }
 
-/// A refused continuation in the sender's own words: the owner contract
-/// already established these outcomes, so `continue` reports them instead
-/// of claiming a resume. Wording mirrors the `send` CLI for the same
-/// replies. Never retries: a refused request stays refused.
+/// wording mirrors the `send` CLI for the same replies. never retries.
 fn continue_refused_error(id: &str, reply: &crate::control::SendReply) -> anyhow::Error {
     match reply {
         crate::control::SendReply::Delivered | crate::control::SendReply::QueuedMidTurn(_) => {
@@ -371,24 +316,16 @@ fn continue_refused_error(id: &str, reply: &crate::control::SendReply) -> anyhow
     }
 }
 
-/// The owner-confirmed outcome of one continuation, carried end-to-end:
-/// local resume -> HTTP reply -> owner federation ack -> coordinator reply
-/// -> CLI. Only `Continued` prints as continued; `Queued` prints the exact
-/// owner reason. Anything else the owner says (a refusal, a transport
-/// failure) is an error at the call site, never a receipt, so a refused
-/// request stays refused instead of reading back as a resume.
+/// the owner-confirmed outcome of one continuation, carried end-to-end to the CLI. only `Continued`
+/// prints as continued; anything else the owner says is an error at the call site, never a receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContinueReceipt {
     Continued,
     Queued { reason: String },
 }
 
-/// Run one continuation against the live owner of `session_id` and return
-/// the owner's own receipt: only a confirmed submission is `Continued`,
-/// parked composer text is `Queued` with the owner's reason, and anything
-/// else errors with the owner's wording. Same `resume_records` contract as
-/// `resume`, without the lossy reduction to a continued-only id list, so
-/// the HTTP and federation replies can carry what the owner actually said.
+/// returns the owner's own receipt without the lossy reduction to a continued-only id list, so the
+/// HTTP and federation replies carry what the owner said.
 pub fn resume_single_receipt(session_id: &str, text: Option<&str>) -> Result<ContinueReceipt> {
     let target = Target::Session(session_id.to_string());
     let targets = resolve_targets(&target)?;
@@ -404,10 +341,6 @@ pub fn resume_single_receipt(session_id: &str, text: Option<&str>) -> Result<Con
     anyhow::bail!("session {session_id} is not live")
 }
 
-/// The federation ack payload for a continuation: the receipt alone, so the
-/// coordinator can re-emit it inside its own HTTP envelope. Mirrors the
-/// `Send` lane, which carries the owning daemon's `SendDelivery` the same
-/// way instead of treating a successful transport write as delivery.
 pub fn continue_receipt_json(receipt: &ContinueReceipt) -> serde_json::Value {
     match receipt {
         ContinueReceipt::Continued => serde_json::json!({ "status": "continued" }),
@@ -417,10 +350,6 @@ pub fn continue_receipt_json(receipt: &ContinueReceipt) -> serde_json::Value {
     }
 }
 
-/// The HTTP reply for a continuation: the usual `ok`/`session_id` envelope
-/// plus the owner's receipt. Older readers that only look at `ok` keep
-/// working; readers that report continued must go through
-/// `parse_continue_receipt`, which refuses to guess.
 pub fn continue_response_json(session_id: &str, receipt: &ContinueReceipt) -> serde_json::Value {
     let mut body = continue_receipt_json(receipt);
     body["ok"] = serde_json::Value::Bool(true);
@@ -428,13 +357,8 @@ pub fn continue_response_json(session_id: &str, receipt: &ContinueReceipt) -> se
     body
 }
 
-/// Read back one continuation receipt, strictly: only `continued` reports
-/// continued, `queued` carries the exact owner reason, and a missing or
-/// unknown receipt is an error, never a silent continued. There is no
-/// legacy fallback: an envelope without a receipt proves the owner never
-/// confirmed anything, so claiming continued would resurface the exact bug
-/// this receipt exists to fix. Errors never resubmit; the caller's text
-/// already reached the owner exactly once.
+/// strict: a missing or unknown receipt is an error, never a silent continued. an envelope without
+/// a receipt proves the owner never confirmed anything. errors never resubmit.
 pub fn parse_continue_receipt(
     session_id: &str,
     value: serde_json::Value,
@@ -458,10 +382,7 @@ pub fn parse_continue_receipt(
     }
 }
 
-/// Hang up a session's live PTY leader (shared by the `tm stop` CLI
-/// and the federation lifecycle path). Ending a session
-/// also ends every sub-agent it spawned (its transitive `parent_id`
-/// descendants) so a parent never leaves orphaned workers behind.
+/// ending a session also ends every sub-agent it spawned (its transitive `parent_id` descendants).
 pub fn stop(session_id: &str) -> Result<()> {
     let actor = crate::events::ActionActor::current_or_local();
     stop_with_actor(
@@ -489,13 +410,9 @@ pub fn stop_with_actor(
     Ok(())
 }
 
-/// Stop one session after a failed spawn without ending the tree under it. A
-/// session that never started its turn spawned nothing, so anything parented
-/// to its id predates the attempt: an adopted or stable id (the coordinator
-/// relaunches onto `coordinator`, resume reuses its id) still has live
-/// workers linked, and a cascading stop ends them for a startup failure that
-/// was never theirs. Survivors keep running as roots, the way a manual
-/// detach-then-stop would leave them.
+/// a session that never started its turn spawned nothing, so anything parented to its id predates
+/// the attempt: an adopted or stable id still has live workers linked, and a cascading stop would
+/// end them for a startup failure that was never theirs.
 pub fn stop_with_actor_preserve_children(
     session_id: &str,
     actor: &crate::events::ActionActor,
@@ -520,9 +437,8 @@ pub fn stop_with_actor_preserve_children(
     Ok(())
 }
 
-/// Detach a session from its parent so it becomes a root of this repository's
-/// session tree: nothing spawns it, so no later ancestor stop can cascade into
-/// it or the subtree hanging off it. Returns the parent it was detached from.
+/// nothing spawns it afterwards, so no later ancestor stop can cascade into it or its subtree.
+/// returns the parent it was detached from.
 pub fn detach(session_id: &str) -> Result<(String, Option<String>)> {
     let actor = crate::authorization::local_actor(crate::session::now_ms())
         .map(crate::events::ActionActor::from)
@@ -534,9 +450,8 @@ pub fn detach(session_id: &str) -> Result<(String, Option<String>)> {
     )
 }
 
-/// apply one detach to a session record owned by this machine. the HTTP
-/// handler authorizes the actor before calling this path, so it passes a
-/// no-op authorizer the same way [`reparent_local_with_actor`] does.
+/// the HTTP handler authorizes the actor before calling this, so it passes a no-op authorizer like
+/// [`reparent_local_with_actor`].
 pub(crate) fn detach_local_with_actor(
     session_id: &str,
     actor: &crate::events::ActionActor,
@@ -565,10 +480,8 @@ fn detach_local_with_authorizer(
     Ok((record.id, previous))
 }
 
-/// apply one coordinator-validated move to a session record owned by this
-/// machine. the coordinator serializes and validates the complete fleet parent
-/// chain before calling this path; the record lock in [`session::set_parent`]
-/// keeps the owner's durable write atomic.
+/// the coordinator serializes and validates the fleet parent chain before calling this; the record
+/// lock in [`session::set_parent`] keeps the durable write atomic.
 pub(crate) fn reparent_local_with_actor(
     session_id: &str,
     new_parent_id: &str,
@@ -609,7 +522,6 @@ fn reparent_local_with_authorizer(
     })
 }
 
-/// Every record transitively spawned by `root_id` (follows `parent_id` links).
 fn descendants_of(root_id: &str, all: &[SessionRecord]) -> Vec<SessionRecord> {
     let edges: Vec<(&str, Option<&str>)> = all
         .iter()
@@ -625,8 +537,6 @@ fn descendants_of(root_id: &str, all: &[SessionRecord]) -> Vec<SessionRecord> {
         .collect()
 }
 
-/// Every live session transitively spawned by `root_id` (across all scopes —
-/// a sub-agent may run in a different cwd than its parent).
 pub fn live_descendants(root_id: &str) -> Vec<SessionRecord> {
     let all = session::list_records(ScopeFilter {
         scope: None,
@@ -637,14 +547,10 @@ pub fn live_descendants(root_id: &str) -> Vec<SessionRecord> {
     descendants_of(root_id, &all)
 }
 
-/// [`live_descendants`] for a gate that must not act on a partial census: an
-/// unreadable stored record is an error, never an absent child.
-///
-/// A worker child on another machine leaves no local record, so a lead whose
-/// only worker children run elsewhere would read as childless. The durable launch mark says this session has launched
-/// workers, so always include the fleet in its census (t-mvs876mj-1mb00). An unreadable
-/// fleet is an error, never an empty child set. Sessions that never launched a
-/// worker skip the fleet read, so the ordinary census costs nothing new.
+/// an unreadable stored record is an error, never an absent child. a worker child on another
+/// machine leaves no local record, so a session whose durable launch mark says it launched workers
+/// always includes the fleet in its census; an unreadable fleet is an error, never an empty child
+/// set.
 pub fn live_descendants_complete(root_id: &str) -> Result<Vec<SessionRecord>> {
     let mut all = session::list_records_complete(ScopeFilter {
         scope: None,
@@ -663,12 +569,9 @@ pub fn live_descendants_complete(root_id: &str) -> Result<Vec<SessionRecord>> {
     Ok(descendants_of(root_id, &all))
 }
 
-/// `id`'s record as it reads now, when it is still live and its parent chain
-/// still reaches `root_id`. A session moved under another parent since the
-/// descendant snapshot was taken, or one that exited, comes back `None`, so a
-/// cascade never ends a child that now belongs to a live successor (r53264
-/// moved r53212 -> r54424, then r53212's stop cascaded into it). The remaining
-/// gap is the moment between this read and the hangup, not a whole stop.
+/// a session moved under another parent since the snapshot, or one that exited, comes back `None`,
+/// so a cascade never ends a child that now belongs to a live successor. the remaining gap is the
+/// moment between this read and the hangup.
 fn still_descends_from(root_id: &str, id: &str) -> Option<SessionRecord> {
     let record = session::load_record_readonly(id).ok()?;
     if matches!(record.state, crate::state::State::Exited) {
@@ -690,14 +593,11 @@ fn still_descends_from(root_id: &str, id: &str) -> Option<SessionRecord> {
     None
 }
 
-/// Hang up every live descendant of `root_id` and return the signalled ids.
 pub fn stop_descendants_with_cause(
     root_id: &str,
     root_actor: &crate::events::ActionActor,
     reason: Option<&str>,
 ) -> Vec<String> {
-    // a session moving to another machine keeps its id, so its children stay
-    // linked to it and must outlive the stop on this one.
     if crate::session_move::is_moving_away(root_id) {
         return Vec::new();
     }
@@ -709,15 +609,13 @@ pub fn stop_descendants_with_cause(
     let depths: std::collections::HashMap<_, _> = session::descendant_depths(root_id, &edges)
         .into_iter()
         .collect();
-    // Stop leaves first so a child's exit hook cannot independently cascade
-    // into its children before this stop records the original ancestor.
+    // stop leaves first so a child's exit hook cannot cascade into its children before this stop
+    // records the original ancestor.
     descendants.sort_by_key(|record| std::cmp::Reverse(depths[&record.id]));
     descendants
         .into_iter()
-        // the snapshot is stale by the time a later descendant's turn comes:
-        // each hangup waits on its process, and a `tm session respawn --resume --machine` can land in that
-        // window. act on the record as it reads now, and only while it still
-        // descends from `root_id`.
+        // the snapshot goes stale while earlier hangups wait on their process: act on the record as
+        // it reads now, and only while it still descends from `root_id`.
         .filter_map(|snapshot| still_descends_from(root_id, &snapshot.id))
         .filter(|rec| {
             if rec.pid == 0 {
@@ -748,8 +646,6 @@ pub fn stop_descendants_with_cause(
         .collect()
 }
 
-/// The sub-agents a preserve-children stop keeps: `root_id`'s direct worker
-/// children.
 fn preservable_children(root_id: &str) -> Vec<SessionRecord> {
     live_descendants(root_id)
         .into_iter()
@@ -759,15 +655,9 @@ fn preservable_children(root_id: &str) -> Vec<SessionRecord> {
         .collect()
 }
 
-/// move `root_id`'s surviving sub-agents to the top of the session tree.
-///
-/// The write has to be durable before the parent is signalled, and it has to
-/// be the `parent_id` link itself rather than a flag this function remembers:
-/// `tm _session`'s own exit path runs [`stop_descendants_with_cause`] again when the agent
-/// exits (`pty.rs`), and the daemon walks the same links. Cutting the link is
-/// what makes every one of those paths agree the children are no longer part
-/// of this tree. Their own subtrees follow automatically, since a grandchild
-/// is only reachable through the child that now roots it.
+/// the write must be durable before the parent is signalled and must be the `parent_id` link
+/// itself: `tm _session`'s exit path and the daemon walk the same links, and cutting the link makes
+/// every path agree the children are no longer part of this tree. grandchildren follow their child.
 fn preserve_children_of(root_id: &str) -> Result<Vec<String>> {
     let mut preserved = Vec::new();
     for child in preservable_children(root_id) {
@@ -782,9 +672,6 @@ fn preserve_children_of(root_id: &str) -> Result<Vec<String>> {
     Ok(preserved)
 }
 
-/// What a stop actually did: the sessions it ended, the workflow runs it
-/// canceled, the sub-agents it left running as roots, and already-stopped
-/// sessions dismissed.
 #[derive(Debug, Default, Clone)]
 pub struct StopOutcome {
     pub stopped: Vec<String>,
@@ -794,8 +681,6 @@ pub struct StopOutcome {
     pub cancelled_waits: Vec<String>,
 }
 
-/// Stop every live agent named by `target`. `cascade` decides what happens to
-/// each one's spawned descendants — shared by the CLI `stop` verb.
 pub fn stop_target(target: &Target, cascade: Cascade) -> Result<StopOutcome> {
     let actor = crate::events::ActionActor::current_or_local();
     stop_target_with_actor(
@@ -812,10 +697,8 @@ pub fn stop_target_with_actor(
     actor: &crate::events::ActionActor,
     reason: Option<&str>,
 ) -> Result<StopOutcome> {
-    // a workflow run id addresses the run, not its current workers: signal
-    // the run (no future spawns) and stop its workers as one action.
-    // stopping a run's workers without signaling it just lets the engine
-    // spawn replacements, which is how a stopped run kept going.
+    // a workflow run id addresses the run, not its workers: signal the run (no future spawns) and
+    // stop its workers as one action, or the engine spawns replacements.
     if let Target::Session(id) = target
         && resolve_run_target(id)
     {
@@ -826,10 +709,7 @@ pub fn stop_target_with_actor(
     stop_records(&targets, cascade, actor, reason)
 }
 
-/// Stop a workflow run: signal it (no future spawns), then stop its workers
-/// through the normal cascaded path. Authorization matches a worker stop:
-/// the run acts through its workers, so the workers' stop permission
-/// governs the run.
+/// authorization matches a worker stop: the run acts through its workers.
 fn stop_workflow_run_target(
     run_id: &str,
     cascade: Cascade,
@@ -841,9 +721,6 @@ fn stop_workflow_run_target(
     stop_run_records(run_id, &workers, cascade, actor, reason)
 }
 
-/// Signal a run and stop its workers. Shared by the authorized target path
-/// and the single-session path (whose callers authorize or are trusted
-/// internal stops).
 fn stop_run_records(
     run_id: &str,
     workers: &[SessionRecord],
@@ -857,7 +734,6 @@ fn stop_run_records(
     Ok(outcome)
 }
 
-/// record stop intent on a dead session so automatic recovery still honors it.
 fn reconcile_stopped_record(
     record: &SessionRecord,
     actor: &crate::events::ActionActor,
@@ -880,8 +756,6 @@ fn reconcile_stopped_record(
     }
 }
 
-/// a stale record has no wrapper to finish cleanup. launch the same cleanup
-/// path in a separate process so the stop response is never held by simctl.
 fn cleanup_stale_session(record: &SessionRecord) -> Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -894,20 +768,16 @@ fn cleanup_stale_session(record: &SessionRecord) -> Result<()> {
         .stderr(log)
         .spawn()
         .with_context(|| format!("launch resource cleanup for {}", record.id))?;
-    // the daemon's idle reaper stops stale records too; an unreaped child
-    // would sit as a zombie in that long-lived process.
+    // the daemon's idle reaper stops stale records too; an unreaped child would sit as a zombie.
     crate::reaper::reap_detached(child);
     Ok(())
 }
 
 pub fn run_cleanup_session(id: &str) -> Result<i32> {
     let record = session::load_record(id)?;
-    // the entrypoint exists for records with no live leader left to end.
-    // refuse a record that still reads live with a live leader, so a hand
-    // invocation cannot yank a running session's build dirs and browsers out
-    // from under it. liveness here mirrors `confirm_session_stopped`: a dead
-    // leader means `stop` has converged and leftover resources are fair game,
-    // which is also the state `stop`'s own detached spawns observe.
+    // the entrypoint exists for records with no live leader left to end: refuse one that still
+    // reads live, so a hand invocation cannot yank a running session's build dirs out from under
+    // it. liveness mirrors `confirm_session_stopped`.
     if session::is_record_live_fresh(&record) && session::pid_is_live(record.pid) {
         anyhow::bail!("session `{id}` still reads live; stop it first");
     }
@@ -941,23 +811,16 @@ fn stop_records(
     }
     let pending_waits = crate::commands::wait::running_job_ids_for_sessions(&ending_ids)?;
     for record in targets {
-        // A session the stop must converge before reporting: only an
-        // already-archived record or one still inside startup is a no-op. A
-        // corpse (no socket, no processes, past startup) reconciles to
-        // exited; a session whose socket is gone but which still owns live
-        // processes is unreachable, not stopped — it falls through to the
-        // identity kill below, then archives, so the record cannot read idle
-        // forever while its processes burn.
+        // only an already-archived record or one still inside startup is a no-op. a corpse (no
+        // socket, no processes, past startup) reconciles to exited; a session with no socket but
+        // live processes is unreachable, not stopped, and falls through to the identity kill and
+        // then archives.
         let mut archive_after_kill = false;
         let mut has_owned_process = false;
         if !session::is_record_live_fresh(record) {
-            // the control socket is gone, the record is past startup, and
-            // no process carries this session's identity: a corpse, not a
-            // live session. A recycled numeric pid must not count as alive
-            // (`kill(pid, 0)` proves nothing about identity). Reconcile it
-            // through the same archive the list repair pass uses, so this
-            // stop takes effect instead of reporting success while the
-            // record keeps reading live.
+            // no control socket, past startup and no process carrying this session's identity: a
+            // corpse. a recycled numeric pid must not count as alive. reconcile through the same
+            // archive the list repair uses, so the stop takes effect.
             has_owned_process = crate::process_env::session_has_live_process(&record.id);
             let corpse = !matches!(record.state, crate::state::State::Exited)
                 && !session::is_record_young(record)
@@ -976,23 +839,18 @@ fn stop_records(
                 || session::is_record_young(record)
                 || (record.pid == 0 && !has_owned_process)
             {
-                // already archived, still starting, or no leader pid to
-                // signal: nothing for this stop to end.
                 outcome.already_stopped.push(record.id.clone());
                 continue;
             }
             archive_after_kill = true;
         }
-        // move children before signalling anything. a child still linked to this
-        // session when its wrapper exits is taken down by the run-lifecycle
-        // cascade, which never sees this request.
+        // move children before signalling anything: a child still linked when its wrapper exits is
+        // taken down by the run-lifecycle cascade, which never sees this request.
         if cascade == Cascade::PreserveChildren {
             outcome.preserved.extend(preserve_children_of(&record.id)?);
         }
-        // report the cascade. stopping a parent ends its whole spawned tree,
-        // and returning only the named target made that invisible: stopping
-        // one session silently took two mid-task workers with it (p4642 ->
-        // p4915/p4912, 2026-07-24) and nothing in the output said so.
+        // report the cascade: stopping a parent ends its whole tree, and naming only the target hid
+        // that.
         for id in stop_descendants_with_cause(&record.id, actor, reason) {
             if !hit.contains(&id) {
                 hit.push(id);
@@ -1039,11 +897,8 @@ fn stop_records(
                             crate::session_resources::cleanup_log_path(record).display()
                         );
                         if archive_after_kill {
-                            // the socket was already gone before this kill, so
-                            // no wrapper teardown will file the exit: retire
-                            // the wedged wrapper and archive the converged
-                            // record now, or the fleet keeps reading the
-                            // pre-stop state.
+                            // the socket was gone before this kill, so no wrapper teardown files
+                            // the exit: retire the wedged wrapper and archive the record now.
                             if let Ok(current) = session::load_record(&record.id) {
                                 if let Some(wrapper) =
                                     crate::process_env::proven_session_wrapper(&current)
@@ -1099,14 +954,10 @@ fn stop_records(
     Ok(outcome)
 }
 
-/// Copy-pasteable Team Machine commands that bring each stopped session back
-/// on its own provider-native thread.
-///
-/// `respawn --resume` already covers a detached worker, but an interactive
-/// session lives in the user's terminal where Team Machine cannot relaunch it. The
-/// `tm session resume` owns provider selection, the native thread id, cwd, account, and
-/// Team Machine id reuse. The hint must stay on that public path instead of
-/// teaching the user to bypass it with provider-specific commands.
+/// copy-pasteable commands that bring each stopped session back on its provider-native thread. an
+/// interactive session lives in the user's terminal where Team Machine cannot relaunch it, so the
+/// hint stays on the public `tm session resume` path, which owns provider selection, thread id,
+/// cwd, account and id reuse.
 pub fn resume_hints(ids: &[String]) -> Vec<String> {
     ids.iter()
         .filter_map(|id| {
@@ -1162,8 +1013,8 @@ fn stop_idle_headless(
     intent: &OrdinaryStopIntent,
 ) -> Result<Vec<String>> {
     let targets = idle_headless_cleanup_candidates(target, older_than_ms)?;
-    // --yes confirms the reaping, not the orphaning: an idle lead's open
-    // tasks and children get the same guard as a named stop.
+    // --yes confirms the reaping, not the orphaning: an idle lead's open tasks and children get the
+    // same guard as a named stop.
     let transfer = enforce_ordinary_stop(&targets, Cascade::Descendants, actor, intent, false)?;
     if let Some(summary) = transfer {
         print_transfer_summary(&summary);
@@ -1180,9 +1031,8 @@ fn hangup_session_leader(session_id: &str, pid: u32, proven_wrapper: Option<u32>
     if crate::pty::shutdown_live_session_leader(session_id, pid, proven_wrapper) {
         return Ok(());
     }
-    // the recorded leader can exit before its wrapper finishes teardown. stop
-    // the remaining processes by their live session identity instead of
-    // treating the stale numeric pid as the whole session.
+    // the recorded leader can exit before its wrapper finishes teardown: stop the remaining
+    // processes by live session identity instead of the stale numeric pid.
     if crate::pty::shutdown_session_processes(session_id)
         && crate::process_env::session_owned_pids(session_id).is_empty()
     {
@@ -1192,12 +1042,9 @@ fn hangup_session_leader(session_id: &str, pid: u32, proven_wrapper: Option<u32>
     {
         return Ok(());
     }
-    // the agent is gone but its wrapper never finalized, so the lingering
-    // control socket keeps reporting the session live and there is no owned
-    // process left to signal (closed lid, wedged `child.wait()`). Hang up the
-    // wrapper itself, which is the same teardown a closed terminal performs.
-    // Waiting for the daemon's orphan reaper instead leaves a stop the user
-    // asked for looking like it failed.
+    // the agent is gone but its wrapper never finalized, so the lingering control socket keeps
+    // reporting the session live with no owned process to signal. hang up the wrapper itself, as a
+    // closed terminal does; waiting for the orphan reaper makes a requested stop look failed.
     if let Some(wrapper) = proven_wrapper
         && !session::pid_is_live(pid)
     {
@@ -1209,14 +1056,10 @@ fn hangup_session_leader(session_id: &str, pid: u32, proven_wrapper: Option<u32>
     )
 }
 
-/// end the wrapper of a session whose leader is already dead. the wrapper
-/// traps SIGTERM for graceful teardown, so an unbounded wait here waits on
-/// the same simctl/process scans `stop` no longer runs inline: an
-/// interrupt-then-stop on stowe-64 measured 3.4s in this leg. TERM first so
-/// a nearly-finished teardown still completes itself; after a short grace,
-/// hand resource cleanup to the detached entrypoint (idempotent, same log)
-/// and SIGKILL, so `stop` returns promptly even when the wrapper is wedged
-/// mid-scan. record finalize converges through the daemon's orphan reaper.
+/// end the wrapper of a session whose leader is already dead. it traps SIGTERM for graceful
+/// teardown, so an unbounded wait waits on the same scans `stop` no longer runs inline. TERM first
+/// so a nearly-finished teardown completes itself; after a short grace hand resource cleanup to the
+/// detached entrypoint and SIGKILL.
 fn terminate_wrapper_for_stop(session_id: &str, wrapper: u32) {
     let Ok(target) = i32::try_from(wrapper) else {
         return;
@@ -1235,10 +1078,8 @@ fn terminate_wrapper_for_stop(session_id: &str, wrapper: u32) {
         std::thread::sleep(Duration::from_millis(50));
     }
     if session::pid_is_live(wrapper) && crate::process_env::process_is_session_wrapper(wrapper) {
-        // still up: its teardown is stuck in a slow scan or wedged. end it
-        // first so the detached scan below never overlaps a live teardown,
-        // then hand resource cleanup over. record finalize converges through
-        // the daemon's orphan reaper.
+        // still up: its teardown is stuck or wedged. end it first so the detached scan never
+        // overlaps a live teardown.
         unsafe {
             libc::kill(target, libc::SIGKILL);
         }
@@ -1253,8 +1094,8 @@ pub fn run_interrupt(request: InterruptRequest) -> Result<i32> {
     let actor = crate::authorization::local_actor(session::now_ms())
         .map(crate::events::ActionActor::from)
         .unwrap_or_else(|_| crate::events::ActionActor::current_or_local());
-    // a resolved local target owns the injection, including delivery failures.
-    // retrying those through the daemon would inject the key a second time.
+    // a resolved local target owns the injection, including delivery failures; retrying through the
+    // daemon would inject the key twice.
     let hit = match resolve_targets(&request.target) {
         Ok(targets) => interrupt_records(
             &request.target,
@@ -1292,17 +1133,14 @@ pub fn run_interrupt(request: InterruptRequest) -> Result<i32> {
 
 pub fn run_continue(request: ContinueRequest) -> Result<i32> {
     ensure_machine_target(&request.target, request.machine.as_deref())?;
-    // a resolved local target owns the submission, including partial failures.
-    // retrying those through the daemon could submit the body a second time.
+    // a resolved local target owns the submission, including partial failures; retrying through the
+    // daemon could submit the body twice.
     let outcome = match resolve_targets(&request.target) {
         Ok(targets) => resume_records(&request.target, &targets, request.text.as_deref())?,
         Err(local_err) => match remote_session_id(&request.target) {
             Some(id) => {
-                // the daemon's reply carries the owner's own receipt; only a
-                // confirmed submission reads back as continued. a missing or
-                // unknown receipt errors here instead of falling back to a
-                // success, and nothing resubmits: the owner's text is already
-                // exactly where the owner put it.
+                // the daemon's reply carries the owner's own receipt; a missing or unknown receipt
+                // errors instead of falling back to success, and nothing resubmits.
                 let reply: serde_json::Value = crate::commands::federated::session_lookup_context(
                     remote_post(
                         &id,
@@ -1327,9 +1165,7 @@ pub fn run_continue(request: ContinueRequest) -> Result<i32> {
             None => return Err(local_err),
         },
     };
-    // only confirmed submissions read back as continued. text that parked in
-    // a busy composer started no turn, so it reports as queued, never as a
-    // resume; accepted input is not successful completion.
+    // text that parked in a busy composer started no turn: queued, never a resume.
     if outcome.continued.is_empty() && outcome.queued.is_empty() {
         println!("no live agents to continue");
     } else {
@@ -1352,29 +1188,20 @@ pub fn run_continue(request: ContinueRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// Explicit intent for an ordinary stop: how the caller answers the
-/// orphaning guard ([`enforce_ordinary_stop`]). Internal stops (failed-spawn
-/// cleanup, workflow reaping, the daemon reaper, shutdown) never pass through
-/// the guard, so they never need one.
+/// how the caller answers the orphaning guard ([`enforce_ordinary_stop`]). internal stops
+/// (failed-spawn cleanup, workflow reaping, the daemon reaper, shutdown) never pass through it.
 #[derive(Debug, Clone, Default)]
 pub struct OrdinaryStopIntent {
-    /// Move the stopped sessions' open tasks and live children to this live
-    /// session before stopping.
     pub successor: Option<String>,
-    /// Stop anyway, abandoning open tasks and live children on purpose.
     pub orphan_ok: bool,
 }
 
 pub(crate) type SuccessorAuthority<'a> = dyn Fn(&crate::git_operations::ManagedWorktree, &str, &str) -> Result<crate::authorization::Actor>
     + 'a;
 
-/// What an ordinary stop would silently abandon: open (claimed or
-/// assigned, non-terminal) tasks and live sessions the cascade would end.
 #[derive(Debug, Default)]
 pub(crate) struct StopBlockers {
-    /// (owning session, task id), sorted by task id.
     pub tasks: Vec<(String, String)>,
-    /// live sessions the cascade would end, sorted.
     pub children: Vec<String>,
 }
 
@@ -1384,19 +1211,16 @@ impl StopBlockers {
     }
 }
 
-/// Enumerate what stopping `targets` would abandon. With a descendants
-/// cascade the owners include live descendants (the cascade ends them,
-/// orphaning their tasks too); a preserve-children stop keeps its subtree
-/// alive, so only the targets' own tasks count. Reads the same live listing
-/// the cascade itself acts on, so the guard and the kill agree on the set.
+/// with a descendants cascade the owners include live descendants; a preserve-children stop keeps
+/// its subtree, so only the targets' own tasks count. reads the same listing the cascade acts on,
+/// so the guard and the kill agree.
 pub(crate) fn stop_blockers(targets: &[SessionRecord], cascade: Cascade) -> Result<StopBlockers> {
     stop_blockers_inner(targets, cascade, None)
 }
 
-/// [`stop_blockers`], skipping subtrees a successor already adopted: the
-/// fleet snapshot can lag the coordinator's move acks, so adopted children
-/// still reading under the stopped tree must not refuse the stop they were
-/// moved to allow. Anything else still under the tree refuses honestly.
+/// skips subtrees a successor already adopted: the fleet snapshot can lag the coordinator's move
+/// acks, so adopted children still reading under the stopped tree must not refuse the stop they
+/// were moved to allow.
 fn stop_blockers_inner(
     targets: &[SessionRecord],
     cascade: Cascade,
@@ -1419,17 +1243,10 @@ fn stop_blockers_inner(
                 }
             }
         }
-        // descendants on other machines are invisible to the local listing
-        // but the cross-machine cascade ends them right after the roots
-        // stop, so a root with only remote children must refuse here,
-        // before anything stops, instead of orphaning them when the owning
-        // daemon's guard refuses. unknown fleet evidence is not an empty
-        // child set: the read must succeed before anything stops. the fleet
-        // pass only adds ids: local rows dedupe against what the pass above
-        // already counted, and a remote descendant's own tasks stay its
-        // owner's guard to refuse on at cascade time, since the child
-        // blocker already forces intent here. an empty target set reads
-        // nothing: stopping nothing stays a no-op when the fleet is down.
+        // descendants on other machines are invisible to the local listing but the cross-machine
+        // cascade ends them, so a root with only remote children must refuse here, before anything
+        // stops. unknown fleet evidence is not an empty child set. a remote descendant's own tasks
+        // stay its owner's guard to refuse on. an empty target set reads nothing.
         if !targets.is_empty() {
             let fleet = fleet_session_records()
                 .context("list the fleet to find children the stop would orphan")?;
@@ -1467,8 +1284,6 @@ fn stop_blockers_inner(
     Ok(blockers)
 }
 
-/// Join ids for a refusal, bounding the list so a lead with a hundred tasks
-/// does not paste a hundred ids.
 fn join_ids(ids: &[String], max: usize) -> String {
     if ids.len() <= max {
         ids.join(", ")
@@ -1532,7 +1347,6 @@ fn orphaning_refusal(
     ))
 }
 
-/// What a `--successor` stop moved before stopping.
 #[derive(Debug, Default)]
 pub(crate) struct SuccessorTransfer {
     pub successor: String,
@@ -1548,20 +1362,11 @@ impl SuccessorTransfer {
     }
 }
 
-/// Refuse an ordinary stop that would silently abandon live work, unless the
-/// caller names a successor to inherit it or explicitly accepts the loss.
-///
-/// A person at a terminal or on the app stops deliberately and is never
-/// refused; the guard targets agent-issued ordinary stops, the shape that
-/// orphaned five lane leads' tasks and lanes (t-mvf65550-fnq0). Internal
-/// stops never reach this function, so failed-spawn cleanup, workflow
-/// reaping and shutdown paths are untouched. The child check spans the
-/// fleet, so a root with only remote children refuses before anything
-/// stops instead of orphaning them when the owning daemon refuses. An
-/// unreadable fleet errors the same way: unknown inventory is not an
-/// empty child set, so nothing stops until the read succeeds.
-/// Refusal changes nothing and records nothing: the stop's receipts keep
-/// their exact provenance when it does proceed.
+/// refuse an ordinary stop that would silently abandon live work, unless the caller names a
+/// successor or accepts the loss. a person at a terminal or on the app is never refused; the guard
+/// targets agent-issued ordinary stops. internal stops never reach this function. the child check
+/// spans the fleet, and an unreadable fleet errors the same way. refusal changes nothing and
+/// records nothing.
 pub(crate) fn enforce_ordinary_stop(
     targets: &[SessionRecord],
     cascade: Cascade,
@@ -1600,13 +1405,9 @@ fn enforce_stop_with_authority(
         return Err(orphaning_refusal(targets, &blockers, federated).into());
     };
     let transfer = transfer_to_successor_with_authority(targets, successor, None, authority, true)?;
-    // a task owned or a child spawned between the transfer and the stop
-    // below must not slip through silently: re-enumerate and refuse on
-    // anything new. the transferred work stays owned; retrying converges.
-    // adopted subtrees are excluded because the fleet snapshot can lag
-    // their coordinator-confirmed moves; anything still under the tree
-    // that was not moved refuses, so a --successor stop never reports
-    // complete while remote children remain under the old parent.
+    // a task or child that appeared between the transfer and the stop must not slip through:
+    // re-enumerate and refuse on anything new. adopted subtrees are excluded because the fleet
+    // snapshot can lag their confirmed moves.
     let moved: HashSet<String> = transfer.children_moved.iter().cloned().collect();
     let fresh = stop_blockers_inner(targets, cascade, Some(&moved))?;
     if !fresh.is_empty() {
@@ -1617,13 +1418,10 @@ fn enforce_stop_with_authority(
         )).into());
     }
     // custody is checked before any transfers and again after their awaits.
-    // a changed or newly acquired tree refuses while the original is alive.
     transfer.revalidate(targets)?;
     Ok(Some(transfer))
 }
 
-/// Roll back claim transfers newest-first. Returns the failures so the
-/// caller can report them alongside the error that triggered the rollback.
 fn rollback_transfers(transfers: &[crate::tasks::ClaimTransfer]) -> Vec<String> {
     let mut failed = Vec::new();
     for transfer in transfers.iter().rev() {
@@ -1634,8 +1432,6 @@ fn rollback_transfers(transfers: &[crate::tasks::ClaimTransfer]) -> Vec<String> 
     failed
 }
 
-/// Roll back assignment transfers newest-first, preserving the exact claim
-/// suffix above when only claims moved.
 fn rollback_assignee_transfers(transfers: &[crate::tasks::AssigneeTransfer]) -> Vec<String> {
     let mut failed = Vec::new();
     for transfer in transfers.iter().rev() {
@@ -1646,9 +1442,7 @@ fn rollback_assignee_transfers(transfers: &[crate::tasks::AssigneeTransfer]) -> 
     failed
 }
 
-/// Roll back both transfer kinds and render the failure suffix. Claims and
-/// assignments touch disjoint fields, so separate newest-first passes are
-/// safe; concurrent edits stay with their writer either way.
+/// claims and assignments touch disjoint fields, so separate newest-first passes are safe.
 pub(crate) fn rollback_task_transfers(
     claims: &[crate::tasks::ClaimTransfer],
     assignees: &[crate::tasks::AssigneeTransfer],
@@ -1671,12 +1465,9 @@ pub(crate) fn rollback_task_transfers(
     suffix
 }
 
-/// Move every target's open tasks, then its live children, under `successor`.
-/// Claims move first so a later child-move failure can roll all of them back
-/// and leave nothing half-succeeded; children move through the same
-/// coordinator-validated adoption a respawn uses. Any failure stops nothing.
-/// An assigned-but-unclaimed task moves as an assignment only, never as a
-/// silent claim; a task both claimed and assigned moves both in one task write.
+/// claims move first so a later child-move failure can roll all of them back; children move through
+/// the same coordinator-validated adoption a respawn uses. an assigned-but-unclaimed task moves as
+/// an assignment only, never as a silent claim.
 pub(crate) fn transfer_to_successor(
     targets: &[SessionRecord],
     successor: &str,
@@ -1805,11 +1596,8 @@ fn transfer_to_successor_with_authority(
     })
 }
 
-/// The canonical id of a successor that may inherit a stop's orphaned work:
-/// a live session that is neither the target nor under it (either would die
-/// in the cascade it inherits). Local records decide locally; anything else
-/// must show up live in the fleet. Anything unresolvable refuses: a stop
-/// never fabricates a successor.
+/// a live session that is neither the target nor under it (either would die in the cascade it
+/// inherits). anything unresolvable refuses: a stop never fabricates a successor.
 fn resolve_successor(
     targets: &[SessionRecord],
     successor: &str,
@@ -1844,7 +1632,6 @@ fn resolve_successor(
         }
         return Ok((record.id, None));
     }
-    // no local record: a live session on another machine shows in the fleet.
     let rows: Vec<serde_json::Value> = match fleet_session_rows() {
         Ok(rows) => rows,
         Err(error) => anyhow::bail!(
@@ -1877,8 +1664,7 @@ fn resolve_successor(
             "successor `{successor}` has exited; name a live session to inherit the work (nothing was stopped)"
         );
     }
-    // a fleet successor outside the local tree can still sit under the target
-    // on another machine: walk its parent chain in the fleet rows.
+    // a fleet successor outside the local tree can still sit under the target on another machine.
     let parent_of: HashMap<&str, &str> = rows
         .iter()
         .filter_map(|row| Some((row["id"].as_str()?, row["parent_id"].as_str()?)))
@@ -1901,8 +1687,6 @@ fn resolve_successor(
     Ok((resolved.to_string(), Some(machine.to_string())))
 }
 
-/// Every non-exited session row in the fleet, for successor validation. Reads
-/// the same listing a respawn reads for its own child adoption.
 fn fleet_session_rows() -> Result<Vec<serde_json::Value>> {
     let client = crate::commands::federated::DaemonClient::load_fleet()?;
     client
@@ -1945,10 +1729,8 @@ fn print_transfer_summary(summary: &SuccessorTransfer) {
     }
 }
 
-/// Ordinary stop of a target set: authorize (unchanged), refuse orphaning
-/// stops without explicit intent, transfer to a named successor, then stop
-/// exactly as before. Internal callers keep using [`stop_target_with_actor`]
-/// directly and never see the guard.
+/// authorize, refuse orphaning stops without explicit intent, transfer to a named successor, then
+/// stop. internal callers use [`stop_target_with_actor`] and never see the guard.
 pub(crate) fn stop_target_ordinary(
     target: &Target,
     cascade: Cascade,
@@ -1972,11 +1754,8 @@ pub(crate) fn stop_target_ordinary(
     Ok((outcome, transfer))
 }
 
-/// Ordinary stop of one session id (daemon endpoint + federated lifecycle):
-/// the same guard as [`stop_target_ordinary`] over the single-session
-/// resolve [`stop_with_actor`] uses, including its workflow-run branch and
-/// its trust in the caller for authorization. `federated` selects the
-/// refusal wording for a lifecycle stop.
+/// the same guard as [`stop_target_ordinary`] over the single-session resolve; `federated` selects
+/// the refusal wording for a lifecycle stop.
 pub(crate) fn stop_session_ordinary(
     session_id: &str,
     cascade: Cascade,
@@ -2061,9 +1840,9 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
     } else {
         Cascade::Descendants
     };
-    // a named successor adopts the subtree on the owner; its old fleet
-    // projection must never trigger another stop. otherwise snapshot before
-    // stopping so the roots still appear with their machines.
+    // a named successor adopts the subtree on the owner, so its old fleet projection must not
+    // trigger another stop. otherwise snapshot before stopping so the roots still appear with their
+    // machines.
     let fleet = (cascade == Cascade::Descendants
         && (intent.successor.is_none() || intent.orphan_ok))
         .then(fleet_session_records);
@@ -2077,7 +1856,6 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
                 .and_then(|id| session::load_record(&id))
                 .is_err()
         });
-    // the daemon can verify the remote successor's worktree authority.
     let resolve_stop_on_owner = remote_successor
         && matches!(&request.target, Target::Session(id) if !resolve_run_target(id)
             && (!request.preserve_children || session::resolve_id(id)
@@ -2090,7 +1868,6 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
     };
     let (outcome, transfer) = match local {
         Ok((outcome, transfer)) => (outcome, transfer),
-        // a peer preserving children uses a different action without successor intent.
         Err(local_err) if request.preserve_children && !resolve_stop_on_owner => {
             return Err(local_err);
         }
@@ -2106,9 +1883,8 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
                     &id,
                     request.machine.as_deref(),
                 )?;
-                // a missed acknowledgement or lost link means the owner may
-                // have stopped the session: ask the owner's record once, with
-                // a short bound, and report what it says. never replay the stop.
+                // a missed acknowledgement or lost link means the owner may have stopped the
+                // session: ask the owner's record once with a short bound. never replay the stop.
                 let mut already_stopped = Vec::new();
                 if let Err(error) = client.post_empty(&path) {
                     if !crate::commands::federated::is_retryable_stop_transport_error(&error) {
@@ -2161,9 +1937,8 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
                     if hit.contains(&id) {
                         continue;
                     }
-                    // the owning daemon cascades its own part of the tree.
-                    // intent travels with the request so the owner's guard
-                    // sees the same --successor/--orphan-ok the caller passed.
+                    // the owning daemon cascades its own part of the tree; intent travels with the
+                    // request so its guard sees the same --successor/--orphan-ok.
                     let stopped = crate::commands::federated::DaemonClient::load_for_session(&id)
                         .and_then(|client| {
                             client.post_empty(&stop_path_with_intent(
@@ -2179,8 +1954,6 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
                                 &error,
                             ) =>
                         {
-                            // the owner did not acknowledge; its record says whether
-                            // the stop ran.
                             let state =
                                 crate::commands::federated::DaemonClient::load_for_session(&id)
                                     .map(|client| unacknowledged_stop_state(&client, &id));
@@ -2243,15 +2016,9 @@ pub fn run_stop(request: StopRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// What the owning daemon's record says after a stop request went
-/// unacknowledged.
 enum UnacknowledgedStop {
-    /// the owner's record is exited: the stop (or the session itself) finished.
     Exited,
-    /// the owner answered and the session is not exited, so cleanup has not
-    /// been seen to run.
     Running(String),
-    /// the owner could not be read either.
     Unreadable(String),
 }
 
@@ -2292,7 +2059,6 @@ fn classify_owner_record(view: &serde_json::Value) -> UnacknowledgedStop {
     }
 }
 
-/// Every non-exited session the fleet knows, with its owning machine.
 fn fleet_session_records() -> Result<Vec<SessionRecord>> {
     let client = crate::commands::federated::DaemonClient::load_fleet()?;
     let values: Vec<serde_json::Value> =
@@ -2303,10 +2069,8 @@ fn fleet_session_records() -> Result<Vec<SessionRecord>> {
         .collect()
 }
 
-/// The daemon stop path carrying the caller's explicit intent, so a remote
-/// owner's guard sees the same `--successor`/`--orphan-ok` the caller passed
-/// instead of refusing a stop the caller already approved. Without intent the
-/// path is byte-identical to before.
+/// carries the caller's intent so a remote owner's guard does not refuse a stop the caller already
+/// approved.
 fn stop_path_with_intent(id: &str, intent: &OrdinaryStopIntent, reason: Option<&str>) -> String {
     let path = crate::commands::federated::session_path(id, "stop");
     let mut query = Vec::new();
@@ -2332,10 +2096,8 @@ fn stop_path_with_intent(id: &str, intent: &OrdinaryStopIntent, reason: Option<&
     }
 }
 
-/// Whether a cross-machine cascade root sits in a subtree a successor already
-/// adopted: the fleet snapshot predates the adoption, so adopted children
-/// still read as descendants of the stopped tree. Their subtrees follow them
-/// under the successor and must not be stopped.
+/// the fleet snapshot predates the adoption, so adopted children still read as descendants of the
+/// stopped tree; their subtrees follow them under the successor and must not be stopped.
 fn moved_subtree_root(id: &str, fleet: &[SessionRecord], moved: &HashSet<String>) -> bool {
     if moved.is_empty() {
         return false;
@@ -2357,10 +2119,9 @@ fn moved_subtree_root(id: &str, fleet: &[SessionRecord], moved: &HashSet<String>
     false
 }
 
-/// The descendants of `roots` that top a part of the tree on another machine:
-/// each runs on a different machine than its parent. Stopping one through its
-/// owning daemon ends that machine's part, whose local cascade cannot reach
-/// past it. A record with no machine is this machine's.
+/// each runs on a different machine than its parent: stopping one through its owning daemon ends
+/// that machine's part, which the local cascade cannot reach. a record with no machine is this
+/// machine's.
 fn cross_machine_subtree_roots(
     roots: &[String],
     fleet: &[SessionRecord],
@@ -2392,9 +2153,8 @@ fn cross_machine_subtree_roots(
 }
 
 pub fn run_detach(request: DetachRequest) -> Result<i32> {
-    // a session on another machine detaches through the daemon, which routes
-    // it to the owner the same way stop and move do. that route needs only
-    // session.control, so nothing is read from the fleet first.
+    // a session on another machine detaches through the daemon, which routes it to the owner; that
+    // needs only session.control, so nothing is read from the fleet first.
     let local = session::resolve_id(&request.session)
         .ok()
         .is_some_and(|id| session::load_record(&id).is_ok());
@@ -2556,7 +2316,6 @@ mod tests {
                     Some(&child.id),
                 );
 
-                // verify initial hierarchy
                 let all = crate::session::list_records(ScopeFilter {
                     scope: None,
                     all_scopes: true,
@@ -2576,11 +2335,9 @@ mod tests {
                 assert_eq!(moved.parent, p2.id);
                 assert_eq!(moved.previous_parent, Some(p1.id.clone()));
 
-                // verify durable record update
                 let reloaded = crate::session::load_record(&child.id).expect("reload child");
                 assert_eq!(reloaded.parent_id.as_deref(), Some(p2.id.as_str()));
 
-                // the local write refuses a cycle through any depth of the chain
                 for descendant in [&grandchild.id, &child.id] {
                     let refused = move_session(&p2.id, descendant).expect_err("cycle must refuse");
                     assert!(format!("{refused:#}").contains("cycle"), "{refused:#}");
@@ -2588,7 +2345,6 @@ mod tests {
                 let reloaded = crate::session::load_record(&p2.id).expect("reload p2");
                 assert_eq!(reloaded.parent_id, None);
 
-                // verify stop cascade discovery updated
                 let all_after = crate::session::list_records(ScopeFilter {
                     scope: None,
                     all_scopes: true,
@@ -2614,8 +2370,6 @@ mod tests {
             });
         }
 
-        // Claims move first so a child-move failure can roll them back: without
-        // a daemon the fleet adoption fails and the target keeps its claims.
         {
             with_temp_home(|_| {
                 let worker = crate::session::SessionKind::Worker;
@@ -2665,9 +2419,8 @@ mod tests {
 
     const OWNED_PROCESS_FIXTURE_ENV: &str = "TM_TEST_CONTROL_OWNED_PROCESS";
 
-    // re-exec the test binary, as the pty ownership fixtures do: interpreter
-    // shims can reject their config under an isolated HOME, and platform
-    // binaries can hide the environment needed to prove ownership on macOS.
+    // re-exec the test binary as the pty ownership fixtures do: interpreter shims can reject their
+    // config under an isolated HOME.
     #[test]
     fn owned_process_fixture() {
         use std::io::Write;
@@ -2677,13 +2430,11 @@ mod tests {
         };
         let ignore_sighup = mode == "ignore-sighup";
         if ignore_sighup {
-            // safety: this is a disposable fixture process with no signal handler.
             assert_ne!(
                 unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) },
                 libc::SIG_ERR
             );
         }
-        // stderr is the readiness pipe; libtest writes its framing to stdout.
         std::io::stderr().write_all(b"ready\n").unwrap();
         std::thread::sleep(Duration::from_secs(if ignore_sighup { 60 } else { 30 }));
     }
@@ -2719,7 +2470,6 @@ mod tests {
             .stderr(Stdio::piped());
         mark_session_owned(&mut command, session_id);
         if ignore_sighup {
-            // safety: setsid gives this fixture the same group shape as a PTY child.
             unsafe {
                 command.pre_exec(|| {
                     if libc::setsid() == -1 {
@@ -2774,14 +2524,8 @@ mod tests {
         );
     }
 
-    /// The reported federated-stop leak: a session whose PTY child is a
-    /// code-signing-restricted binary reports no environment to any unentitled
-    /// caller, so ownership had to come from the wrapper that forked it.
-
-    /// A wrapper whose agent died but which never finalized keeps its control
-    /// socket open, so the session reads live forever with no owned process
-    /// left to signal. `stop` has to end the wrapper rather than report that
-    /// nothing could be stopped.
+    /// a wrapper whose agent died but never finalized keeps its control socket open, so the session
+    /// reads live with no owned process left to signal: `stop` must end the wrapper.
 
     fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> bool {
         let started = Instant::now();
@@ -2804,9 +2548,6 @@ mod tests {
         super::OrdinaryStopIntent::default()
     }
 
-    /// Claim a global-lane task for `holder`, returning the task id. The
-    /// global lane is scanned for every session, so no project checkout is
-    /// needed to fixture open work.
     fn claim_task_for(holder: &str) -> String {
         let dir = crate::paths::global_tasks_dir().expect("global tasks dir");
         let record = crate::tasks::create(
@@ -2829,8 +2570,6 @@ mod tests {
             .claimed_by
     }
 
-    /// Answer control-socket probes for `socket_path` the way a live wrapper
-    /// does, so the record reads live. Dropped at the end of the test.
     struct FakeLiveSocket {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -2882,9 +2621,6 @@ mod tests {
 
     #[test]
     fn agent_stop_requires_authority_over_the_task_and_children() {
-        // t-mvf65550-fnq0: an agent stopping a session that owns open tasks is
-        // refused, and the refusal names both escape hatches plus the gapless
-        // way to move a lead.
         {
             with_temp_home(|_| {
                 crate::test_loopback::serve_empty_fleet();

@@ -16,12 +16,7 @@ use crate::activity::Activity;
 use crate::harness::Harness;
 use crate::state::State;
 
-/// Confidence that an activity row is exact ground-truth.
-///
-/// Per `plans/learning-checkpoints.md` design rule #4 ("confidence is
-/// explicit"): native-hook / session-log / plugin sources are `Exact`;
-/// the PTY parser is `BestEffort`; structured-but-derived facts (e.g.,
-/// inferred from a transcript) are `High`.
+/// exactness of an activity row (`plans/learning-checkpoints.md` rule #4): native-hook, session-log and plugin sources are `Exact`; the PTY parser is `BestEffort`; derived facts such as transcript inference are `High`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
@@ -35,10 +30,8 @@ fn default_source() -> String {
     "unknown".to_string()
 }
 
-// wrapper correlation identities are not optimistic app-client identities.
 pub(crate) const INJECTION_MESSAGE_ID_PREFIX: &str = "tm:injection:";
 
-/// What opened a new conversation turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnTrigger {
@@ -50,7 +43,6 @@ pub enum TurnTrigger {
     Unknown,
 }
 
-/// How a conversation turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
@@ -60,10 +52,7 @@ pub enum TurnStatus {
     Unknown,
 }
 
-/// whether the append-only event-log tail after `offset` contains the native
-/// user message for `expected`. queued Claude prompts can be acknowledged long
-/// after injection, so this keeps the ticker's repeated check proportional to
-/// new rows instead of rereading a long-lived session's full event history.
+/// whether the event-log tail after `offset` holds the native user message for `expected`: queued Claude prompts can be acknowledged long after injection, so the repeated check reads only new rows.
 pub(crate) fn user_message_seen_after_offset(
     path: &std::path::Path,
     harness: Harness,
@@ -145,8 +134,6 @@ enum FastActivityKind {
     Other,
 }
 
-// borrow scalar fields and discard unused payloads instead of buffering two
-// flattened enum maps. validate required fields only for their event kind.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(field_identifier, rename_all = "snake_case")]
 enum FastEventField {
@@ -381,10 +368,7 @@ impl<'a> FastEvent<'a> {
     }
 }
 
-// update tracker with tool call activities appended after offset, and return
-// the new byte offset reached. only complete newline-terminated rows are consumed;
-// if the log has not grown past offset, returns offset after a stat check with zero
-// file opens, seeks, or byte reads.
+// update the tracker with tool calls appended after offset and return the new offset. only complete newline-terminated rows are consumed; an ungrown log costs one stat with no open, seek or read.
 pub(crate) fn update_open_tools_after_offset(
     path: &std::path::Path,
     tracker: &mut crate::turns::OpenToolTracker,
@@ -421,10 +405,7 @@ pub(crate) fn update_open_tools_after_offset(
                         && let Some(event) = FastEvent::from_json(&line)
                     {
                         match event {
-                            // a new harness process cannot still be running the
-                            // tools of the one before it; a call its exit cut
-                            // off would otherwise read as open forever and
-                            // queue every send to the resumed session unsubmitted.
+                            // a new harness process cannot still be running the previous one's tools: a call its exit cut off would read as open forever and queue every send to the resumed session unsubmitted.
                             FastEvent::SessionStart => tracker.start_process(),
                             FastEvent::TurnStart { turn_id } | FastEvent::TurnEnd { turn_id } => {
                                 tracker.register_turn(Some(&turn_id));
@@ -486,7 +467,6 @@ pub(crate) fn update_open_tools_after_offset(
     current_offset
 }
 
-// snapshot of open tool calls and the log offset at which it was evaluated.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OpenToolSnapshot {
     pub(crate) tracker: crate::turns::OpenToolTracker,
@@ -509,7 +489,6 @@ impl OpenToolSnapshot {
     }
 }
 
-/// whether a session has had any turn: a turn start or a user message.
 pub(crate) fn any_turn_seen(path: &std::path::Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
@@ -536,9 +515,7 @@ pub(crate) fn any_turn_seen(path: &std::path::Path) -> bool {
     }
 }
 
-/// whether a matching user message, turn start, or exact harness work was
-/// observed after `since_ms`. a turn can start before the submission clock
-/// is sampled, so later native work also proves that startup succeeded.
+/// a turn can start before the submission clock is sampled, so later native work also proves startup succeeded.
 pub(crate) fn turn_progress_or_user_message_seen_since(
     path: &std::path::Path,
     harness: Harness,
@@ -575,12 +552,9 @@ pub(crate) fn turn_progress_or_user_message_seen_since(
     })
 }
 
-/// A submitted prompt, prepared once for repeated comparison against native
-/// user-message rows.
 struct ExpectedPrompt<'a> {
     harness: Harness,
     text: &'a str,
-    /// Claude's comparison key, see [`user_message_match_text`].
     claude_key: Option<String>,
 }
 
@@ -610,8 +584,7 @@ fn event_matches_user_message(event: &Event, expected: &ExpectedPrompt<'_>) -> b
     if expected.harness != Harness::Claude {
         return false;
     }
-    // claude can prepend text that was already parked in its composer, so its
-    // record may end with the injected prompt rather than equal it.
+    // claude can prepend text already parked in its composer, so its record may end with the injected prompt rather than equal it.
     let observed = user_message_match_text(text);
     expected
         .claude_key
@@ -622,7 +595,6 @@ fn event_matches_user_message(event: &Event, expected: &ExpectedPrompt<'_>) -> b
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionActor {
-    /// Mapped from authorization::Actor (LocalCli, HumanDevice, AgentSession, Service)
     Principal {
         actor_kind: crate::authorization::ActorKind,
         id: String,
@@ -631,13 +603,11 @@ pub enum ActionActor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
-    /// Team Machine internal automation / daemon
     System {
         component: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine_id: Option<String>,
     },
-    /// External OS process / kernel
     External {
         source: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,8 +620,6 @@ impl ActionActor {
         Self::agent_sender(session_id, None)
     }
 
-    /// the session that sent a message, with its slug so a chat can name it
-    /// after the session has left the live roster
     pub fn agent_sender(session_id: impl Into<String>, slug: Option<String>) -> Self {
         Self::Principal {
             actor_kind: crate::authorization::ActorKind::AgentSession,
@@ -686,11 +654,7 @@ impl ActionActor {
         }
     }
 
-    /// whether a person stands behind this actor: a human surface, or the
-    /// `daemon-client@<machine>` service the app and a terminal outside any
-    /// session reach the daemon api as. agents carry their session actor,
-    /// peer daemons their machine service actor, and daemon machinery a
-    /// system actor.
+    /// whether a person stands behind this actor: a human surface, or the `daemon-client@<machine>` service the app and terminals outside any session use. agents carry their session actor, peers their machine service actor, daemon machinery a system actor.
     pub fn speaks_for_a_person(&self) -> bool {
         match self {
             Self::Principal { actor_kind, id, .. } => match actor_kind {
@@ -825,38 +789,35 @@ impl std::fmt::Display for SessionActionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActionCause {
-    /// Direct command targeting this session
     Direct {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Cascaded termination from an ancestor session
     Cascade {
         ancestor_id: String,
         root_actor: ActionActor,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Inactivity grace expired
-    IdleTimeout { idle_duration_ms: u64 },
-    /// Interactive terminal window closed and grace period expired
-    TerminalClosed { grace_ms: u64 },
-    /// Daemon orphan reaper cleaned up an unmanaged/dead wrapper
+    IdleTimeout {
+        idle_duration_ms: u64,
+    },
+    TerminalClosed {
+        grace_ms: u64,
+    },
     OrphanReaper,
-    /// OS signal delivered from outside tm
-    ExternalSignal { signal: String },
-    /// Natural process exit
-    ProcessExit { exit_code: i32 },
-    /// The session is gone and nothing recorded how. This is the stable
-    /// origin of last resort: it says the origin is unknown instead of
-    /// guessing daemon restart versus external signal.
+    ExternalSignal {
+        signal: String,
+    },
+    ProcessExit {
+        exit_code: i32,
+    },
+    /// the session is gone and nothing recorded how: the origin of last resort, which does not guess restart versus external signal.
     Unknown,
 }
 
 impl ActionCause {
-    /// Stable entry-path labels recorded as the reason of a direct stop or
-    /// interrupt when the caller has no richer diagnosis. A receipt always
-    /// names where the request entered; it never invents a why.
+    /// entry-path labels recorded as the reason of a direct stop or interrupt without a richer diagnosis: a receipt names where the request entered, never an invented why.
     pub const ORIGIN_CLI_STOP: &'static str = "cli stop";
     pub const ORIGIN_API_STOP: &'static str = "daemon api stop";
     pub const ORIGIN_FEDERATED_STOP: &'static str = "federated stop";
@@ -866,16 +827,12 @@ impl ActionCause {
     pub const ORIGIN_FEDERATED_INTERRUPT: &'static str = "federated interrupt";
     pub const ORIGIN_INTERNAL_INTERRUPT: &'static str = "internal interrupt";
 
-    /// A direct stop/interrupt receipt carrying only its stable entry origin.
     pub fn direct_origin(origin: &'static str) -> Self {
         Self::Direct {
             reason: Some(origin.to_string()),
         }
     }
 
-    /// The one canonical rendering of a receipt's reason. Every surface that
-    /// explains why a session ended or was interrupted goes through here so
-    /// audits read the same words everywhere.
     pub fn receipt_reason(&self) -> String {
         match self {
             Self::Direct { reason: Some(r) } => r.clone(),
@@ -937,8 +894,7 @@ impl TerminationAttribution {
             }
             ActionActor::External { .. } => None,
         };
-        // a person's stop from the app reaches the daemon as its client service; name the person so
-        // agents reading the receipt know it was deliberate.
+        // a person's stop from the app arrives as the client service; name the person so agents reading the receipt know it was deliberate.
         let actor = if self.is_person_stop() {
             "a person (deliberate stop)".to_string()
         } else {
@@ -953,9 +909,7 @@ impl TerminationAttribution {
         )
     }
 
-    /// whether a person ended the session by stopping it directly. a stop
-    /// that cascaded from an ancestor, or one the daemon made internally
-    /// (respawn retiring the original, a session move), is not theirs.
+    /// whether a person stopped it directly: not a cascade, not a daemon-internal stop (respawn retiring the original, a session move).
     pub fn is_person_stop(&self) -> bool {
         self.action == SessionActionKind::Stop
             && matches!(&self.cause, ActionCause::Direct { reason }
@@ -963,9 +917,7 @@ impl TerminationAttribution {
             && self.actor.speaks_for_a_person()
     }
 
-    /// Honest receipt of last resort: the session is gone and its log holds
-    /// no receipt and no exit event. Names the observation (gone, origin
-    /// unknown) without guessing daemon restart versus external signal.
+    /// the session is gone and its log holds no receipt or exit event: names the observation without guessing restart versus signal.
     pub fn unknown_origin(ts_ms: u64) -> Self {
         Self {
             ts_ms,
@@ -980,9 +932,6 @@ impl TerminationAttribution {
     }
 }
 
-/// Every stop/interrupt receipt a session carries: how it ended (when it
-/// did) plus its most recent interrupt (which leaves the session live).
-/// read through the bounded compact history by [`read_receipts`].
 #[derive(Debug, Default)]
 pub struct SessionReceipts {
     pub termination: Option<TerminationAttribution>,
@@ -1011,8 +960,6 @@ impl CauseHistory {
 }
 
 impl CauseHistory {
-    /// the receipts a chat prints in its timeline, oldest first and bounded:
-    /// sends, answers and wake bookkeeping are the chat itself or noise.
     pub fn timeline(&self) -> Vec<&TerminationAttribution> {
         const TIMELINE_MAX: usize = 12;
         let mut receipts: Vec<&TerminationAttribution> = Vec::new();
@@ -1042,7 +989,6 @@ pub(crate) fn cause_history_path(events_path: &Path) -> PathBuf {
 }
 
 pub fn read_cause_history(events_path: &Path) -> Result<Option<CauseHistory>> {
-    // record_cause only renames or removes the file.
     static MEMO: crate::session::StampedMemo<
         Option<crate::session::FileVersion>,
         Option<CauseHistory>,
@@ -1072,7 +1018,6 @@ pub(crate) fn record_cause(events_path: &Path, receipt: TerminationAttribution) 
     ) {
         return Ok(());
     }
-    // bound strings at this small diagnostic boundary; never copy command or tool payloads.
     fn bound(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::String(text) => {
@@ -1197,7 +1142,6 @@ pub enum Event {
         pid: u32,
         command: Vec<String>,
         cwd: String,
-        // the earliest logs predate the scope field
         #[serde(default)]
         scope: String,
         harness: String,
@@ -1210,15 +1154,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pending_question: Option<crate::session::PendingQuestion>,
     },
-    /// Semantic activity decoded above the raw PTY stream (`remote.md` §5).
-    /// Rides in the same `events.jsonl` as the state machine; the
-    /// `activity` body is `type`-tagged (`tool_call` / `assistant_message`
-    /// / `question`) so a consumer distinguishes them by prefix.
-    ///
-    /// `turn_id` / `source` / `confidence` are W1a row-level provenance
-    /// fields (`plans/learning-checkpoints.md` §"schema additions").
-    /// Legacy rows missing them default to `None` / `"unknown"` /
-    /// `BestEffort` so consumers always see populated fields.
+    /// semantic activity decoded above the raw PTY stream (`remote.md` §5), `type`-tagged (`tool_call` / `assistant_message` / `question`). legacy rows missing `turn_id` / `source` / `confidence` default to `None` / `"unknown"` / `BestEffort` (`plans/learning-checkpoints.md`).
     Activity {
         ts_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1230,9 +1166,7 @@ pub enum Event {
         #[serde(flatten)]
         activity: Activity,
     },
-    /// A new conversation turn opens. `turn_id` is team-machine-local; the
-    /// `native_turn_id` (when available) is the harness's own identifier
-    /// (codex `turnId`, opencode session counter, etc.).
+    /// `turn_id` is team-machine-local; `native_turn_id` is the harness's own (codex `turnId`, opencode session counter, etc.).
     TurnStart {
         ts_ms: u64,
         turn_id: String,
@@ -1242,15 +1176,13 @@ pub enum Event {
         #[serde(default = "default_source")]
         source: String,
     },
-    /// A conversation turn closes.
     TurnEnd {
         ts_ms: u64,
         turn_id: String,
         status: TurnStatus,
         #[serde(default = "default_source")]
         source: String,
-        /// The harness's own reason when the turn failed (`model stream idle
-        /// timeout after 180000ms`), so a parent learns why, not only that.
+        /// the harness's own reason when the turn failed, so a parent learns why.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -1258,10 +1190,7 @@ pub enum Event {
         ts_ms: u64,
         text: String,
         enter: bool,
-        /// The sender's optimistic-row identity, or a wrapper-minted injection
-        /// identity when the sender supplied none. Written when bytes reached the PTY, so
-        /// this row is the durable proof that *that* client message was
-        /// delivered — see [`crate::control::record_injection`].
+        /// the sender's optimistic-row identity, or a wrapper-minted one. written when bytes reached the PTY: durable proof that client message was delivered ([`crate::control::record_injection`]).
         #[serde(default)]
         message_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1269,11 +1198,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachment_ids: Vec<String>,
     },
-    /// The authoritative result for a client-identified send that did not
-    /// reach the PTY immediately. Successful delivery is already represented
-    /// by [`Event::Send`]; held and rejected outcomes need their own durable row
-    /// so a reconnect can replay the result instead of losing an ephemeral
-    /// broadcast.
+    /// result for a client-identified send that did not reach the PTY immediately: held and rejected outcomes need a durable row so a reconnect can replay them. successful delivery is [`Event::Send`].
     SendOutcome {
         ts_ms: u64,
         message_id: String,
@@ -1297,16 +1222,11 @@ pub enum Event {
         ts_ms: u64,
         path: String,
     },
-    /// The interactive terminal that launched this worker went away. The
-    /// wrapper and child remain reachable through Team Machine for the configured
-    /// terminal-close grace period instead of being mistaken for an ordinary
-    /// live/idle terminal session.
+    /// the launching interactive terminal went away: the worker stays reachable for the terminal-close grace period instead of reading as an ordinary terminal session.
     TerminalDetached {
         ts_ms: u64,
         source: String,
     },
-    /// A terminal lens attached while the close grace was active, taking
-    /// ownership of the still-running session and cancelling its expiry.
     TerminalReattached {
         ts_ms: u64,
     },
@@ -1314,7 +1234,6 @@ pub enum Event {
         ts_ms: u64,
         exit_code: i32,
     },
-    /// Direct, cascade, or lifecycle action taken on this session.
     Action {
         ts_ms: u64,
         action: SessionActionKind,
@@ -1345,15 +1264,7 @@ impl Event {
         }
     }
 
-    /// a message a person typed into the app (phone or desktop) or at a
-    /// terminal and sent to this session. the app mints a `local:` client
-    /// message id for every chat send and relays it as its daemon's
-    /// `daemon-client@<machine>` service actor, and the CLI mints `local:cli:`
-    /// the same way. that service actor is minted for every loopback caller
-    /// holding the daemon token, so daemon automation shares it: a `tm wait`
-    /// completion wake carries a daemon-minted `wait-wake:` id under it.
-    /// agent mail carries an agent actor and mail relayed from a peer daemon
-    /// carries that peer's machine service actor.
+    /// a message a person typed into the app or a terminal. the app mints a `local:` client id and relays as `daemon-client@<machine>` (the CLI mints `local:cli:`); that service actor is minted for every loopback caller holding the daemon token, so automation shares it (a `tm wait` wake carries a `wait-wake:` id). agent mail carries an agent actor, peer-relayed mail the peer's machine service actor.
     pub fn is_human_send(&self) -> bool {
         match self {
             Event::Send {
@@ -1364,22 +1275,14 @@ impl Event {
                 if id.starts_with(INJECTION_MESSAGE_ID_PREFIX) || !actor.speaks_for_a_person() {
                     return false;
                 }
-                // on the shared daemon-client actor only a client-minted
-                // `local:` id proves a person typed it. directly-human actors
-                // (local CLI, paired device) need no such proof.
+                // on the shared daemon-client actor only a client-minted `local:` id proves a person typed it; directly-human actors need no proof.
                 actor.is_human() || id.starts_with("local:")
             }
             _ => false,
         }
     }
 
-    /// whether a delivered send counts as new input for the finish grace: a
-    /// person or operator typed it (app chat, terminal, paired device), or
-    /// the row predates actor recording and reads as theirs. agent mail and
-    /// daemon automation carry their own actor and must not cancel an
-    /// explicit finish's close: the parent was notified at the mark, the
-    /// finished worker has nothing left to read, and the session stays
-    /// resumable (t-mv07kllo-tcq0, t-mv04ljjj-13xv0).
+    /// whether a delivered send counts as new input for the finish grace: a person or operator typed it, or the row predates actor recording. agent mail and daemon automation must not cancel an explicit finish's close: the parent was notified and the session stays resumable.
     pub fn counts_as_finish_grace_input(&self) -> bool {
         match self {
             Event::Send { actor, .. } => actor
@@ -1389,15 +1292,7 @@ impl Event {
         }
     }
 
-    /// True when this row proves the session actually did something: a turn
-    /// opened or closed, someone directed a prompt at it, a summary landed, or
-    /// the harness reported substantive activity.
-    ///
-    /// Everything else is the wrapper's own bookkeeping. Session start/end,
-    /// state transitions, actions, and terminal attach/detach happen to every session
-    /// that ever launched, and a question or a quota refusal is the harness
-    /// declining to start rather than work it did. A session whose whole log is
-    /// those rows produced nothing.
+    /// true when the row proves the session did something: a turn opened or closed, a prompt was directed at it, a summary landed, or substantive harness activity. everything else is wrapper bookkeeping that happens to every launched session, and a question or quota refusal is the harness declining to start.
     pub fn records_work(&self) -> bool {
         match self {
             Event::TurnStart { .. }
@@ -1426,20 +1321,7 @@ impl Event {
     }
 }
 
-/// Sliding-window dedup for `user_message` activity rows.
-///
-/// The same logical prompt is observed by several capture sources — an
-/// Team Machine injection (`send`/`command`/`answer`), the claude
-/// `UserPromptSubmit` hook, the claude transcript tail, codex's session
-/// log, the PTY parser — and each would otherwise land its own
-/// `user_message` row, rendering the prompt 2-3× in every consumer
-/// (timeline, turns, summaries). keyed on trimmed text: a sighting within
-/// [`UserMessageDedup::WINDOW_MS`] of the previous one is suppressed, and
-/// every sighting (kept or suppressed) refreshes the clock so a trailing
-/// transcript burst minutes later still collapses. A genuinely re-typed
-/// identical prompt without a client identity inside the window is also
-/// suppressed. client-identified messages stay distinct while still seeding
-/// the text window that collapses their later hook/transcript copies.
+/// sliding-window dedup for `user_message` rows: one prompt is seen by several capture sources (injection, claude hook, transcript tail, codex log, PTY parser) and would render 2-3 times. keyed on trimmed text: a sighting within [`UserMessageDedup::WINDOW_MS`] of the previous is suppressed, every sighting refreshes the clock so a late transcript burst still collapses, and a retyped identical prompt without a client identity in the window is suppressed too. client-identified messages stay distinct but seed the text window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserMessageDedup {
     last_seen: HashMap<String, u64>,
@@ -1453,9 +1335,7 @@ impl UserMessageDedup {
             + self.last_seen.keys().map(String::capacity).sum::<usize>()
     }
 
-    /// Returns true when this sighting should be kept, false when it is a
-    /// duplicate of one seen inside the window. Refreshes the window on
-    /// every call.
+    /// true when the sighting should be kept; refreshes the window on every call.
     pub fn admit(&mut self, ts_ms: u64, text: &str) -> bool {
         let key = text.trim();
         if key.is_empty() {
@@ -1468,8 +1348,6 @@ impl UserMessageDedup {
         }
     }
 
-    /// preserve distinct client-identified sends while still teaching the text
-    /// window to suppress a later capture-source copy of either prompt.
     pub fn admit_message(&mut self, ts_ms: u64, text: &str, message_id: Option<&str>) -> bool {
         let Some(message_id) = message_id.filter(|id| id.starts_with("local:")) else {
             return self.admit(ts_ms, text);
@@ -1483,8 +1361,6 @@ impl UserMessageDedup {
         }
     }
 
-    /// collapse capture-source copies inside one native turn while allowing a
-    /// later turn to submit the same text immediately.
     fn admit_observation(&mut self, ts_ms: u64, text: &str, turn_id: Option<&str>) -> bool {
         let Some(turn_id) = turn_id.filter(|turn_id| !turn_id.is_empty()) else {
             return self.admit(ts_ms, text);
@@ -1508,39 +1384,23 @@ pub struct EventLog {
     path: PathBuf,
     file: Arc<Mutex<std::fs::File>>,
     _history_lock: Option<Arc<File>>,
-    /// Machine that owns this log. Stamped onto every row as a sibling
-    /// `machine_id` key so a remote consumer can attribute the event.
     machine_id: Option<String>,
-    /// Write-time backstop against the same prompt landing twice from two
-    /// capture sources (see [`UserMessageDedup`]). Shared across clones so
-    /// every writer in the session process funnels through one window.
+    /// write-time backstop against one prompt landing twice from two capture sources ([`UserMessageDedup`]); shared across clones so every writer in the process uses one window.
     user_seen: Arc<Mutex<UserMessageDedup>>,
-    /// client identities waiting for a harness-native user-message sighting.
-    /// a send reaches this queue immediately before native delivery, then the
-    /// hook/session-log observation consumes it and becomes the durable row.
+    /// client identities awaiting a harness-native user-message sighting, consumed by the hook/session-log observation, which becomes the durable row.
     pending_user_messages: Arc<Mutex<VecDeque<ExpectedUserMessage>>>,
-    /// whether this wrapper actually installed a native activity transport.
-    /// Harness kind alone is insufficient because custom non-agent commands can
-    /// deliberately run under a Claude/Codex profile without installing one.
+    /// harness kind alone is not enough: custom commands can run under a Claude/Codex profile without installing a native activity transport.
     native_user_message_capture: Arc<AtomicBool>,
-    /// Stable identities of control-delivered messages. The wrapper checks
-    /// this bounded in-memory index before touching the PTY, while the compact
-    /// append-only file makes the index survive a wrapper restart.
+    /// identities of control-delivered messages: a bounded in-memory index checked before touching the PTY, with a compact append-only file so it survives a wrapper restart.
     delivery_receipts: Arc<Mutex<DeliveryReceipts>>,
 }
 
-/// Outcome of [`EventLog::claim_delivery`].
 pub enum DeliveryClaim {
-    /// This route owns the identity until the guard drops.
     Claimed(DeliveryGuard),
-    /// A receipt already exists: the identity reached the harness.
     Delivered,
-    /// Another route claimed the identity and has not receipted it yet.
     InFlight,
 }
 
-/// Holds an identity's in-flight claim; dropping it releases the claim. A
-/// receipt recorded while the guard is alive makes the release a no-op.
 pub struct DeliveryGuard {
     tracked: Option<(Arc<Mutex<DeliveryReceipts>>, String)>,
 }
@@ -1569,17 +1429,7 @@ const MAX_EXPECTED_USER_MESSAGES: usize = 600;
 // agy takes a prompt sent mid-turn only when that turn ends, which can be hours.
 const EXPECTED_USER_MESSAGE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The comparison key for a submitted prompt and Claude's record of it.
-///
-/// Claude does not record the bytes it was given. A pasted path to an existing
-/// image file becomes an attachment: the path text disappears and an
-/// `[Image #N]` placeholder is prepended. The pasted text is also reflowed, so
-/// blank lines, indentation and line wraps come back changed. Both sides drop
-/// image paths, placeholders and all whitespace before comparing. Without this a
-/// mail body that mentions `/tmp/still.png` on its own line never matches its
-/// own delivery, and the nudge re-pastes it forever. Claude also records a
-/// paste inside `<pasted_content id="…">` tags, one pair per chunk when it splits
-/// a long burst, so the tags are dropped too.
+/// Claude does not record the bytes it was given: a pasted image path becomes an attachment (path text gone, `[Image #N]` prepended), text is reflowed, and pastes are wrapped in `<pasted_content id="…">` tags. both sides drop image paths, placeholders, tags and all whitespace before comparing, or a mail body mentioning `/tmp/still.png` never matches its delivery and the nudge re-pastes it forever.
 fn user_message_match_text(text: &str) -> String {
     static PASTED_CONTENT_TAG: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r#"</?pasted_content(?:\s+id="[^"]*")?>"#).expect("pasted content tag regex")
@@ -1609,28 +1459,16 @@ fn user_message_match_text(text: &str) -> String {
         .to_lowercase()
 }
 
-/// Durable "already delivered this exact message" index, keyed by the sender's
-/// `client_message_id`.
-///
-/// This replaces re-parsing the whole event log per send. That old check
-/// (`events::read_all` on every `safe_send`) grew with session length: a
-/// long-lived session's log reaches multiple megabytes, and every retryable
-/// send paid a full read-and-parse of it just to answer one membership
-/// question. Here the answer is a `HashSet` hit, and the only file work is a
-/// 65-byte append on an actual delivery.
+/// durable "already delivered" index keyed by `client_message_id`: replaces re-parsing the whole event log per send, which grew to megabytes. membership is a `HashSet` hit and delivery costs a 65-byte append.
 struct DeliveryReceipts {
     hashes: HashSet<String>,
-    /// identities some route has claimed and is writing (or has written and
-    /// is awaiting the harness's acknowledgement for) but has not yet
-    /// receipted. A second route sees this instead of writing the same
-    /// identity again. Memory only: a wrapper restart ends every claim.
+    /// identities a route has claimed and is writing or awaiting acknowledgement for but has not receipted, so a second route does not write it again. memory only: a wrapper restart ends every claim.
     in_flight: HashSet<String>,
     file: File,
 }
 
 fn delivery_receipt_hashes(existing: &str) -> HashSet<String> {
-    // a `-<hash>` line withdraws a receipt (see `revoke_delivery`); lines
-    // replay in order so a later receipt of the same identity stands.
+    // a `-<hash>` line withdraws a receipt (see `revoke_delivery`); lines replay in order so a later receipt stands.
     let mut hashes: HashSet<String> = HashSet::new();
     for line in existing.lines() {
         let (withdrawn, hash) = match line.strip_prefix('-') {
@@ -1671,9 +1509,7 @@ impl DeliveryReceipts {
         };
         let mut hashes = delivery_receipt_hashes(&existing);
 
-        // One-time migration for a session whose log predates this file. The
-        // same identity already lives in its user-message rows, so seed the
-        // compact index once here rather than reparsing that log per send.
+        // migration for a session whose log predates this file: the identity already lives in its user-message rows, so seed the compact index once instead of reparsing per send.
         if existing.is_empty()
             && let Ok(bytes) = std::fs::read(events_path)
         {
@@ -1776,23 +1612,17 @@ impl EventLog {
         self.native_user_message_capture.load(Ordering::Acquire)
     }
 
-    /// associate the next matching harness-native prompt with the client's
-    /// optimistic message identity. registration happens immediately before
-    /// delivery, so server acknowledgement alone never creates a chat row.
+    /// associate the next matching harness-native prompt with the client's optimistic identity, registered right before delivery so server acknowledgement alone never creates a chat row.
     pub fn expect_user_message(&self, message_id: &str, text: &str) {
         self.expect_user_message_as(message_id, text, text);
     }
 
-    /// Match the exact text submitted to the harness while storing the text the
-    /// harness actually received. Held mail uses this to remove its transport
-    /// envelope and retain the truncated payload that entered the prompt.
+    /// matches the text submitted to the harness while storing what it actually received: held mail strips its transport envelope and keeps the truncated payload.
     pub fn expect_user_message_as(&self, message_id: &str, observed_text: &str, text: &str) {
         self.expect_user_message_at(message_id, observed_text, text, None, now_ms());
     }
 
-    /// Variant of [`Self::expect_user_message_as`] that also carries the agent
-    /// sender so the very first persisted event carries sender attribution
-    /// before the harness echo can render as an unattributed human bubble.
+    /// also carries the agent sender so the first persisted event is attributed before the harness echo can render as an unattributed human bubble.
     pub fn expect_user_message_as_from(
         &self,
         message_id: &str,
@@ -1834,8 +1664,6 @@ impl EventLog {
         }
     }
 
-    /// remove an expectation when native delivery fails before the harness can
-    /// accept the prompt.
     pub fn cancel_expected_user_message(&self, message_id: &str) {
         if message_id.is_empty() {
             return;
@@ -1870,8 +1698,6 @@ impl EventLog {
         pending.remove(index)
     }
 
-    /// Has this exact `client_message_id` already been delivered into the PTY?
-    /// O(1) against the in-memory index; see [`DeliveryReceipts`].
     pub fn delivery_was_recorded(&self, message_id: &str) -> bool {
         if message_id.is_empty() {
             return false;
@@ -1884,8 +1710,6 @@ impl EventLog {
             .contains(&hash)
     }
 
-    /// Record that `message_id` reached the PTY. Appends only on the first
-    /// sighting, so a retried send costs nothing after the first delivery.
     pub fn record_delivery(&self, message_id: &str) -> Result<()> {
         if message_id.is_empty() {
             return Ok(());
@@ -1910,9 +1734,7 @@ impl EventLog {
             .context("failed to flush delivery receipt")
     }
 
-    /// Withdraw a receipt whose text was cleared from the composer before the
-    /// harness started a turn for it. The sender was told it is safe to
-    /// resend, and a held copy of the same identity must still be delivered.
+    /// withdraw a receipt whose text was cleared from the composer before a turn started: the sender was told to resend, and a held copy of the identity must still be delivered.
     pub fn revoke_delivery(&self, message_id: &str) {
         if message_id.is_empty() {
             return;
@@ -1935,13 +1757,7 @@ impl EventLog {
         }
     }
 
-    /// The one admission point for writing a client identity to the harness.
-    /// Every route (a direct control send, the idle mail nudge draining a held
-    /// row, the codex relay) claims here before its bytes leave, so two routes
-    /// carrying one identity cannot both write it: the first gets the guard and
-    /// the second learns whether the identity is already delivered or still in
-    /// flight. A claim is released when its guard drops unless the delivery was
-    /// receipted first, so a failed attempt never blocks a genuine retry.
+    /// the one admission point for writing a client identity to the harness: every route (control send, idle mail nudge, codex relay) claims here first, so two routes cannot both write one identity. a claim releases when its guard drops unless receipted first, so a failed attempt never blocks a retry.
     pub fn claim_delivery(&self, message_id: &str) -> DeliveryClaim {
         if message_id.is_empty() {
             return DeliveryClaim::Claimed(DeliveryGuard { tracked: None });
@@ -2004,10 +1820,7 @@ impl EventLog {
             rewritten
         });
         let event = rewritten.as_ref().unwrap_or(event);
-        // One atomic write. When expected held mail carries an agent sender,
-        // emit its attributed `Event::Send` immediately ahead of the stripped
-        // harness echo and stamp `sender` on the echo so neither Zero's first
-        // fold nor live WebSocket streaming renders it as a human bubble.
+        // one atomic write: when held mail carries an agent sender, emit its attributed `Event::Send` ahead of the stripped echo and stamp `sender` on the echo so neither Zero nor live streaming renders it as a human bubble.
         let expected_actor = expected_message
             .as_ref()
             .and_then(|expected| expected.actor.as_ref());
@@ -2037,9 +1850,7 @@ impl EventLog {
         Ok(())
     }
 
-    /// Serialize an event row, stamping a sibling `machine_id` key when
-    /// this machine's identity is known. The event enum itself stays
-    /// unchanged — `machine_id` rides alongside the `kind`-tagged body.
+    /// stamps a sibling `machine_id` key when this machine's identity is known; the event enum is unchanged.
     fn encode(&self, event: &Event) -> Result<String> {
         encode_with_machine(event, self.machine_id.as_deref())
     }
@@ -2075,9 +1886,7 @@ pub(crate) fn lock_history(path: &Path, exclusive: bool) -> Result<Option<File>>
     Ok(Some(file))
 }
 
-/// Append a daemon-owned event without opening the wrapper's delivery-receipt
-/// index. Outcome rows never deliver PTY bytes, so reading that index here would
-/// add work without protecting any delivery invariant.
+/// outcome rows never deliver PTY bytes, so the delivery-receipt index is not opened.
 pub fn append(path: &Path, event: &Event) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -2101,11 +1910,7 @@ pub fn append(path: &Path, event: &Event) -> Result<()> {
     file.flush().context("failed to flush event log")
 }
 
-/// redacts text the harness or its tools produced, leaving every identity,
-/// linkage, discriminator, source and path field exact. user-authored text
-/// (send, command, answer, user messages) is delivery identity that receipts
-/// and echo matching compare byte for byte, so those rows are never changed.
-/// returns None when the event carries no harness text.
+/// redacts text the harness or tools produced, leaving identity, linkage, discriminator, source and path fields exact. user-authored text (send, command, answer, user messages) is compared byte for byte by receipts and echo matching, so it is never changed. returns None when the event carries no harness text.
 fn redact_harness_text(event: &Event) -> Option<Event> {
     use crate::redaction::redact;
     let redact_opt = |text: &mut Option<String>| {
@@ -2196,13 +2001,7 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Read every well-formed event row, **silently skipping** rows whose
-/// `kind` this build does not recognize.
-///
-/// Forward-compat (per `plans/learning-checkpoints.md` rule "keep
-/// `read_all` lenient — unknown `kind` → skip, don't error"): a future
-/// Team Machine writer may emit new event variants; an older reader must
-/// not crash on them.
+/// silently skips rows whose `kind` this build does not recognize (forward compat, `plans/learning-checkpoints.md`): an older reader must not crash on newer event variants.
 pub fn read_all(path: &std::path::Path) -> Result<Vec<Event>> {
     read_all_with(path, false)
 }
@@ -2265,9 +2064,6 @@ fn decode_log_event(
     Ok(None)
 }
 
-/// One event log's decoded rows, kept so the next read decodes only what was
-/// appended since. `end_offset` ends at a newline: a row still being written
-/// waits for the read after its newline lands.
 struct SharedLog {
     file_id: (u64, u64),
     end_offset: u64,
@@ -2302,11 +2098,7 @@ thread_local! {
     static PEEK_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// run `f` with [`read_all_shared`] reading as a peek: it reuses a log another
-/// reader keeps resident but neither adds one nor extends its idle window.
-/// recurring maintenance passes poll every session's whole log on a period
-/// shorter than [`SHARED_LOG_IDLE`]; as ordinary readers they kept every
-/// polled log decoded for as long as the session lived.
+/// run `f` with [`read_all_shared`] as a peek: reuses a resident log but neither adds one nor extends its idle window, since recurring maintenance passes poll every log faster than [`SHARED_LOG_IDLE`] and would keep them all decoded.
 pub fn with_peek_reads<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -2318,13 +2110,10 @@ pub fn with_peek_reads<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// a log nobody has read for this long is dropped so the cache holds only
-/// sessions someone is looking at. a decoded log is ~1.3x its file, so a
-/// longer window keeps every briefly inspected session resident.
+/// an unread log is dropped after this long so the cache holds only logs someone is looking at. a decoded log is ~1.3x its file.
 const SHARED_LOG_IDLE: Duration = Duration::from_secs(60);
 const SHARED_LOG_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// release idle logs and keep the most recently read logs within the budget.
 pub fn trim_shared_logs() {
     let now = Instant::now();
     let mut logs = SHARED_LOGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2360,12 +2149,7 @@ pub fn trim_shared_logs() {
     }
 }
 
-/// [`read_all`] for long-lived readers that re-read the same log: the session
-/// view, send dedup, and delivery state. Event logs are append-only, so a
-/// repeat read decodes only the rows appended since the last one instead of
-/// the whole lifetime of the session (a respawned-in-place coordinator's log
-/// reaches tens of megabytes). A replaced or shortened file (new inode, or
-/// smaller than what was already decoded) is decoded from the start.
+/// [`read_all`] for long-lived readers re-reading one log (session view, send dedup, delivery state): logs are append-only, so a repeat read decodes only appended rows. a replaced or shortened file (new inode, or smaller than decoded) is decoded from the start.
 pub fn read_all_shared(path: &Path) -> Result<Arc<Vec<Event>>> {
     use std::os::unix::fs::MetadataExt;
     let now = Instant::now();
@@ -2383,8 +2167,7 @@ pub fn read_all_shared(path: &Path) -> Result<Arc<Vec<Event>>> {
             )
         }
     };
-    // a peek never creates an entry: a log nobody else reads is decoded for
-    // this call and released with it.
+    // a peek never creates an entry: a log nobody else reads is decoded for this call and released with it.
     let Some(entry) = entry else {
         return read_all(path).map(Arc::new);
     };
@@ -2410,8 +2193,7 @@ pub fn read_all_shared(path: &Path) -> Result<Arc<Vec<Event>>> {
     if metadata.len() == log.end_offset {
         return Ok(log.events.clone());
     }
-    // a failed decode leaves the cached rows and cursor as they were, so the
-    // next read reports the same malformed row instead of skipping it.
+    // a failed decode leaves the cached rows and cursor as they were, so the next read reports the same malformed row instead of skipping it.
     let suffix = read_indexed_suffix(path, log.end_offset, log.end_seq)?;
     Arc::make_mut(&mut log.events).extend(suffix.events.into_iter().map(|(_, event)| event));
     log.end_offset = suffix.end_offset;
@@ -2422,14 +2204,7 @@ pub fn read_all_shared(path: &Path) -> Result<Arc<Vec<Event>>> {
     Ok(events)
 }
 
-/// Read every well-formed event paired with its raw 1-based JSONL line
-/// number — the same cursor `last_seq` and `/source?kind=activity` use.
-///
-/// Blank lines and unknown-`kind` rows are skipped for the returned event
-/// but still advance the line counter, so a returned `seq` joins back to
-/// `/source?kind=activity&from_seq=seq` and to checkpoint/fork `event_seq`
-/// exactly. Forward-compat matches `read_all`: unknown `kind` → skip,
-/// missing `kind` → error.
+/// every well-formed event with its raw 1-based JSONL line number, the cursor `last_seq` and `/source?kind=activity` use. blank and unknown-`kind` rows are skipped but still advance the counter, so a `seq` joins back to `/source?kind=activity&from_seq=seq` and checkpoint/fork `event_seq`. missing `kind` is an error.
 pub fn read_all_indexed(path: &std::path::Path) -> Result<Vec<(u64, Event)>> {
     read_all_indexed_before(path, None).map(|(events, _)| events)
 }
@@ -2472,21 +2247,13 @@ pub(crate) fn read_all_indexed_before(
                         path.display()
                     ));
                 }
-                // Unknown `kind` — skip the row, the line counter already advanced.
             }
         }
     }
     Ok((out, false))
 }
 
-/// Lenient sibling of [`read_all_indexed`] for the search-index rebuild: a row
-/// that parses as neither an `Event` nor a kind-carrying object is skipped
-/// and counted instead of failing the whole session. Indexing must never void
-/// millions of documents over one torn line — garbage has no searchable
-/// content, so skipping it keeps the corpus-complete flag honest (the chunks
-/// log already reads this way). Returns the skipped line count so the caller
-/// can keep the damage visible in the log. Seqs advance per physical line
-/// exactly like the strict read, so cursors keep joining back to line numbers.
+/// lenient sibling for the search-index rebuild: a row that parses as neither an `Event` nor a kind-carrying object is skipped and counted, so one torn line never voids a session's documents. returns the skipped count so the caller can log damage. seqs advance per physical line like the strict read.
 pub fn read_all_indexed_lenient(path: &std::path::Path) -> Result<(Vec<(u64, Event)>, usize)> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -2520,30 +2287,21 @@ pub fn read_all_indexed_lenient(path: &std::path::Path) -> Result<(Vec<(u64, Eve
                 if !kinded {
                     skipped += 1;
                 }
-                // Unknown `kind` and garbage alike: skip the row, the line
-                // counter already advanced.
+                // unknown `kind` and garbage alike: skip the row, the counter already advanced.
             }
         }
     }
     Ok((out, skipped))
 }
 
-/// a complete-newline snapshot of an append-only event-log suffix.
-///
-/// `end_offset` and `end_seq` describe exactly the bytes parsed here. A writer
-/// may append after the initial metadata read; those later bytes remain beyond
-/// this cursor and are picked up by the next call.
+/// a complete-newline snapshot of an append-only log suffix: `end_offset` and `end_seq` describe exactly the bytes parsed, and later appends are picked up by the next call.
 pub(crate) struct IndexedEventSuffix {
     pub(crate) events: Vec<(u64, Event)>,
     pub(crate) end_offset: u64,
     pub(crate) end_seq: u64,
 }
 
-/// decode complete JSONL rows after a previously committed byte/line cursor.
-///
-/// The cursor must sit at a newline boundary. Only complete rows advance it,
-/// so observing a concurrent partial append cannot make the mirror skip bytes
-/// on its next pass.
+/// decode complete rows after a committed cursor, which must sit at a newline boundary; only complete rows advance it, so a concurrent partial append cannot make the mirror skip bytes.
 pub(crate) fn read_indexed_suffix(
     path: &std::path::Path,
     offset: u64,
@@ -2628,11 +2386,7 @@ pub(crate) fn visit_indexed_suffix(
     Ok((end_offset, end_seq))
 }
 
-/// Read a bounded tail of an event log through a cursor captured by the live
-/// file tailer. A nonzero `end_seq` must describe the same newline-terminated
-/// boundary as `end_offset` and keeps absolute raw line sequences. Passing zero
-/// assigns tail-local sequences without counting the omitted prefix. Both bytes
-/// retained and lines decoded are hard bounded.
+/// a bounded tail through a cursor from the live tailer. a nonzero `end_seq` must match `end_offset`'s newline boundary and keeps absolute line sequences; zero assigns tail-local ones. bytes retained and lines decoded are hard bounded.
 pub fn read_indexed_tail_through(
     path: &std::path::Path,
     end_offset: u64,
@@ -2717,13 +2471,10 @@ pub fn read_indexed_tail_through(
     Ok(out)
 }
 
-/// how long after a person's last app message a session counts as mid
-/// conversation with them: an agent may not finish itself in that window and
-/// a finish sweep never closes it.
+/// how long after a person's last app message a session counts as mid-conversation: an agent may not finish itself and a finish sweep never closes it.
 pub const HUMAN_CONVERSATION_MS: u64 = 2 * 60 * 60 * 1000;
 
-/// the newest person-typed app message (see [`Event::is_human_send`]) newer
-/// than `since_ms`, or `None`. `Err` only when the log is unreadable.
+/// the newest person-typed app message (see [`Event::is_human_send`]) newer than `since_ms`, or `None`. `Err` only when the log is unreadable.
 pub fn human_send_since(path: &Path, since_ms: u64) -> Result<Option<u64>> {
     let mut found = None;
     scan_back_since(path, since_ms, |event| {
@@ -2736,11 +2487,7 @@ pub fn human_send_since(path: &Path, since_ms: u64) -> Result<Option<u64>> {
     Ok(found)
 }
 
-/// walk an event log newest first, in chunks, until `matches` returns true or
-/// a row at or older than `stop_at` appears. `Ok(true)` when it matched. a
-/// torn or unknown row (the harness appending mid-read) is skipped, and a
-/// missing file reads as no rows. callers on hot paths use this so a long log
-/// is never parsed whole.
+/// walk the log newest first in chunks until `matches` returns true or a row at or older than `stop_at` appears. torn or unknown rows are skipped and a missing file reads as no rows. hot paths use this so a long log is never parsed whole.
 pub fn scan_back_since(
     path: &Path,
     stop_at: u64,
@@ -2755,7 +2502,6 @@ pub fn scan_back_since(
         }
     };
     let mut end = file.metadata()?.len();
-    // the head of a row split across the previous chunk boundary
     let mut carry = Vec::new();
     while end > 0 {
         let start = end.saturating_sub(CHUNK_BYTES);
@@ -2792,12 +2538,7 @@ pub fn scan_back_since(
     Ok(false)
 }
 
-/// return the last 1-based row sequence in an `events.jsonl` file.
-///
-/// the daemon and `/source?kind=activity` treat the JSONL row index as
-/// `event_seq`; this helper exposes the same cursor without decoding rows.
-/// blank rows still occupy sequence positions because the on-wire cursor is a
-/// line index, not a count of recognized event variants.
+/// the last 1-based row sequence, the same `event_seq` cursor the daemon and `/source?kind=activity` use, without decoding rows. blank rows still occupy positions: the cursor is a line index.
 pub fn last_seq(path: &std::path::Path) -> Result<u64> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -2838,15 +2579,12 @@ pub fn append_scope_action(scope: &str, row: &ScopeActionRow) -> Result<()> {
     Ok(())
 }
 
-/// every launch path records its spawn once the start row is on disk.
 pub fn record_spawn(
     record: &crate::session::SessionRecord,
     launch_actor: &crate::authorization::Actor,
     harness: &str,
 ) {
-    // separate actor resolution (a config refresh when no session launched
-    // us) from the action append so a stall names which of the two never
-    // finished.
+    // actor resolution (a config refresh when no session launched us) is separate from the action append so a stall names which never finished.
     crate::note!("phase record_spawn_actor");
     let actor = ActionActor::from(launch_actor);
     crate::note!("phase record_spawn_action");
@@ -2885,8 +2623,7 @@ pub fn record_action(
         detail: detail.clone(),
     };
     append(events_path, &event)?;
-    // the log row above is authoritative; the sidecar is a cache of it. a failed
-    // write drops the sidecar so readers rebuild from the log, never a stale end.
+    // the log row is authoritative; the sidecar is a cache: a failed write drops it so readers rebuild from the log, never a stale end.
     if let Err(error) = record_cause(events_path, receipt) {
         crate::tm_eprintln!("failed to record cause for {session_id}: {error:#}");
         let _ = std::fs::remove_file(events_path.with_extension("causes.json"));
@@ -2918,7 +2655,6 @@ pub fn read_stop_attribution(events_path: &Path) -> Result<Option<TerminationAtt
         .filter(|r| r.action == SessionActionKind::Stop))
 }
 
-/// read the compact history, or a bounded legacy tail when no history exists.
 pub fn read_receipts(events_path: &Path) -> Result<SessionReceipts> {
     if let Some(history) = read_cause_history(events_path)? {
         return Ok(SessionReceipts {
@@ -2939,8 +2675,6 @@ pub fn read_receipts(events_path: &Path) -> Result<SessionReceipts> {
     ))
 }
 
-/// Pure receipt scan over already-loaded events, so callers holding the log
-/// (the daemon session view) pay no second read.
 pub fn receipts_from_events(events: &[Event]) -> SessionReceipts {
     let mut receipts = SessionReceipts::default();
     let mut session_end: Option<(u64, i32)> = None;
@@ -2987,9 +2721,7 @@ pub fn receipts_from_events(events: &[Event]) -> SessionReceipts {
     if receipts.termination.is_none()
         && let Some((ts_ms, exit_code)) = session_end
     {
-        // Fallback: derive an honest receipt from the observed exit. The
-        // actor is the outside process world, never a stop principal, so an
-        // ordinary exit can never present a false stop actor.
+        // fallback: an honest receipt from the observed exit. the actor is the outside process world, never a stop principal.
         receipts.termination = Some(TerminationAttribution {
             ts_ms,
             action: SessionActionKind::UnattributedEnd,
@@ -3060,14 +2792,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let events_path = dir.path().join("events.jsonl");
 
-            // 1. Initially empty
             assert!(
                 read_termination_attribution(&events_path)
                     .unwrap()
                     .is_none()
             );
 
-            // 2. Record a Spawn action
             record_action(
                 "test-session",
                 "default",
@@ -3081,14 +2811,12 @@ mod tests {
             )
             .unwrap();
 
-            // Still no termination attribution
             assert!(
                 read_termination_attribution(&events_path)
                     .unwrap()
                     .is_none()
             );
 
-            // 3. Record a Stop action with cascade cause
             record_action(
                 "test-session",
                 "default",
@@ -3245,10 +2973,7 @@ mod tests {
                     "{{\"kind\":\"send\",\"ts_ms\":{ts},\"text\":\"x\",\"enter\":true,\"message_id\":{id},\"actor\":{{\"kind\":\"principal\",\"actor_kind\":\"{kind}\",\"id\":\"{actor}\",\"machine_id\":\"m\"}}}}\n"
                 )
             };
-            // a tm wait notice (no id), agent mail (agent actor) and agent mail a
-            // peer daemon relayed (that peer's machine service actor) are not a person.
-            // neither is a wait completion wake: it shares the app's daemon-client
-            // actor but carries a daemon-minted wait-wake: id, not a local: one.
+            // a tm wait notice (no id), agent mail and peer-relayed agent mail are not a person, and neither is a wait wake: it shares the app's daemon-client actor but carries a daemon-minted wait-wake: id.
             let machinery = row(100, "null", "service", "daemon-client@m")
                 + &row(200, "\"local:cli:m:1\"", "agent_session", "r1")
                 + &row(250, "\"remote:mc-peer:1\"", "service", "mc-peer")
@@ -3260,7 +2985,6 @@ mod tests {
                 );
             std::fs::write(&path, &machinery).unwrap();
             assert_eq!(human_send_since(&path, 0).unwrap(), None);
-            // an app chat send is, until it falls out of the window.
             std::fs::write(
                 &path,
                 machinery + &row(300, "\"local:s:300:1\"", "service", "daemon-client@m"),
@@ -3274,13 +2998,10 @@ mod tests {
             );
         }
 
-        // Receipts survive a wrapper restart, and a log written before this index
-        // existed is migrated once rather than rescanned per send.
         {
             let home = tempfile::tempdir().expect("tempdir");
             let path = home.path().join("receipts.events.jsonl");
 
-            // a legacy log: the identity lives only in a user-message row.
             std::fs::write(
                 &path,
                 format!(
@@ -3309,15 +3030,12 @@ mod tests {
             assert!(!log.delivery_was_recorded("new-id"));
             log.record_delivery("new-id").expect("record receipt");
 
-            // restart: a fresh handle reads the compact file, not the event log.
             let reopened = EventLog::create(path).expect("reopen event log");
             assert!(reopened.delivery_was_recorded("legacy-id"));
             assert!(reopened.delivery_was_recorded("new-id"));
             assert!(!reopened.delivery_was_recorded(""));
         }
 
-        // t-mv6e0gco-cki0: a stop from the user's app reached the owner as a federated stop
-        // by `daemon-client@<his machine>`, and nothing read it as his.
         {
             let stop = |actor: ActionActor, origin: &'static str| TerminationAttribution {
                 ts_ms: 1,
@@ -3390,8 +3108,6 @@ mod tests {
             std::fs::write(&path, format!("{first}\n")).expect("write first");
             assert_eq!(read_all_shared(&path).expect("first read").len(), 1);
 
-            // a row mid-write stays out until its newline lands, then joins the
-            // rows already decoded in file order.
             let split = second.len() / 2;
             let mut file = OpenOptions::new().append(true).open(&path).expect("open");
             file.write_all(second[..split].as_bytes())
@@ -3410,14 +3126,11 @@ mod tests {
                     .collect::<Vec<_>>()
             );
 
-            // a reader still holding the earlier rows keeps them unchanged.
             file.write_all(format!("{third}\n").as_bytes())
                 .expect("third");
             assert_eq!(read_all_shared(&path).expect("third read").len(), 3);
             assert_eq!(held.len(), 2);
 
-            // a replaced log is decoded from its own start, never appended to the
-            // old rows.
             let replacement = dir.path().join("replacement.jsonl");
             std::fs::write(&replacement, format!("{third}\n")).expect("replacement");
             std::fs::rename(&replacement, &path).expect("replace log");
@@ -3426,8 +3139,7 @@ mod tests {
             assert!(matches!(replaced[0], Event::Command { .. }));
         }
 
-        // The lenient index read skips garbage rows and counts them instead of
-        // failing the session: one torn line must never void the whole corpus.
+        // the lenient index read skips garbage rows and counts them: one torn line must not void the whole corpus.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("lenient.events.jsonl");
@@ -3440,7 +3152,6 @@ mod tests {
             ];
             std::fs::write(&path, lines.join("\n") + "\n").expect("write");
 
-            // The strict read still fails the whole file on the first bad row.
             assert!(read_all_indexed(&path).is_err());
 
             let (rows, skipped) = read_all_indexed_lenient(&path).expect("lenient read");
@@ -3448,17 +3159,11 @@ mod tests {
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].0, 1);
             assert!(matches!(rows[0].1, Event::Send { .. }));
-            // Seqs still track physical lines past every skipped row.
             assert_eq!(rows[1].0, 5);
             assert!(matches!(rows[1].1, Event::Answer { .. }));
         }
 
-        // Regression: a worker and its summarizer sidecar append to one event log
-        // from different processes. Two `EventLog` handles model that faithfully —
-        // separate file descriptors and separate mutexes, ordered only by O_APPEND.
-        // Writing a row's JSON and its newline as two appends let the other writer
-        // land in between, splicing two complete rows into one unparseable line and
-        // corrupting the session's corpus.
+        // two processes (a worker and its summarizer) append to one log: `EventLog` handles model them with separate fds and mutexes ordered only by O_APPEND. writing a row and its newline as two appends let the other writer splice two rows into one unparseable line.
         {
             let home = tempfile::tempdir().expect("home");
             let path = home.path().join("concurrent.events.jsonl");
@@ -3470,13 +3175,10 @@ mod tests {
                 for writer in 0..WRITERS {
                     let path = path.clone();
                     scope.spawn(move || {
-                        // a fresh handle per writer == a separate process.
                         let log = EventLog::create(path).expect("event log");
                         for row in 0..ROWS {
                             log.write(&Event::Send {
                                 ts_ms: (writer * ROWS + row) as u64,
-                                // padded so a spliced row is wide enough to notice,
-                                // mirroring real activity/summary payload sizes.
                                 text: format!("writer {writer} row {row} {}", "x".repeat(200)),
                                 enter: true,
                                 attachment_ids: Vec::new(),
@@ -3509,7 +3211,6 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("redact.events.jsonl");
             let secret = format!("ghp_{}", "a".repeat(36));
-            // token-shaped identifiers must survive byte for byte and stay distinct
             let turn_a = format!("ghp_{}", "b".repeat(36));
             let turn_b = format!("ghp_{}", "c".repeat(36));
             let message_id = format!("ghp_{}", "d".repeat(36));
@@ -3647,8 +3348,6 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let turn = Some("t1");
 
-            // out-of-order case 1: append Running ts20 then Done ts10.
-            // canonical sorts by ts_ms: Done(10) then Running(20) => has_open is true.
             let path1 = dir.path().join("out_of_order_1.events.jsonl");
             let line_run20 = tool_call_event_line(turn, 20, "tool_a", Running);
             let line_done10 = tool_call_event_line(turn, 10, "tool_a", Done);
@@ -3675,7 +3374,6 @@ mod tests {
                 "incremental snapshot must match canonical evaluation"
             );
 
-            // appends after a replay must retain per-tool counts, including overlapping calls.
             for (ts, tool, status, expected) in [
                 (30, "tool_a", Done, false),
                 (40, "tool_b", Running, true),
@@ -3695,8 +3393,6 @@ mod tests {
                 assert_eq!(snapshot1.has_open(), canonical_has_open_for_path(&path1));
             }
 
-            // out-of-order case 2: append Done ts20 then Running ts10.
-            // canonical sorts by ts_ms: Running(10) then Done(20) => has_open is false.
             let path2 = dir.path().join("out_of_order_2.events.jsonl");
             let line_done20 = tool_call_event_line(turn, 20, "tool_b", Done);
             let line_run10 = tool_call_event_line(turn, 10, "tool_b", Running);
@@ -3727,13 +3423,7 @@ mod tests {
         {
             let dir = tempfile::tempdir().expect("tempdir");
 
-            // parent sol counterexample: same-ts a done, b done, a running.
-            // canonical build_turns groups by turn slot:
-            // turn a (slot 0) has [done, running], turn b (slot 1) has [done].
-            // flattened order before stable sort is a done, a running, b done.
-            // all have same ts_ms (1000), so stable sort preserves relative order:
-            // a done (0) -> a running (1) -> b done (0) => canonical has_open is false.
-            // raw arrival sequence would be a done (0) -> b done (0) -> a running (1) => raw open (true).
+            // same-ts a done, b done, a running: canonical `build_turns` groups by turn slot ([done, running], [done]); the stable sort keeps a done, a running, b done, so `has_open` is false, while raw arrival order would give true.
             let path1 = dir.path().join("multi_turn_1.events.jsonl");
             let start_a = turn_start_event_line("turn_a", 1000);
             let start_b = turn_start_event_line("turn_b", 1000);
@@ -3752,7 +3442,6 @@ mod tests {
                 "snapshot must match canonical closed state, not raw arrival order"
             );
 
-            // incremental append variant: initial batch has a done and b done; append a running.
             let path1_inc = dir.path().join("multi_turn_1_inc.events.jsonl");
             std::fs::write(&path1_inc, format!("{start_a}{start_b}{a_done}{b_done}"))
                 .expect("write");
@@ -3771,9 +3460,6 @@ mod tests {
             );
             assert!(!snapshot1_inc.has_open());
 
-            // reversed turn slot order: turn b registered first (slot 0), turn a second (slot 1).
-            // flattened order before stable sort is b done, a done, a running.
-            // all ts=1000: b done (0) -> a done (0) -> a running (1) => canonical is open (true).
             let path2 = dir.path().join("multi_turn_2.events.jsonl");
             std::fs::write(&path2, format!("{start_b}{start_a}{a_done}{b_done}{a_run}"))
                 .expect("write");
@@ -3785,10 +3471,6 @@ mod tests {
             );
             assert_eq!(snapshot2.has_open(), canonical2);
 
-            // orphan group (turn_id: none) appears first, so orphan bucket gets slot 0.
-            // orphan done (0) -> turn a start (slot 1) -> turn a done (0) -> orphan running (1).
-            // flattened: orphan done, orphan running, turn a done.
-            // ts=1000: orphan done (0) -> orphan running (1) -> turn a done (0) => canonical is false.
             let path3 = dir.path().join("multi_turn_orphan.events.jsonl");
             let orphan_done = tool_call_event_line(None, 1000, "bash", Done);
             let orphan_run = tool_call_event_line(None, 1000, "bash", Running);

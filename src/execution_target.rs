@@ -40,7 +40,6 @@ pub(crate) fn unattached_managed_tree(cwd: &Path) -> bool {
         && matches!(session_works_in(&root, None), Ok(false))
 }
 
-// the repository name a target's adapter keys on: its primary checkout's directory.
 pub(crate) fn repo_name(cwd: &std::path::Path) -> Option<String> {
     let output = Command::new("git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -128,9 +127,7 @@ pub(crate) fn sample_capacity(
     }
 }
 
-/// an adapter that lets sessions share a workspace keeps this record at the workspace root for
-/// as long as the workspace exists. the engine reads which target holds it and its state, and
-/// treats live sessions working under that root or holding a registered attachment as users.
+/// kept at the workspace root while it exists; the engine reads which target holds it and treats live sessions under that root or with a registered attachment as users.
 const TREE_RECORD: &str = ".tm-execution.json";
 
 #[derive(Deserialize)]
@@ -139,7 +136,6 @@ struct TreeRecord {
     #[serde(default)]
     state: Option<String>,
     move_sync: Option<serde::de::IgnoredAny>,
-    // records written before states existed
     #[serde(default)]
     finishing: bool,
     #[serde(default)]
@@ -187,14 +183,12 @@ fn tree_of(dir: &Path) -> Option<Tree> {
 }
 
 pub(crate) fn shared_target(dir: &Path) -> Option<String> {
-    // a launch into a parked tree prepares it, which resumes its sync.
     tree_of(dir)
         .filter(|tree| tree.live || tree.parked)
         .map(|tree| tree.target)
 }
 
 pub(crate) fn ensure_worktree_released(root: &Path) -> Result<()> {
-    // a parked host copy has ended its sync into this tree; the builder sweep retires it later.
     if let Some(tree) =
         tree_of(root).filter(|tree| tree.root == root && !tree.finished && !tree.parked)
     {
@@ -206,8 +200,7 @@ pub(crate) fn ensure_worktree_released(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// launches into a tree hold this from preparation until their session is live, and finish
-/// holds it while it decides, so a finish always sees every session that will use the tree.
+/// a finish always sees every session that will use the tree.
 fn lock_tree(root: &Path) -> Result<std::fs::File> {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let lock = std::fs::OpenOptions::new()
@@ -223,7 +216,6 @@ fn lock_tree(root: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
-/// whether another session uses the tree through its cwd or a registered hold.
 fn tree_in_use(
     root: &Path,
     except: Option<&str>,
@@ -237,8 +229,6 @@ fn tree_in_use(
     Ok(holders)
 }
 
-/// whether a live session other than `except` has its cwd in the tree: only such a session runs
-/// its shell through the tree's host and needs its sync.
 fn session_works_in(root: &Path, except: Option<&str>) -> Result<bool> {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     Ok(
@@ -301,7 +291,6 @@ pub(crate) fn prepare(
     let Some(id) = request.execution_target.as_deref() else {
         return Ok(local_launch_guard(tree_lock.take()));
     };
-    // a target binds its whole tree, moving the shell of every session working there.
     let bound_root = tree_lock
         .as_ref()
         .map(|(root, _)| root.clone())
@@ -327,8 +316,7 @@ pub(crate) fn prepare(
     if !has_shell_hook {
         bail!("execution target `{id}` requires a runner with a shell hook");
     }
-    // keep the deploy's selection path, not the generation it resolves to, so a
-    // live session's shell hook runs each later adapter deploy.
+    // keep the deploy's selection path, not the generation it resolves to, so a live shell hook runs later adapter deploys.
     let adapter = crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter);
     if !adapter.is_file() {
         bail!(
@@ -359,8 +347,7 @@ pub(crate) fn prepare(
             .stderr(Stdio::piped())
             .spawn()
             .context("prepare execution target")?;
-        // the adapter names each slow step on stderr; relaying them as phases is what lets a
-        // stalled launch report where it stopped.
+        // relaying the adapter's stderr steps as phases lets a stalled launch report where it stopped.
         let stderr = child.stderr.take().context("execution target stderr")?;
         let reader = std::thread::spawn(move || {
             let mut lines = Vec::new();
@@ -379,7 +366,6 @@ pub(crate) fn prepare(
             .context("prepare execution target")?;
         let lines = reader.join().unwrap_or_default();
         if !output.status.success() {
-            // the launch record is the only place a refused launch is read, so it carries the adapter's own reason
             bail!(
                 "execution target `{id}` preparation failed ({}):\n{}",
                 output.status,
@@ -406,8 +392,6 @@ pub(crate) fn prepare(
         }
         None => lock_tree(&tree)?,
     };
-    // a finish that ran between the adapter's answer and this lock ended the tree's remote side;
-    // preparing again under the lock rebuilds it.
     if tree_of(&prepared.cwd).is_some_and(|tree| !tree.live) {
         prepared = run()?;
         if root(&prepared) != tree {
@@ -467,7 +451,6 @@ pub(crate) struct LaunchGuard {
 }
 
 impl LaunchGuard {
-    /// the launched session is live, so it now counts as a user of the tree.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
         self.lock = None;
@@ -476,7 +459,6 @@ impl LaunchGuard {
 
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
-        // a session that joined the tree while this launch failed keeps it; an unreadable census keeps it too.
         if self.armed
             && let Some(binding) = &self.binding
             && let Ok(holders) = tree_in_use(&self.tree, None)
@@ -563,9 +545,7 @@ fn active_binding_for_cwd(cwd: &Path) -> Result<Option<Binding>> {
     Ok(Some(binding))
 }
 
-/// route a shell command through the workspace's execution target hook, so
-/// commands launched outside the harness shell tool (such as `tm wait --exec`
-/// and `tm wait --pid`) keep the same host placement and refusal rules.
+/// commands launched outside the harness shell tool (`tm wait --exec`, `--pid`) keep the same host placement and refusal rules.
 pub(crate) fn route_shell_command(
     cwd: &Path,
     command: &str,
@@ -760,7 +740,6 @@ pub(crate) fn switch_shell(id: &str) -> Result<i32> {
         }
         None
     } else {
-        // agy reads the hook from the environment its process started with.
         if crate::harness::Harness::detect(&record.command) == crate::harness::Harness::Agy
             && crate::process_env::process_env_value(
                 record.pid,
@@ -856,11 +835,7 @@ pub(crate) fn pressure_offer(session_id: &str) -> Option<String> {
     (output.status.success() && !notice.trim().is_empty()).then(|| notice.trim().to_string())
 }
 
-/// the trees a finish locked or ended. `preflight_finish` verifies and syncs
-/// every tree without tearing down its remote side, so a later finish refusal
-/// never has to rebuild a workspace; `commit` tears them down once finish
-/// checks pass, and `restore_on_drop` rebuilds any ended tree if the final
-/// record write fails.
+/// `preflight_finish` verifies and syncs every tree without ending its remote side, so a refused finish never rebuilds a workspace; `commit` tears them down; `restore_on_drop` rebuilds an ended tree if the final record write fails.
 pub(crate) struct ExecutionFinish {
     _locks: Vec<std::fs::File>,
     pending: Vec<(Binding, PathBuf)>,
@@ -899,7 +874,6 @@ impl Drop for ExecutionFinish {
     }
 }
 
-/// prepares an ended tree again, as a resume does, from its record.
 fn restore(binding: &Binding, root: &Path) -> Result<()> {
     let input = serde_json::json!({"cwd": root, "in_place": true});
     let output = invoke_output(binding, root, "prepare", |command| {
@@ -914,8 +888,6 @@ fn restore(binding: &Binding, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// flushes and checks every unused execution tree of `record` without tearing
-/// down its remote side yet, so a refused finish keeps every workspace warm.
 pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result<ExecutionFinish> {
     let mut roots = crate::worktree_lifecycle::held_worktree_paths(record)?;
     roots.push(PathBuf::from(&record.cwd));
@@ -960,7 +932,6 @@ pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result
             invoke(&binding, &tree.root, "finish")?;
             guard.ended.push((binding, tree.root));
         } else if status.code() == Some(3) {
-            // finish custody already let these files stay: keep the host copy for whoever holds them.
             invoke(&binding, &tree.root, "park")?;
             guard.ended.push((binding, tree.root));
         } else {
@@ -981,17 +952,12 @@ pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result
     Ok(guard)
 }
 
-/// ends the remote side of the session's trees when no other live session holds them. the
-/// tree's record decides, so a session launched without a binding into a target's tree both
-/// keeps the tree alive and, as its last user, ends it.
 pub(crate) fn finish(record: &crate::session::SessionRecord) -> Result<ExecutionFinish> {
     let mut guard = preflight_finish(record)?;
     guard.commit()?;
     Ok(guard)
 }
 
-/// reopens any `state == "finished"` execution workspace held by `record` when
-/// grace-window activity cancels its finish; explicit `"local"` trees stay local.
 pub(crate) fn reopen_finished(record: &crate::session::SessionRecord) -> Result<()> {
     let mut roots = crate::worktree_lifecycle::held_worktree_paths(record).unwrap_or_default();
     roots.push(PathBuf::from(&record.cwd));
@@ -1049,7 +1015,6 @@ pub(crate) fn release_for_move<T>(
     let Some(tree) = tree_of(cwd) else {
         return stop();
     };
-    // keep the sweep from finishing the host workspace between stop and release.
     let _lock = lock_tree(&tree.root)?;
     let Some(tree) = tree_of(cwd).filter(|tree| !tree.finished) else {
         return stop();
@@ -1145,12 +1110,7 @@ fn run_sweep_adapter(binding: &Binding, home: &Path, timeout: Duration) -> Resul
         .with_context(|| format!("execution target {} sweep output", binding.id))
 }
 
-/// ends the remote side of every tree no live session works in. a session that exits without
-/// `tm finish` (a crash, a kill, a failed harness) never reaches `finish`, and the tree's sync
-/// keeps watching its files for as long as the Mac runs. each adapter names the trees it still
-/// syncs and ends the syncs no live tree owns; those trees park: a clean one finishes as
-/// `tm finish` would, and one with uncommitted host work keeps its host tree for its owner while
-/// its sync ends.
+/// a session that exits without `tm finish` never reaches finish, and the tree's sync keeps watching its files. each adapter names the trees it still syncs; unowned ones park: a clean tree finishes as `tm finish` would, one with uncommitted host work keeps its host tree.
 pub(crate) fn sweep() -> Result<()> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1185,8 +1145,6 @@ pub(crate) fn sweep() -> Result<()> {
     Ok(())
 }
 
-/// finish the host checkout once release has checked local holders. keep the
-/// workspace locked through the local retirement so a launch cannot reopen it.
 pub(crate) fn finish_removed_tree(
     root: &Path,
     except: Option<&str>,
@@ -1200,8 +1158,7 @@ pub(crate) fn finish_removed_tree(
     let lock = lock_tree(root)?;
     let holders = tree_in_use(root, except)?;
     if !holders.in_use && tree_of(root).is_some_and(|current| !current.finished) {
-        // uncommitted host files are flushed into this tree, whose retirement snapshots them, so
-        // the host copy parks instead of refusing the removal.
+        // uncommitted host files are flushed into this tree, whose retirement snapshots them, so the host copy parks instead of refusing removal.
         let verify = invoke_output(&binding, root, "verify-finish", |command| {
             command.stderr(Stdio::piped());
         })?;
@@ -1226,8 +1183,7 @@ pub(crate) fn park_unused_tree(cwd: &Path, binding: Option<&Binding>) -> Result<
     }) else {
         return Ok(());
     };
-    // a registered hold keeps the Mac worktree, not the host side: a lead that made the tree for a
-    // worker holds it long after the worker exits, and its sync watched the files all that time.
+    // a registered hold keeps the Mac worktree, not the host side: a lead's hold outlives its worker.
     if session_works_in(&root, None)? {
         return Ok(());
     }
@@ -1428,7 +1384,6 @@ esac
                 "{denied:#}"
             );
 
-            // local state skips the adapter completely.
             std::fs::write(
                 tree.join(TREE_RECORD),
                 r#"{"target":"linux-builder","state":"local"}"#,
@@ -1439,7 +1394,6 @@ esac
                 None
             );
 
-            // live synced tree with no resolvable adapter fails fast.
             std::fs::write(
                 tree.join(TREE_RECORD),
                 r#"{"target":"missing-target","state":"live"}"#,

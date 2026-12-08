@@ -26,4 +26,3 @@ This reference is generated from `tm help`. Run `tm <command> --help` for the sa
 - [`tm stop`](/reference/cli/stop): End one session, a scope, or all live agents, along with the sub-agents they spawned [aliases: kill]
 - [`tm task`](/reference/cli/task): Create, list, update, and staff tasks
 - [`tm wait`](/reference/cli/wait): Run something slow detached, then sleep instead of polling it
-- [`tm workflow`](/reference/cli/workflow): List, validate, or run configured workflows

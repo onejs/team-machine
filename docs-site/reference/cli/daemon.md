@@ -230,12 +230,10 @@ Configure cloudflare tunnel type and credentials
 Usage: tm daemon tunnel setup cloudflare [OPTIONS]
 
 Options:
-      --cf-type <quick|named>      Tunnel type. Defaults to named when provisioning args are present, else quick
-      --domain <DOMAIN>            Cloudflare zone domain, such as example.com
-      --account <ACCOUNT_ID>       Cloudflare account ID (inferred from --domain when omitted)
-      --tunnel-name <TUNNEL_NAME>  Tunnel name (default: team-machine-<hostname>)
-      --hostname <HOSTNAME>        Stable hostname (default: team-machine.<domain>)
-      --tunnel-id <UUID>           Adopt an already-provisioned tunnel by UUID instead of creating one
+      --cf-type <quick|named>      Tunnel type. Defaults to named when tunnel arguments are present, else quick
+      --tunnel-name <TUNNEL_NAME>  Tunnel name, recorded for reference
+      --hostname <HOSTNAME>        Stable hostname the tunnel serves (required with --tunnel-id)
+      --tunnel-id <UUID>           UUID of a tunnel created with `cloudflared tunnel create` (required for named)
       --credentials-file <PATH>    Credentials JSON for --tunnel-id (default: ~/.cloudflared/<uuid>.json)
   -h, --help                       Print help
 ```

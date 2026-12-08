@@ -30,7 +30,6 @@ pub struct DependencyWriteAdmission {
 }
 
 impl DependencyWriteAdmission {
-    /// run freshness checks and every dependent mutation inside this command.
     /// the inherited descriptor preserves exclusivity if the wrapper dies.
     pub fn run(&self, command: &mut Command) -> Result<std::process::ExitStatus> {
         let fd = self.file.as_raw_fd();
@@ -49,8 +48,6 @@ impl DependencyWriteAdmission {
 }
 
 impl GitOperations {
-    /// acquire the existing setup mutex once, then validate the expected
-    /// identity while retaining it. no snapshot grants write permission.
     pub fn admit_dependency_write(
         &self,
         tree: &Path,
@@ -94,9 +91,7 @@ impl GitOperations {
         Ok(DependencyWriteAdmission { file })
     }
 
-    /// subscribe before observing, bind one exact root/id/generation, and stop
-    /// on terminal truth. filesystem events and kernel process exits wake this
-    /// wait; there is no timer, polling, setup replay or private consumer parser.
+    /// wakes on filesystem events and kernel process exits; no timer or polling.
     pub fn wait_worktree_setup(
         &self,
         tree: &Path,
@@ -227,8 +222,6 @@ impl GitOperations {
 }
 
 impl GitOperations {
-    /// the owner's recorded start when progress and the holder record both name
-    /// this exact generation, pid and a live process; none otherwise.
     fn verified_setup_owner(
         &self,
         worktree_id: &str,
@@ -247,9 +240,8 @@ impl GitOperations {
         Some((progress, started))
     }
 
-    /// a stream that becomes readable once the kernel setup lock is released.
     /// the shared hold is dropped at once and never writes the record; a holder
-    /// that never releases leaves only this blocked helper behind, never the wait.
+    /// that never releases leaves only this blocked helper behind.
     fn setup_lock_release_signal(&self, worktree_id: &str) -> Result<UnixStream> {
         let path = self.setup_lock_path(worktree_id);
         let (receiver, mut sender) = UnixStream::pair()?;

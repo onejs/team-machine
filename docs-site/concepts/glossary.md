@@ -22,7 +22,7 @@ order: 9
 
 **Inbox.** The shared queue of questions, visual shares and updates synced across your CLI, phone and desktop apps.
 
-**Machine.** Any Mac or Linux computer running the Team Machine daemon. Paired machines share one live session list, task board and share catalog.
+**Machine.** Any Mac or Linux computer running the Team Machine daemon. Paired machines share one live session list, task board and share catalogue.
 
 **Mail throttle.** A per-session coalescing window (`tm session inbox throttle`) that batches automated agent messages into one delivery while letting human messages and priority blockers through immediately.
 

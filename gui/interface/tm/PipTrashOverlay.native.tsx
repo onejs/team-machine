@@ -1,9 +1,12 @@
 import { One, useSystemScheme } from 'one'
 import { Scene } from 'one/game'
+import { Gestures, useGesture } from 'one/gestures'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Insets, Screen } from './floatingCardGeometry'
 import {
   createPipTrashWorld,
+  type PipTrashCardDragState,
+  type PipTrashCardRect,
   type PipTrashWorldController,
   type PipTrashWorldEvent,
 } from './pipTrashWorld'
@@ -19,19 +22,23 @@ export type PipTrashThrowRequest = {
   startY: number
   vx: number
   vy: number
-  seed: number
+  onPresented?: () => void
   onSettled?: (result: PipTrashThrowOutcome) => void
 }
 
 export type PipTrashController = {
   prepare: () => void
-  updatePull: (peek: number, armed: boolean) => void
-  updateHeldBall: (screenX: number, screenY: number, scale: number, seed: number) => void
+  setCardSnapshot: (
+    image: ImageBitmap,
+    rect: PipTrashCardRect,
+    cornerRadiusPts: number,
+    seed: number,
+  ) => void
+  hasCardSnapshot: () => boolean
+  updateCardDrag: (state: PipTrashCardDragState, onCardPresented?: () => void) => void
+  cancelCardDrag: (onUnfolded?: () => void) => void
   launchThrow: (request: PipTrashThrowRequest) => void
-  cancelHold: () => void
 }
-
-type PullPhase = 'hidden' | 'peek' | 'armed'
 
 function clearTimer(ref: { current: ReturnType<typeof setTimeout> | undefined }) {
   if (ref.current !== undefined) {
@@ -44,6 +51,8 @@ export function usePipTrashOverlay(screen: Screen, dockInsets: Insets, warm = fa
   const dark = useSystemScheme() === 'dark'
   const [visible, setVisible] = useState(false)
   const [simulating, setSimulating] = useState(false)
+  // the ball is in the air and a finger can catch it.
+  const [catchable, setCatchable] = useState(false)
   const [sceneWorld, setSceneWorld] = useState<PipTrashWorldController | null>(null)
 
   const worldRef = useRef<PipTrashWorldController | null>(null)
@@ -51,9 +60,10 @@ export function usePipTrashOverlay(screen: Screen, dockInsets: Insets, warm = fa
   const insetsRef = useRef(dockInsets)
   const darkRef = useRef(dark)
   const throwingRef = useRef(false)
-  const phaseRef = useRef<PullPhase>('hidden')
-  const lastPeekRef = useRef(0)
+  const activeDragRef = useRef(false)
   const onSettledRef = useRef<((result: PipTrashThrowOutcome) => void) | undefined>(undefined)
+  const onCardPresentedRef = useRef<(() => void) | undefined>(undefined)
+  const onUnfoldedRef = useRef<(() => void) | undefined>(undefined)
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   screenRef.current = screen
@@ -78,14 +88,38 @@ export function usePipTrashOverlay(screen: Screen, dockInsets: Insets, warm = fa
         break
       case 'caught':
         void One.Haptics.impact('heavy')
+        setCatchable(false)
         break
+      case 'cardPresented': {
+        const cb = onCardPresentedRef.current
+        onCardPresentedRef.current = undefined
+        cb?.()
+        break
+      }
+      case 'unfolded': {
+        activeDragRef.current = false
+        const cb = onUnfoldedRef.current
+        onUnfoldedRef.current = undefined
+        cb?.()
+        clearTimer(hideTimerRef)
+        hideTimerRef.current = setTimeout(() => {
+          hideTimerRef.current = undefined
+          if (!throwingRef.current && !activeDragRef.current && !worldRef.current?.isSimulating()) {
+            if (worldRef.current) worldRef.current.setPaused(true)
+            setSimulating(false)
+            setVisible(false)
+          }
+        }, 280)
+        break
+      }
       case 'settled': {
         throwingRef.current = false
-        phaseRef.current = 'hidden'
-        lastPeekRef.current = 0
+        activeDragRef.current = false
+        onUnfoldedRef.current = undefined
         if (worldRef.current) worldRef.current.setPaused(true)
         setSimulating(false)
         setVisible(false)
+        setCatchable(false)
         const callback = onSettledRef.current
         onSettledRef.current = undefined
         callback?.({
@@ -114,10 +148,10 @@ export function usePipTrashOverlay(screen: Screen, dockInsets: Insets, warm = fa
   useEffect(() => {
     if (!warm || worldRef.current) return
     // pre-warm the transparent Scene.View once an expanded PiP card opens so
-    // Metal pipelines compile quietly off the gesture path (zero frames drawn while idle).
+    // Metal pipelines (wastebasket + custom 3D crumple shader) compile off the gesture path.
     const timer = setTimeout(() => {
       const created = ensureWorld()
-      if (!throwingRef.current && phaseRef.current === 'hidden') {
+      if (!throwingRef.current && !activeDragRef.current) {
         created.setPaused(true)
       }
     }, 320)
@@ -139,126 +173,142 @@ export function usePipTrashOverlay(screen: Screen, dockInsets: Insets, warm = fa
     setVisible(true)
   }, [ensureWorld])
 
-  const updatePull = useCallback(
-    (peek: number, isArmed: boolean) => {
-      if (throwingRef.current) return
-      const nextPhase: PullPhase = isArmed ? 'armed' : peek > 0.005 ? 'peek' : 'hidden'
-      const prevPhase = phaseRef.current
-
-      if (nextPhase === 'hidden' && prevPhase === 'hidden') return
-      if (nextPhase === 'armed' && prevPhase === 'armed') return
-
-      phaseRef.current = nextPhase
+  const setCardSnapshot = useCallback(
+    (image: ImageBitmap, rect: PipTrashCardRect, cornerRadiusPts: number, seed: number) => {
       clearTimer(hideTimerRef)
+      const sim = ensureWorld()
+      sim.setCardSnapshot(image, rect, cornerRadiusPts, seed)
+    },
+    [ensureWorld],
+  )
 
-      if (nextPhase === 'hidden') {
-        lastPeekRef.current = 0
-        if (worldRef.current) {
-          worldRef.current.setPaused(false)
-          worldRef.current.setPull(0, false)
-        }
-        setSimulating(true)
-        hideTimerRef.current = setTimeout(() => {
-          hideTimerRef.current = undefined
-          if (!throwingRef.current && phaseRef.current === 'hidden') {
-            if (worldRef.current) worldRef.current.setPaused(true)
-            setSimulating(false)
-            setVisible(false)
-          }
-        }, 280)
-        return
-      }
+  const hasCardSnapshot = useCallback(() => {
+    return worldRef.current?.hasCardSnapshot() ?? false
+  }, [])
 
+  const updateCardDrag = useCallback(
+    (state: PipTrashCardDragState, onCardPresented?: () => void) => {
+      if (throwingRef.current) return
+      clearTimer(hideTimerRef)
+      if (onCardPresented) onCardPresentedRef.current = onCardPresented
       const sim = ensureWorld()
       sim.setPaused(false)
-      if (prevPhase === 'hidden') {
+      if (!activeDragRef.current) {
+        activeDragRef.current = true
         setVisible(true)
         setSimulating(true)
       }
-
-      if (nextPhase === 'armed') {
-        lastPeekRef.current = 1
-        sim.setPull(1, true)
-        return
-      }
-
-      if (Math.abs(peek - lastPeekRef.current) < 0.014 && prevPhase === 'peek') return
-      lastPeekRef.current = peek
-      sim.setPull(peek, false)
+      sim.updateCardDrag(state)
     },
     [ensureWorld],
   )
 
-  const updateHeldBall = useCallback(
-    (screenX: number, screenY: number, scale: number, seed: number) => {
-      if (throwingRef.current) return
-      clearTimer(hideTimerRef)
-      const sim = ensureWorld()
-      sim.setPaused(false)
-      phaseRef.current = 'armed'
-      setVisible(true)
-      setSimulating(true)
-      sim.setHeldBall(screenX, screenY, scale, seed)
-    },
-    [ensureWorld],
-  )
-
-  const cancelHold = useCallback(() => {
+  const cancelCardDrag = useCallback((onUnfolded?: () => void) => {
     if (throwingRef.current) return
     clearTimer(hideTimerRef)
-    phaseRef.current = 'hidden'
-    lastPeekRef.current = 0
-    worldRef.current?.hideHeldBall()
-    worldRef.current?.setPull(0, false)
-    hideTimerRef.current = setTimeout(() => {
-      hideTimerRef.current = undefined
-      if (!throwingRef.current && phaseRef.current === 'hidden') {
-        if (worldRef.current) worldRef.current.setPaused(true)
-        setSimulating(false)
-        setVisible(false)
-      }
-    }, 280)
+    onUnfoldedRef.current = onUnfolded
+    if (!worldRef.current) {
+      activeDragRef.current = false
+      onUnfoldedRef.current = undefined
+      onUnfolded?.()
+      return
+    }
+    worldRef.current.setPaused(false)
+    worldRef.current.cancelCardDrag()
   }, [])
 
   const launchThrow = useCallback(
-    ({ startX, startY, vx, vy, seed, onSettled }: PipTrashThrowRequest) => {
+    ({ startX, startY, vx, vy, onPresented, onSettled }: PipTrashThrowRequest) => {
       clearTimer(hideTimerRef)
       const sim = ensureWorld()
       sim.setPaused(false)
       throwingRef.current = true
-      phaseRef.current = 'hidden'
-      lastPeekRef.current = 0
+      activeDragRef.current = false
+      onUnfoldedRef.current = undefined
+      if (onPresented) onCardPresentedRef.current = onPresented
       onSettledRef.current = onSettled
       setVisible(true)
       setSimulating(true)
-      sim.launchThrow({ startX, startY, vx, vy, seed })
+      setCatchable(true)
+      sim.launchThrow({ startX, startY, vx, vy, waitForPresent: Boolean(onPresented) })
     },
     [ensureWorld],
   )
 
+  // a caught ball is thrown again from the finger; the first throw's onSettled still finishes it.
+  const rethrow = useCallback((startX: number, startY: number, vx: number, vy: number) => {
+    worldRef.current?.launchThrow({ startX, startY, vx, vy })
+  }, [])
+
   const controller = useMemo<PipTrashController>(
-    () => ({ prepare, updatePull, updateHeldBall, launchThrow, cancelHold }),
-    [cancelHold, launchThrow, prepare, updateHeldBall, updatePull],
+    () => ({
+      prepare,
+      setCardSnapshot,
+      hasCardSnapshot,
+      updateCardDrag,
+      cancelCardDrag,
+      launchThrow,
+    }),
+    [cancelCardDrag, hasCardSnapshot, launchThrow, prepare, setCardSnapshot, updateCardDrag],
   )
 
   const mounted = (visible || warm) && sceneWorld !== null
   const overlay = mounted ? (
-    <PipTrashOverlayView sceneWorld={sceneWorld} simulating={simulating} />
+    <PipTrashOverlayView sceneWorld={sceneWorld} simulating={simulating} catchable={catchable} onRethrow={rethrow} />
   ) : null
 
   return { controller, overlay, active: mounted }
 }
 
+// only a touch on the flying ball takes it; anywhere else the touch fails and the throw goes on.
+function createBallCatchGesture(
+  enabled: boolean,
+  world: PipTrashWorldController,
+  onRethrow: (x: number, y: number, vx: number, vy: number) => void,
+) {
+  let held = { x: 0, y: 0 }
+  return Gestures.pan({
+    enabled,
+    manualActivation: true,
+    maxPointers: 1,
+    onPointersBeforeStart: (batch, control) => {
+      const finger = batch.changed[0] ?? batch.pointers[0]
+      if (!finger || batch.phase !== 'down') return
+      if (!world.catchBall(finger.windowX, finger.windowY)) return control.fail()
+      held = { x: finger.windowX, y: finger.windowY }
+      void One.Haptics.impact('medium')
+      control.activate()
+    },
+    onChange: ({ windowX, windowY }) => {
+      held = { x: windowX, y: windowY }
+      world.moveCaughtBall(windowX, windowY)
+    },
+    onEnd: ({ velocity }) => onRethrow(held.x, held.y, velocity.x, velocity.y),
+  })
+}
+
 const PipTrashOverlayView = memo(function PipTrashOverlayView({
   sceneWorld,
   simulating,
+  catchable,
+  onRethrow,
 }: {
   sceneWorld: PipTrashWorldController
   simulating: boolean
+  catchable: boolean
+  onRethrow: (x: number, y: number, vx: number, vy: number) => void
 }) {
   useEffect(() => {
     sceneWorld.setPaused(!simulating)
   }, [sceneWorld, simulating])
+
+  const handleFrame = useCallback(() => {
+    sceneWorld.notifyPresented()
+  }, [sceneWorld])
+
+  const catchRef = useGesture(
+    useMemo(() => createBallCatchGesture(catchable, sceneWorld, onRethrow), [catchable, onRethrow, sceneWorld]),
+  )
 
   return (
     <div
@@ -278,6 +328,7 @@ const PipTrashOverlayView = memo(function PipTrashOverlayView({
         cameras={sceneWorld.camera}
         quality={Scene.quality.high}
         present={simulating ? 'continuous' : 'on-demand'}
+        onFrame={handleFrame}
         style={{
           position: 'absolute',
           top: 0,
@@ -286,6 +337,10 @@ const PipTrashOverlayView = memo(function PipTrashOverlayView({
           bottom: 0,
           pointerEvents: 'none',
         }}
+      />
+      <div
+        ref={catchRef}
+        style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, pointerEvents: catchable ? 'auto' : 'none' }}
       />
     </div>
   )

@@ -1,10 +1,6 @@
-//! `tm session respawn`, stop a detached agent and launch a replacement.
+//! `tm session respawn`: stop a detached agent and launch a replacement.
 //!
-//! Default mode starts from fresh context while preserving the durable launch
-//! shape we actually record: cwd, agent or permission binding, parent id, account/provider
-//! env, and any friendly alias used to address the target. `--resume` switches
-//! the replacement argv to the harness-native resume command when the old record
-//! carries a native thread id.
+//! Default mode starts fresh context but keeps the recorded launch shape: cwd, agent or permission binding, parent id, account/provider env and the alias used to address the target. `--resume` switches the replacement argv to the harness-native resume command when the old record carries a native thread id.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -882,10 +878,7 @@ pub(crate) fn live_children(parent: &str) -> Result<Vec<String>> {
     let sessions: Vec<serde_json::Value> = client
         .get_json(LIVE_SESSIONS_PATH)
         .context("list the fleet to find children to move")?;
-    // read the three fields this needs from the row itself: a session another
-    // machine owns arrives as a mirrored view, which does not deserialize as a
-    // full local SessionRecord, and dropping those rows silently is how a
-    // respawn once moved none of a coordinator's children.
+    // read the needed fields from the row itself: a session another machine owns arrives as a mirrored view that does not deserialize as a full local SessionRecord, and dropping those rows silently moved none of a coordinator's children.
     Ok(children_in(&sessions, parent))
 }
 
@@ -1489,8 +1482,7 @@ fn transfer_custody(
     result: &RespawnResult,
     successor: &SessionRecord,
 ) -> Result<()> {
-    // per-step timing: a slow handoff otherwise leaves no trace of which
-    // custody step held the predecessor lock (t-mw3xsp5t-16sx0).
+    // per-step timing: a slow handoff otherwise leaves no trace of which custody step held the predecessor lock.
     let settled_at = std::time::Instant::now();
     let targets = std::slice::from_ref(record);
     crate::worktree_lifecycle::adopt_successor_for_respawn(targets, &result.new_id)?;
@@ -1730,8 +1722,7 @@ fn finish_succession(
     if result.new_id == record.id {
         return Ok(());
     }
-    // per-step timing, matching settle_custody above: the commit-to-retirement
-    // window is otherwise silent at INFO (t-mw3xsp5t-16sx0).
+    // per-step timing, as in settle_custody above: the commit-to-retirement window is otherwise silent at INFO.
     let finished_at = std::time::Instant::now();
     let mut step_ms = finished_at.elapsed().as_millis();
     let mut take_ms = || {
@@ -2336,24 +2327,9 @@ pub fn run_abandon(session: &str, request_id: &str, reason: &str) -> Result<i32>
     Ok(0)
 }
 
-/// Retire one unsettled respawn request whose executor is gone, so a new
-/// request may replace its predecessor. A pending receipt (legacy, or one whose
-/// executor died after `MayLaunch`) otherwise refuses every later respawn
-/// forever, since its absent child does not prove nothing forked. A failed one
-/// with no recorded phase or at `MayLaunch` is the same: its error does not
-/// prove nothing forked either. Only `Prelaunch` and `Failed` are terminal.
+/// Retire one unsettled respawn request whose executor is gone, so a new request may replace its predecessor. A pending receipt (legacy, or one whose executor died after `MayLaunch`) otherwise refuses every later respawn, since its absent child does not prove nothing forked; a failed one with no recorded phase or at `MayLaunch` is the same. Only `Prelaunch` and `Failed` are terminal.
 ///
-/// This never claims the request launched nothing. It refuses unless every
-/// place a launch could still be is observed empty: holding both locks proves
-/// no executor runs it, the successor token is fenced first so no wrapper can
-/// start under it later, and then no record or live process carries that
-/// token, the predecessor is not live, and no live process carries its native
-/// thread or its id. A live process this user cannot read refuses too.
-/// Anything still running stays a blocker for its owner. The one exception is
-/// a published successor that is provably terminal (finished, exited,
-/// socket-dead, no live pids, unconfirmed launch): it retires with the
-/// request, named on the abandonment, since refusing on its dead record would
-/// leave the request unresolvable forever.
+/// This never claims the request launched nothing. It refuses unless every place a launch could still be is observed empty: both locks held (no executor runs it), the successor token fenced first so no wrapper can start under it later, then no record or live process carries that token, the predecessor is not live, and no live process carries its native thread or id; a live process this user cannot read refuses too. The one exception is a published successor provably terminal (finished, exited, socket-dead, no live pids, unconfirmed launch): it retires with the request, named on the abandonment, since refusing on its dead record would leave the request unresolvable forever.
 pub(crate) fn abandon_request_on_daemon(
     record: &SessionRecord,
     request: RespawnAbandonRequest,
@@ -2564,12 +2540,7 @@ fn abandon_request_with_process_census(
             "respawn request `{request_id}` already failed ({error}); there is nothing to abandon"
         );
     }
-    // a fence already minted (or minted just now) answers `find_by_launch_token`
-    // with no child before it reads any record, yet it cannot undo a launch that
-    // began earlier and whose attempt receipt has since been pruned (an old
-    // receipt). so the live records are read directly too, and a published
-    // successor is looked for before the fence exists: a refused abandonment
-    // must not leave a fence that hides the successor from later readers.
+    // a fence already minted answers `find_by_launch_token` with no child before it reads any record, yet cannot undo a launch that began earlier and whose attempt receipt was pruned. so live records are read directly too, and a published successor is looked for before the fence exists: a refused abandonment must not leave a fence that hides the successor.
     let published_successor = || -> Result<Option<SessionRecord>> {
         Ok(session::find_by_launch_token(&launch_token)?
             .or(session::find_live_by_launch_token(&launch_token)?))
@@ -2765,14 +2736,7 @@ fn queue_cancel(
     })
 }
 
-/// one process of the abandonment scan, which covers every pid the kernel
-/// lists for our effective uid. a producer of this request or thread acts as
-/// this user and carries the successor token or native thread id in
-/// its argv, or the predecessor's id in `TM_SESSION`, or is a recorded pid of
-/// the predecessor. a process is passed over only when its identity was read
-/// and shows it gone, defunct, or owned by another user; an unreadable one
-/// refuses, since a denial (EPERM can come from a MAC policy before any uid
-/// comparison) is not evidence that it is unrelated.
+/// one process of the abandonment scan, which covers every pid the kernel lists for our effective uid. a producer of this request or thread carries the successor token or native thread id in its argv, the predecessor's id in `TM_SESSION`, or is a recorded pid of the predecessor. a process is passed over only when its identity was read and shows it gone, defunct or owned by another user; an unreadable one refuses, since a denial (EPERM can come from a MAC policy before any uid comparison) is not evidence it is unrelated.
 fn refuse_possible_producer(pid: u32, record: &SessionRecord, markers: &[&[u8]]) -> Result<()> {
     if process_is_provably_unrelated(pid).with_context(|| {
         format!(
@@ -3654,16 +3618,7 @@ pub(crate) fn successor_handover_in_flight(predecessor: &str) -> bool {
     unsettled_respawn(predecessor, |operation| operation.error.is_none())
 }
 
-/// Run `action` only while `predecessor` belongs to no respawn: no executor
-/// holds its lock and no receipt shows its custody unsettled. The lock stays
-/// held until `action` returns so none can begin meanwhile. `None` means a
-/// respawn owns the session until it settles.
-/// The reconciler decides a duplicate stop on one task and runs it on another.
-/// A respawn that starts in between would otherwise see its predecessor and the
-/// children it has not adopted yet stopped under it. One that began and
-/// returned in between has released the lock but left a staged successor with
-/// custody unconfirmed, so the lock alone does not prove the decision current:
-/// the receipt is read again under it, for any successor.
+/// Run `action` only while `predecessor` belongs to no respawn: no executor holds its lock and no receipt shows its custody unsettled. The lock stays held until `action` returns. `None` means a respawn owns the session until it settles. The reconciler decides a duplicate stop on one task and runs it on another; a respawn starting in between would see its predecessor and unadopted children stopped under it. One that began and returned in between leaves a staged successor with custody unconfirmed, so the receipt is read again under the lock, for any successor.
 pub(crate) fn unless_succession_pending<T>(
     predecessor: &str,
     action: impl FnOnce() -> T,
@@ -3944,11 +3899,7 @@ fn recorded_replacement(
         }
         paths.push(path);
     }
-    // the directory only grows, and each receipt read waits on the scheduler
-    // and disk when the host is saturated (12s for 3244 receipts on a loaded
-    // host). reading them concurrently overlaps those waits. every receipt is
-    // still read and parsed, and results are judged in directory order, so a
-    // corrupt receipt refuses exactly as the serial scan did.
+    // the directory only grows, and each receipt read waits on the scheduler and disk when the host is saturated; reading them concurrently overlaps those waits. every receipt is still read and parsed and results are judged in directory order, so a corrupt receipt refuses as the serial scan did.
     let mut receipts = read_receipts(&paths).into_iter();
     let files = paths.len() as u64;
     let parsed = files;
@@ -4166,13 +4117,7 @@ fn respawn_record_unlocked(
     laps.lap("validate_preflight");
     let original_was_live = session::is_record_live(record);
     let resume = request.resume;
-    // a fresh replacement is a new conversation: without its predecessor's
-    // brief it wakes blank and takes whatever work reaches it next (r49150
-    // reviewed an unrelated diff after a limit respawn). a resumed one keeps
-    // the conversation, which already holds the brief.
-    // a resumed harness waits at its prompt, so a resume that cut a turn
-    // short must restart it: b7587 sat idle 4.4h on a ci-red turn after a
-    // bare internal-stop resume.
+    // a fresh replacement is a new conversation: without its predecessor's brief it wakes blank and takes whatever work reaches it next. a resumed one keeps the conversation, which already holds the brief. a resumed harness waits at its prompt, so a resume that cut a turn short must restart it.
     let mid_turn_restart = (original_was_live
         && matches!(
             record.state,
@@ -4732,16 +4677,7 @@ fn resume_provider_thread(
     Ok((pinned, resolved))
 }
 
-/// Whether a `--resume` respawn must stop the original before launching the
-/// replacement. Muse holds its native session log under an exclusive
-/// pid-checked lock, so a replacement launched while any process still holds
-/// the original thread parks in the interactive resume picker instead of
-/// resuming. The gate is the muse resume itself: tm's recorded liveness
-/// (socket reachability, state) can read dead while the harness process is
-/// still alive holding the lock (errored turn parked at the prompt, orphaned
-/// holder after a wrapper crash), and launching beside it hits the same
-/// picker. Other harnesses need this only when an attempt still owns the id;
-/// fresh respawns retain launch-first order.
+/// Whether a `--resume` respawn must stop the original before launching the replacement. Muse holds its native session log under an exclusive pid-checked lock, so a replacement launched while any process still holds the original thread parks in the interactive resume picker. The gate is the muse resume itself: tm's recorded liveness can read dead while the harness process still holds the lock (errored turn parked at the prompt, orphaned holder after a wrapper crash). Other harnesses need this only when an attempt still owns the id; fresh respawns retain launch-first order.
 pub(crate) fn resume_needs_pre_stop(harness: crate::harness::Harness, resume: bool) -> bool {
     resume && harness == crate::harness::Harness::Muse
 }
@@ -4868,20 +4804,10 @@ fn validate_respawnable_pre_receipt(record: &SessionRecord) -> Result<()> {
     ensure_local(record)
 }
 
-/// how long the volume-touching part of respawn validation may stall before
-/// the request settles as a refusal. config resolution does blocking file I/O
-/// on the session's volume with no deadline of its own; a stalled volume
-/// (sampled stuck in open() inside checkout_git_dir on stowe-64) would
-/// otherwise hang the executor past the CLI timeout with no receipt.
-/// well inside the 220s fleet wait the CLI adds 10s to.
+/// how long the volume-touching part of respawn validation may stall before the request settles as a refusal. config resolution does blocking file I/O on the session's volume with no deadline of its own, so a stalled volume would otherwise hang the executor past the CLI timeout with no receipt. well inside the fleet wait the CLI adds 10s to.
 const VALIDATION_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// the machine-refuses-runners check, bounded. a respawn relaunches where the
-/// session ran, so a machine that stopped running agents can only be left by
-/// moving the session off it. the snapshot load walks the session's volume;
-/// run it on a worker thread and refuse on deadline. the abandoned worker
-/// holds no locks and writes nothing; fail closed since an unreadable config
-/// cannot prove the machine may run agents.
+/// the machine-refuses-runners check, bounded. a respawn relaunches where the session ran, so a machine that stopped running agents can only be left by moving the session off it. the snapshot load walks the session's volume, so it runs on a worker thread and refuses on deadline (fail closed: an unreadable config cannot prove the machine may run agents).
 fn refuse_when_machine_refuses_runners(record: &SessionRecord) -> Result<()> {
     let cwd = crate::session::relaunch_cwd(record).to_path_buf();
     let id = record.id.clone();
@@ -6281,10 +6207,7 @@ mod tests {
 
     #[test]
     fn exited_unconfirmed_candidate_returns_its_tasks_to_the_live_predecessor() {
-        // the reaper took a staged candidate across a daemon restart (s184499
-        // stranding 669 tasks of the live s181885): replay refuses another
-        // launch, and the tasks go back to the live predecessor. a task a person
-        // had since claimed stays theirs.
+        // the reaper took a staged candidate across a daemon restart, stranding the predecessor's tasks: replay refuses another launch, and the tasks go back to the live predecessor. a task a person had since claimed stays theirs.
         {
             let (_guard, home) = crate::test_env::EnvGuard::isolated_home();
             let mut predecessor = record();

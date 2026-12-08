@@ -1,5 +1,5 @@
-import { style, useKeyboardValues } from 'one'
-import { Values } from 'one/values'
+import { style } from 'one'
+import { Values, useKeyboardValues } from 'one/values'
 import { useMemo, type ComponentProps } from 'react'
 import { column } from '~/interface/layout'
 import { TerminalScreen } from '../TerminalScreen'

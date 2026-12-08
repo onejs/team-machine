@@ -1,18 +1,4 @@
-//! `tm wait` and `tm session wake`: let an agent stop taking turns while something slow
-//! finishes.
-//!
-//! The problem this exists for is measurable. Session r421 (codex, gpt-5.6-sol
-//! xhigh) spent 82 minutes watching a CI run with 205 tool calls and 218
-//! reasoning blocks off three user messages, because every "is it done yet"
-//! costs a full inference. Codex cannot end a turn on command, and its longest
-//! reliable single tool call is `clock.sleep`, so the shape that works is:
-//! detach the slow thing, sleep for its whole deadline in one call, and get
-//! woken early when it finishes.
-//!
-//! `tm wait --exec` starts the command detached and returns immediately with
-//! the sleep instruction for the caller's harness. A supervisor process owns
-//! the command, enforces the deadline, and wakes the session. `tm session wake` is the
-//! same delivery on its own, so anything can wake a sleeping session.
+//! `tm wait` and `tm session wake`: detach a slow command, sleep for its whole deadline in one call, and get woken early when it finishes (codex cannot end a turn on command, and polling costs a full inference each time). a supervisor process owns the command, enforces the deadline and wakes the session.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -31,23 +17,18 @@ use serde::{Deserialize, Serialize};
 use crate::harness::Harness;
 use crate::session;
 
-/// A wait with no deadline is a wedged agent nobody can distinguish from a
-/// working one, so every job carries one.
+/// a wait with no deadline is indistinguishable from a wedged agent.
 const DEFAULT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
-/// `clock.sleep` refuses more than 12h, so a longer deadline could not be slept
-/// through in one call and would put the agent back to polling.
+/// `clock.sleep` refuses more than 12h.
 const MAX_TIMEOUT_MS: u64 = 12 * 60 * 60 * 1000;
 const DEFAULT_TAIL_LINES: usize = 10;
-/// `--list` rows before the summary footer; `--list --full` prints every job.
 const DEFAULT_LIST_JOBS: usize = 30;
 const DEFAULT_TAIL_BYTES: u64 = 8 * 1024;
 const COMMAND_PREVIEW_CHARS: usize = 512;
-/// One output line in a tail, so a base64 payload cannot fill the whole 8 KiB
-/// window; `tm wait <job> --full` keeps every byte.
+/// one output line in a tail, so a base64 payload cannot fill the window.
 const TAIL_LINE_CHARS: usize = 512;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// a wall-clock jump this long between two polls means the machine slept or
-/// the supervisor was stopped; the deadline kept running while nobody watched.
+/// a wall-clock jump this long between polls means the machine slept or the supervisor was stopped.
 const SUSPENSION_GAP_MS: u64 = 60_000;
 const WATCHER_ACTOR_ENV: [(&str, &str); 2] = [
     ("TM_SESSION", "TM_WAIT_CALLER_SESSION"),
@@ -56,7 +37,6 @@ const WATCHER_ACTOR_ENV: [(&str, &str); 2] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitRequest {
-    /// Start a detached command and tell the caller how to sleep through it.
     Start {
         command: String,
         pid: Option<u32>,
@@ -65,28 +45,20 @@ pub enum WaitRequest {
         wall_timeout: Option<String>,
         label: Option<String>,
         session: Option<String>,
-        /// `--reply`: the reply watcher, which restarts the deadline while the
-        /// watched sessions progress.
         reply: bool,
-        /// a plain `--exec` workload, as opposed to a reply, task, board or
-        /// pid watcher that is expected to outlast the arming call.
         own_command: bool,
         rearm_on_reboot: bool,
         json: bool,
     },
-    /// Read a job's state, and its output when it is terminal.
     Status {
         job: String,
         full: bool,
         json: bool,
     },
-    /// Cancel a running wait job without waking the session.
     Cancel {
         job: String,
         json: bool,
     },
-    /// Move a running wait to a live successor session without restarting
-    /// its command; the successor is woken with the exact result.
     Transfer {
         job: String,
         session: String,
@@ -98,7 +70,6 @@ pub enum WaitRequest {
         all: bool,
         full: bool,
     },
-    /// Internal: the detached process that owns the command.
     Supervise {
         job: String,
     },
@@ -106,19 +77,34 @@ pub enum WaitRequest {
         pid: u32,
         timeout_ms: Option<u64>,
     },
-    /// Internal: whether any machine runs a live wait that wakes a session.
     Open {
         session: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct WakeRequest {
+    #[arg(value_name = "SESSION", help = "Session to wake")]
     pub session: String,
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "TEXT",
+        help = "What to tell the session on wake"
+    )]
     pub message: String,
+    #[arg(
+        long = "in",
+        value_name = "DURATION",
+        help = "Wake after this long instead of now (max 12h)"
+    )]
     pub delay: Option<String>,
-    /// Deliver to a target idle past the prompt-cache window.
+    #[arg(
+        long,
+        help = "Deliver even when the target has been idle over an hour and its prompt cache is cold"
+    )]
     pub wake_cold: bool,
+    #[arg(long, help = "Emit the result as JSON")]
     pub json: bool,
 }
 
@@ -160,34 +146,25 @@ pub struct WaitJob {
     pub command: String,
     pub cwd: String,
     pub label: Option<String>,
-    /// What to say on wake. `tm session wake --in` sets this so a scheduled wake
-    /// delivers the text somebody wrote, rather than a report about a `sleep`
-    /// nobody cares about. Unset for an ordinary wait, which reports its
-    /// command's own result.
+    /// what to say on wake; `tm session wake --in` sets it so a scheduled wake delivers the written text instead of a report about a `sleep`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// The session that gets woken. `None` when `tm wait` ran outside a
-    /// wrapped session, which still runs the command but has nobody to wake.
+    /// the session to wake; `None` outside a wrapped session.
     pub session: Option<String>,
     pub started_at_ms: u64,
     pub timeout_ms: u64,
-    /// Optional caller-selected wall-clock cap, independent of progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_timeout_ms: Option<u64>,
     pub state: WaitState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    /// kernel start time of `pid`, read at spawn. a pid whose start time no
-    /// longer matches was recycled by an unrelated process: it reads gone and
-    /// is never signalled. records written before this existed carry none.
+    /// kernel start time of `pid`, read at spawn: a pid whose start time no longer matches was recycled and is never signalled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_started_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
-    /// kernel start time of `supervisor_pid`, same rule as `pid_started_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_started_ms: Option<u64>,
-    /// wall time for reboot recovery; the process identity uses boot-relative ticks on linux.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_armed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,40 +175,25 @@ pub struct WaitJob {
     pub signal_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
-    /// Exactly what the daemon said about the wake. Recorded rather than
-    /// retried, because a mid-turn send that reaches the composer but cannot
-    /// be confirmed is neither a success nor a failure, and only the operator
-    /// reading the real line can tell which happened.
+    /// exactly what the daemon said about the wake. a mid-turn send that reaches the composer but cannot be confirmed is neither success nor failure, so only the real line can tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
-    /// Log bytes read explicitly, so the next read reports only new output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_bytes: Option<u64>,
-    // only new targeted jobs authorize recovery; legacy failures remain settled.
     #[serde(default)]
     pub wake_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<WaitRecovery>,
-    /// When the watcher last reported that what it watches is still moving
-    /// (it touched `TM_WAIT_PROGRESS`). Progress restarts the deadline, so
-    /// `--timeout` means "this long with nothing happening" for a watcher that
-    /// reports it: a manager watching a working child is woken by the child's
-    /// reply or by a stall, never by the clock (2026-10-03 sweep: 174 of 189
-    /// timed-out reply waits fired while the child was still working).
+    /// when the watcher last reported progress (touched `TM_WAIT_PROGRESS`). progress restarts the deadline, so `--timeout` means "this long with nothing happening" for such a watcher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_at_ms: Option<u64>,
-    /// When the watcher last reported a healthy observation (it wrote
-    /// `healthy <detail>` to `TM_WAIT_OBSERVED`). Unlike progress this never
-    /// restarts the deadline: a bounded monitor still expires on the clock,
-    /// but two healthy expiries may rearm while stuck ones may not.
+    /// when the watcher last wrote `healthy <detail>` to `TM_WAIT_OBSERVED`. never restarts the deadline; two healthy expiries may rearm while stuck ones may not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at_ms: Option<u64>,
-    /// The healthy detail the watcher wrote with its last observation,
     /// bounded so a chatty watcher cannot bloat the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_summary: Option<String>,
-    // raw peer commands keep their original parent so explicit cancellation can
-    // reconcile handoffs after the old client exits.
+    // raw peer commands keep their original parent so cancellation can reconcile handoffs after the old client exits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) remote_commands: Vec<WaitedRemoteCommand>,
 }
@@ -243,8 +205,6 @@ pub(crate) struct WaitedRemoteCommand {
 }
 
 impl WaitJob {
-    /// `timeout_ms` after the latest progress, bounded from the start by the
-    /// caller's explicit wall cap. progress can renew a working watcher indefinitely.
     fn deadline_ms(&self) -> u64 {
         let base = self
             .progress_at_ms
@@ -255,7 +215,6 @@ impl WaitJob {
         })
     }
 
-    /// The deadline was restarted by progress at least once.
     fn renewed(&self) -> bool {
         self.progress_at_ms.is_some()
     }
@@ -274,9 +233,7 @@ fn jobs_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// settled wait records kept for history and stalled-rearm lookups. moving
-/// terminal records out of `waits/` keeps hot active-wait scans small even on
-/// busy hosts with thousands of waits per day.
+/// settled records move out of `waits/` so hot active-wait scans stay small.
 fn finished_dir() -> Result<PathBuf> {
     let dir = jobs_dir()?.join("finished");
     fs::create_dir_all(&dir)
@@ -300,9 +257,7 @@ const REPLY_WATCHER_SCRIPT: &str = "agent-reply.ts";
 const LEGACY_REPLY_WATCHER_SCRIPT: &str = "watch-agent-reply.sh";
 const TASK_WATCHER_SCRIPT: &str = "git-task.ts";
 
-/// The `--exec` command `tm wait --reply <session>...` runs: the reply watcher.
 pub(crate) fn reply_watcher_command(sessions: &[String]) -> Result<String> {
-    // the command runs under a shell, so each ref is a bare id, slug, or qualified ref.
     for session in sessions {
         if session.is_empty()
             || !session
@@ -317,8 +272,6 @@ pub(crate) fn reply_watcher_command(sessions: &[String]) -> Result<String> {
         .iter()
         .map(|session| {
             let resolved = crate::session::resolve_id(session).unwrap_or_else(|_| session.clone());
-            // arm on the current run: an id or slug that handed off follows
-            // the committed successor instead of watching a retired record.
             crate::succession::current_or_self(&resolved)
         })
         .collect::<Vec<_>>()
@@ -326,8 +279,6 @@ pub(crate) fn reply_watcher_command(sessions: &[String]) -> Result<String> {
     Ok(format!("bun '{script}' {targets}"))
 }
 
-/// The `--exec` command `tm wait --task <id>` runs: wakes the caller when the
-/// task is done or blocked, or its owner releases an unfinished claim.
 pub(crate) fn task_watcher_command(task: &str) -> Result<String> {
     if task.is_empty() || !task.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!("--task takes a task id, got `{task}`");
@@ -335,7 +286,6 @@ pub(crate) fn task_watcher_command(task: &str) -> Result<String> {
     let cwd = std::env::current_dir().context("read current directory")?;
     let (dir, task) = crate::tasks::locate_for_read(&cwd, task)?;
     let record = crate::tasks::load_record_for_read(&dir, &task)?;
-    // an open task nobody claimed or was assigned never finishes on its own.
     anyhow::ensure!(
         record.status != crate::tasks::TaskStatus::Open
             || record.claimed_by.is_some()
@@ -491,7 +441,6 @@ pub(crate) fn board_watcher_command(
     ))
 }
 
-/// the watcher reads the task's own lane, so the wait's cwd never decides it.
 fn task_watcher_command_in(task: &str, repo: &Path, claimer: Option<&str>) -> Result<String> {
     let script = checkout_script("scripts/watch", TASK_WATCHER_SCRIPT)?;
     let repo = repo.display().to_string();
@@ -515,8 +464,7 @@ pub(crate) fn process_watcher_command(pid: u32) -> Result<String> {
     Ok(format!("'{executable}' wait --process-exit {pid}"))
 }
 
-/// A watcher script from the Team Machine checkout this binary was built
-/// into, so a wait works from any repo, not just one that vendors it.
+/// a watcher script from the checkout this binary was built into, so a wait works from any repo.
 fn checkout_script(directory: &str, name: &str) -> Result<String> {
     let exe = std::env::current_exe()
         .and_then(fs::canonicalize)
@@ -539,8 +487,6 @@ fn checkout_script(directory: &str, name: &str) -> Result<String> {
     Ok(script)
 }
 
-/// present while the arming call is still attached and able to print a
-/// result itself.
 fn inline_path(id: &str) -> Result<PathBuf> {
     Ok(jobs_dir()?.join(format!("{id}.inline")))
 }
@@ -548,8 +494,6 @@ fn progress_path(id: &str) -> Result<PathBuf> {
     Ok(jobs_dir()?.join(format!("{id}.progress")))
 }
 
-/// the sessions a multi-session reply watcher still watches, one per line,
-/// rewritten by the watcher each time a child drops out.
 fn covers_path(id: &str) -> Result<PathBuf> {
     Ok(jobs_dir()?.join(format!("{id}.covers")))
 }
@@ -562,14 +506,10 @@ fn observed_path(id: &str) -> Result<PathBuf> {
     Ok(jobs_dir()?.join(format!("{id}.observed")))
 }
 
-/// longest healthy detail kept on the record; the watcher may write more but
-/// only this prefix is stored.
+/// the watcher may write more; only this prefix is stored.
 const OBSERVED_SUMMARY_MAX: usize = 512;
 
-/// a watcher claims healthy observation with one line `healthy <detail>`.
-/// returns the bounded detail when the content proves it, else none.
-/// unknown, empty, or malformed content never counts: it reads as no
-/// observation and the rearm guard stays conservative.
+/// a watcher claims a healthy observation with one line `healthy <detail>`; unknown, empty or malformed content reads as no observation, keeping the rearm guard conservative.
 fn parse_observed_summary(content: &str) -> Option<String> {
     let line = content.lines().next()?.trim();
     let detail = line.strip_prefix("healthy")?.strip_prefix(' ')?;
@@ -584,10 +524,7 @@ fn parse_observed_summary(content: &str) -> Option<String> {
     Some(format!("healthy {}", bounded.trim()))
 }
 
-/// a bounded monitor that proved healthy coverage near its expiry: timed out
-/// on the clock without progress, with a valid healthy observation recorded
-/// during its run and fresh within half its timeout. anything else (stuck,
-/// errored, unreadable, stale, or from before this shipped) reads as stuck.
+/// a bounded monitor that timed out on the clock without progress, with a valid healthy observation fresh within half its timeout. anything else reads as stuck.
 fn has_healthy_observation(job: &WaitJob) -> bool {
     if job.state != WaitState::TimedOut || job.progress_at_ms.is_some() {
         return false;
@@ -608,16 +545,9 @@ fn has_healthy_observation(job: &WaitJob) -> bool {
     finished_at.saturating_sub(observed_at) <= job.timeout_ms / 2
 }
 
-/// What a wait deadline ends: the local process tree (and same-session
-/// strays), never a remote or detached child. A local script that reaches a
-/// peer over ssh leaves that side running when the deadline fires (w-c074
-/// reported killed while its primary-128 capture processes survived), so every
-/// timeout report carries this scope instead of letting "killed" read as
-/// full cleanup.
+/// a deadline ends the local process tree (and same-session strays), never a remote or detached child: a local script that reaches a peer over ssh leaves that side running, so every timeout report carries this scope.
 const LOCAL_KILL_SCOPE: &str = "local processes only; a remote or detached child survives and needs its own cleanup where it runs";
 
-/// Why a timed-out job stopped: a plain deadline, a stall after progress, or
-/// the absolute cap a progressing watcher still cannot pass.
 fn deadline_phrase(job: &WaitJob) -> String {
     let timeout = format_duration_ms(job.timeout_ms);
     let ran = format_duration_ms(job.elapsed_ms(session::now_ms()));
@@ -674,8 +604,6 @@ pub(crate) fn load_job(id: &str) -> Result<WaitJob> {
     load_job_at(&active)
 }
 
-/// the job `id` names, or `None` when no such record exists. A record that
-/// exists but cannot be read is an error, never an absent job.
 pub(crate) fn load_named_job(id: &str) -> Result<Option<WaitJob>> {
     let path = record_path(id)?;
     if path.try_exists()? {
@@ -698,10 +626,7 @@ pub(crate) fn load_named_job(id: &str) -> Result<Option<WaitJob>> {
     Ok(None)
 }
 
-/// lock a record that must already exist. acquiring a lock creates the file
-/// and dropping it leaves the file in place, so a retired id (no json) has
-/// to unlink that file before returning. a publisher of a new record takes
-/// the lock itself and writes the json while holding it.
+/// acquiring a lock creates the file and dropping it leaves it, so a retired id (no json) must unlink it before returning. a publisher of a new record takes the lock itself and writes the json while holding it.
 fn lock_record(path: &Path) -> Result<crate::session_id::FileLock> {
     let lock_path = path.with_extension("lock");
     let lock = crate::session_id::FileLock::acquire(&lock_path)?;
@@ -720,7 +645,6 @@ fn lock_record(path: &Path) -> Result<crate::session_id::FileLock> {
 fn load_job_at(path: &Path) -> Result<WaitJob> {
     let _lock = lock_record(path)?;
     let mut job = read_job_unlocked(path)?;
-    // reconcile the current record while holding the same lock as publishers.
     if reconcile_orphaned_job(&mut job, session::now_ms()) {
         if job.state == WaitState::Failed {
             note_orphaned(&job);
@@ -730,7 +654,6 @@ fn load_job_at(path: &Path) -> Result<WaitJob> {
             index_marker(&held_dir()?, &job.id, false)?;
         }
     }
-    // a read recovers unpublished terminal wakes while leaving held wakes parked.
     if job.wake_pending && wake_eligible(&job) && !held_dir()?.join(&job.id).try_exists()? {
         pending_marker(&job.id, true)?;
     }
@@ -770,8 +693,6 @@ pub(crate) fn store_job(job: &WaitJob) -> Result<WaitJob> {
     if path.try_exists()? {
         let current = read_job_unlocked(&path)?;
         if current.state != WaitState::Running {
-            // terminal results are immutable. only that same result may add its
-            // delivery receipt; stale running/orphan snapshots cannot replace it.
             published = current.clone();
             if job.state == current.state
                 && job.exit_code == current.exit_code
@@ -782,15 +703,11 @@ pub(crate) fn store_job(job: &WaitJob) -> Result<WaitJob> {
                 published.wake = job.wake.clone();
             }
         } else {
-            // routing belongs to the transfer operation, which publishes under
-            // this same lock: a stale supervisor snapshot must neither move the
-            // wake target back nor disarm its wake.
+            // routing belongs to the transfer operation: a stale supervisor snapshot must neither move the wake target back nor disarm its wake.
             published.session = current.session.clone();
             published.wake_pending = current.wake_pending || job.wake_pending;
             published.remote_commands = current.remote_commands.clone();
-            // the caller's bound is immutable; a stale snapshot cannot drop it.
             published.wall_timeout_ms = current.wall_timeout_ms.or(job.wall_timeout_ms);
-            // a pid and its start time travel together from the same record.
             if job.pid.is_none() {
                 published.pid = current.pid;
                 published.pid_started_ms = current.pid_started_ms;
@@ -801,8 +718,6 @@ pub(crate) fn store_job(job: &WaitJob) -> Result<WaitJob> {
                 published.supervisor_armed_at_ms = current.supervisor_armed_at_ms;
             }
             published.progress_at_ms = job.progress_at_ms.max(current.progress_at_ms);
-            // healthy observation travels with its timestamp: the newer pair
-            // wins together, so a stale summary can never outlive its time.
             let job_newer = job.observed_at_ms.unwrap_or(0) >= current.observed_at_ms.unwrap_or(0);
             if job_newer && job.observed_at_ms.is_some() {
                 published.observed_at_ms = job.observed_at_ms;
@@ -811,8 +726,6 @@ pub(crate) fn store_job(job: &WaitJob) -> Result<WaitJob> {
                 published.observed_at_ms = current.observed_at_ms;
                 published.observed_summary = current.observed_summary.clone();
             }
-            // the merge above keeps an armed wake; a watcher that already
-            // delivered its result still owes none.
             suppress_already_delivered_wake(&mut published);
         }
         published.read_bytes = published
@@ -844,10 +757,7 @@ fn write_job_unlocked(path: &Path, job: &WaitJob) -> Result<()> {
     Ok(())
 }
 
-/// Short, typo-resistant, and distinct from session ids so `tm wait w-4k2p9a`
-/// can never be confused with a session in a log line. six hex digits: each
-/// machine allocates on its own, and four digits collided across the fleet
-/// often enough that an agent read a peer's same-named job as its own.
+/// short, typo-resistant, distinct from session ids. six hex digits: four collided across the fleet often enough that an agent read a peer's job as its own.
 fn allocate_id() -> Result<String> {
     let dir = jobs_dir()?;
     for _ in 0..64 {
@@ -892,17 +802,12 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-/// A bounded window of a wait log, ready for an agent to read: escape codes
-/// stripped, the repeats a steady-state watcher prints collapsed away.
+/// a bounded window of a wait log with escape codes stripped and steady-state repeats collapsed.
 struct Tail {
     text: String,
-    /// Lines the window held, and lines kept after collapsing repeats.
     window_lines: usize,
     kept_lines: usize,
-    /// Older output was dropped, by the line cap or by the byte window.
     truncated: bool,
-    /// Leading unknown-config-key warnings were already reported at arm and
-    /// omitted from this preview; `tm wait <id> --full` still has them.
     omitted_startup_warnings: bool,
 }
 
@@ -921,8 +826,6 @@ impl Tail {
         self.text.is_empty() && !self.omitted_startup_warnings
     }
 
-    /// What the reader would otherwise wrongly assume is here. A tail that
-    /// dropped nothing is just "last output".
     fn header(&self) -> String {
         let mut dropped = Vec::new();
         if self.omitted_startup_warnings {
@@ -945,8 +848,6 @@ impl Tail {
     }
 }
 
-/// Read a bounded tail, starting at `from` so a read that follows a wake
-/// reports only what arrived since.
 fn read_tail(path: &Path, lines: usize, from: u64) -> Tail {
     let Ok(mut file) = fs::File::open(path) else {
         return Tail::empty();
@@ -966,8 +867,7 @@ fn read_tail(path: &Path, lines: usize, from: u64) -> Tail {
         return Tail::empty();
     }
     let mut body = String::from_utf8_lossy(&bytes).into_owned();
-    // A window that opens mid-line can open mid-escape, which is how a tail
-    // ends up starting with the remains of a color code.
+    // a window that opens mid-line can open mid-escape, leaving the remains of a color code.
     if opens_mid_escape(&mut file, start_offset) {
         body = trim_escape_remainder(&body);
     }
@@ -996,9 +896,6 @@ fn is_unknown_config_key_warning(line: &str) -> bool {
         && line.ends_with("unknown configuration key retained; ignored by this binary")
 }
 
-/// Startup cwd warnings are already printed by the arming `tm wait`. A later
-/// completion preview keeps new unknown-key lines and other output; the same
-/// leading block, including reprints of those exact lines, is omitted.
 fn strip_reported_startup_config_warnings<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool) {
     let mut startup: HashSet<&'a str> = HashSet::new();
     let mut index = 0;
@@ -1021,9 +918,7 @@ fn strip_reported_startup_config_warnings<'a>(lines: &[&'a str]) -> (Vec<&'a str
     (rest, true)
 }
 
-/// Whether the byte before `offset` is one a CSI sequence is still being
-/// written in. A colour code cut at the byte window leaves a remainder like
-/// `5;231m`, and only that shape is safe to strip.
+/// a colour code cut at the byte window leaves a remainder like `5;231m`; only that shape is safe to strip.
 fn opens_mid_escape(file: &mut fs::File, offset: u64) -> bool {
     if offset == 0 || file.seek(SeekFrom::Start(offset - 1)).is_err() {
         return false;
@@ -1033,19 +928,14 @@ fn opens_mid_escape(file: &mut fs::File, offset: u64) -> bool {
         if byte[0].is_ascii_digit() || byte[0] == b';' || byte[0] == b'[')
 }
 
-/// Drop a leading colour-code remainder such as `5;231m`, leaving the line it
-/// was colouring. An `m` alone is left alone: a partial line that really starts
-/// with a word is not an escape, and only digits and semicolons before the `m`
-/// mean the window opened inside a sequence.
+/// an `m` alone is left alone: only digits and semicolons before it mean the window opened inside a sequence.
 fn trim_escape_remainder(body: &str) -> String {
     static REMAINDER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[0-9;]+m").expect("remainder pattern compiles"));
     REMAINDER.replace(body, "").into_owned()
 }
 
-/// Watchers reprint the same line every poll, differing only in the clock in
-/// it. Those lines are one state, so a tail keeps the newest of each, in the
-/// order the states last appeared.
+/// watchers reprint the same line every poll differing only in the clock, so a tail keeps the newest of each state.
 fn collapse_repeats(lines: &[&str]) -> Vec<String> {
     let mut newest: HashMap<String, usize> = HashMap::new();
     for (index, line) in lines.iter().enumerate() {
@@ -1058,9 +948,7 @@ fn collapse_repeats(lines: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// A line with its clock removed, so one state printed at 01:44 and at 01:53
-/// is one key. Only times are folded: lines that differ in a session id, a
-/// branch, or a test name are different states and stay separate.
+/// only times are folded: lines differing in session id, branch or test name stay separate.
 fn steady_state_key(line: &str) -> String {
     static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -1071,19 +959,14 @@ fn steady_state_key(line: &str) -> String {
     CLOCK.replace_all(line, "").into_owned()
 }
 
-/// A stored command as it may be shown. A wait runs detached with whatever
-/// inline env it was given, so `TOKEN=… cmd` is often a credential: every
-/// display masks assignment values and known token shapes. The job file keeps
-/// the real command, which the supervisor has to run.
+/// a wait often carries inline env like `TOKEN=… cmd`, so every display masks assignment values and known token shapes; the job file keeps the real command.
 fn shown_command(command: &str) -> String {
-    // `=` opens a value too, so `--env=FOO=secret` masks the inner assignment
     static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(^|[\s;&|(=])([A-Za-z_][A-Za-z0-9_]*=)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|)]+)"#,
         )
         .expect("assignment pattern compiles")
     });
-    // a secret flag given its value as the next word: `--password hunter2`
     static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)((?:^|\s)--?(?:password|passwd|pass|token|secret|api[-_]?key|auth|credentials?|key)\s+)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|)]+)"#)
             .expect("secret flag pattern compiles")
@@ -1094,8 +977,6 @@ fn shown_command(command: &str) -> String {
 }
 
 impl WaitJob {
-    /// This job as it may be printed: every free text it carries (command,
-    /// wake message, label) through `shown_command`.
     fn shown(&self) -> WaitJob {
         WaitJob {
             command: shown_command(&self.command),
@@ -1106,8 +987,6 @@ impl WaitJob {
     }
 }
 
-/// Elide the middle of a line longer than `max_chars`, keeping its start and
-/// its end, where a result usually lands.
 fn cap_line(line: String, max_chars: usize) -> String {
     let count = line.chars().count();
     if count <= max_chars {
@@ -1170,10 +1049,6 @@ pub(crate) fn signal_name(sig: i32) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// starting a wait
-// ---------------------------------------------------------------------------
-
 pub fn run(request: WaitRequest) -> Result<i32> {
     match request {
         WaitRequest::Start {
@@ -1217,8 +1092,6 @@ pub fn run(request: WaitRequest) -> Result<i32> {
 }
 
 fn validate_wait_command_owner(command: &str) -> Result<()> {
-    // only recognize a literal first executable; this is not a shell parser or
-    // authority to infer remote ownership through aliases and wrapper scripts.
     let word = command.split_whitespace().next().unwrap_or_default();
     let executable = word
         .strip_prefix('\'')
@@ -1295,8 +1168,7 @@ fn start(
         None => None,
     };
     let command = routed.unwrap_or(command);
-    // a watcher cannot arm another wait, even when it carries its caller's
-    // credentials: the outer job would finish before the inner condition.
+    // a watcher cannot arm another wait: the outer job would finish before the inner condition.
     if let Some(waiter) = std::env::var("TM_WAIT_SESSION")
         .ok()
         .filter(|waiter| !waiter.is_empty())
@@ -1309,8 +1181,6 @@ fn start(
     }
     if std::env::var_os("TM_SESSION").is_some() || std::env::var_os("TM_TOKEN").is_some() {
         let actor = crate::authorization::local_actor(session::now_ms())?;
-        // reply attribution identifies an authenticated temporary exec shell;
-        // it grants no authority to move a wait to that shell's parent.
         if session.is_none() && actor.reply_source_session.is_some() {
             bail!(
                 "tm wait refuses a default wake target in temporary exec session `{}`: \
@@ -1336,12 +1206,9 @@ fn start(
         .map(|v| resolve_timeout(Some(v), "--wall-timeout"))
         .transpose()?;
 
-    // The caller is the thing that goes to sleep, so it is the default wake
-    // target. An explicit --session overrides it for the case where one agent
-    // starts a wait on another's behalf.
+    // the caller is the default wake target; an explicit --session covers one agent starting a wait on another's behalf.
     let session = match session {
-        // an explicit target names the agent; follow its committed succession
-        // so a wait armed on an old id wakes the run that is actually live.
+        // follow the target's committed succession so a wait armed on an old id wakes the live run.
         Some(explicit) => Some(crate::succession::current(&session::resolve_id(
             &explicit,
         )?)?),
@@ -1355,12 +1222,7 @@ fn start(
         require_local_delegation_target(target, &view)?;
     }
 
-    // only this session's records for this watcher decide a refusal, so only
-    // those are locked and reconciled; an unrelated record's lock never gates
-    // a new registration.
-    // the check and the record that makes it true are one step per waiter, so
-    // two arms started together cannot both pass. the lock is released before
-    // the supervisor spawns; the stored record already counts as live.
+    // only this session's records for this watcher decide a refusal, so only those are locked; the check and the record that makes it true are one step per waiter, so two arms started together cannot both pass.
     let _arming = match session.as_deref() {
         Some(waiter) => Some(crate::session_id::FileLock::acquire(
             &jobs_dir()?.join(format!("arm-{waiter}.lock")),
@@ -1444,10 +1306,8 @@ fn start(
     arm_delegation(&job.id)?;
     store_job(&job)?;
     drop(_arming);
-    // Truncate any log left by a reused id before the supervisor appends.
     let _ = fs::remove_file(log_path(&job.id)?);
-    // a caller arming its own command stays on the call long enough to take a
-    // quick result directly; the marker tells the supervisor it is still here.
+    // a caller arming its own command stays on the call long enough to take a quick result directly; the marker tells the supervisor it is still here.
     let inline =
         (own_command && session.is_some() && session == crate::authorization::current_session())
             .then(|| inline_path(&job.id))
@@ -1463,8 +1323,6 @@ fn start(
                 .as_ref()
                 .is_ok_and(|job| job.state != WaitState::Running)
                 && claim_inline_result(&job.id).unwrap_or(false);
-            // removing the marker releases the supervisor to deliver any
-            // result this call did not take.
             let _ = fs::remove_file(marker);
             if claimed {
                 let code = status(&job.id, false, json)?;
@@ -1488,9 +1346,7 @@ fn start(
     Ok(0)
 }
 
-/// What the agent reads at the exact moment it decides what to do next. This is
-/// the only place the fleet can steer that decision, so it says the harness's
-/// real sleep call rather than a general instruction to be patient.
+/// what the agent reads when it decides what to do next: the only place the fleet can steer it, so it names the harness's real sleep call.
 fn start_notice(job: &WaitJob, reply: bool) -> String {
     if job.state != WaitState::Running {
         return format!(
@@ -1513,12 +1369,7 @@ fn start_notice(job: &WaitJob, reply: bool) -> String {
     notice.push_str("Do not poll this or watch it yourself. Continue other work in scope.\n");
     match job.session.as_deref().and_then(harness_of) {
         Some(Harness::Codex) => {
-            // a reply wait restarts its deadline while the children progress,
-            // so its sleep uses the explicit cap or the harness maximum. a sleep
-            // sized to the first deadline
-            // would wake the session on its own while they still work. its
-            // wake steers into the sleep and ends it. every other job keeps
-            // its own deadline, which bounds the sleep if a wake is lost.
+            // a reply wait restarts its deadline while children progress, so its sleep uses the explicit cap or harness maximum (a first-deadline sleep would wake on its own); its wake ends the sleep. other jobs keep their own deadline, which bounds the sleep if a wake is lost.
             let sleep_ms = if reply {
                 job.wall_timeout_ms.unwrap_or(MAX_TIMEOUT_MS)
             } else {
@@ -1574,9 +1425,7 @@ fn start_supervisor(job_id: &str, rearmed_by: Option<&str>) -> Result<WaitJob> {
     launch_supervisor(job_id, command)
 }
 
-/// local wait jobs push with the launching session's git/ssh credentials.
-/// a detached supervisor otherwise falls through to a read-only deploy key
-/// when the tool shell did not inherit the session agent socket.
+/// a detached supervisor otherwise falls through to a read-only deploy key when the tool shell did not inherit the session agent socket.
 fn apply_caller_git_auth(command: &mut Command) {
     let session_pid = std::env::var("TM_SESSION")
         .ok()
@@ -1611,8 +1460,7 @@ fn launch_supervisor(job_id: &str, mut command: Command) -> Result<WaitJob> {
             return Err(error).with_context(|| format!("open supervisor log for {job_id}"));
         }
     };
-    // its own session, so the launching agent's terminal closing does not take
-    // the wait down with it.
+    // its own session, so the launching agent's terminal closing does not take the wait down.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -1634,7 +1482,6 @@ fn launch_supervisor(job_id: &str, mut command: Command) -> Result<WaitJob> {
             );
         }
     };
-    // retain the unreaped supervisor's identity even if it dies before check-in.
     check_in_supervisor(job_id, child.id())?;
     let mut ready = [0];
     let acknowledged = child
@@ -1646,8 +1493,7 @@ fn launch_supervisor(job_id: &str, mut command: Command) -> Result<WaitJob> {
         && ready == [1];
     let exited = child.try_wait()?;
     if !acknowledged || exited.is_some() {
-        // eof is an exit event, not a readiness claim. cancellation or a fast
-        // completion can win this race and must retain its exact verdict.
+        // eof is an exit event, not a readiness claim; cancellation or fast completion can win this race and must keep its verdict.
         let status = child.wait()?;
         let job = fail_supervisor_start(
             job_id,
@@ -1669,8 +1515,6 @@ fn check_in_supervisor(job_id: &str, pid: u32) -> Result<WaitJob> {
     let _lock = crate::session_id::FileLock::acquire(&path.with_extension("lock"))?;
     let mut job = read_job_unlocked(&path)?;
     if job.state == WaitState::Running {
-        // the launcher owns the unreaped child; the supervisor knows itself.
-        // neither should reconcile its proven-live startup as an orphan.
         job.supervisor_pid = Some(pid);
         job.supervisor_started_ms = crate::windows::process_started_ms(pid);
         job.supervisor_armed_at_ms = job.recovery.as_ref().map(|_| session::now_ms());
@@ -1697,7 +1541,6 @@ fn fail_supervisor_start(job_id: &str, detail: &str) -> Result<WaitJob> {
         }
         job.state = WaitState::Failed;
         job.finished_at_ms = Some(now);
-        // only an initial arming call reports this failure synchronously.
         job.wake_pending &= job.recovery.is_some()
             && crate::startup_recovery::os_boot_time_ms()
                 .is_some_and(|boot| job.started_at_ms < boot);
@@ -1714,7 +1557,6 @@ pub(crate) fn delegation_path(job_id: &str) -> Result<PathBuf> {
     Ok(record_path(job_id)?.with_extension("delegate"))
 }
 
-/// whether this session armed the job, independently of its wake target.
 pub(crate) fn armed_by(job_id: &str, session_id: &str) -> Result<bool> {
     match fs::read_to_string(delegation_path(job_id)?) {
         Ok(raw) => Ok(raw.lines().nth(1) == Some(session_id)),
@@ -1723,12 +1565,7 @@ pub(crate) fn armed_by(job_id: &str, session_id: &str) -> Result<bool> {
     }
 }
 
-/// a watcher keeps its arming session's bearer for its whole life, and that
-/// bearer dies when the session finishes or a same-id resume mints a new one.
-/// a session-armed job therefore gets its own secret (line 1) beside the
-/// arming session id (line 2). the secret reaches only this job's watcher, and
-/// means nothing until a transfer or resume appends a receipt line, so an
-/// untransferred job never gains an identity.
+/// a watcher keeps its arming session's bearer, which dies when the session finishes or a same-id resume mints a new one. a session-armed job therefore gets its own secret (line 1) beside the arming session id (line 2); it means nothing until a transfer or resume appends a receipt line.
 fn arm_delegation(job_id: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1747,8 +1584,6 @@ fn arm_delegation(job_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// called under the record lock by the transfer that retargets the job, or
-/// the resume that hands it back to its own id under a new bearer.
 fn record_transfer_receipt(job_id: &str) -> Result<()> {
     use std::io::Write;
     let path = delegation_path(job_id)?;
@@ -1760,8 +1595,6 @@ fn record_transfer_receipt(job_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// the session that now owns running job `job_id`, when `secret` is that
-/// job's own secret, `armer` armed it, and a transfer receipt exists.
 pub(crate) fn transferred_job_owner(job_id: &str, secret: &str, armer: &str) -> Option<String> {
     if !job_id
         .chars()
@@ -1779,8 +1612,6 @@ pub(crate) fn transferred_job_owner(job_id: &str, secret: &str, armer: &str) -> 
     if job.state != WaitState::Running {
         return None;
     }
-    // the owner may be the armer itself after a same-id resume; the caller
-    // still requires that owner live on this machine.
     let (mut transferred, mut rearmed) = (false, false);
     for receipt in lines {
         transferred |= receipt == "transferred";
@@ -1835,12 +1666,7 @@ pub(crate) fn remember_remote_command(id: &str, parent: Option<&str>) -> Result<
     Ok(())
 }
 
-/// whether `secret` is running job `job_id`'s own secret armed by `armer`
-/// with no transfer receipt yet. a same-id resume mints a new session credential
-/// the replacement is ready, and the receipt lands with it: between the
-/// record rewrite and the receipt, the watcher's polls carry a stale bearer
-/// for a transfer that is genuinely in flight. that gap is transient, not a
-/// credential failure, while a respawn replaces the armer.
+/// a same-id resume mints a new session credential and the receipt lands with it: between the record rewrite and the receipt the watcher's polls carry a stale bearer for a transfer genuinely in flight. that gap is transient, not a credential failure, while a respawn replaces the armer.
 pub(crate) fn transfer_receipt_pending(job_id: &str, secret: &str, armer: &str) -> bool {
     if !job_id
         .chars()
@@ -1866,8 +1692,7 @@ pub(crate) fn transfer_receipt_pending(job_id: &str, secret: &str, armer: &str) 
 }
 
 fn configure_supervisor_actor(command: &mut Command) {
-    // the supervisor wakes as a service. carry the command's caller separately
-    // in process environment only, never in the job receipt or command text.
+    // carry the command's caller in process environment only, never in the job receipt or command text.
     for (source, carried) in WATCHER_ACTOR_ENV {
         command.env_remove(carried);
         if let Some(value) = std::env::var_os(source) {
@@ -1885,18 +1710,7 @@ fn configure_supervisor_actor(command: &mut Command) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// the supervisor
-// ---------------------------------------------------------------------------
-
-/// The shell a watcher runs in. `pipefail`, so `deploy.sh 2>&1 | tee log`
-/// reports the deploy's exit rather than tee's: r46184's wakes said
-/// "finished clean" over a FileNotFoundError, a missing script, and a
-/// "FIRST-DAY FAILED" report. Probed in a subshell first, because a shell
-/// without the option would otherwise exit on the `set`. A shell killed by
-/// TERM or HUP (a reboot) still runs its EXIT trap with `$?` of 0, which
-/// published a clean receipt for a killed build; those signals mark the shell
-/// killed so it publishes none and the wait reads as lost.
+/// the shell a watcher runs in. `pipefail`, so `deploy.sh 2>&1 | tee log` reports the deploy's exit rather than tee's; probed in a subshell first because a shell without the option would exit on the `set`. a shell killed by TERM or HUP still runs its EXIT trap with `$?` of 0, which would publish a clean receipt for a killed build, so those signals mark it killed.
 fn watcher_shell(watcher: &str) -> Command {
     let mut command = Command::new("/bin/sh");
     for (target, carried) in WATCHER_ACTOR_ENV {
@@ -1944,7 +1758,6 @@ fn supervise(job_id: &str) -> Result<i32> {
         }
         _ => &job.command,
     });
-    // the watcher publishes before exiting, independently of this supervisor.
     let completion = completion_path(&job)?;
     let _ = fs::remove_file(&completion);
     command.env("TM_WAIT_RESULT", &completion);
@@ -1960,20 +1773,15 @@ fn supervise(job_id: &str) -> Result<i32> {
         command.env("TM_WAIT_JOB_TOKEN", format!("{job_id}~{secret}"));
     }
     if let Some(session) = &job.session {
-        // the wake target is routing data, independent of the command's actor.
         command.env("TM_WAIT_SESSION", session);
     }
-    // a watcher that can tell its subject is still moving touches this file;
-    // each touch restarts the deadline (see `WaitJob::progress_at_ms`).
     let progress = progress_path(job_id)?;
     let _ = fs::remove_file(&progress);
     command.env("TM_WAIT_PROGRESS", &progress);
     let covers = covers_path(job_id)?;
     let _ = fs::remove_file(&covers);
     command.env("TM_WAIT_COVERS", &covers);
-    // a bounded monitor that proved healthy coverage writes `healthy <detail>`
-    // here; it never restarts the deadline, it only lets two healthy expiries
-    // rearm (see `WaitJob::observed_at_ms`).
+    // a bounded monitor with healthy coverage writes `healthy <detail>` here; it never restarts the deadline (see `WaitJob::observed_at_ms`).
     let observed = observed_path(job_id)?;
     let _ = fs::remove_file(&observed);
     command.env("TM_WAIT_OBSERVED", &observed);
@@ -1981,7 +1789,6 @@ fn supervise(job_id: &str) -> Result<i32> {
     if crate::startup_recovery::os_boot_time_ms().is_some_and(|boot| job.started_at_ms < boot) {
         command.env("TM_WAIT_STARTED_AT_MS", job.started_at_ms.to_string());
     }
-    // bounded children reserve time for their own teardown.
     command.env("TM_WAIT_DEADLINE_MS", job.deadline_ms().to_string());
     command.env_remove("TM_WAIT_WALL_DEADLINE_MS");
     if let Some(cap) = job.wall_timeout_ms {
@@ -2009,8 +1816,7 @@ fn supervise(job_id: &str) -> Result<i32> {
             command.env("PATH", new_path);
         }
     }
-    // Its own process group, so a deadline can take the whole tree rather than
-    // just the shell and leave the real work running.
+    // its own process group, so a deadline takes the whole tree.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -2032,8 +1838,6 @@ fn supervise(job_id: &str) -> Result<i32> {
         }
     };
     job.pid = Some(child.id());
-    // the child is unreaped until `wait`, so its pid cannot be recycled
-    // between the spawn and this read.
     job.pid_started_ms = crate::windows::process_started_ms(child.id());
     job = store_supervised_job(&job, &mut child)?;
     if job.state != WaitState::Running {
@@ -2042,8 +1846,6 @@ fn supervise(job_id: &str) -> Result<i32> {
         return Ok(0);
     }
 
-    // stdout belongs only to the launcher's startup pipe. watcher output goes
-    // to the job log; publishing its identity precedes this acknowledgement.
     let mut startup = std::io::stdout().lock();
     if let Err(error) = startup.write_all(&[1]).and_then(|_| startup.flush()) {
         end_wait_child(&mut child, job.pid_started_ms);
@@ -2095,8 +1897,7 @@ fn supervise(job_id: &str) -> Result<i32> {
                 ),
             );
         }
-        // observe exit without reaping: the leader pins the process group id
-        // until its background children have been cleaned up.
+        // observe exit without reaping: the leader pins the process group id until its background children are cleaned up.
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         // safety: waitid observes our child and initializes info on success.
         let exited = unsafe {
@@ -2151,8 +1952,6 @@ fn supervise(job_id: &str) -> Result<i32> {
                     job.progress_at_ms = Some(session::now_ms());
                     job = store_supervised_job(&job, &mut child)?;
                 }
-                // healthy evidence without a deadline restart: only a valid
-                // `healthy <detail>` line counts, anything else reads as none.
                 let observed_touched = fs::metadata(&observed)
                     .and_then(|metadata| metadata.modified())
                     .ok();
@@ -2198,28 +1997,19 @@ fn supervise(job_id: &str) -> Result<i32> {
     }
 
     suppress_already_delivered_wake(&mut job);
-    // the locked publication decides which terminal result won, including a
-    // cancellation that landed after the supervisor's last running read.
     job = store_job(&job)?;
     await_inline_claim(&job.id);
     deliver_result_wake(&mut job)?;
     Ok(0)
 }
 
-/// how long the arming call stays attached for a result it can print itself.
-/// kept under the ten seconds after which a Codex tool call yields with the
-/// process still running, so the caller is always reading when it lands.
+/// kept under the ten seconds after which a codex tool call yields with the process still running.
 const INLINE_RESULT_HOLD_MS: u64 = 8 * 1000;
-// routed commands also have to prepare their workspace before running the payload.
 const INLINE_ROUTED_RESULT_HOLD_MS: u64 = 5 * 1000;
 
-/// how long a finished supervisor leaves a result for an attached arming call
-/// to take before it wakes the session instead. an arming call that died
-/// leaves its marker behind; this bounds what that costs.
+/// how long a finished supervisor leaves a result for an attached arming call before waking the session; bounds the cost of an arming call that died.
 const INLINE_CLAIM_GRACE_MS: u64 = 3 * 1000;
 
-/// the arming call removes its marker once it has taken the result or stopped
-/// holding, so a job that outlives the hold is delivered with no delay.
 fn await_inline_claim(job_id: &str) {
     let Ok(marker) = inline_path(job_id) else {
         return;
@@ -2231,8 +2021,6 @@ fn await_inline_claim(job_id: &str) {
     let _ = fs::remove_file(marker);
 }
 
-/// take a terminal result for the arming call, under the same locks as wake
-/// delivery, so the session gets it from exactly one of the two.
 fn claim_inline_result(job_id: &str) -> Result<bool> {
     let path = record_path(job_id)?;
     let _wake_lock = crate::session_id::FileLock::acquire(&path.with_extension("wake.lock"))?;
@@ -2252,7 +2040,6 @@ fn store_supervised_job(job: &WaitJob, child: &mut std::process::Child) -> Resul
     match store_job(job) {
         Ok(job) => Ok(job),
         Err(error) => {
-            // a failed publication must not leave the command without its deadline owner.
             end_wait_child(child, job.pid_started_ms);
             let _ = child.wait();
             Err(error)
@@ -2260,14 +2047,11 @@ fn store_supervised_job(job: &WaitJob, child: &mut std::process::Child) -> Resul
     }
 }
 
-/// A watcher exits with this when the condition it waited on already reached
-/// its waiter some other way, so the finish records the job and wakes no one.
+/// a watcher exits with this when the condition it waited on already reached its waiter another way, so no wake is sent.
 pub const ALREADY_DELIVERED_EXIT: i32 = 80;
 
 fn suppress_already_delivered_wake(job: &mut WaitJob) {
     if job.state == WaitState::Finished && job.exit_code == Some(ALREADY_DELIVERED_EXIT) {
-        // the waiter already has what this watcher was for (a reply that
-        // reached it as mail). a wake would only tell it to stand down.
         job.wake_pending = false;
         job.wake = Some(format!(
             "none: the watcher exited {ALREADY_DELIVERED_EXIT}, its waiter already has the result"
@@ -2280,10 +2064,7 @@ pub(crate) fn cancel_job(job: &mut WaitJob, expected_session: Option<&str>) -> R
         let path = record_path(&job.id)?;
         let _lock = crate::session_id::FileLock::acquire(&path.with_extension("lock"))?;
         *job = read_job_unlocked(&path)?;
-        // an old-target shutdown enumerates before a handoff lands; recheck the
-        // target under the lock so a transferred job is never killed by its
-        // previous session stopping. an explicit `tm wait cancel <job>` names
-        // the job itself and passes no expectation.
+        // an old-target shutdown enumerates before a handoff lands, so recheck the target under the lock; an explicit `tm wait cancel <job>` passes no expectation.
         if let Some(expected) = expected_session
             && job.session.as_deref() != Some(expected)
         {
@@ -2303,9 +2084,7 @@ pub(crate) fn cancel_job(job: &mut WaitJob, expected_session: Option<&str>) -> R
     if let Ok(log) = log_path(&job.id) {
         append_log(&log, "tm wait: cancelled");
     }
-    // signal only a child proven to be this job's: a recycled pid now leads
-    // someone else's group, and a record without a start time cannot prove
-    // it, so it is never signalled.
+    // signal only a child proven to be this job's: a recycled pid leads someone else's group, and a record without a start time cannot prove it.
     if let (Some(pid), Some(started_ms)) = (job.pid, job.pid_started_ms)
         && (crate::session::pid_is_live(pid)
             && crate::windows::process_started_ms(pid) == Some(started_ms))
@@ -2394,24 +2173,9 @@ fn shown_result(job: &WaitJob) -> Result<serde_json::Value> {
     Ok(shown)
 }
 
-/// Cancel all pending wait jobs and scheduled wakes whose target is `session_id`.
-///
-/// Target rule:
-/// A wait job's target is `job.session` (the session that went to sleep and
-/// will receive the wake notification).
-/// - When session S finishes or is stopped, we cancel all running jobs where
-///   `job.session.as_deref() == Some(S)` because S is finished and cannot receive wakes.
-/// - Waits armed by other sessions watching S (such as `tm wait --reply S` targeting
-///   session A, where `job.session == Some(A)`) are NOT cancelled because their target
-///   is A; A will observe S's completion/exit via its watcher.
-/// - Waits armed by S targeting another session B (`job.session == Some(B)`) are NOT
-///   cancelled because B is the target and is still running.
-/// - A wait transferred away from S before this runs, or between enumeration
-///   and cancellation, is NOT cancelled: the target is rechecked under the
-///   record lock, so stopping the old session never kills a handed-off job.
+/// cancel pending wait jobs and scheduled wakes whose target is `session_id`, since a finished session cannot receive wakes. waits armed by or watching other sessions stay (their targets are alive). a wait transferred away before this runs is not cancelled: the target is rechecked under the record lock.
 pub fn cancel_jobs_for_session(session_id: &str) -> Result<Vec<WaitJob>> {
-    // exact, never operational: this runs from the old run's own exit, and a
-    // committed successor is a different live process whose waits must survive.
+    // exact, never operational: a committed successor is a different live process whose waits must survive.
     let exact = session_id.to_string();
     let all = unsettled_jobs()?;
     let mut cancelled = Vec::new();
@@ -2426,9 +2190,7 @@ pub fn cancel_jobs_for_session(session_id: &str) -> Result<Vec<WaitJob>> {
     Ok(cancelled)
 }
 
-/// Suspend wake routing while a native resume replaces the same session id.
-/// Older wrappers cancel on exit too, so a stop flag alone cannot protect jobs.
-/// The receipt precedes every mutation and survives an interrupted executor.
+/// older wrappers cancel on exit too, so a stop flag alone cannot protect jobs; the receipt precedes every mutation and survives an interrupted executor.
 pub(crate) struct ResumeWaits {
     path: PathBuf,
     _lock: crate::session_id::FileLock,
@@ -2461,7 +2223,6 @@ impl ResumeWaits {
         )?;
         for id in jobs {
             let path = record_path(&id)?;
-            // finish an in-flight delivery before changing its target.
             let _wake = crate::session_id::FileLock::acquire(&path.with_extension("wake.lock"))?;
             let _record = lock_record(&path)?;
             let mut job = read_job_unlocked(&path)?;
@@ -2490,8 +2251,7 @@ impl ResumeWaits {
                 job.session = Some(session.clone());
                 job.wake_pending = job.state == WaitState::Running || wake_eligible(&job);
                 write_job_unlocked(&path, &job)?;
-                // the resumed launch minted a new bearer; the watcher's copy of
-                // the old one now reads invalid, so its own secret carries it.
+                // the resumed launch minted a new bearer, so the watcher's secret carries it.
                 record_transfer_receipt(&id)?;
                 pending_marker(&id, false)?;
                 pending_marker(&id, job.wake_pending && wake_eligible(&job))?;
@@ -2531,15 +2291,7 @@ fn recover_resuming_waits() -> Result<()> {
     Ok(())
 }
 
-/// Move every running wait and completed-but-pending wake from a predecessor
-/// to its committed successor.
-///
-/// The daemon calls this inside the respawn receipt executor, before it retires
-/// the predecessor, so the predecessor's own exit cleanup (`cancel_jobs_for_session`,
-/// which stays exact to the old run) cannot cancel a wake the successor owns.
-/// The watcher process, command, PIDs, deadline, progress and output stay where
-/// they ran; only the wake destination moves, through the same record lock and
-/// transfer receipt as an explicit `tm wait --transfer`.
+/// the daemon calls this in the respawn receipt executor before retiring the predecessor, so its exit cleanup (`cancel_jobs_for_session`, exact to the old run) cannot cancel a wake the successor owns. only the wake destination moves, through the same lock and receipt as `tm wait --transfer`.
 pub(crate) fn transfer_all_to_successor(predecessor: &str, successor: &str) -> Result<usize> {
     if predecessor == successor {
         return Ok(0);
@@ -2552,7 +2304,6 @@ pub(crate) fn transfer_all_to_successor(predecessor: &str, successor: &str) -> R
             continue;
         }
         let path = record_path(&job.id)?;
-        // finish an in-flight delivery before changing its target.
         let _wake = crate::session_id::FileLock::acquire(&path.with_extension("wake.lock"))?;
         let _record = lock_record(&path)?;
         let mut job = read_job_unlocked(&path)?;
@@ -2574,21 +2325,7 @@ pub(crate) fn transfer_all_to_successor(predecessor: &str, successor: &str) -> R
     Ok(moved)
 }
 
-/// Move a running wait's wake to a live successor without touching its
-/// command: actor, PIDs, start identities, deadline, progress, output and the
-/// terminal result all stay exactly as armed, and the command runs exactly
-/// once. The successor must be live; a finished or stopped session is never
-/// revived as a wake target. Serialized on the record lock, so a stale
-/// supervisor write or an old-target shutdown racing after enumeration can
-/// neither revert nor kill the handoff.
-///
-/// Taking the wake needs the canonical control right on the CURRENT target,
-/// read under the same lock that moves it: a pre-lock target check is stale
-/// the moment a handoff lands between the check and the mutation, so an
-/// actor authorized for a previous target must not steal a newly owned wait.
-/// The existing send right on the successor is re-enforced here too. A wait
-/// with no current target names nothing its actor may control, so strangers
-/// are denied rather than granted control by default.
+/// the command, actor, PIDs, deadline, progress, output and terminal result stay as armed and the command runs once. the successor must be live. taking the wake needs canonical control on the CURRENT target, read under the lock that moves it: a pre-lock check is stale once a handoff lands, so an actor authorized for a previous target must not steal a newly owned wait. send right on the successor is re-enforced; a wait with no target is denied, not granted by default.
 pub(crate) fn transfer_job_record(
     actor: &crate::authorization::Actor,
     now_ms: u64,
@@ -2642,19 +2379,15 @@ pub(crate) fn transfer_job_record(
     Ok(job)
 }
 
-/// Move a running wait to a successor that is proven live. Shared by
-/// `tm wait --transfer` and finish, which hands a named wait to its parent.
+/// shared by `tm wait --transfer` and finish, which hands a named wait to its parent.
 pub(crate) fn transfer_to_live_successor(job_id: &str, successor: &str) -> Result<WaitJob> {
     let successor = crate::succession::current(&session::resolve_id(successor)?)?;
-    // the owner supplies liveness; a remote socket cannot be checked on this host.
     let view = crate::commands::federated::get_session_view(&successor, None)
         .with_context(|| format!("could not resolve transfer target session `{successor}`"))?;
     let successor = view
         .get("id")
         .and_then(serde_json::Value::as_str)
         .context("daemon returned no transfer target session id")?;
-    // retargeting the wake needs the canonical send right on the successor:
-    // ownership and manager grants are read here at use time, no new roles.
     let now_ms = session::now_ms();
     let actor = crate::authorization::local_actor(now_ms)?;
     crate::authorization::enforce(
@@ -2670,7 +2403,6 @@ pub(crate) fn transfer_to_live_successor(job_id: &str, successor: &str) -> Resul
             decision.reason
         )
     })?;
-    // never revive a finished or stopped target: the wake has to land live.
     let live = view
         .get("live")
         .and_then(serde_json::Value::as_bool)
@@ -2683,9 +2415,7 @@ pub(crate) fn transfer_to_live_successor(job_id: &str, successor: &str) -> Resul
     if delegation_path(job_id)?.exists() {
         require_local_delegation_target(successor, &view)?;
     }
-    // fresh credentials at the locked seam: the old-target control check
-    // inside reads the target under the same lock that moves it, so the
-    // actor and clock must be current there, not carried from above.
+    // fresh credentials at the locked seam: the control check reads the target under the lock that moves it.
     let now_ms = session::now_ms();
     let actor = crate::authorization::local_actor(now_ms)?;
     transfer_job_record(&actor, now_ms, job_id, successor)
@@ -2741,8 +2471,7 @@ fn append_log(path: &Path, line: &str) {
     }
 }
 
-/// the child owns its process group; cleanup must never follow descendants
-/// into a different group owned by another command or simulator host.
+/// the child owns its process group; cleanup must never follow descendants into a group owned by another command or simulator host.
 fn end_wait_child(child: &mut std::process::Child, _started_ms: Option<u64>) {
     crate::pty::end_wait_process_group(child.id());
 }
@@ -2759,9 +2488,7 @@ fn pending_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// wakes whose target session is not live, kept until it comes back. a
-/// separate index so the delivery loop, which retries pending wakes, never
-/// spins on a target that cannot receive them.
+/// wakes whose target session is not live, kept until it returns; a separate index so the delivery loop never spins on a target that cannot receive.
 fn held_dir() -> Result<PathBuf> {
     let dir = jobs_dir()?.join("held");
     fs::create_dir_all(&dir)?;
@@ -2775,7 +2502,6 @@ fn pending_marker(id: &str, pending: bool) -> Result<()> {
 fn index_marker(dir: &Path, id: &str, present: bool) -> Result<()> {
     let path = dir.join(id);
     if present {
-        // create once to avoid an event retry loop. boot recovery repairs this index.
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -2831,13 +2557,9 @@ fn deliver_result_wake(job: &mut WaitJob) -> Result<()> {
         }
         let recoverable = job.wake_pending;
         let armed = job.session.clone().expect("eligible wake has a target");
-        // delivery-time resolution: the agent may have handed off since the
-        // wait was armed, and the wake belongs to its current run. the armed id
-        // stays in the report so an operator can still read the exact history.
+        // delivery-time resolution: the agent may have handed off since arming; the armed id stays in the report.
         let session_id = crate::succession::current_or_self(&armed);
-        // a session killed with its machine keeps its record but has no
-        // listener: a send now is a final refusal that would drop the result.
-        // hold it; the session's first ready state releases it.
+        // a session killed with its machine keeps its record but has no listener: a send would be a final refusal that drops the result, so hold it until the session is ready.
         if recoverable && session_offline(&session_id) {
             job.wake = Some(format!(
                 "held: {session_id} is offline; the result is delivered when it comes back"
@@ -2847,9 +2569,7 @@ fn deliver_result_wake(job: &mut WaitJob) -> Result<()> {
             return pending_marker(&job.id, false);
         }
         let message = result_message(job);
-        // one id per terminal result: the wrapper answers a resend of a wake it
-        // already delivered without writing it twice, so an unconfirmed send can
-        // be retried.
+        // one id per terminal result: the wrapper answers a resend of a delivered wake without writing it twice.
         let prefix = if job.message.is_some() {
             crate::pause::WAKE_MESSAGE_ID_PREFIX
         } else {
@@ -2864,10 +2584,8 @@ fn deliver_result_wake(job: &mut WaitJob) -> Result<()> {
             None,
             Some(&client_message_id),
             crate::delivery::SendPriority::Regular,
-            // a wait result or scheduled wake was decided when it was armed.
             true,
             || {
-                // reserve before POST; a crash after this point must not replay.
                 job.wake_pending = false;
                 *job = publish_wake_metadata(job)?;
                 pending_marker(&job.id, false)
@@ -2891,8 +2609,6 @@ fn deliver_result_wake(job: &mut WaitJob) -> Result<()> {
         index_marker(&held_dir()?, &job.id, false)?;
         Ok(())
     })();
-    // the wake lock outlives the record: a retired job must not keep it, and
-    // a failed delivery against a record that disappeared must not either.
     if delivered.is_err() && !path.try_exists().unwrap_or(true) {
         drop(wake_lock);
         let _ = fs::remove_file(&wake_lock_path);
@@ -2904,8 +2620,6 @@ fn session_offline(session_id: &str) -> bool {
     crate::session::load_record(session_id).is_ok_and(|record| !session::is_record_live(&record))
 }
 
-/// a session just became input-ready: queue the results held for it. called
-/// from the session's own wrapper; the daemon's recovery loop delivers.
 pub(crate) fn release_held_wakes(session_id: &str) {
     let release = || -> Result<()> {
         for entry in fs::read_dir(held_dir()?)? {
@@ -2936,15 +2650,10 @@ pub(crate) fn release_held_wakes(session_id: &str) {
     }
 }
 
-/// how long after a result a wake whose send timed out keeps retrying.
 const WAKE_RETRY_WINDOW_MS: u64 = 60 * 60 * 1000;
 const WAKE_RETRY_SPACING: Duration = Duration::from_secs(2);
 
-/// the send reached no daemon verdict: it timed out, the daemon was down and
-/// refused the connection, or the connection broke mid-request (a broken pipe
-/// or reset while the daemon restarted). a daemon answer, even a refusal, is
-/// final; the wake's client message id makes the resend of a send that did
-/// land a no-op.
+/// the send reached no daemon verdict (timeout, daemon down, broken connection mid-restart). a daemon answer, even a refusal, is final; the client message id makes resending a send that landed a no-op.
 fn send_unconfirmed(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
@@ -3044,7 +2753,6 @@ fn recover_boot_wait(path: &Path, id: &str, boot_ms: Option<u64>) -> Result<()> 
 fn repair_pending_index() -> Result<()> {
     recover_resuming_waits()?;
     let boot_ms = crate::startup_recovery::os_boot_time_ms();
-    // one boot pass repairs crashes between record and index publication.
     for entry in fs::read_dir(jobs_dir()?)? {
         let path = entry?.path();
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -3053,8 +2761,6 @@ fn repair_pending_index() -> Result<()> {
         let Some(id) = path.file_stem().and_then(|id| id.to_str()) else {
             continue;
         };
-        // reconcile before indexing: a supervisor may have disappeared while
-        // the daemon was down, leaving a recoverable record marked running.
         match load_job_at(&path) {
             Ok(job)
                 if job.id == id
@@ -3078,8 +2784,7 @@ fn recover_pending_wakes() -> Result<()> {
             continue;
         };
         let path = record_path(&id)?;
-        // acquiring the lock creates it. a retired id has no record; taking
-        // the lock here is what left the orphan files behind.
+        // acquiring the lock creates it; a retired id has no record, so taking it here left orphan files.
         if !path.try_exists()? {
             pending_marker(&id, false)?;
             continue;
@@ -3124,7 +2829,6 @@ pub(crate) async fn recovery_loop() {
             return;
         }
     };
-    // one coalesced invalidation means no event queue grows with wait history.
     let (events, mut receiver) = tokio::sync::mpsc::channel(1);
     let mut watcher =
         match notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
@@ -3158,8 +2862,7 @@ pub(crate) async fn recovery_loop() {
             Ok(Ok(())) => {}
             result => tracing::warn!("wait recovery event: {result:?}"),
         }
-        // a retried wake re-marks itself, so space the passes: a send that
-        // fails fast cannot spin this loop.
+        // a retried wake re-marks itself, so space the passes.
         tokio::time::sleep(WAKE_RETRY_SPACING).await;
     }
 }
@@ -3216,7 +2919,6 @@ fn result_message(job: &WaitJob) -> String {
         .is_some_and(|id| session::load_record(id).is_err())
         && let Ok(machine) = crate::machine::Machine::load_existing()
     {
-        // transferring the wake never moves the command or its log off this host.
         log_command = format!("tm run --wait --machine {} -- ", machine.id());
     }
     let mut message = format!(
@@ -3241,20 +2943,12 @@ fn result_message(job: &WaitJob) -> String {
     message
 }
 
-// ---------------------------------------------------------------------------
-// reading a wait
-// ---------------------------------------------------------------------------
-
-/// the longest one status read holds for a pending wait, whatever the job's
-/// own deadline says.
 const STATUS_HOLD_CAP_MS: u64 = 50 * 60 * 1000;
 
-/// how far past the job's deadline a held read waits for the supervisor to
-/// kill the command and publish the timeout; the kill grace alone is 5s.
+/// how far past the job's deadline a held read waits for the supervisor to publish the timeout; the kill grace alone is 5s.
 const DEADLINE_PUBLISH_GRACE_MS: u64 = 30 * 1000;
 
-/// hold Muse and Codex callers' own pending reads so an immediate response does
-/// not feed another inference-and-recheck loop.
+/// hold muse and codex callers' pending reads so an immediate response does not feed another inference-and-recheck loop.
 fn caller_reads_own_running(job: &WaitJob) -> bool {
     job.state == WaitState::Running
         && job.session.is_some()
@@ -3265,13 +2959,7 @@ fn caller_reads_own_running(job: &WaitJob) -> bool {
         )
 }
 
-/// block until the job record leaves Running, changes owner, or the job's
-/// deadline plus [`DEADLINE_PUBLISH_GRACE_MS`] (at most [`STATUS_HOLD_CAP_MS`]
-/// from now) passes. the directory watch is registered before every read, so a
-/// publish between the read and the wait still fires an event. nothing polls
-/// and the workload's own deadline is not extended: the grace only lets the
-/// supervisor's timeout publication land, so a chained `tm wait a && next`
-/// sees the prerequisite's real result instead of a pending one.
+/// block until the record leaves Running, changes owner, or the deadline plus [`DEADLINE_PUBLISH_GRACE_MS`] (at most [`STATUS_HOLD_CAP_MS`]) passes. the directory watch is registered before every read, so a publish between read and wait still fires; nothing polls, and the grace only lets the timeout publication land so `tm wait a && next` sees the real result.
 fn hold_for_settlement(job_id: &str, caller: &str, cap_ms: u64) -> Result<WaitJob> {
     use notify::{RecursiveMode, Watcher};
     let dir = jobs_dir()?;
@@ -3382,7 +3070,6 @@ fn status(job_id: &str, full: bool, json: bool) -> Result<i32> {
             println!("--- no new output");
         }
     }
-    // Reading counts as being shown: the next read starts where this one ended.
     job.read_bytes = log_length(&job.id);
     job = store_job(&job)?;
     Ok(exit_code_for(&job))
@@ -3433,9 +3120,7 @@ fn result_header(job: &WaitJob, elapsed: &str) -> String {
     }
 }
 
-/// `tm wait <job>` exits like the command it waited on, so a shell caller can
-/// branch on it. A deadline miss uses timeout(1)'s 124 rather than pretending
-/// the command failed.
+/// `tm wait <job>` exits like the command it waited on; a deadline miss uses timeout(1)'s 124.
 fn exit_code_for(job: &WaitJob) -> i32 {
     match job.state {
         WaitState::Running => 0,
@@ -3467,10 +3152,7 @@ pub(crate) fn load_all_jobs() -> Result<Vec<WaitJob>> {
     let mut jobs = Vec::new();
     let mut seen = HashSet::new();
     for path in job_record_paths(&dir)? {
-        // records are published by atomic rename and a settled one never
-        // changes, so it is read without its lock: a stuck holder of one
-        // finished record's lock cannot stop every global scan. a running
-        // record, or one with a wake still owed, is reconciled under its lock.
+        // settled records are published by atomic rename and never change, so they are read without the lock (a stuck holder cannot stop every scan); running or wake-owing records reconcile under it.
         if let Ok(seen_job) = read_job_unlocked(&path)
             && seen_job.state != WaitState::Running
             && !seen_job.wake_pending
@@ -3499,17 +3181,13 @@ pub(crate) fn load_all_jobs() -> Result<Vec<WaitJob>> {
     Ok(jobs)
 }
 
-/// one session's waits as a resume finds them, after reconciliation: `live`
-/// still has a watcher process that reports to the session; `lost` lost its
-/// watcher with the old process and still owes its result.
+/// `live` still has a watcher reporting to the session; `lost` lost its watcher with the old process and still owes its result.
 #[derive(Debug, Default)]
 pub(crate) struct SessionWaits {
     pub live: Vec<String>,
     pub lost: Vec<String>,
 }
 
-/// reconciles only this session's records, like [`load_same_watcher_jobs`],
-/// so a resume neither scans every wait nor takes another session's lock.
 pub(crate) fn session_waits(session_id: &str) -> SessionWaits {
     let mut waits = SessionWaits::default();
     let Ok(paths) = jobs_dir().and_then(|dir| job_record_paths(&dir)) else {
@@ -3538,9 +3216,7 @@ pub(crate) fn session_waits(session_id: &str) -> SessionWaits {
     waits
 }
 
-/// listing presents the last published state without performing lifecycle
-/// work. atomic rename gives each read a complete record even while its
-/// publisher holds the lock; reconciliation belongs to the locked loaders.
+/// listing reads the last published state without lifecycle work; atomic rename gives a complete record even while a publisher holds the lock.
 fn load_list_jobs() -> Result<Vec<WaitJob>> {
     let mut jobs = Vec::new();
     let mut seen = HashSet::new();
@@ -3577,14 +3253,7 @@ fn job_record_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// The jobs one session ran for one watcher command, reconciled like
-/// [`load_all_jobs`] but without taking any other record's lock. Records are
-/// published by atomic rename, so an unlocked read sees a whole record and
-/// its session and command, which never change after arming except by a
-/// transfer. A record that names this session and command is then loaded
-/// under its own lock, so only a state that could decide a refusal waits for
-/// its writer. A record that cannot be read answers nothing, as in the full
-/// scan.
+/// reconciled like [`load_all_jobs`] without taking other records' locks. an unlocked read sees a whole record (session and command never change except by transfer); a matching record is then loaded under its own lock.
 fn load_same_watcher_jobs(command: &str, session: &Option<String>) -> Vec<WaitJob> {
     let Some(session) = session.as_deref() else {
         return Vec::new();
@@ -3641,14 +3310,7 @@ fn load_same_watcher_jobs(command: &str, session: &Option<String>) -> Vec<WaitJo
     jobs
 }
 
-/// A Running job with no process behind it is an orphaned record, not a live
-/// wait: its supervisor died (reboot, OOM, kill) without reporting, so the
-/// row would otherwise read `running` for a long-dead session forever.
-/// Returns true when the job transitioned to a terminal state. Besides the
-/// supervisor's own kills this is the only other place that ends processes:
-/// a supervisorless job whose proven child outlived its deadline (see
-/// [`reconcile_supervisorless_deadline`]). Pure except for that one
-/// identity-pinned cleanup: callers persist.
+/// a Running job with no process behind it is orphaned: its supervisor died without reporting. returns true on transition to terminal. also ends a supervisorless job whose proven child outlived its deadline (see [`reconcile_supervisorless_deadline`]). pure except for that identity-pinned cleanup; callers persist.
 fn reconcile_orphaned_job(job: &mut WaitJob, now_ms: u64) -> bool {
     if job.state != WaitState::Running {
         return false;
@@ -3658,7 +3320,6 @@ fn reconcile_orphaned_job(job: &mut WaitJob, now_ms: u64) -> bool {
     }
     let child_gone = match job.pid {
         Some(pid) => !recorded_process_live(job, pid, job.pid_started_ms, now_ms),
-        // no pid past check-in grace: the supervisor died before it spawned.
         None => true,
     };
     if !child_gone {
@@ -3669,8 +3330,7 @@ fn reconcile_orphaned_job(job: &mut WaitJob, now_ms: u64) -> bool {
         None => true,
     };
     if !supervisor_gone {
-        // supervisor alive but child gone: the transient window between child
-        // exit and the supervisor recording it. It owns the report.
+        // supervisor alive but child gone: the window between child exit and the supervisor recording it; it owns the report.
         return false;
     }
     if job.recovery.is_some() && boot_interrupted(job, crate::startup_recovery::os_boot_time_ms()) {
@@ -3727,26 +3387,12 @@ fn read_completion_receipt(job: &WaitJob, now_ms: u64) -> Option<(i32, u64)> {
     (0..=255).contains(&code).then_some((code, finished_at))
 }
 
-/// A supervisorless job whose command lived past its deadline: nobody enforced
-/// it, and the recorded child (often a window waiter adopted by launchd after
-/// its shell died) would pend past it forever, holding its window queue
-/// position while the record reads Running. A read that finds the supervisor
-/// gone, the child proven to be this job's by kernel start identity, and the
-/// deadline already passed ends the tree the same identity-pinned way the
-/// deadline branch does and reports the timeout, so the waiter dies and its
-/// reservation prunes on the next gate access. Before the deadline it stays
-/// Running: the command may still finish on its own. Only a supervisor that
-/// checked in and later died is backstopped here: one that never checked in
-/// never owned enforcement, and its pre-spawn record keeps the existing
-/// Failed path. Records without a start time prove nothing and are never
-/// signalled; a live supervisor always owns enforcement, never this read.
+/// a supervisorless job whose command outlived its deadline (nobody enforced it) is ended the same identity-pinned way as the deadline branch and reported timed out. before the deadline it stays Running. only a supervisor that checked in and later died is backstopped; records without a start time are never signalled, and a live supervisor owns enforcement.
 fn reconcile_supervisorless_deadline(job: &mut WaitJob, now_ms: u64) -> bool {
     if now_ms < job.deadline_ms() {
         return false;
     }
-    // a checked-in supervisor that later died owned the deadline and dropped
-    // it. no supervisor pid past check-in grace means it died before
-    // spawning, so there is no owned child to enforce against.
+    // a checked-in supervisor that died owned the deadline; no pid past check-in grace means it died before spawning.
     let Some(supervisor) = job.supervisor_pid else {
         return false;
     };
@@ -3773,8 +3419,6 @@ fn reconcile_supervisorless_deadline(job: &mut WaitJob, now_ms: u64) -> bool {
     true
 }
 
-/// Leave the orphaning on the record's own log, so the terminal reading says
-/// why a wait that never reported is Failed.
 fn note_orphaned(job: &WaitJob) {
     if let Ok(path) = log_path(&job.id) {
         append_log(
@@ -3784,8 +3428,6 @@ fn note_orphaned(job: &WaitJob) {
     }
 }
 
-/// Leave the supervisorless timeout on the record's own log, so the terminal
-/// reading says why a wait that outlived its supervisor is timed out.
 fn note_supervisorless_timeout(job: &WaitJob) {
     if let Ok(path) = log_path(&job.id) {
         append_log(
@@ -3799,29 +3441,17 @@ fn note_supervisorless_timeout(job: &WaitJob) {
     }
 }
 
-/// Grace for a supervisor to check in: the child pid is stored right after
-/// the spawn, so a pid-less record older than this belongs to a supervisor
-/// that died before checking in.
+/// the child pid is stored right after spawn, so a pid-less record older than this belongs to a supervisor that died before checking in.
 const SUPERVISOR_CHECKIN_GRACE_MS: u64 = 30_000;
-/// how long a finished wait's record and sidecars stay on disk. every open
-/// wait probe lists this directory, so keeping every wait ever run made the
-/// probe grow without bound (43k entries on the hub, then orphan locks after
-/// the records themselves were retired). consumers read a wait's result in the
-/// turn after it settles, so a day outlasts any real reader.
+/// how long a finished wait's record and sidecars stay on disk; every open-wait probe lists the directory, so keeping them forever grew it without bound. a day outlasts any real reader.
 const FINISHED_WAIT_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Normalize a watcher command for duplicate detection: collapse whitespace
-/// runs so a retyped command matches the running job. Shell-semantic
-/// equivalence (quoting, arg order) is deliberately NOT attempted: treating
-/// different strings as the same watcher would refuse genuinely different
-/// waits.
+/// collapse whitespace runs so a retyped command matches the running job. shell-semantic equivalence is deliberately not attempted: it would refuse genuinely different waits.
 fn normalize_watcher_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// the session refs a reply watcher command watches, or `None` for any other
-/// command (or a reply command with flags, which `reply_watcher_command` never
-/// writes). the refs are the ids after the script path.
+/// the refs a reply watcher watches (the ids after the script path), or `None` for any other command.
 fn reply_watch_targets(command: &str) -> Option<Vec<&str>> {
     let mut tokens = command.split_whitespace();
     tokens.find(|token| {
@@ -3833,12 +3463,7 @@ fn reply_watch_targets(command: &str) -> Option<Vec<&str>> {
         .then_some(targets)
 }
 
-/// two commands are one watcher when they match after whitespace
-/// normalization, or when both are reply watchers sharing a child. a reply
-/// watcher is its set of children, so a retyped or reordered list, or one
-/// that adds a child to a running list, would otherwise run a second
-/// supervisor over the same children and wake its parent once per job for one
-/// finish.
+/// two commands are one watcher when equal after whitespace normalization, or when both are reply watchers sharing a child: otherwise a retyped or extended list would run a second supervisor and wake the parent once per job.
 fn same_or_overlapping(a: &str, b: &str) -> bool {
     if normalize_watcher_command(a) == normalize_watcher_command(b) {
         return true;
@@ -3849,9 +3474,7 @@ fn same_or_overlapping(a: &str, b: &str) -> bool {
     }
 }
 
-/// the sessions a running reply watcher watches now: the multi-session
-/// supervisor's own list when it has written one (children drop out as their
-/// mail is delivered), else the command's. `None` for any other watcher.
+/// the sessions a running reply watcher watches now: the supervisor's own list (children drop out as mail is delivered), else the command's.
 fn job_coverage(job: &WaitJob) -> Option<Vec<String>> {
     let named = reply_watch_targets(&job.command)?;
     if let Ok(path) = covers_path(&job.id)
@@ -3862,9 +3485,7 @@ fn job_coverage(job: &WaitJob) -> Option<Vec<String>> {
     Some(named.into_iter().map(str::to_string).collect())
 }
 
-/// whether a running job is the watcher `command` would start. reply watchers
-/// match on what they watch now, so a child the supervisor dropped can be
-/// armed again; any other watcher matches on its command.
+/// reply watchers match on what they watch now, so a child the supervisor dropped can be armed again.
 fn watches_same(job: &WaitJob, command: &str) -> bool {
     match (job_coverage(job), reply_watch_targets(command)) {
         (Some(held), Some(wanted)) => wanted
@@ -3874,10 +3495,7 @@ fn watches_same(job: &WaitJob, command: &str) -> bool {
     }
 }
 
-/// True when the job's wait is actually in progress: a live child process,
-/// or no pid yet but young enough to still be starting. A Running record
-/// with a dead child belongs to a crashed supervisor and must not block a
-/// re-arm — refusing would strand the caller behind a job that never reports.
+/// a live child process, or no pid yet but young enough to be starting. a Running record with a dead child belongs to a crashed supervisor and must not block a re-arm.
 fn wait_job_process_live(job: &WaitJob, now_ms: u64) -> bool {
     let live = match job.pid {
         Some(pid) => recorded_process_live(job, pid, job.pid_started_ms, now_ms),
@@ -3888,11 +3506,7 @@ fn wait_job_process_live(job: &WaitJob, now_ms: u64) -> bool {
         && boot_interrupted(job, crate::startup_recovery::os_boot_time_ms()))
 }
 
-/// whether a pid recorded on `job` still runs the process the job recorded.
-/// with a start time, only an exact match counts: a recycled pid reads gone.
-/// a record without one cannot prove identity, so its pid counts only while
-/// the job is inside its deadline; past it, no watcher of this job can be
-/// running, whatever now holds the pid.
+/// with a start time only an exact match counts (a recycled pid reads gone); without one the pid counts only inside the job's deadline.
 fn recorded_process_live(job: &WaitJob, pid: u32, started_ms: Option<u64>, now_ms: u64) -> bool {
     match started_ms {
         Some(started_ms) => {
@@ -3903,11 +3517,7 @@ fn recorded_process_live(job: &WaitJob, pid: u32, started_ms: Option<u64>, now_m
     }
 }
 
-/// True when `session_id` has a wait in flight: a Running job addressed to it
-/// whose supervisor is alive (or still checking in). A crashed supervisor's
-/// record never reports, so it must not pin the session — same liveness the
-/// duplicate guard uses. The finish backstop treats an open wait as proof the
-/// session is working, not abandoned.
+/// a Running job addressed to it whose supervisor is alive or still checking in; a crashed supervisor's record must not pin the session. the finish backstop treats an open wait as proof the session is working.
 pub(crate) fn session_has_open_wait(jobs: &[WaitJob], session_id: &str, now_ms: u64) -> bool {
     jobs.iter().any(|job| {
         job.session.as_deref() == Some(session_id)
@@ -3916,17 +3526,7 @@ pub(crate) fn session_has_open_wait(jobs: &[WaitJob], session_id: &str, now_ms: 
     })
 }
 
-/// a finished wait whose result has yet to reach its session is still the
-/// session's: it is about to be woken, not idle. covers the durable states up
-/// to the wake report: finished with the wake pending, then the delivery in
-/// flight (the record reserves `wake_pending = false` before the send and
-/// writes the report after, with the wake lock held throughout). a retry
-/// keeps the previous attempt's report (held, or a retryable error) until its
-/// own is written, so an in-flight delivery is told by the lock, never by an
-/// absent report. a delivered or failed-for-good report, a suppressed or
-/// cancelled wait, a wake held for an offline session, and a delivery that
-/// died mid-flight (its lock released) are not owed. the gap between the
-/// report and the harness opening its turn is not covered here.
+/// a finished wait whose result has yet to reach its session is still the session's: finished with the wake pending, or delivery in flight (the record reserves `wake_pending = false` before the send and writes the report after, with the wake lock held). a retry keeps the previous report until its own is written, so in-flight is told by the lock, never an absent report. delivered, failed-for-good, suppressed, cancelled, held-for-offline and died-mid-flight are not owed.
 fn wake_owed(job: &WaitJob) -> bool {
     if !wake_eligible(job) {
         return false;
@@ -3937,16 +3537,11 @@ fn wake_owed(job: &WaitJob) -> bool {
     wake_in_flight(&job.id)
 }
 
-/// a result held for a session that is not live stays held until it returns;
-/// it is not on its way to a working session.
 fn wake_held(id: &str) -> bool {
     jobs_dir().is_ok_and(|dir| dir.join("held").join(id).exists())
 }
 
-/// the delivery holds the wake lock from before the send until the report is
-/// written, so a held lock is a delivery in flight and a free one with the
-/// wake no longer pending is over or died. an unreadable lock cannot prove
-/// the delivery over.
+/// the delivery holds the wake lock from before the send until the report is written, so a held lock is a delivery in flight; an unreadable lock cannot prove it over.
 fn wake_in_flight(id: &str) -> bool {
     let Ok(dir) = jobs_dir() else {
         return true;
@@ -3957,27 +3552,12 @@ fn wake_in_flight(id: &str) -> bool {
     )
 }
 
-/// a job whose record can still change what a session is owed: running, or
-/// finished with its wake pending or in flight. the scan keeps these parsed
-/// rather than cached as terminal, since a held wake is released without
-/// rewriting its record.
+/// running, or finished with its wake pending or in flight. kept parsed rather than cached as terminal, since a held wake is released without rewriting its record.
 fn wait_unsettled(job: &WaitJob) -> bool {
     job.state == WaitState::Running || (wake_eligible(job) && job.wake_pending) || wake_owed(job)
 }
 
-/// A child asleep on its own wait is not idle short of delivering, so the reply
-/// watcher asks this before it reports one (r47242: r48873 slept on w-91b9 and
-/// its parent's `--reply` settled at once). The wait runs on whichever machine
-/// the child does, so this asks the fleet, the same probe the finish backstop
-/// uses. Exit 0 open, 1 none, 2 unanswered: an error must not read as "none",
-/// or a fleet probe that times out on a loaded machine reports a waiting child
-/// idle (r47242: r49144 on w-60b8 was reported idle at 1945s). A `false` open
-/// is "none" only with full coverage: a peer that never answered, or the
-/// session owner's store going unconsulted, is unanswered, never proof the
-/// child holds no wait (t-mv0gbuf5-1vq30: managers woke for children whose
-/// waits lived on an unreachable owner).
-/// one open wait as the fleet reports it: the job, as it may be printed, and
-/// the machine that runs it.
+/// one open wait as the fleet reports it: the job as it may be printed, and the machine running it.
 #[derive(Deserialize, Serialize)]
 struct FleetWait {
     machine: String,
@@ -3986,9 +3566,7 @@ struct FleetWait {
     job: WaitJob,
 }
 
-/// every machine's answer on `session`'s open waits, the same fan-out the
-/// finish backstop reads: a wait runs where its command runs, not where its
-/// session lives.
+/// a wait runs where its command runs, not where its session lives.
 fn fleet_waits(session: &str) -> Result<serde_json::Value> {
     crate::commands::federated::DaemonClient::load_fleet().and_then(|client| {
         client.get_json::<serde_json::Value>(&format!("/api/fleet/waits-open?session={session}"))
@@ -4016,6 +3594,7 @@ fn print_fleet_waits(jobs: &[FleetWait]) {
     }
 }
 
+/// a child asleep on its own wait is not idle, so the reply watcher asks the fleet before reporting one. exit 0 open, 1 none, 2 unanswered: an error must not read as "none".
 fn open(session: &str) -> Result<i32> {
     if !crate::session_id::is_canonical(session) {
         bail!("--open takes a canonical session id, got `{session}`");
@@ -4050,9 +3629,7 @@ fn open(session: &str) -> Result<i32> {
     }
 }
 
-/// Map a `false`-open fleet answer to proven-none (exit 1) or unanswered
-/// (exit 2). Only a fully covered fleet proves none: every consulted machine
-/// answered, and the session owner's store was among them.
+/// only a fully covered fleet (every consulted machine answered, owner's store included) proves none (exit 1); otherwise unanswered (exit 2).
 fn open_none_or_unanswered(answer: &serde_json::Value) -> Result<i32> {
     let unreachable: Vec<&str> = answer
         .get("unreachable")
@@ -4066,9 +3643,7 @@ fn open_none_or_unanswered(answer: &serde_json::Value) -> Result<i32> {
         );
         return Ok(2);
     }
-    // Answers from before owner coverage shipped carry no `owner_covered`;
-    // they already reported `unreachable` above, so a clean one still proves
-    // none. Only a tracked-uncovered owner vetoes.
+    // older answers carry no `owner_covered`; a clean one still proves none. only a tracked-uncovered owner vetoes.
     let owner_covered = answer
         .get("owner_covered")
         .and_then(serde_json::Value::as_bool)
@@ -4123,23 +3698,17 @@ struct TerminalWaitCache {
     last_finished_prune: Option<std::time::Instant>,
 }
 
-/// the running set found by the last full scan. while the directory stamp
-/// holds, an arm (a create) cannot have happened, and a finish is caught by
-/// reloading just these records, so callers skip the full directory walk.
+/// the running set found by the last full scan. while the directory stamp holds no arm can have happened, and a finish is caught by reloading just these records.
 struct RunningMemo {
     stamp: (u64, std::time::SystemTime),
     scanned: std::time::Instant,
     running: Vec<PathBuf>,
 }
 
-/// retention and orphan-lock pruning ride on full scans, so one runs at
-/// least this often even when the directory stamp is unchanged.
+/// retention and orphan-lock pruning ride on full scans, so one runs at least this often.
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(30);
-/// a directory mtime younger than this at stat time may still absorb a
-/// create within the same timestamp tick, so it cannot vouch for a scan.
+/// a directory mtime younger than this may still absorb a create within the same tick, so it cannot vouch for a scan.
 const STAMP_SETTLE: Duration = Duration::from_secs(2);
-/// keep a freshly settled record in `waits/` briefly before moving it into
-/// `waits/finished/`, so immediate post-finish readers see it in place.
 const SETTLED_ARCHIVE_AGE_SECS: i64 = 5;
 const ARCHIVE_BATCH_LIMIT: usize = 256;
 const FINISHED_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
@@ -4152,14 +3721,11 @@ fn directory_stamp(dir: &Path) -> Result<(u64, std::time::SystemTime)> {
 static TERMINAL_WAIT_CACHE: LazyLock<Mutex<TerminalWaitCache>> =
     LazyLock::new(|| Mutex::new(TerminalWaitCache::default()));
 
-/// [`session_has_open_wait`] over the jobs on disk, for the daemon's finish
-/// backstop. Unreadable answers "open": like every other backstop probe, a
-/// failed read pins the session rather than firing on unproven idle.
+/// unreadable answers "open": a failed read pins the session rather than firing on unproven idle.
 pub(crate) fn has_open_wait(session_id: &str, now_ms: u64) -> bool {
     scan_open_wait(session_id, now_ms, session_has_open_wait).unwrap_or(true)
 }
 
-/// the jobs that make [`has_open_wait`] answer open, as they may be printed.
 pub(crate) fn open_waits_shown(session_id: &str, now_ms: u64) -> Vec<WaitJob> {
     scan_open_wait(session_id, now_ms, |jobs, session_id, now_ms| {
         jobs.iter()
@@ -4178,9 +3744,7 @@ fn is_git_task_watch(command: &str) -> bool {
     command.contains(TASK_WATCHER_SCRIPT) || command.contains("watch-task.py")
 }
 
-/// every unsettled job through the terminal scan cache. a stop needs only
-/// running records, and parsing every terminal record retained for a day
-/// (thousands per machine) twice on each stop was most of its wait cost.
+/// a stop needs only running records; parsing every terminal record retained for a day was most of its wait cost.
 fn unsettled_jobs() -> Result<Vec<WaitJob>> {
     scan_open_wait("", session::now_ms(), |jobs, _, _| jobs.to_vec())
 }
@@ -4285,8 +3849,7 @@ fn scan_open_wait<T>(
     }
     cache.memo = None;
     let scan_started = std::time::Instant::now();
-    // in-place rewrites leave the directory stamp unchanged. each current file
-    // fingerprint must agree before reusing terminal knowledge.
+    // in-place rewrites leave the directory stamp unchanged, so each file fingerprint must agree before reusing terminal knowledge.
     let mut seen = HashSet::new();
     let mut running = Vec::new();
     let mut expired = Vec::new();
@@ -4311,7 +3874,6 @@ fn scan_open_wait<T>(
             }
             continue;
         }
-        // a record retired between the listing and this read is no job.
         let fingerprint = match TerminalWaitFingerprint::read(&path) {
             Err(error)
                 if error
@@ -4323,7 +3885,6 @@ fn scan_open_wait<T>(
             fingerprint => fingerprint?,
         };
         seen.insert(path.clone());
-        // a terminal record is immutable; its fingerprint skips the parse.
         if cache.files.get(&path) == Some(&fingerprint) {
             if fingerprint.modified.0 < expired_before_secs {
                 expired.push(path);
@@ -4339,8 +3900,6 @@ fn scan_open_wait<T>(
         if wait_unsettled(&job) {
             running.push(job);
         } else if TerminalWaitFingerprint::read(&path)? == fingerprint {
-            // a concurrent writer or orphan reconciliation must not lend its
-            // fingerprint to this read.
             if fingerprint.modified.0 < expired_before_secs {
                 expired.push(path);
             } else if to_archive.len() < ARCHIVE_BATCH_LIMIT
@@ -4353,7 +3912,6 @@ fn scan_open_wait<T>(
             }
         }
     }
-    // only a complete, readable scan can prune deleted terminal knowledge.
     cache.files.retain(|path, _| seen.contains(path));
     for path in &expired {
         cache.files.remove(path);
@@ -4369,8 +3927,6 @@ fn scan_open_wait<T>(
     if should_prune_finished {
         cache.last_finished_prune = Some(scan_started);
     }
-    // the cleanup below may move or remove files, moving the stamp; a settled
-    // pre-scan stamp that no longer matches simply forces the next full scan.
     if stamp_settled && expired.is_empty() && to_archive.is_empty() {
         cache.memo = Some(RunningMemo {
             stamp,
@@ -4412,9 +3968,7 @@ fn wait_lock_job_id(file_name: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// a lock whose record is gone. the lock is removed only while this process
-/// holds it and the record is still absent, so a publisher that created the
-/// lock before the json is not unlinked out from under its write.
+/// removed only while this process holds it and the record is still absent, so a publisher that created the lock before the json is not unlinked mid-write.
 fn prune_orphan_wait_locks(dir: &Path, locks: &[PathBuf], live_ids: &HashSet<String>) {
     for path in locks {
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -4448,10 +4002,7 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
     }
 }
 
-/// drop a finished wait past retention. every sidecar goes while the record
-/// lock is held, and the lock file goes last, after it is released. a later
-/// acquire of a retired id unlinks the lock it would otherwise leave behind.
-/// rechecked under the record lock so a record rewritten since the scan stays.
+/// every sidecar goes while the record lock is held and the lock file last, after release; rechecked under the lock so a record rewritten since the scan stays.
 fn retire_finished_job(path: &Path) -> Result<()> {
     let lock_path = path.with_extension("lock");
     {
@@ -4487,8 +4038,6 @@ fn retire_finished_job(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// move a settled wait out of `waits/` into `waits/finished/`, dropping dead
-/// sidecars (locks, delegate, progress) while preserving the record and log.
 fn archive_settled_job(path: &Path, finished: &Path) -> Result<()> {
     let lock_path = path.with_extension("lock");
     let Some(lock) = crate::session_id::FileLock::try_acquire(&lock_path)? else {
@@ -4557,16 +4106,7 @@ fn prune_expired_finished_jobs(expired_before_secs: i64) {
     }
 }
 
-/// Whether `session_id` is waiting on purpose on this machine: asleep on a
-/// `tm wait` job, or running a command it started (a harness background task
-/// such as Claude's run_in_background). An idle child in either state has not
-/// stopped short of delivering (r47242).
-///
-/// The tick snapshot only sees jobs as of its last pass, so a job younger
-/// than one tick is invisible to it: without the on-demand leg, a parent's
-/// reply wait reported the child idle and woke at once, and re-arming inside
-/// the same window woke again (t-mv4dz7a6-1ml40). Only a proven job holds;
-/// unknown (no local record, an unreadable scan) answers no.
+/// asleep on a `tm wait` job, or running a command it started (a harness background task). the tick snapshot only sees jobs as of its last pass, so a job younger than a tick needs the on-demand leg, or a parent's reply wait reports the child idle and wakes at once. only a proven job holds; unknown answers no.
 pub(crate) fn waiting_on_purpose(session_id: &str, now_ms: u64) -> bool {
     waiting_on_purpose_with(session_id, now_ms, own_job_on_demand)
 }
@@ -4581,9 +4121,7 @@ fn waiting_on_purpose_with(
         || own_job_now(session_id)
 }
 
-/// A direct scan for a job the latest tick has not seen yet. Only a session
-/// with a live local record can own local jobs; every other machine answers no
-/// here and the fleet OR still covers the owner.
+/// only a session with a live local record can own local jobs; the fleet OR covers other machines.
 fn own_job_on_demand(session_id: &str) -> bool {
     crate::session::load_record(session_id)
         .ok()
@@ -4591,12 +4129,7 @@ fn own_job_on_demand(session_id: &str) -> bool {
         .is_some_and(|record| crate::process_hygiene::runs_own_job_now(&record) == Some(true))
 }
 
-/// A live job watching the same command for the same session. Starting
-/// another would run two supervisors and fire two deadline wakes for one
-/// watcher, so `start` refuses instead. Unwaked waits (no session on the new
-/// job) never match — unrelated shells running the same command must not
-/// collide machine-wide — and neither do jobs past their deadline or jobs
-/// whose process is gone.
+/// starting another would run two supervisors and fire two deadline wakes for one watcher, so `start` refuses. unwaked waits (no session) never match, nor do jobs past their deadline or whose process is gone.
 fn find_pending_wake(
     jobs: &[WaitJob],
     target: &str,
@@ -4634,18 +4167,10 @@ fn find_duplicate_job(
         .cloned()
 }
 
-/// how recent the second expiry must be for a re-arm to count as looping on
-/// one stuck condition; an expiry from yesterday says nothing about today.
+/// how recent the second expiry must be to count as looping on one stuck condition.
 const STALLED_REARM_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 
-/// the two newest ended waits this session ran on this exact watcher, when
-/// both hit their deadline and the newer one ended inside the window. agents
-/// re-armed the same expiring wait up to nine times (t-mv2s2dzn), a full
-/// deadline of sleep each, so the third identical arm is refused. two healthy
-/// bounded expiries are the one exception: each proved coverage near its end
-/// without extending the clock, so standing monitoring may rearm. mail from a
-/// watched session after the newer wait began is real sender progress, so a
-/// reply wait is armed again (`sender_mail_ms` is that mail's newest stamp).
+/// the two newest ended waits this session ran on this exact watcher, when both hit their deadline and the newer ended inside the window. agents re-armed the same expiring wait up to nine times, so the third identical arm is refused. two healthy bounded expiries are the exception (standing monitoring may rearm). mail from a watched session after the newer wait began is real progress, so a reply wait is armed again (`sender_mail_ms` is its newest stamp).
 fn stalled_rearm(
     jobs: &[WaitJob],
     command: &str,
@@ -4682,9 +4207,7 @@ fn stalled_rearm(
     Some(((*older).clone(), (*newer).clone()))
 }
 
-/// newest mail the waiter holds from any session a reply watcher command
-/// watches, or `None` for another kind of watcher or an unreadable mailbox.
-/// the targets are the ids after the script path, as `reply_watcher_command` writes them.
+/// newest mail the waiter holds from any session a reply watcher command watches, or `None` for another watcher or an unreadable mailbox.
 fn newest_watched_sender_mail_ms(command: &str, waiter: &Option<String>) -> Option<u64> {
     let targets = reply_watch_targets(command)?;
     let record = session::load_record(waiter.as_deref()?).ok()?;
@@ -4701,9 +4224,7 @@ fn newest_watched_sender_mail_ms(command: &str, waiter: &Option<String>) -> Opti
         .max()
 }
 
-/// what a third-arm refusal tells a standing monitor: the guard refuses stuck
-/// loops, not healthy absence, and the watcher proves the difference through
-/// `TM_WAIT_OBSERVED` (see `has_healthy_observation`).
+/// the guard refuses stuck loops, not healthy absence; the watcher proves the difference through `TM_WAIT_OBSERVED` (see `has_healthy_observation`).
 const STANDING_MONITOR_REARM_HINT: &str = "a standing monitor whose watcher writes `healthy <detail>` to $TM_WAIT_OBSERVED each sweep may rearm after two healthy expiries";
 
 fn stalled_rearm_refusal(older: &WaitJob, newer: &WaitJob, command: &str) -> String {
@@ -4720,10 +4241,7 @@ fn stalled_rearm_refusal(older: &WaitJob, newer: &WaitJob, command: &str) -> Str
     )
 }
 
-/// Wait jobs live on the machine that ran them, so a session from another
-/// machine has none here; an empty list for it read as "no watch" and sent a
-/// manager after a blocker that was being watched all along. Its open waits
-/// come from every machine instead; finished ones stay where they ran.
+/// wait jobs live on the machine that ran them, so a session from another machine has none here: its open waits come from every machine instead; finished ones stay where they ran.
 fn list_fleet(id: &str, json: bool) -> Result<i32> {
     let answer = fleet_waits(id)?;
     let jobs = fleet_wait_jobs(&answer);
@@ -4752,8 +4270,7 @@ fn list_fleet(id: &str, json: bool) -> Result<i32> {
 }
 
 fn list(json: bool, session: Option<String>, all: bool, full: bool) -> Result<i32> {
-    // the job store holds every wait this machine ever ran, which grows past
-    // a megabyte; a caller wants its own, so that is the default.
+    // the job store holds every wait this machine ran and grows past a megabyte; a caller wants its own.
     let session = match session {
         Some(explicit) => {
             let id = crate::succession::current(&session::resolve_id(&explicit)?)?;
@@ -4783,7 +4300,6 @@ fn list(json: bool, session: Option<String>, all: bool, full: bool) -> Result<i3
         return Ok(0);
     }
     let now = session::now_ms();
-    // keep every running wait visible, regardless of its age. bound only history.
     let visible: Vec<_> = jobs
         .iter()
         .enumerate()
@@ -4815,24 +4331,14 @@ fn list(json: bool, session: Option<String>, all: bool, full: bool) -> Result<i3
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
-// waking
-// ---------------------------------------------------------------------------
-
-/// The one way a sleeping session is woken, shared by the supervisor and by
-/// `tm session wake`, so every wake reaches an agent in the same shape.
-/// Returns the daemon's own line about the delivery and the exit code that
-/// goes with it, so a caller can tell a landed wake from a refused one without
-/// reading the prose.
+/// the one way a sleeping session is woken, shared by the supervisor and `tm session wake`. returns the daemon's line about the delivery and the exit code, so a caller can tell a landed wake from a refused one.
 pub fn deliver_wake(session_id: &str, message: &str, wake_cold: bool) -> Result<(String, i32)> {
     let delivery = crate::commands::federated::post_send(
         session_id,
         None,
         message,
         true,
-        // The daemon stamps the verified actor itself and rejects any source a
-        // session is not entitled to claim, so naming one here only ever
-        // disagrees with it.
+        // the daemon stamps the verified actor and rejects any source a session may not claim.
         None,
         Some(&format!(
             "{}{}",
@@ -4849,15 +4355,13 @@ pub fn deliver_wake(session_id: &str, message: &str, wake_cold: bool) -> Result<
 }
 
 pub fn run_wake(request: WakeRequest) -> Result<i32> {
-    // wake the agent's current run, not a retired id it handed off from.
     let session_id = crate::succession::current(&session::resolve_id(&request.session)?)?;
     let message = request.message.trim();
     if message.is_empty() {
         bail!("tm session wake needs a message");
     }
     let Some(delay) = request.delay else {
-        // an exited session cannot be woken; point at its relaunch instead of
-        // reporting it offline. the delivery below would only restate that.
+        // an exited session cannot be woken; point at its relaunch instead of reporting it offline.
         if let Ok(record) = session::load_record(&session_id)
             && !session::is_record_live(&record)
         {
@@ -4905,8 +4409,7 @@ pub fn run_wake(request: WakeRequest) -> Result<i32> {
         return Ok(code);
     };
 
-    // A delayed wake is a wait whose slow thing is the clock, so it reuses the
-    // supervisor rather than growing a second timer that can be orphaned.
+    // a delayed wake is a wait whose slow thing is the clock, so it reuses the supervisor instead of a second timer that can be orphaned.
     let delay_ms = crate::timeutil::parse_duration_ms(&delay)?;
     if delay_ms == 0 {
         bail!("--in must be greater than zero");
@@ -4914,8 +4417,7 @@ pub fn run_wake(request: WakeRequest) -> Result<i32> {
     if delay_ms > MAX_TIMEOUT_MS {
         bail!("--in is longer than the 12h maximum");
     }
-    // one pending reminder per target and message: re-arming it from every
-    // turn would start another self-sustaining chain with each extra trigger.
+    // one pending reminder per target and message: re-arming from every turn would start another self-sustaining chain.
     if let Some(existing) =
         find_pending_wake(&load_list_jobs()?, &session_id, message, session::now_ms())
     {
@@ -4929,8 +4431,7 @@ pub fn run_wake(request: WakeRequest) -> Result<i32> {
         }
         return Ok(0);
     }
-    // the supervisor delivers as a service, which the daemon never checks, so
-    // the cold-target rule runs here against the target's idle time at firing.
+    // the supervisor delivers as a service the daemon never checks, so the cold-target rule runs here against the target's idle time at firing.
     crate::commands::federated::ensure_warm_target(&session_id, delay_ms, request.wake_cold)?;
     let seconds = delay_ms.div_ceil(1000);
     let started_at_ms = session::now_ms();
@@ -4942,7 +4443,6 @@ pub fn run_wake(request: WakeRequest) -> Result<i32> {
         message: Some(message.to_string()),
         session: Some(session_id.clone()),
         started_at_ms,
-        // The sleep is the work, so the deadline only needs to outlive it.
         timeout_ms: delay_ms.saturating_add(60_000).min(MAX_TIMEOUT_MS),
         wall_timeout_ms: None,
         state: WaitState::Running,
@@ -5033,7 +4533,6 @@ mod tests {
                 supervisor.status().unwrap().success(),
                 "wake must use service identity"
             );
-            // enter the supervisor's actual environment before constructing its child.
             for (key, value) in supervisor.get_envs() {
                 match value {
                     Some(value) => {
@@ -5318,10 +4817,6 @@ esac
             );
         }
 
-        // t-mv0119xi-keo0: the transfer moves only the wake routing. command,
-        // PIDs, start identities, deadline, progress and output position stay
-        // exactly as armed, so the command runs exactly once. stale progress
-        // and old-session shutdown cannot reclaim the transferred wait.
         {
             let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
             let live = std::process::id();
@@ -5439,9 +4934,6 @@ esac
             );
         }
 
-        // t-mv115bmi-1cwl0: the old-target check reads the target under the
-        // same lock that moves it. an actor authorized for a PREVIOUS target
-        // must not steal a wait that moved on before its transfer executes.
         {
             let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
             let now_ms = session::now_ms();
@@ -5454,7 +4946,6 @@ esac
                 now_ms,
             );
             store_job(&job).expect("arm job");
-            // the wait legitimately moves to s-new first...
             transfer_job_record(
                 &transfer_owner("s-old", "s-new", now_ms),
                 now_ms,
@@ -5462,8 +4953,7 @@ esac
                 "s-new",
             )
             .expect("owner transfer");
-            // ...then an actor holding control over only the PREVIOUS target
-            // tries to divert it to itself using that stale authority.
+            // ...then an actor holding control over only the previous target tries to divert it.
             let stale = transfer_owner("s-old", "s-stranger", now_ms);
             let error = transfer_job_record(&stale, now_ms, "w-stale", "s-stranger").unwrap_err();
             assert!(
@@ -5479,8 +4969,6 @@ esac
         }
     }
 
-    /// an actor allowed to move a wait from `old` to `new`: canonical
-    /// control on the current target plus send on the successor.
     fn transfer_owner(old: &str, new: &str, now_ms: u64) -> crate::authorization::Actor {
         use crate::authorization::{ACTOR_CLAIM_VERSION, Action, Actor, ActorGrant, ActorKind};
         use crate::config_engine::{ExplicitResourceKind, PermissionScope};
@@ -5550,16 +5038,12 @@ esac
         }
     }
 
-    /// a recycled pid (here: a live, unrelated `sleep` in its own group) must
-    /// read gone and never be signalled; the same pid recorded with its real
-    /// start time reads live and is the one cancel stops.
+    /// a recycled pid (a live unrelated `sleep` in its own group) must read gone and never be signalled; the same pid with its real start time reads live and is the one cancel stops.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_recycled_pid_reads_gone_and_is_never_signalled() {
         crate::test_env::with_temp_team_machine_home(|_| {
-            // cancel refuses to end a tree while the window registry that
-            // names transferred producers is unreadable (3983ffa1b), so the
-            // temp home needs an initialized one.
+            // cancel refuses to end a tree while the window registry naming transferred producers is unreadable, so the temp home needs an initialized one.
             let registry = crate::windows::windows_dir().unwrap();
             std::fs::create_dir_all(&registry).unwrap();
             std::fs::write(
@@ -5577,7 +5061,6 @@ esac
             let old = 1_000;
             let now = old + SUPERVISOR_CHECKIN_GRACE_MS + 1;
 
-            // started long ago, so only identity, never the deadline, can keep it live.
             let mut recycled = wait_job(
                 "w-recycled",
                 "watch.sh",
@@ -5600,7 +5083,6 @@ esac
             cancel_job(&mut recycled, None).unwrap();
             assert_eq!(recycled.state, WaitState::Cancelled);
 
-            // a legacy record has no start time to prove identity: never signalled.
             let mut legacy = wait_job(
                 "w-legacy",
                 "watch.sh",
@@ -5621,7 +5103,6 @@ esac
                 "cancel signalled an unrelated process group"
             );
 
-            // the matching record is this job's child: live, and cancel stops it.
             let mut matching = wait_job(
                 "w-matching",
                 "watch.sh",

@@ -1,8 +1,4 @@
-//! Process classification used by `scripts/fleet/watch-load.ts`.
-//!
-//! Provides a single source of truth for identifying process classes
-//! (legit-job, system, harness, nevertouch, suspect) and heavy jobs
-//! (compilers, xcodebuild, simulators, browser tests, ffmpeg, test runners).
+//! process classification used by `scripts/fleet/watch-load.ts`.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,14 +37,12 @@ pub struct ProcessClassification {
     pub killable: bool,
 }
 
-/// Extract the lowercase basename of a process comm or executable path.
 pub fn comm_base(comm: &str) -> String {
     let raw = comm.trim();
     let basename = raw.rsplit('/').next().unwrap_or(raw);
     basename.to_lowercase()
 }
 
-/// Matches web browser names.
 pub fn is_browser_base(base: &str) -> bool {
     matches!(
         base,
@@ -71,7 +65,6 @@ pub fn is_browser_base(base: &str) -> bool {
         || base.starts_with("brave")
 }
 
-/// Matches emulator or simulator runtime names.
 pub fn is_emulator_base(base: &str) -> bool {
     if matches!(
         base,
@@ -86,7 +79,6 @@ pub fn is_emulator_base(base: &str) -> bool {
         || base.starts_with("vmm")
 }
 
-/// Matches AI agent harness binary names.
 pub fn is_harness_base(base: &str) -> bool {
     matches!(
         base,
@@ -113,14 +105,10 @@ pub(crate) fn is_ci_runner(base: &str) -> bool {
     )
 }
 
-/// Matches Team Machine control wrapper binary names.
-///
-/// These are orchestration and wait harnesses, never heavy workload jobs themselves.
 pub fn is_tm_control_base(base: &str) -> bool {
     matches!(base, "tm" | "tm-agent" | "team-machine")
 }
 
-/// Matches JavaScript/TypeScript and general script interpreter/runtime binary names.
 pub fn is_script_runtime_base(base: &str) -> bool {
     matches!(
         base,
@@ -128,7 +116,6 @@ pub fn is_script_runtime_base(base: &str) -> bool {
     )
 }
 
-/// Matches Python interpreter binary names.
 pub fn is_python_base(base: &str) -> bool {
     base == "python"
         || base == "python3"
@@ -137,7 +124,6 @@ pub fn is_python_base(base: &str) -> bool {
         || base.starts_with("python3.")
 }
 
-/// Matches direct test runner binary names.
 pub fn is_direct_test_runner_base(base: &str) -> bool {
     matches!(
         base,
@@ -145,7 +131,6 @@ pub fn is_direct_test_runner_base(base: &str) -> bool {
     )
 }
 
-/// Checks if Python arguments invoke pytest, unittest, or the stdlib test module.
 pub fn is_python_test_runner(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     for (i, &w) in words.iter().enumerate().skip(1) {
@@ -166,10 +151,7 @@ pub fn is_python_test_runner(args: &str) -> bool {
     false
 }
 
-/// Checks if Deno arguments invoke a test or typecheck subcommand.
-///
-/// Skips flags (leading `-`) so flags like `--unstable` do not mask the subcommand,
-/// but avoids matching arbitrary substring words in file paths or eval strings.
+/// skips leading flags so `--unstable` does not mask the subcommand
 pub fn is_deno_test_runner(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     for &w in words.iter().skip(1) {
@@ -181,9 +163,7 @@ pub fn is_deno_test_runner(args: &str) -> bool {
     false
 }
 
-/// options of node and bun that take their value as the next word
-/// (`--opt value`; the `--opt=value` form is one word). from `node --help`
-/// and `bun run --help`: the value is never the script.
+/// node and bun options whose value is the next word (`--opt value`), not a script
 pub const JS_RUNTIME_VALUE_OPTIONS: &[&str] = &[
     "-C",
     "-r",
@@ -261,18 +241,12 @@ pub const JS_RUNTIME_VALUE_OPTIONS: &[&str] = &[
     "--watch-path",
 ];
 
-/// Checks if JS runtime or package manager arguments invoke a test runner or check script.
-///
-/// Handles `node`, `bun`, `npx`, `pnpm`, `yarn`, and `npm` running direct test runners
-/// (`vitest`, `jest`, `mocha`, `ava`, `playwright`, `ctest`), subcommands (`test`, `check`,
-/// `test:*`, `check:*`), or script file paths ending in test runner executables.
 pub fn is_js_or_pkg_test_runner(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     if words.is_empty() {
         return false;
     }
     let mut idx = 1;
-    // runtime flags end at the script; option values are not scripts.
     while idx < words.len() && words[idx].starts_with('-') {
         if matches!(words[idx], "--" | "--run") {
             idx += 1;
@@ -329,7 +303,6 @@ pub fn is_js_or_pkg_test_runner(args: &str) -> bool {
     false
 }
 
-/// Checks if Cargo arguments invoke a test runner subcommand (test, nextest, bench).
 pub fn is_cargo_test_runner(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     for &w in words.iter().skip(1) {
@@ -341,11 +314,7 @@ pub fn is_cargo_test_runner(args: &str) -> bool {
     false
 }
 
-/// Checks if a Cargo invocation should be classified as a test runner rather than compiler.
-///
-/// Standalone `cargo test` is classified under compiler when compiler is active (matching native
-/// observations where cargo builds test binaries), but explicit `cargo nextest` or toolchain
-/// test invocations (`cargo +nightly test`) are classified under test_runner.
+/// standalone `cargo test` stays under compiler when active; `nextest` or `+toolchain test` counts as test_runner
 pub fn is_cargo_test_exempt_from_compiler(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     if words
@@ -360,7 +329,6 @@ pub fn is_cargo_test_exempt_from_compiler(args: &str) -> bool {
     false
 }
 
-/// Checks if Go arguments invoke `go test`.
 pub fn is_go_test_runner(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     for &w in words.iter().skip(1) {
@@ -372,7 +340,6 @@ pub fn is_go_test_runner(args: &str) -> bool {
     false
 }
 
-/// Core classification used by `scripts/fleet/watch-load.ts`.
 pub fn classify(
     comm: &str,
     args: &str,
@@ -387,8 +354,7 @@ pub fn classify(
         .iter()
         .any(|comm| is_ci_runner(&comm_base(comm)));
 
-    // 1. Simulator runtime wins over comm name: a sim-hosted app process has
-    // an ordinary comm but a launchd_sim ancestor.
+    // sim-hosted apps have ordinary comm names under a launchd_sim ancestor
     if sim_ancestor {
         return ProcessClassification {
             class: ProcessClass::Suspect,
@@ -404,9 +370,7 @@ pub fn classify(
         };
     }
 
-    // 2. System first: a uid-0 process is a system daemon even when it sits
-    // under a session tree (sudo). Sessions never run as root, so this costs
-    // nothing for legitimate jobs and keeps the governor off system daemons.
+    // uid-0 (including sudo under a session tree) is always a system daemon
     if uid == 0 {
         return ProcessClassification {
             class: ProcessClass::System,
@@ -415,7 +379,6 @@ pub fn classify(
         };
     }
 
-    // 3. Anything under a tm wrapper is team-machine-managed.
     if tm_ancestor || is_harness_base(&base) {
         let actual_harness = is_harness_base(&base)
             || ancestor_comms
@@ -433,7 +396,6 @@ pub fn classify(
         };
     }
 
-    // 4. System by name: kernel, the tm daemon itself, Apple background daemons.
     if matches!(
         base.as_str(),
         "kernel_task"
@@ -467,7 +429,6 @@ pub fn classify(
         };
     }
 
-    // 4. Window system
     if matches!(
         base.as_str(),
         "loginwindow"
@@ -486,7 +447,6 @@ pub fn classify(
         };
     }
 
-    // 5. Interactive apps
     if matches!(
         base.as_str(),
         "terminal"
@@ -509,7 +469,6 @@ pub fn classify(
         };
     }
 
-    // 6. UI-automation drivers
     if matches!(
         base.as_str(),
         "safaridriver" | "chromedriver" | "geckodriver" | "msedgedriver" | "cua-driver"
@@ -521,7 +480,6 @@ pub fn classify(
         };
     }
 
-    // 7. Browsers
     if is_browser_base(&base) {
         if args.contains("--headless")
             || args.contains("--remote-debugging-port")
@@ -545,7 +503,6 @@ pub fn classify(
         }
     }
 
-    // 8. macOS daemons under system paths
     let trimmed_args = args.trim_start();
     if trimmed_args.starts_with("/System/")
         || trimmed_args.starts_with("/usr/libexec/")
@@ -567,7 +524,6 @@ pub fn classify(
         };
     }
 
-    // 9. Legit sustained work: native compilers, build tools, test executables, encoders, CI runners
     if matches!(
         base.as_str(),
         "cc1"
@@ -646,7 +602,6 @@ pub fn classify(
         };
     }
 
-    // 10. Test/build-shaped interpreter args
     if args.contains("pytest")
         || args.contains("jest")
         || args.contains("vitest")
@@ -677,7 +632,6 @@ pub fn classify(
         };
     }
 
-    // 11. Suspect release scripts
     if args.contains("release.ts")
         || args.contains("scripts/release")
         || args.contains("bun release")
@@ -690,7 +644,6 @@ pub fn classify(
         };
     }
 
-    // 12. Interactive terminal session
     if interactive_ancestor {
         return ProcessClassification {
             class: ProcessClass::Nevertouch,
@@ -699,7 +652,6 @@ pub fn classify(
         };
     }
 
-    // 13. Fallback
     ProcessClassification {
         class: ProcessClass::Suspect,
         reason: "no legit/system/interactive match".to_string(),
@@ -707,10 +659,6 @@ pub fn classify(
     }
 }
 
-/// Evaluates whether a process qualifies as a heavy job for the load governor.
-///
-/// Matches: compilers, xcodebuild, simulators, browser automation and desktop test hosts,
-/// ffmpeg, bun test/check runs.
 pub fn is_heavy_job(
     comm: &str,
     args: &str,
@@ -719,24 +667,16 @@ pub fn is_heavy_job(
 ) -> Option<&'static str> {
     let base = comm_base(comm);
 
-    // 0. Team Machine control wrappers (tm, tm-agent, team-machine) are
-    // control-plane launchers and waiters, never heavy workload jobs themselves.
-    // Their actual spawned workload children (node, bun, rustc, etc.) are
-    // classified on their own executable identity.
+    // tm control wrappers are not jobs; spawned children classify on their own comm
     if is_tm_control_base(&base) {
         return None;
     }
 
-    // 1. Simulators. simulator ancestry is exclusive: when the simulator class
-    // is not enabled the process is exempt, never reclassified by a name or
-    // executable alias into another class whose job root is the whole runtime.
-    // opt-in is by class name only: the class is passed in both matcher positions
-    // so a blank configured token never matches an empty executable alias.
+    // simulator ancestry is exclusive; passing the class in both positions blocks blank-token matches
     if sim_ancestor || is_emulator_base(&base) {
         return matches_class("simulator", "simulator", configured_classes).then_some("simulator");
     }
 
-    // 2. xcodebuild and Apple test hosts
     if (matches!(
         base.as_str(),
         "xcodebuild" | "ibtool" | "actool" | "agvtool"
@@ -746,7 +686,6 @@ pub fn is_heavy_job(
         return Some("xcodebuild");
     }
 
-    // 3. Compilers and cargo/rustc
     let is_cargo_test_exempt = base == "cargo" && is_cargo_test_exempt_from_compiler(args);
     if (matches!(
         base.as_str(),
@@ -783,8 +722,7 @@ pub fn is_heavy_job(
         return Some("compiler");
     }
 
-    // 4. browser automation and desktop test hosts; ownership is checked by the caller.
-    // cli launchers also install and inspect runtimes; classify their browser children.
+    // caller checks ownership; cli launchers also run browsers directly
     let is_playwright_test_runner =
         (is_script_runtime_base(&base) || is_python_base(&base) || base == "playwright")
             && args.contains("playwright test");
@@ -798,14 +736,12 @@ pub fn is_heavy_job(
         return Some("playwright");
     }
 
-    // 5. ffmpeg
     if matches!(base.as_str(), "ffmpeg" | "ffprobe" | "handbrakecli")
         && matches_class("ffmpeg", &base, configured_classes)
     {
         return Some("ffmpeg");
     }
 
-    // 6. Test runners
     let is_test_runner = if is_direct_test_runner_base(&base) {
         true
     } else if base == "deno" {
@@ -937,7 +873,6 @@ mod tests {
         }
 
         {
-            // A root process under a session tree (sudo) is system, never harness.
             let res = classify(
                 "rustc",
                 "rustc --crate-name rootbuild",

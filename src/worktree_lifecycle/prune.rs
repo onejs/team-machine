@@ -64,14 +64,12 @@ struct Checkpoint {
     queue: VecDeque<Work>,
     deferred: Vec<Work>,
     seen: HashSet<String>,
-    repositories: Vec<PathBuf>,
 }
 
 impl Checkpoint {
     fn start_pass(&mut self, full: bool, manual: bool) {
         let enqueue_seed = full && (!manual || self.queue.is_empty());
-        // scheduled discovery stays periodic even if old entries keep deferring.
-        // a repeated manual command continues its existing pass.
+        // scheduled discovery stays periodic even if old entries keep deferring; a repeated manual command continues its existing pass.
         if enqueue_seed {
             self.seen = self
                 .queue
@@ -93,7 +91,6 @@ impl Checkpoint {
                 self.deferred.push(work);
             }
         }
-        // continue partial drain passes ahead of newly queued entries.
         for mut work in front.into_iter().rev() {
             work.resume_front = false;
             self.queue.push_front(work);
@@ -115,9 +112,7 @@ impl Checkpoint {
         };
         let priority = unit_priority(&work.unit);
         if priority < 2 {
-            // drain existing trash/archive bins before repo discovery so busy
-            // builders reclaim disk space immediately instead of burning the
-            // pass budget on git/lsof scans first.
+            // drain existing trash/archive bins before repo discovery so busy builders reclaim disk first.
             let insert_at = self
                 .queue
                 .iter()
@@ -133,7 +128,6 @@ impl Checkpoint {
 #[derive(Serialize, Deserialize)]
 struct Request {
     unit: Unit,
-    repositories: Vec<PathBuf>,
     apply: bool,
     all: bool,
     #[serde(default)]
@@ -146,7 +140,6 @@ struct Request {
 #[derive(Default, Serialize, Deserialize)]
 struct Response {
     units: Vec<Unit>,
-    repositories: Vec<PathBuf>,
     rows: Vec<ReleaseReport>,
     retry: bool,
 }
@@ -155,9 +148,7 @@ fn checkpoint_path(apply: bool, all: bool) -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join(format!("{CHECKPOINT}-{apply}-{all}.json")))
 }
 
-/// who holds the prune lock and how far its pass has got, written beside the
-/// lock by the holder and read by a caller the lock refuses. without it the
-/// refusal named neither a process to watch nor a way to wait for it.
+/// written beside the lock by its holder and read by a caller the lock refuses, so the refusal can name a process to watch.
 #[derive(Serialize, Deserialize)]
 struct Progress {
     pid: u32,
@@ -189,8 +180,6 @@ fn write_progress(path: &Path, state: &Checkpoint, progress: &mut Progress, unit
     }
 }
 
-/// the refusal a caller gets while another pass holds the lock: the holder
-/// process, its current unit and queue position, and how to wait for it.
 fn holder_message() -> String {
     let read = progress_path()
         .and_then(|path| fs::read(path).map_err(anyhow::Error::from))
@@ -227,7 +216,6 @@ fn format_holder(progress: &Progress, now: u64, holder_live: bool) -> String {
     message
 }
 
-/// removes the progress file when the holding pass ends, however it ends.
 struct ProgressGuard(PathBuf);
 
 impl Drop for ProgressGuard {
@@ -358,9 +346,7 @@ fn run_mode(
     let mut report = SweepReport::default();
     let mut cleanup_remaining = Config::load()?.worktree.cleanup_batch_size;
     loop {
-        // on a manual pass with budget left, resume entries that cleanly
-        // checkpointed partway through a large delete instead of stranding
-        // them until another invocation (applies to both batch and sequential).
+        // on a manual pass with budget left, resume entries that checkpointed partway through a large delete.
         if state.queue.is_empty()
             && manual
             && cleanup_remaining > 0
@@ -453,7 +439,6 @@ fn run_mode(
         let budget = remaining.min(quantum);
         let request = Request {
             unit: work.unit.clone(),
-            repositories: state.repositories.clone(),
             apply,
             all,
             manual,
@@ -465,8 +450,7 @@ fn run_mode(
         let result = execute(directory.path(), &request, budget, false);
         state.queue.pop_front();
         absorb_unit_result(&mut state, &mut report, work, result);
-        // a killed worker may have persisted an archive-pending receipt. its
-        // retry uses that receipt; it never reuses a preview as authority.
+        // a killed worker may have persisted an archive-pending receipt; its retry uses that receipt, never a preview.
         save(&path, &state)?;
     }
     if state.queue.is_empty() && state.deferred.is_empty() {
@@ -485,14 +469,10 @@ fn run_mode(
     Ok(report)
 }
 
-/// units that delete one fenced retirement entry. per-entry fences and
-/// registry locks isolate them, so a batch runs them together.
 fn is_drain_unit(unit: &Unit) -> bool {
     matches!(unit, Unit::Entry(_) | Unit::CheckTree(_))
 }
 
-/// priority tiers: 0 = fast retirement bin discovery, 1 = actual disk-reclaiming
-/// drains, 2 = slower repo/worktree discovery and git maintenance.
 fn unit_priority(unit: &Unit) -> u8 {
     match unit {
         Unit::Seed | Unit::Roots | Unit::Root(_) | Unit::Bin(_) => 0,
@@ -523,9 +503,7 @@ fn scheduled_drain_budget_exhausted(manual: bool, unit: &Unit, remaining: Durati
 }
 
 fn unit_quantum(work: &Work) -> Duration {
-    // busy builders can spend up to 35s in process inspection before deleting;
-    // give drains a 120s base quantum so large trees make real progress before
-    // checkpointing cleanly via TM_TRASH_STEP_DEADLINE.
+    // process inspection on busy builders can take 35s, so drains get a 120s quantum before checkpointing via TM_TRASH_STEP_DEADLINE.
     let base: u64 = if is_drain_unit(&work.unit) { 120 } else { 30 };
     Duration::from_secs(base.saturating_mul(1 << work.attempts.min(9)))
 }
@@ -541,9 +519,7 @@ fn step_delete_deadline_secs(request: &Request) -> Option<u64> {
     Some(now_ms() / 1000 + margin)
 }
 
-/// consecutive deletable units at the front of the queue, up to `width`,
-/// with one entry per device because the deletion hook serializes a volume.
-/// stops at the first non-drain unit without reordering.
+/// one entry per device, because the deletion hook serializes a volume.
 fn pop_drain_batch(queue: &mut VecDeque<Work>, width: usize) -> Vec<Work> {
     let mut batch = Vec::new();
     let mut seen_devices = HashSet::new();
@@ -573,18 +549,12 @@ fn absorb_unit_result(
             for unit in response.units {
                 state.enqueue(unit);
             }
-            for repository in response.repositories {
-                if !state.repositories.contains(&repository) {
-                    state.repositories.push(repository);
-                }
-            }
             report.rows.extend(response.rows);
             if response.retry {
                 let resume_front = is_drain_unit(&work.unit);
                 state.deferred.push(Work {
                     unit: work.unit,
-                    // clean checkpoint retries need the expanded quantum without
-                    // turning into failure backoff if a later unit fails.
+                    // a clean checkpoint retry gets the expanded quantum without becoming failure backoff.
                     attempts: work.attempts.max(1),
                     retry_at_ms: now_ms().saturating_add(30_000),
                     resume_front,
@@ -608,10 +578,7 @@ fn absorb_unit_result(
     }
 }
 
-/// run one batch of entry deletes together. workers share the pass
-/// deadline and join in queue order, so rows and retries land exactly as
-/// the sequential pass would order them; the checkpoint saves once, after
-/// the whole batch is absorbed.
+/// workers share the pass deadline and join in queue order; the checkpoint saves once after the batch.
 #[allow(clippy::too_many_arguments)]
 fn run_drain_batch(
     state: &mut Checkpoint,
@@ -655,7 +622,6 @@ fn run_drain_batch(
         jobs.push(Job {
             request: Request {
                 unit: work.unit.clone(),
-                repositories: state.repositories.clone(),
                 apply,
                 all,
                 manual,
@@ -724,12 +690,10 @@ fn execute(directory: &Path, request: &Request, budget: Duration, raw: bool) -> 
         .arg(&output)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    // a session also contains git's separate process groups. its unreaped
-    // leader pins the identity until every owned helper has been stopped.
+    // git's separate process groups live in the session; its unreaped leader pins the identity until every helper is stopped.
     if raw {
         command.arg("--execute");
     } else {
-        // let entrypoint perform setsid after posix_spawn, without forking the daemon.
         command.env(crate::process_env::PROCESS_DETACH_ENV, "1");
     }
     let mut child = command.spawn()?;
@@ -756,8 +720,7 @@ fn execute(directory: &Path, request: &Request, budget: Duration, raw: bool) -> 
         std::thread::sleep(Duration::from_millis(20));
     };
     if !finished {
-        // kill, never stop, before the session census: a stopped child outlives a caller
-        // killed mid-teardown. the unreaped zombie still pins the session id.
+        // kill, never stop: a stopped child outlives a caller killed mid-teardown, and the zombie pins the session id.
         let _ = child.kill();
     }
     crate::pty::end_session_members_with_grace(
@@ -765,7 +728,6 @@ fn execute(directory: &Path, request: &Request, budget: Duration, raw: bool) -> 
         Duration::from_millis(100),
     );
     if !finished {
-        // a kernel-blocked child cannot hold up the caller's deadline.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -824,7 +786,6 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
         Unit::Discover(path) => {
             if let Some(root) = crate::git::toplevel(&path) {
                 let primary = crate::git::primary_worktree(&root).unwrap_or(root);
-                response.repositories.push(primary.clone());
                 response.units.push(Unit::Repository(primary));
             }
         }
@@ -919,7 +880,6 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             }
         }
         Unit::Tree(path) => {
-            // a tree retired since discovery has nothing left to prune.
             if is_disallowed_isolated_path(&path)
                 || is_primary_path(&path)
                 || matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
@@ -995,10 +955,7 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             if request.all {
                 response.units.push(Unit::LooseRoot(root.clone()));
             }
-            // retired check trees carry no marker or receipt, so only the
-            // exact retired prefix drains, and only past the trash grace.
-            // young ones wait for the next full sweep's root scan rather
-            // than spending batch budget; anything else loose stays for --all.
+            // retired check trees carry no marker or receipt: only the exact retired prefix drains, past the trash grace; young ones wait for the next root scan.
             let trash_expire_ms = Config::load()?.worktree.trash_expire_ms();
             for entry in expired_check_trees(&root, now_ms(), trash_expire_ms) {
                 response.units.push(Unit::CheckTree(entry));
@@ -1033,7 +990,8 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
                     if !plain_directory(&path) {
                         continue;
                     }
-                    let retired_at = retired_entry_marker(&path).map_or(u64::MAX, |(at, _)| at);
+                    let retired_at =
+                        trash_marker(&path).map_or(u64::MAX, |marker| marker.trashed_at_ms);
                     candidates.push((retired_at, path));
                 }
                 candidates.sort();
@@ -1051,7 +1009,6 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             let report = maintenance_entry(
                 &entry,
                 request.apply,
-                &request.repositories,
                 delete_deadline_secs,
                 request.parallel,
             )?;
@@ -1105,7 +1062,6 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
                 &root,
                 &crate::git_ref_cleanup::RefCleanupOptions {
                     dry_run: !request.apply,
-                    // recovery refs expire by age above; merge tests would outlast the unit budget.
                     merged_content: false,
                     ..Default::default()
                 },
@@ -1150,40 +1106,14 @@ fn retired_units(service: &GitOperations, rows: &[ReleaseReport]) -> Result<Vec<
 fn maintenance_entry(
     entry: &Path,
     apply: bool,
-    repositories: &[PathBuf],
     delete_deadline_secs: Option<u64>,
     parallel: bool,
 ) -> Result<SweepReport> {
-    let mut report = SweepReport::default();
-    if !plain_directory(entry)
-        || (trash_marker(entry).is_none() && legacy_trash_marker(entry).is_none())
-    {
+    let report = SweepReport::default();
+    if !plain_directory(entry) || trash_marker(entry).is_none() {
         return Ok(report);
     }
     let pins = ProcessPins::load();
-    if apply && legacy_trash_marker(entry).is_some() {
-        for repository in repositories {
-            let Some(service) = open_for_path(repository)? else {
-                continue;
-            };
-            match migrate_legacy_trash_entry(&service, entry, &pins)? {
-                LegacyMigration::UnknownId => continue,
-                LegacyMigration::Kept {
-                    worktree_id,
-                    detail,
-                } => {
-                    report.rows.push(ReleaseReport {
-                        path: entry.display().to_string(),
-                        worktree_id,
-                        action: ReleaseAction::Kept,
-                        detail,
-                    });
-                    return Ok(report);
-                }
-                _ => break,
-            }
-        }
-    }
     let bin = entry.parent().context("retirement bin missing")?;
     let held = bin.file_name().is_some_and(|name| name == ".held");
     if !held {
@@ -1220,8 +1150,6 @@ fn maintenance_entry(
     Ok(report)
 }
 
-/// retired check trees at a root that are past the trash grace. the
-/// alert's candidate scan dates them; the drain admits only expired ones.
 fn expired_check_trees(root: &Path, now: u64, expire_ms: u64) -> Vec<PathBuf> {
     retired_check_tree_candidates(root)
         .filter(|(_, retired_at)| now.saturating_sub(*retired_at) >= expire_ms)
@@ -1229,11 +1157,7 @@ fn expired_check_trees(root: &Path, now: u64, expire_ms: u64) -> Vec<PathBuf> {
         .collect()
 }
 
-/// drain one retired check tree parked at a worktree root. check trees
-/// carry no marker or receipt, so the exact retired prefix plus the trash
-/// grace is the whole identity: anything renamed, young, pinned, or not a
-/// plain directory stays. `delete` runs the guarded delete under a quiet
-/// window; tests inject a stub that runs the command directly.
+/// check trees carry no marker or receipt, so the retired prefix plus the trash grace is the whole identity: anything renamed, young, pinned or not a plain directory stays. tests inject a stub for `delete`.
 fn maintenance_check_tree(
     entry: &Path,
     apply: bool,
@@ -1268,7 +1192,6 @@ fn maintenance_check_tree(
         }
         Ok(_) => {}
     }
-    // the same mtime clock the backlog alert dates check trees by.
     let now = now_ms();
     let retired_at = path_modified_ms(entry).unwrap_or(now);
     if now.saturating_sub(retired_at) < expire_ms {
@@ -1295,8 +1218,7 @@ fn maintenance_check_tree(
     let Some(lock) = super::try_entry_fence(entry)? else {
         bail!("retirement entry is being drained elsewhere; entry preserved")
     };
-    // the root scan is stale by now; revalidate the cheap gates under the
-    // fence. pins stay pass-granular, as they are for marked entries.
+    // the root scan is stale; revalidate the cheap gates under the fence.
     let recheck = || {
         let name = entry
             .file_name()
@@ -1365,7 +1287,6 @@ mod tests {
         for unit in [Unit::Repository(missing.clone()), Unit::Registry(missing)] {
             let request = Request {
                 unit,
-                repositories: Vec::new(),
                 apply: true,
                 all: false,
                 manual: true,
@@ -1530,7 +1451,6 @@ mod tests {
 
             let req = Request {
                 unit: entry.clone(),
-                repositories: Vec::new(),
                 apply: true,
                 all: false,
                 manual: false,
@@ -1547,7 +1467,6 @@ mod tests {
             let manual_deadline = step_delete_deadline_secs(&manual_req).expect("manual deadline");
             assert!(manual_deadline >= now_secs + 109 && manual_deadline <= now_secs + 111);
 
-            // retirement bins and drains run ahead of repo/worktree discovery.
             let mut order = Checkpoint::default();
             order.enqueue(Unit::Discover(PathBuf::from("/repo")));
             order.enqueue(Unit::Repository(PathBuf::from("/repo")));
@@ -1566,8 +1485,6 @@ mod tests {
         }
 
         {
-            // retirement_window_with waits through transient Busy until granted,
-            // and defers immediately on Quiet.
             use crate::windows::BackgroundDenial;
             let mut calls = 0usize;
             let granted = retirement_window_with(

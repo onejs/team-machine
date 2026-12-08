@@ -1,16 +1,7 @@
 //! machine-local trust registry for device X25519 keys.
 //!
-//! the Cloudflare enrollment registry is intentionally not an authority here: a
-//! compromised Worker can replace any row it serves. A phone registers its
-//! public key through the bearer-authenticated daemon pairing path, and the
-//! cloud writer reads that owner-only record over its loopback sidecar channel.
-//!
-//! Registration is two-step. A phone POST only ever creates a *pending* record;
-//! the owner promotes it with `tm app relay device approve <request-id>` after
-//! comparing the printed fingerprint out of band. Someone holding a photographed
-//! QR can therefore create a pending request but can never make a key trusted.
-//! Only approved keys reach `list`, which is what the cloud writer's capability
-//! authority reads.
+//! the Cloudflare enrollment registry is deliberately not an authority: a compromised Worker can replace any row it serves.
+//! a phone POST only creates a *pending* record; the owner promotes it with `tm app relay device approve <request-id>` after comparing the fingerprint out of band, so a photographed QR can never make a key trusted. only approved keys reach `list`, which the cloud writer's capability authority reads.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -25,27 +16,17 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 const REGISTRY_VERSION: u8 = 1;
-/// an unapproved pending request self-expires after ten wall-clock minutes.
 const PENDING_TTL_MS: u64 = 10 * 60 * 1000;
-/// a denial/expiry tombstone outlives the phone's five-minute attempt window, so
-/// a client always observes the real outcome instead of an ambiguous `404`.
+/// outlives the phone's five-minute attempt window, so a client sees the real outcome instead of an ambiguous `404`.
 const TOMBSTONE_TTL_MS: u64 = 10 * 60 * 1000;
 
-/// How long `tm app relay pair open` leaves the pairing window armed. Long enough to
-/// walk to the phone and scan, short enough that an unattended window is not a
-/// standing grant. The window is also consumed the moment a device pairs.
+/// long enough to walk to the phone and scan, short enough that an unattended window is not a standing grant; consumed when a device pairs.
 const PAIRING_WINDOW_TTL_MS: u64 = 15 * 60 * 1000;
 
-/// every failure mode the HTTP layer must be able to tell apart. Mapping all of
-/// these onto one status class is what would let a caller confuse "already
-/// paired to another key" with "malformed request", so the classes are carried
-/// out of the registry rather than reconstructed from an error string.
+/// carried out of the registry so the HTTP layer can map each failure to its own status class.
 #[derive(Debug)]
 pub enum DeviceError {
-    /// the single generic public `401`. Every local pairing authorization
-    /// failure — tunnel marker, missing bearer, wrong bearer, missing or
-    /// unusable `expected-phone.json`, unexpected network or device id — must
-    /// be indistinguishable from the outside.
+    /// the single generic public `401`: every local pairing authorization failure must be indistinguishable from outside.
     Unauthorized,
     BadRequest(String),
     Conflict(String),
@@ -136,10 +117,7 @@ pub struct ActiveDeviceV1 {
 }
 
 impl ActiveDeviceV1 {
-    /// the loopback sidecar's view. The cloud writer's capability authority
-    /// exact-key parses this shape, and it deliberately carries neither the
-    /// request id nor the network id — a wrap decision keys off the device id
-    /// and fingerprint only.
+    /// the loopback sidecar's view; the cloud writer exact-key parses this shape, and it deliberately omits request id and network id.
     fn to_sidecar(&self) -> TrustedDeviceV1 {
         TrustedDeviceV1 {
             version: self.version,
@@ -161,8 +139,6 @@ pub struct TrustedDeviceV1 {
     pub paired_at_ms: u64,
 }
 
-/// what both the POST and the status GET return. `state` is the discriminator
-/// the phone reads; the HTTP layer also maps it onto `202` vs `200`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceRecord {
     Pending(PendingDeviceV1),
@@ -203,10 +179,7 @@ struct RegistryV1 {
     tombstone: Option<TombstoneV1>,
 }
 
-/// the owner-only binding that names the one phone identity this beta accepts.
-/// It exists so a copied daemon bearer cannot register an attacker-chosen
-/// device id: the daemon never learns the phone's Worker token, only which
-/// `(network_id, device_id)` pair is legitimate.
+/// names the one phone identity this beta accepts, so a copied daemon bearer cannot register an attacker-chosen device id.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExpectedPhoneV1 {
@@ -215,14 +188,7 @@ struct ExpectedPhoneV1 {
     device_id: String,
 }
 
-/// The owner's armed pairing window: the one thing that pairs the designated
-/// phone without a second human step. Absent or expired, every pairing path
-/// behaves exactly as it did before this file knew about windows.
-///
-/// It relaxes the APPROVAL step only, never the route. `serve` still refuses
-/// pairing over the public tunnel whether or not a window is open, and
-/// `connect::cloud_connect_payload` still hands the phone a tailnet pairing URL,
-/// so a window changes nothing about which networks can reach this machine.
+/// the owner's armed pairing window: pairs the designated phone without a second human step. it relaxes the approval step only, never the route: `serve` still refuses pairing over the public tunnel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PairingWindowV1 {
@@ -231,34 +197,19 @@ pub struct PairingWindowV1 {
     pub expires_at_ms: u64,
 }
 
-/// A device proof is rejected if its `signed_at_ms` is more than this far from
-/// this machine's clock. Mirrors `federation::HELLO_SKEW_TOLERANCE_MS`, and is
-/// the replay guard for a proof that is otherwise stateless.
+/// mirrors `federation::HELLO_SKEW_TOLERANCE_MS`; the replay guard for an otherwise stateless proof.
 pub const DEVICE_PROOF_SKEW_TOLERANCE_MS: u64 = 5 * 60 * 1_000;
 
-/// Why an approved device failed to prove possession of its recipient key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DeviceProof {
-    /// The key is approved, the timestamp is fresh, and the MAC verified.
     Ok(TrustedDeviceV1),
-    /// No approved row for this device id. A never-enrolled device and a
-    /// revoked one are the same answer, which is the point: revocation is
-    /// absence from this registry.
+    /// a never-enrolled and a revoked device are the same answer: revocation is absence from this registry.
     Untrusted,
-    /// `signed_at_ms` is outside the accepted window.
     Stale,
-    /// The MAC did not verify against the public key recorded at approval time.
     BadProof,
 }
 
-/// The canonical byte string a device MACs to prove it still holds the private
-/// half of its approved recipient key.
-///
-/// Length-prefixed fields after a domain string, matching
-/// `encodeProtocolContext` in `gui/features/tm/encryption/encoding.ts` so the
-/// phone and this daemon build identical bytes. Binding the machine id, the
-/// device id, and a timestamp means a captured proof cannot be replayed against
-/// a different machine, a different device, or a stale clock window.
+/// length-prefixed fields after a domain string, matching `encodeProtocolContext` in `gui/features/tm/encryption/encoding.ts`. binding machine id, device id and timestamp stops a captured proof replaying elsewhere.
 pub fn device_proof_context(machine_id: &str, device_id: &str, signed_at_ms: u64) -> Vec<u8> {
     proof_context(&[
         b"agentbus-cloud-profile-refresh-v1",
@@ -348,15 +299,7 @@ pub(crate) fn verify_device_request(
     )
 }
 
-/// Verify that the caller holds the private key of an approved device.
-///
-/// The order mirrors `federation::authenticate_hello`, and so does the rule that
-/// matters most: the public key is read from the registry, never from the
-/// request, so a caller cannot re-key itself behind the owner's back. The shared
-/// secret is X25519 between this machine's enrollment key and the device's
-/// approved public key, which is the same pairing
-/// `MachineCapabilityAuthority.sharedSecret` already uses to bind a capability
-/// to a device.
+/// the public key comes from the registry, never the request, so a caller cannot re-key itself. the shared secret is X25519 between this machine's enrollment key and the device's approved key, as in `MachineCapabilityAuthority.sharedSecret`.
 pub fn verify_device_proof(
     machine_private_key: &[u8; 32],
     machine_id: &str,
@@ -411,7 +354,6 @@ fn verify_device_context(
     else {
         return Ok(DeviceProof::Untrusted);
     };
-    // Cheap replay guard before the curve operation, as in authenticate_hello.
     if now_ms.abs_diff(signed_at_ms) > DEVICE_PROOF_SKEW_TOLERANCE_MS {
         return Ok(DeviceProof::Stale);
     }
@@ -438,9 +380,7 @@ fn verify_device_context(
     Ok(DeviceProof::Ok(device))
 }
 
-/// HMAC-SHA256, matching `hmac(sha256, key, message)` from @noble/hashes on the
-/// phone side. The enrollment possession proof already uses that construction
-/// (`enrollmentCrypto.ts:141`), so both proofs share one scheme.
+/// matches `hmac(sha256, key, message)` from @noble/hashes on the phone.
 pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
     aws_lc_rs::hmac::sign(&key, message)
@@ -528,33 +468,17 @@ pub fn deny(request_id: &str, now_ms: u64) -> Result<PendingDeviceV1, DeviceErro
     deny_at(&control_dir().map_err(storage)?, request_id, now_ms)
 }
 
-/// approved devices only. A pending key is never visible here, so it can never
-/// reach `MachineCapabilityAuthority` or the cloud writer's approval loop.
+/// approved devices only; a pending key never reaches the capability authority or the cloud writer.
 pub fn list() -> Result<Vec<TrustedDeviceV1>, DeviceError> {
     list_at(&control_dir().map_err(storage)?)
 }
 
-/// Untrust an approved device. This registry is the single authority for that
-/// decision, so removing the row is the whole of revocation and every consumer
-/// follows from it:
-///
-/// - `cloud_fleet::reconcile_devices` derives `FleetMembershipState::Revoked`
-///   from a principal's ABSENCE here, so the next signed snapshot carries the
-///   revocation to every machine and the phone's own fleet registry refuses it.
-/// - the cloud writer's approval loop reads `authorized_encryption_recipients`,
-///   so it stops wrapping new content keys to the device.
-/// - `MachineCapabilityAuthority::mint` stops issuing it capabilities.
-/// - `connect_profile_refresh` stops handing it refreshed cloud credentials.
-///
-/// Revocation was previously unreachable: the state existed and propagated, but
-/// nothing could remove a row, so an owner had no way to untrust a phone at all.
+/// removing the row is the whole of revocation: `cloud_fleet::reconcile_devices` derives Revoked from absence, the cloud writer stops wrapping keys to it, `MachineCapabilityAuthority::mint` stops issuing capabilities, and `connect_profile_refresh` stops refreshing credentials.
 pub fn revoke(device_id: &str, now_ms: u64) -> Result<TrustedDeviceV1, DeviceError> {
     revoke_at(&control_dir().map_err(storage)?, device_id, now_ms)
 }
 
-/// The approved device matching `device_id`, or `None`. Callers proving a
-/// device's possession of its recipient key read the public key recorded at
-/// approval time, never one supplied by the request.
+/// reads the public key recorded at approval, never one from the request.
 pub fn active_device(device_id: &str) -> Result<Option<TrustedDeviceV1>, DeviceError> {
     Ok(list_all_at(&control_dir().map_err(storage)?)?
         .into_iter()
@@ -589,21 +513,16 @@ fn register_with_nonce_at(
     validate_registration(&request)?;
     let is_direct = request.network_id == DIRECT_NETWORK_ID;
     let (armed, consume_direct_proof) = if is_direct {
-        // direct physical-QR pairing never touches expected-phone.json or the
-        // cloud pairing window; it only auto-promotes when presenting the
-        // single-use nonce whose SHA-256 was recorded by an uncaptured `tm app connect`.
+        // direct physical-QR pairing skips expected-phone.json and the pairing window; it auto-promotes only with the single-use nonce recorded by an uncaptured `tm app connect`.
         let matched = direct_nonce_matches(dir, direct_nonce, now_ms);
         (matched, matched)
     } else {
         let expected = load_expected_phone(dir)?;
-        // this beta binds pairing to exactly one provisioned phone identity. A
-        // mismatch is an authorization failure, not a validation hint, so it shares
-        // the one generic 401.
+        // a mismatch is an authorization failure and shares the generic 401.
         if request.network_id != expected.network_id || request.device_id != expected.device_id {
             return Err(DeviceError::Unauthorized);
         }
-        // read once, before any registry mutation, so every exit below agrees about
-        // whether the owner had pairing armed for this request.
+        // read once before any mutation so every exit agrees whether pairing was armed.
         (load_pairing_window(dir, now_ms).is_some(), false)
     };
 
@@ -640,18 +559,14 @@ fn register_with_nonce_at(
     }
 
     if let Some(pending) = registry.pending.as_ref() {
-        // an identical retry is idempotent: same request id, same timestamp. A
-        // different key while a request is in flight is refused rather than
-        // allowed to evict the record the owner is about to compare.
+        // an identical retry is idempotent; a different key while a request is in flight is refused rather than evicting the record the owner is comparing.
         if pending.network_id == request.network_id
             && pending.device_id == request.device_id
             && pending.public_key == request.recipient.public_key
             && pending.key_fingerprint == request.recipient.key_fingerprint
         {
             let record = pending.clone();
-            // a request that landed just before the owner armed pairing is the
-            // same request, so the window promotes it rather than making the
-            // phone register a second time to benefit from it.
+            // a request that landed just before arming is the same request, so the window promotes it.
             if armed {
                 let active = promote(&mut registry, record, now_ms);
                 if consume_direct_proof {
@@ -689,10 +604,7 @@ fn register_with_nonce_at(
         expires_at_ms: now_ms.saturating_add(PENDING_TTL_MS),
     };
     if armed {
-        // The owner armed pairing on this machine (either via `tm app relay pair open`
-        // matching `expected-phone.json`, or via a single-use physical-QR nonce
-        // from an uncaptured `tm app connect`). Consume the one-shot proof before
-        // returning so a second device cannot ride the same authorization.
+        // consume the one-shot proof before returning so a second device cannot ride the same authorization.
         let active = promote(&mut registry, pending, now_ms);
         if consume_direct_proof {
             write_direct_pairing_proof(dir, None)?;
@@ -703,8 +615,7 @@ fn register_with_nonce_at(
         return Ok(DeviceRecord::Active(active));
     }
     registry.pending = Some(pending.clone());
-    // persisted before the response so a lost reply can be resumed with the
-    // same request id instead of minting a second one.
+    // persisted before the response so a lost reply can resume with the same request id.
     write_registry(dir, &registry)?;
     Ok(DeviceRecord::Pending(pending))
 }
@@ -757,8 +668,6 @@ fn approve_at(dir: &Path, request_id: &str, now_ms: u64) -> Result<ActiveDeviceV
     sweep(&mut registry, now_ms);
 
     let pending = match lookup(&registry, request_id)? {
-        // approving an already-active record is idempotent and never rewrites
-        // the stored key or its pairing timestamp.
         DeviceRecord::Active(active) => return Ok(active),
         DeviceRecord::Pending(pending) => pending,
     };
@@ -775,9 +684,7 @@ fn approve_at(dir: &Path, request_id: &str, now_ms: u64) -> Result<ActiveDeviceV
     Ok(active)
 }
 
-/// Move a pending record into the trusted set. The one place a device becomes
-/// active, shared by the owner's explicit `approve` and by the armed pairing
-/// window, so both produce byte-identical registry state.
+/// the one place a device becomes active, shared by `approve` and the armed window.
 fn promote(registry: &mut RegistryV1, pending: PendingDeviceV1, now_ms: u64) -> ActiveDeviceV1 {
     let active = ActiveDeviceV1 {
         version: REGISTRY_VERSION,
@@ -848,10 +755,7 @@ fn revoke_at(dir: &Path, device_id: &str, now_ms: u64) -> Result<TrustedDeviceV1
         return Err(DeviceError::NotFound);
     };
     let removed = registry.devices.remove(index);
-    // No tombstone. Tombstones exist so a phone polling its own pairing request
-    // observes the real outcome instead of an ambiguous 404, and they expire.
-    // Revocation is permanent and its observable effect is the absence itself,
-    // which is exactly what `reconcile_devices` reads.
+    // no tombstone: revocation is permanent and its effect is the absence `reconcile_devices` reads.
     write_registry(dir, &registry)?;
     Ok(removed.to_sidecar())
 }
@@ -875,9 +779,6 @@ fn list_all_at(dir: &Path) -> Result<Vec<TrustedDeviceV1>, DeviceError> {
         .collect())
 }
 
-/// retire an unapproved request once it ages out, and drop a tombstone once the
-/// client's attempt window can no longer be observing it. Returns whether the
-/// caller must persist the result.
 fn sweep(registry: &mut RegistryV1, now_ms: u64) -> bool {
     let mut changed = false;
     if let Some(pending) = registry.pending.as_ref()
@@ -931,9 +832,7 @@ fn validate_registration(request: &RegisterTrustedDeviceV1) -> Result<(), Device
     )
 }
 
-/// the daemon recomputes `SHA-256(public_key)` rather than trusting the caller's
-/// fingerprint, and requires the canonical base64url encoding of both, so the
-/// value the owner compares out of band is the value that gets stored.
+/// recomputes `SHA-256(public_key)` rather than trusting the caller's fingerprint, so the value the owner compares is the stored one.
 fn validate_key_material(public_key: &str, key_fingerprint: &str) -> Result<(), DeviceError> {
     let invalid = || DeviceError::BadRequest("invalid trusted device encryption key".to_string());
     let decoded_key = URL_SAFE_NO_PAD.decode(public_key).map_err(|_| invalid())?;
@@ -966,8 +865,7 @@ fn valid_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
-/// a missing, malformed, or group/other-readable binding disables pairing with
-/// the same generic 401 as a bad bearer. It must never explain which.
+/// a missing, malformed or group/other-readable binding disables pairing with the same generic 401.
 fn load_expected_phone(dir: &Path) -> Result<ExpectedPhoneV1, DeviceError> {
     let path = expected_phone_path(dir);
     let bytes = fs::read(&path).map_err(|_| DeviceError::Unauthorized)?;
@@ -992,10 +890,7 @@ fn load_expected_phone(dir: &Path) -> Result<ExpectedPhoneV1, DeviceError> {
     Ok(expected)
 }
 
-/// Read the armed pairing window, or `None` when pairing is closed. Every
-/// failure reads as closed: a missing file, a malformed one, a group/other
-/// readable one, or an expired one. A window can only ever widen what is
-/// permitted, so anything we cannot fully verify must fail shut.
+/// every failure reads as closed: a window only widens what is permitted, so anything unverifiable fails shut.
 fn load_pairing_window(dir: &Path, now_ms: u64) -> Option<PairingWindowV1> {
     let path = pairing_window_path(dir);
     let bytes = fs::read(&path).ok()?;
@@ -1023,9 +918,7 @@ pub fn open_pairing_window(now_ms: u64) -> Result<PairingWindowV1, DeviceError> 
             "system clock is unavailable".to_string(),
         ));
     }
-    // arming is refused unless this machine actually has a designated phone.
-    // Without one `register_at` rejects every request anyway, so an armed window
-    // could only ever be a tunnel opening with nothing behind it.
+    // arming needs a designated phone; otherwise it would open the tunnel with nothing behind it.
     load_expected_phone(&dir)?;
     let window = PairingWindowV1 {
         version: REGISTRY_VERSION,
@@ -1289,8 +1182,6 @@ mod tests {
             let root = control(NETWORK, DEVICE);
             let dir = root.path();
             arm(dir, 100);
-            // arming relaxes the route and the approval step. It does not widen the
-            // identity gate, which is the property the tunnel opening depends on.
             assert!(matches!(
                 register_at(dir, registration(NETWORK, "phone-attacker", [9; 32]), 100),
                 Err(DeviceError::Unauthorized)
@@ -1314,13 +1205,11 @@ mod tests {
             assert_eq!(active.requested_at_ms, 100);
             assert_eq!(active.paired_at_ms, 2_000);
 
-            // now, and only now, the cloud writer can see it.
             let listed = list_at(dir).unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].key_fingerprint, pending.key_fingerprint);
             assert_eq!(listed[0].paired_at_ms, 2_000);
 
-            // a post-approval POST and status read both report the same active row.
             assert_eq!(
                 status_at(dir, &pending.request_id, 3_000).unwrap(),
                 DeviceRecord::Active(active.clone())
@@ -1372,7 +1261,6 @@ mod tests {
                 &shared,
                 &device_proof_context("mc-1", DEVICE, 10_000),
             ));
-            // the same proof that just worked
             assert!(matches!(
                 verify_device_proof_at(
                     dir,
@@ -1403,7 +1291,6 @@ mod tests {
                 .unwrap(),
                 DeviceProof::Untrusted
             ));
-            // revoking twice is an honest miss, not a silent success
             assert!(matches!(
                 revoke_at(dir, DEVICE, 13_000),
                 Err(DeviceError::NotFound)
@@ -1431,7 +1318,6 @@ mod tests {
                 ))
             };
 
-            // replayed outside the window
             assert_eq!(
                 verify_device_proof_at(
                     dir,
@@ -1445,7 +1331,6 @@ mod tests {
                 .unwrap(),
                 DeviceProof::Stale
             );
-            // a proof captured for another machine cannot be replayed here
             assert_eq!(
                 verify_device_proof_at(
                     dir,
@@ -1459,7 +1344,6 @@ mod tests {
                 .unwrap(),
                 DeviceProof::BadProof
             );
-            // a proof for a different timestamp than the one presented
             assert_eq!(
                 verify_device_proof_at(
                     dir,
@@ -1473,7 +1357,6 @@ mod tests {
                 .unwrap(),
                 DeviceProof::BadProof
             );
-            // a different device key entirely
             let intruder = x25519_dalek::x25519([3u8; 32], machine_public);
             assert_eq!(
                 verify_device_proof_at(
@@ -1494,10 +1377,7 @@ mod tests {
         }
     }
 
-    /// RFC 4231 test cases 1, 2, and 3. The phone MACs with @noble's
-    /// `hmac(sha256, ...)`, so this implementation has to be real HMAC and not
-    /// merely self-consistent, or the two sides would agree with each other and
-    /// with nothing else.
+    /// real HMAC, not merely self-consistent, since the phone uses @noble's.
     #[test]
     fn hmac_sha256_matches_the_rfc_4231_vectors() {
         assert_eq!(
@@ -1512,7 +1392,6 @@ mod tests {
             hex(&hmac_sha256(&[0xaa; 20], &[0xdd; 50])),
             "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
         );
-        // a key longer than the 64-byte block is hashed first
         assert_eq!(
             hex(&hmac_sha256(
                 &[0xaa; 131],

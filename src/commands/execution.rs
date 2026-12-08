@@ -1,15 +1,6 @@
 //! `tm exec`: one entry point, three routes.
-//!
-//! An explicit peer target (positional `MACHINE` or `--machine`) without
-//! `--kind` keeps the original peer exec: a terminal spawn on that machine
-//! in the mapped project checkout. Everything else is automatic execution:
-//! when engine configuration names an `execution.dispatcher` executable,
-//! this process is replaced by that executable with the request in
-//! `TM_EXEC_REQUEST` and the original command argv appended untouched.
-//! Without a dispatcher, automatic execution runs here under the existing
-//! local heavy admission, and an explicit `--kind` fails instead of being
-//! silently ignored. No routing or job policy lives here: the dispatcher
-//! and its own configuration own every such decision.
+//! an explicit peer target without `--kind` is the original peer exec (terminal spawn on that machine's mapped checkout). otherwise automatic: with `execution.dispatcher` configured this process is replaced by it (request in `TM_EXEC_REQUEST`, argv appended untouched); without one it runs here under local heavy admission, and an explicit `--kind` fails rather than being ignored.
+//! no routing or job policy lives here.
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -17,7 +8,6 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-/// one parsed `tm exec` request; both machine syntaxes share the peer route.
 #[derive(Debug, Clone)]
 pub struct ExecRequest {
     pub machine: Option<String>,
@@ -28,19 +18,13 @@ pub struct ExecRequest {
     pub params: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
     pub timeout: Option<String>,
-    /// The direct `exec --timeout` cap when the command runs locally.
     pub local_command_timeout: Option<String>,
     pub permissions: Option<String>,
-    /// `--stdin`: wait for piped stdin to reach EOF instead of skipping a
-    /// pipe that stays silent.
     pub wait_stdin: bool,
     pub command: Vec<String>,
 }
 
-/// the JSON control record handed to the configured dispatcher in
-/// `TM_EXEC_REQUEST`. optional fields are omitted when absent; `params`
-/// always rides along (possibly empty) so extra policy knobs never need a
-/// new flag here.
+/// `params` always rides along (possibly empty) so extra policy knobs never need a new flag.
 fn request_json(request: &ExecRequest, cwd: &std::path::Path) -> Result<String> {
     let mut record = serde_json::Map::new();
     record.insert("schema".into(), serde_json::json!(1));
@@ -95,24 +79,17 @@ fn absolute_cwd(request: &ExecRequest) -> Result<PathBuf> {
     Ok(cwd)
 }
 
-/// set on the command of `tm window run heavy --wait`: a nested exec queues for
-/// its dispatcher as the outer caller asked, instead of exiting 75.
+/// a nested exec queues for its dispatcher as the outer caller asked, instead of exiting 75.
 pub(crate) const NESTED_WAIT_ENV: &str = "TM_WINDOW_WAIT";
 
-/// set on a command `tm exec <machine>` starts on that machine: the caller
-/// named it, so a temporary script probe inside it stays there instead of
-/// moving to an automatically chosen builder.
+/// the caller named the machine, so a temporary script probe inside stays there instead of moving to an automatic builder.
 pub(crate) const NAMED_MACHINE_ENV: &str = "TM_EXEC_MACHINE";
 pub(crate) const POOL_ENV: &str = "TM_POOL";
 pub(crate) const NARROW_START_ENV: &str = "TM_EXEC_NARROW_START";
 
-/// replace this process with the dispatcher: argv, cwd, stdio and signals
-/// are the dispatcher's from that moment, exactly as if the caller had run
-/// it directly. the original command argv is appended untouched, never
-/// reparsed through a shell.
+/// argv, cwd, stdio and signals become the dispatcher's, as if run directly; the original argv is never reparsed through a shell.
 fn run_dispatcher(dispatcher: &std::path::Path, request: &ExecRequest) -> Result<i32> {
     let cwd = absolute_cwd(request)?;
-    // a missing working directory fails the exec with the same ENOENT a missing dispatcher gives
     anyhow::ensure!(
         cwd.is_dir(),
         "exec working directory {} does not exist",
@@ -146,9 +123,6 @@ fn run_dispatcher(dispatcher: &std::path::Path, request: &ExecRequest) -> Result
     }
 }
 
-/// automatic execution with no dispatcher configured: run here under the
-/// existing local heavy admission. no project default picks a kind or a
-/// machine on the caller's behalf.
 fn run_local(request: &ExecRequest) -> Result<i32> {
     if let Some(cwd) = &request.cwd {
         std::env::set_current_dir(cwd).with_context(|| format!("enter --cwd {}", cwd.display()))?;
@@ -178,11 +152,7 @@ fn run_local(request: &ExecRequest) -> Result<i32> {
     })
 }
 
-/// takes the builder workspace lease (a shared flock on the `ws-<name>.lock`
-/// the builders' idle prune and workspace acquisition try to take exclusively)
-/// and execs the command with it inherited, so it lasts as long as any
-/// descendant. a workspace removed while the lease was awaited refuses the
-/// command before it starts.
+/// shared flock on the `ws-<name>.lock` the builders' idle prune and acquisition take exclusively; inherited by the command so it lasts as long as any descendant, and a workspace removed while awaited refuses the command.
 const WORKSPACE_LEASE_PERL: &str = r#"$^F = 255;
 my ($name, $cwd, @command) = @ARGV;
 open(my $lease, ">>", "$ENV{HOME}/builders/locks/ws-$name.lock") or die "workspace lease: $!\n";
@@ -190,11 +160,8 @@ flock($lease, 1) or die "workspace lease: $!\n";
 chdir($cwd) or do { print STDERR "builder workspace $name is gone; command not started\n"; exit 75 };
 exec @command or die "workspace lease exec: $!\n";"#;
 
-/// how long past the caller's deadline the peer lets a command run before
-/// its own alarm ends it.
 const PEER_DEADLINE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `<name>` of a cwd at or below `.../builders/ws/<name>`.
 fn builder_workspace_name(cwd: &std::path::Path) -> Option<String> {
     let parts: Vec<_> = cwd.components().map(|part| part.as_os_str()).collect();
     parts
@@ -203,9 +170,7 @@ fn builder_workspace_name(cwd: &std::path::Path) -> Option<String> {
         .map(|window| window[2].to_string_lossy().into_owned())
 }
 
-/// admission timeout forwarded to the peer's `tm window run`. for quiet jobs
-/// bounded by `--max`, reserve that execution budget out of the caller's
-/// deadline so a late admission does not get killed mid-measurement.
+/// for quiet jobs bounded by `--max`, reserve that budget out of the caller's deadline so a late admission is not killed mid-measurement.
 fn peer_window_admission_timeout(
     window: crate::windows::WindowKind,
     timeout: Option<std::time::Duration>,
@@ -224,8 +189,6 @@ fn peer_window_admission_timeout(
     Some(raw.to_string())
 }
 
-/// what a peer's reported window counts say will delay a new request in
-/// `window`, or `None` when admission looks clear.
 fn window_contention(
     window: crate::windows::WindowKind,
     narrow: bool,
@@ -236,7 +199,6 @@ fn window_contention(
     if summary.quiet && !(narrow && quiet_admits_narrow) {
         parts.push("a quiet window held".to_string());
     }
-    // a waiting quiet request only holds heavy work back while it is first in line.
     if !narrow
         && summary.quiet_waiting
         && (window == crate::windows::WindowKind::Quiet
@@ -272,9 +234,6 @@ fn window_contention(
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// the explicit peer route, unchanged: a terminal spawn on the target
-/// machine, caller cwd mapped onto its checkout of this project, piped
-/// stdin staged for the command, output streamed back.
 fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Result<i32> {
     use crate::windows::WindowKind;
     let wait = match request.params.get("wait").map(String::as_str) {
@@ -282,9 +241,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         Some("false") => false,
         Some(_) => bail!("peer execution parameter wait must be true or false"),
     };
-    // the caller names the phase its command is: setup declares narrow, a heavy
-    // grant that shares its slot. it still waits for an earlier quiet request
-    // unless the machine sets quiet_admits_narrow.
+    // setup declares narrow, a heavy grant that shares its slot; it still waits for an earlier quiet request unless the machine sets quiet_admits_narrow.
     let declared = match request.params.get("window").map(String::as_str) {
         None => None,
         Some("narrow") => Some((WindowKind::Heavy, true)),
@@ -316,9 +273,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         .map(crate::timeutil::parse_duration_ms)
         .transpose()?
         .map(std::time::Duration::from_millis);
-    // every step before the spawn call shares the budget the spawn gives its
-    // own prelaunch reads: a stalled coordinator read refuses with the
-    // no-launch exit instead of outliving the caller's wait.
+    // every step before the spawn shares the spawn's prelaunch budget: a stalled coordinator read refuses with the no-launch exit instead of outliving the caller's wait.
     let started = std::time::Instant::now();
     let prelaunch = timeout
         .unwrap_or(crate::commands::spawn::DEFAULT_EXEC_TIMEOUT)
@@ -335,11 +290,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         Ok(left)
     };
 
-    // an implicit exec cwd travels as the caller cwd: the target maps it
-    // onto its own checkout of the same project by identity, or onto its
-    // home when the caller cwd is outside a project. an explicit --cwd
-    // names a peer path and stays exact — a missing one fails loudly on
-    // the target.
+    // an implicit cwd travels as the caller cwd and the target maps it by project identity (or to its home); an explicit --cwd names a peer path and stays exact.
     let cwd_implicit = request.cwd.is_none();
     let exec_explicit_cwd = !cwd_implicit;
     let mapped_cwd = request.cwd.clone().unwrap_or(local_cwd);
@@ -413,7 +364,6 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
     } else {
         policy.as_ref().and_then(|policy| policy.exec_window)
     };
-    // builder scripts which take their own window keep its resource terms.
     let explicit_window = (command
         .first()
         .and_then(|word| std::path::Path::new(word).file_name())
@@ -511,10 +461,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         bail!("--cores needs an admitted window; declare window=heavy or window=narrow");
     }
     let mut exec_command = vec!["/bin/sh".to_string(), "-c".to_string(), script];
-    // piped caller input is the command's stdin: capture it now so it rides
-    // the spawn to the target as `stdin_b64`, where the launcher stages it
-    // for the shell to redirect fd 0 from. a terminal caller keeps the
-    // interactive pty unchanged.
+    // piped caller input is captured now and rides the spawn as `stdin_b64`; a terminal caller keeps the interactive pty.
     let terminal_caller = std::io::stdin().is_terminal();
     let exec_stdin = if terminal_caller {
         None
@@ -526,11 +473,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             request.wait_stdin,
         )?
     };
-    // the exec session owns a pty, so without this a prompt read on an
-    // open-but-empty terminal blocks until the command deadline even when
-    // the caller launched with stdin closed. with no terminal to interact
-    // on and no input captured, run the shell with stdin already at eof:
-    // reads see empty input at once and fd 0 is not a terminal.
+    // the exec session owns a pty, so a prompt read would block until the deadline when stdin is closed: with no terminal and no captured input, start the shell with stdin at eof.
     if !terminal_caller
         && exec_stdin.is_none()
         && let Some(script) = exec_command.get_mut(2)
@@ -538,7 +481,6 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         script.insert_str(0, "exec </dev/null; ");
     }
 
-    // the peer shell is the only carrier: a spawn request has no env for plain commands.
     if let Some(script) = exec_command.get_mut(2) {
         let mut exports = format!(
             "export {NAMED_MACHINE_ENV}='{}'; ",
@@ -573,12 +515,9 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         if let Some(prepare) = prepare {
             admitted.extend(["--prepare".into(), prepare.clone()]);
         }
-        // heavy refuses at once without --wait; quiet always queues.
         if window == WindowKind::Heavy && wait {
             admitted.push("--wait".into());
         }
-        // the gate prints its own wait reason once the shell starts; the
-        // peer's reported counts let the caller see the contention first.
         let implicit_wait = window == WindowKind::Quiet
             || (window == WindowKind::Heavy && wait && !request.params.contains_key("wait"));
         if implicit_wait
@@ -609,7 +548,6 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         if let Some(profile) = exec_profile {
             admitted.extend(["--param".into(), format!("profile={profile}")]);
         }
-        // --timeout opts heavy windows into waiting even without --wait.
         if (window == WindowKind::Quiet || wait)
             && let Some(admission_timeout) =
                 peer_window_admission_timeout(window, timeout, max_ms, request.timeout.as_deref())
@@ -628,11 +566,8 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         ];
     }
 
-    // a command run inside a builder workspace holds the same shared lease a
-    // builder job holds, so the idle prune (which only removes a workspace
-    // whose lock it can take) cannot delete the checkout under it.
-    // both wrappers re-run the script in the shell the caller named: a `bash -c`
-    // script under /bin/sh (dash on linux builders) failed cargo-remote's setup.
+    // a command in a builder workspace holds the shared lease so the idle prune cannot delete the checkout under it.
+    // both wrappers re-run the script in the caller's named shell: `bash -c` under dash failed cargo-remote's setup.
     let shell = exec_command[0].clone();
     if exec_explicit_cwd
         && let Some(name) = builder_workspace_name(&mapped_cwd)
@@ -651,12 +586,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         ]);
     }
 
-    // the caller stops the command at its deadline only while the caller
-    // lives; one killed first (its own wait expired, its session ended) left
-    // a hung command on the peer for days. the peer enforces the deadline
-    // too: the alarm survives exec, ends the shell, and the session's process
-    // group ends with it. the grace keeps a late acknowledgement's output
-    // readable before the alarm fires.
+    // the peer enforces the deadline too, since a caller killed first left a hung command for days: the alarm survives exec and ends the shell's process group; the grace keeps a late acknowledgement's output readable.
     if let Some(script) = exec_command.get_mut(2) {
         let deadline =
             timeout.unwrap_or(crate::commands::spawn::DEFAULT_EXEC_TIMEOUT) + PEER_DEADLINE_GRACE;
@@ -718,7 +648,6 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         dry_run: false,
         json: false,
         quiet: true,
-        // a remote shell job stays off the phone's session list
         env: execution_env,
         stdin_b64: exec_stdin.map(|bytes| {
             use base64::Engine as _;
@@ -945,8 +874,7 @@ pub fn run(request: ExecRequest) -> Result<i32> {
     {
         return run_pooled(&request, &pool);
     }
-    // a job kind is a dispatched job even when it also pins a machine: the
-    // dispatcher decides what the pin means for that kind.
+    // a job kind is a dispatched job even when it pins a machine: the dispatcher decides what the pin means.
     let automatic = request.kind.is_some() || request.machine.is_none() || request.local;
     if !automatic {
         if request

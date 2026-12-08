@@ -19,7 +19,7 @@ pub(crate) fn system_sigterm(sender: &serde_json::Value) -> bool {
 
 pub(crate) fn snapshot() -> Result<RebootShutdownSnapshot> {
     let boot = crate::startup_recovery::os_boot_time_ms().context("OS boot time unavailable")?;
-    let path = crate::paths::state_dir()?.join("reboot-shutdown.json");
+    let path = crate::paths::reboot_shutdown_path()?;
     let snapshot: RebootShutdownSnapshot = serde_json::from_slice(
         &std::fs::read(&path).context("no shutdown inventory for the last reboot")?,
     )

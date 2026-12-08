@@ -1,7 +1,5 @@
 use super::*;
 
-// --- /api/sessions ---------------------------------------------------------
-
 #[derive(Deserialize, utoipa::IntoParams)]
 pub(super) struct SessionsQuery {
     pub(super) scope: Option<String>,
@@ -9,23 +7,13 @@ pub(super) struct SessionsQuery {
     pub(super) all: bool,
     #[serde(default)]
     pub(super) ended: bool,
-    /// Include at most this many recently-stopped sessions (most recent first)
-    /// alongside the live ones. The GUI sidebar's "inactive" band wants the
-    /// last handful of exits, not the full `ended=true` history (thousands).
-    /// Ignored when `ended=true` already returns everything.
     #[serde(default)]
     pub(super) recent_exited: usize,
-    /// Only consider sessions that stopped at or after this timestamp when
-    /// filling `recent_exited`. The count above bounds the answer but not the
-    /// work: without a time bound the owner sorts every archive it has ever
-    /// written and parses up to `recent_exited` of them, and `tm list` then
-    /// showed the newest thirty minutes of that. Callers that want a window
-    /// send it, and the owner scans only the archives inside it.
+    /// only sessions that stopped at or after this timestamp fill `recent_exited`: the count bounds the answer but not the work, since the owner would otherwise sort and parse every archive it has ever written.
     #[serde(default)]
     pub(super) recent_exited_since_ms: Option<u64>,
     #[serde(default)]
     pub(super) kind: SessionKindFilter,
-    /// Optional owner-side archive bounds for machine-targeted history.
     pub(super) since_ms: Option<u64>,
     pub(super) limit: Option<usize>,
     pub(super) model: Option<String>,
@@ -38,7 +26,6 @@ pub(super) struct SessionsQuery {
     max_results: Option<usize>,
     #[serde(default)]
     keep_snapshot: bool,
-    /// Return only identity, parent and liveness fields for launch preflight.
     #[serde(default)]
     pub(super) lineage: bool,
 }
@@ -366,17 +353,11 @@ impl SessionKindFilter {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub(super) struct SessionControls {
-    /// General prompt/message injection through `POST /send` or WS `send`.
     pub(super) send: bool,
-    /// Slash-command injection through `POST /command` or WS `command`.
     pub(super) command: bool,
-    /// Question-answer injection through `POST /answer` or WS `answer`.
     pub(super) answer: bool,
-    /// `answer` currently accepts `option_index` / `option_label` selectors.
     pub(super) answer_options: bool,
-    /// Terminal lens attach/input/resize is available for this session.
     pub(super) terminal: bool,
-    /// Session termination through `POST /stop`.
     pub(super) stop: bool,
 }
 
@@ -384,36 +365,23 @@ pub(super) struct SessionControls {
 pub(super) struct SessionView {
     #[serde(flatten)]
     pub(super) record: SessionRecord,
-    /// The session's owning process/control socket is reachable now.
     pub(super) live: bool,
-    /// The session is owned by this daemon, not a federated peer.
     pub(super) local: bool,
-    /// Controls currently available for this session on the REST/WS surface.
     pub(super) controls: SessionControls,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_state_event: Option<Json>,
-    /// Evidence behind fleet liveness. Local rows are socket probes; remote
-    /// rows are leases and never claim the weaker observation is `live`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) liveness: Option<crate::fleet::Liveness>,
-    /// How this session ended, owner-side, when it has exited. Carries the
-    /// stop/interrupt receipt (actor, action, reason, timestamp) so `tm show
-    /// record --machine` and federated observers read the same words as the
-    /// owner's local `tm show record`. Absent for live sessions and for
-    /// non-owned projections the owner never rendered.
+    /// how this session ended, owner-side: carries the stop/interrupt receipt so `tm show record --machine` and federated observers read the owner's words. absent for live sessions and non-owned projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) termination: Option<crate::events::TerminationAttribution>,
-    /// The session's most recent interrupt receipt, if any. Interrupts leave
-    /// the session live, so this is how an observer sees them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_interrupt: Option<crate::events::TerminationAttribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) lifecycle: Option<Json>,
-    /// Task whose board receives this agent's updates. Rendered only by the
-    /// owner's single-session view, so `tm task inbox --session` can read it
-    /// for a session on another host.
+    /// rendered only by the owner's single-session view, so `tm task inbox --session` can read it for a session on another host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) inbox_task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -640,8 +608,6 @@ pub(super) fn project_session_views_for_actor(
         view.controls.answer_options &= can_control;
         view.controls.terminal &= can_read_content;
         view.controls.stop &= can_stop;
-        // bearer hashes are authorization state, not an API projection.
-        // callers receive the decisions above, never the grant.
         session::clear_authorization_fields_for_output(&mut view.record);
         if can_read_content {
             continue;
@@ -650,8 +616,6 @@ pub(super) fn project_session_views_for_actor(
         view.lifecycle = None;
         view.termination = None;
         view.last_interrupt = None;
-        // a fleet observer gets state and ownership metadata only. these fields
-        // are derived from prompts, terminal bytes, files, or provider secrets.
         view.record.command.clear();
         view.record.cwd.clear();
         view.record.pending_question = None;
@@ -816,9 +780,7 @@ mod backend_identity_projection_tests {
         let mut views = vec![muse_view()];
         project_session_views_for_actor(&actor, &mut views);
         let record = &views[0].record;
-        // observer projection strips provider secrets...
         assert!(record.provider_env.is_empty());
-        // ...while the authoritative runner metadata survives the peer boundary.
         assert!(record.launch_receipt.is_some());
         assert!(record.runner_schema.is_some());
         assert_eq!(session::backend_provider(record), "meta");
@@ -877,24 +839,7 @@ fn cap_recent_exited_records(records: &mut Vec<SessionRecord>, recent_exited: us
     *records = live;
 }
 
-/// Normalize a LOCAL session record's identity fields on read. Records are
-/// written once at spawn and never rewritten, so two identity fields drift and
-/// must be recomputed against the live machine before the record is served:
-///
-/// * `machine_id` — older records were written before the machine id settled.
-/// * `project_id` — derived from the repo root commit + machine. A record
-///   written before its machine_id was stamped (or under an older id scheme)
-///   hashed against a different key, so the SAME repo surfaced under several
-///   `proj-…` ids and showed up as duplicate folders in the project picker.
-///   Re-deriving here keeps one repo = one project, consistently across
-///   `/api/sessions`, `/api/projects`, and `/api/projects/{id}/sessions`.
-/// * `worktree_id` — primary/plain worktree ids embed the project id, so they
-///   must be recomputed with the normalized project or tree-rail/grouping
-///   surfaces keep the same split under a different key.
-///
-/// Remote (peer-mirrored) records are never passed here — the coordinator can't
-/// derive a project from a path it can't see, so they keep the id their owning
-/// daemon computed.
+/// normalize a LOCAL record's identity fields on read: records are written once, so `machine_id`, `project_id` (root commit + machine; an older key split one repo into duplicate picker folders) and `worktree_id` (embeds the project id) are recomputed against the live machine. remote records are never passed here; they keep the id their owner computed.
 pub(super) fn normalize_local_record_identity(record: &mut SessionRecord, state: &AppState) {
     let machine_id = state.machine_id.to_string();
     let previous_project_id = record.project_id.clone().filter(|id| !id.is_empty());
@@ -905,8 +850,6 @@ pub(super) fn normalize_local_record_identity(record: &mut SessionRecord, state:
         && previous_worktree_id.is_some()
         && matches!(record.state, crate::state::State::Exited)
     {
-        // removed worktrees stay removed: a census would otherwise stat the
-        // cwd of every exited session it carries on each poll.
         static MISSING: std::sync::LazyLock<StdMutex<HashMap<String, Instant>>> =
             std::sync::LazyLock::new(Default::default);
         let missing = || MISSING.lock().unwrap_or_else(|error| error.into_inner());
@@ -949,10 +892,6 @@ pub(super) fn normalize_local_record_identity(record: &mut SessionRecord, state:
         };
         let identity = CachedLocalRecordIdentity {
             cached_at: Instant::now(),
-            // a committed repository's root commit and checkout path define
-            // these ids for the life of the daemon. Only an uncommitted or
-            // non-Git directory needs the repair pass to check again, such as
-            // when a session initializes its repository after launch.
             stable: project.root_commit.is_some(),
             project_id: project.project_id,
             worktree_id,
@@ -1104,9 +1043,6 @@ pub(super) async fn sessions_handler(
     }
     let mut views = local_session_views(&state, query.clone()).await?;
 
-    // Coordinator: union in every connected peer's mirrored sessions.
-    // `/api/sessions` sees local + per-peer remote sessions (remote.md §7
-    // "the coordinator-side merge").
     if state.coordinator {
         let peers = state.peers.read().await;
         for peer in peers.values() {
@@ -1125,9 +1061,6 @@ pub(super) async fn sessions_handler(
     redact_json_response(&SessionsResponse::Views(views))
 }
 
-/// Return one machine's authoritative local session store. Live federation
-/// mirrors deliberately stay small; explicit machine history must query the
-/// owner so ended sessions do not silently disappear.
 pub(super) async fn machine_sessions_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,

@@ -11,7 +11,6 @@ import type { PipBandTitle } from './PipControlBand'
 import {
   THROW_COMMIT_DISTANCE,
   DECK_SHEET_RADIUS,
-  DECK_TITLE_WRAP_LINE_H,
   type FloatingPipStackProps,
 } from './floatingPipStack'
 import { useSession } from '~/features/session/useSession'
@@ -25,7 +24,6 @@ import { clockTime, dayHeading } from './textUtils'
 
 // the expanded card's header, the same for every card: title, then who sent
 // it and when, with the sending session's info chip opposite.
-export const DECK_HEADER_PAD_X = 18
 export const PIP_BODY_RADIUS = 32
 export const pipSheetFill = { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 } as const
 
@@ -60,12 +58,10 @@ export function PipSheetGlass({ children, radius = DECK_SHEET_RADIUS }: { childr
 export const PipDockedHeader = memo(function PipDockedHeader({
   title,
   compact,
-  titleLines = 1,
   accessories,
 }: {
   title: string | PipBandTitle
   compact: boolean
-  titleLines?: number
   accessories?: ReactNode
 }) {
   const hardware = useAppSkinId() === 'hardware'
@@ -82,11 +78,8 @@ export const PipDockedHeader = memo(function PipDockedHeader({
   return (
     <div className="tm-pip-deck-header">
       <div
-        className={titleLines > 1 ? 'tm-pip-deck-title tm-pip-deck-title-wrap' : 'tm-pip-deck-title tm-pip-deck-title-one'}
-        style={{
-          maxHeight: titleLines > 1 ? titleLines * DECK_TITLE_WRAP_LINE_H : undefined,
-          ...(hardware ? { fontFamily: TE_FONT_UI, letterSpacing: -0.15 } : undefined),
-        }}
+        className="tm-pip-deck-title"
+        style={hardware ? { fontFamily: TE_FONT_UI, letterSpacing: -0.15 } : undefined}
       >
         {text}
       </div>
@@ -142,13 +135,11 @@ export const PipDeckHeader = memo(function PipDeckHeader({
   sessionId,
   sharedAtMs,
   compact,
-  titleLines,
 }: {
   title: string | PipBandTitle
   sessionId?: string
   sharedAtMs?: number
   compact: boolean
-  titleLines: number
 }) {
   const { session } = useSession(sessionId)
   const text = typeof title === 'string' ? title : title.title
@@ -157,7 +148,7 @@ export const PipDeckHeader = memo(function PipDeckHeader({
   const when = sharedAtMs != null ? `${dayHeading(sharedAtMs)} ${clockTime(sharedAtMs)}` : undefined
   const detail = [agent, when, subtitle].filter(Boolean).join(', ')
   const chip = session ? <PipDeckHeaderChip session={session} /> : null
-  return <PipDockedHeader title={{ title: text, subtitle: detail }} compact={compact} titleLines={titleLines} accessories={chip} />
+  return <PipDockedHeader title={{ title: text, subtitle: detail }} compact={compact} accessories={chip} />
 })
 
 export function PipDockClose({

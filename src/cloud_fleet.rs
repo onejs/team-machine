@@ -1,10 +1,6 @@
-//! Signed, monotonic fleet membership shared by the cloud data plane.
-//!
-//! The coordinator derives this snapshot only from machine identities that
-//! completed federation pairing and device identities approved locally by the
-//! owner. The coordinator signs the complete snapshot with its Ed25519 machine
-//! identity. Participants verify that identity against the coordinator
-//! fingerprint pinned in `network.json` before caching the snapshot.
+//! signed, monotonic fleet membership. the coordinator signs the snapshot with its Ed25519 machine
+//! identity from federation-paired machines and locally approved devices; participants verify it
+//! against the fingerprint pinned in `network.json` before caching.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -139,9 +135,8 @@ pub fn install_participant_snapshot(
     install_at(&control_dir()?, &network, &machine, signed)
 }
 
-/// The authorization boundary consumes local approvals plus the active device
-/// principals in the last coordinator-signed snapshot. Local approvals win on
-/// duplicate identity; conflicting keys fail closed instead of being merged.
+/// local approvals plus the active devices in the last coordinator-signed snapshot; local wins
+/// on duplicate identity and conflicting keys fail closed.
 pub fn authorized_devices() -> Result<Vec<TrustedDeviceV1>> {
     let devices = crate::cloud_devices::list().map_err(anyhow::Error::msg)?;
     let Some(signed) = verified_membership_at(&control_dir()?)? else {
@@ -176,16 +171,12 @@ fn verified_membership_at(dir: &Path) -> Result<Option<SignedFleetMembershipV1>>
     Ok(Some(signed))
 }
 
-/// Return the last locally verified signed membership without issuing a new
-/// coordinator snapshot. Participants use this for their supervised cloud
-/// sidecar; the sidecar needs the signed expected-machine set even when the
-/// legacy coordinator link is currently absent.
+/// the last locally verified membership without issuing a snapshot; the participant sidecar
+/// needs it even when the legacy coordinator link is absent.
 pub fn local_verified_membership() -> Result<Option<SignedFleetMembershipV1>> {
     verified_membership_at(&control_dir()?)
 }
 
-/// The machine that issued the last verified membership: the network host that
-/// runs network-placement agents. `None` when no signed membership is installed.
 pub fn network_host_machine_id() -> Result<Option<String>> {
     Ok(local_verified_membership()?.map(|signed| signed.snapshot.admin_machine_id))
 }
@@ -296,9 +287,7 @@ pub(crate) fn active_machine_key(machine_id: &str) -> Result<Option<String>> {
         .map(|membership| membership.encryption_key.public_key))
 }
 
-/// Whether the last signed membership revoked this exact machine key. The
-/// fleet never reactivates a revoked key, so the coordinator refuses to pair
-/// one: the machine would join, publish, and read as stale everywhere.
+/// the fleet never reactivates a revoked key, so the coordinator refuses to pair one.
 pub fn machine_key_revoked(machine_id: &str, public_key: &str) -> Result<bool> {
     Ok(verified_membership_at(&control_dir()?)?
         .is_some_and(|signed| snapshot_revokes_key(&signed.snapshot, machine_id, public_key)))
@@ -316,10 +305,8 @@ fn snapshot_revokes_key(
     })
 }
 
-/// Machines the fleet admin positively removed. Missing snapshots, unlisted
-/// machines and load errors all read as NOT revoked — absence is not death,
-/// so an unenrolled or unreachable fleet keeps every foreign claim. The task
-/// lease sweep snapshots this once per tick as its dead-machine fallback.
+/// machines the admin positively removed. missing snapshots and load errors read as NOT
+/// revoked, so an unenrolled or unreachable fleet keeps every foreign claim.
 pub fn revoked_machine_ids() -> Vec<String> {
     let Ok(Some(signed)) = local_verified_membership() else {
         return Vec::new();
@@ -678,11 +665,9 @@ fn validate_rotation(
     Ok(())
 }
 
-/// `local` is the installing participant's own machine id and encryption key.
-/// A catch-up across several revisions never sees the single revision that
-/// carried this machine's rotation (only the immediate successor does), so the
-/// participant's possession of the new private key stands in for it. Foreign
-/// keys keep requiring a rotation naming their predecessor.
+/// `local` is the installing participant's machine id and key. a catch-up across several
+/// revisions never sees the one carrying this machine's rotation, so possession of the new
+/// private key stands in for it; foreign keys still need a rotation naming their predecessor.
 fn validate_transition(
     previous: &FleetMembershipSnapshotV1,
     next: &FleetMembershipSnapshotV1,
@@ -862,13 +847,7 @@ fn signing_payload(snapshot: &FleetMembershipSnapshotV1) -> Result<Vec<u8>> {
 
 fn load_at(dir: &Path) -> Result<Option<SignedFleetMembershipV1>> {
     let path = snapshot_path(dir);
-    match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {}", path.display()))
-            .map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
+    crate::paths::read_json_opt(&path)
 }
 
 fn write_at(dir: &Path, signed: &SignedFleetMembershipV1) -> Result<()> {
@@ -1010,7 +989,6 @@ mod tests {
             };
             let first = sign(vec![peer_record(&old_peer), peer_record(&other)], 100);
             let new_peer = machine("mc-peer", 5, 43);
-            // the rotation lives only in this revision; the next one clears it
             sign(vec![peer_record(&new_peer), peer_record(&other)], 200);
             let latest = sign(vec![peer_record(&new_peer), peer_record(&other)], 300);
             assert_eq!(latest.snapshot.revision, 3);
@@ -1025,9 +1003,7 @@ mod tests {
             let network = network_for(&admin, "net-test");
             let lagging = root.path().join("lagging");
             install_at(&lagging, &network, &old_peer, first.clone()).unwrap();
-            // the old key no longer appears, so the catch-up cannot install
             assert!(install_at(&lagging, &network, &old_peer, latest.clone()).is_err());
-            // the participant holding the new key installs across the gap
             assert_eq!(
                 install_at(&lagging, &network, &new_peer, latest.clone())
                     .unwrap()
@@ -1035,7 +1011,6 @@ mod tests {
                 3
             );
 
-            // a participant that does not hold the replaced foreign key still refuses
             let bystander = root.path().join("bystander");
             install_at(&bystander, &network, &other, first).unwrap();
             assert!(install_at(&bystander, &network, &other, latest).is_err());

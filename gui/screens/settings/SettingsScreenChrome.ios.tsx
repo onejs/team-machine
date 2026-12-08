@@ -1,8 +1,8 @@
-import { Stack, style, systemColor, useRouter, useSafeAreaInsets, useSystemScheme } from 'one'
+import { Stack, style, systemColor, useRouter, useSafeAreaInsets, useSystemScheme, type StackScreenOptions } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { Skinned } from 'one/skin'
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { column, fill, quietScroll, scrollY } from '~/interface/layout'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { ChromeDockShell } from '~/interface/skins/ChromeBezelOverlay'
@@ -16,6 +16,7 @@ import { usePipHidden } from '~/interface/tm/FloatingPip'
 import type { SettingsChromeProps, SettingsPaneProps } from './SettingsPresentationTypes'
 
 export const isMacSettings = false
+export const settingsGround = systemColor.systemGroupedBackground
 
 const stage = style(column, fill, { position: 'relative' })
 const scroll = style(scrollY, quietScroll, { backgroundColor: systemColor.systemGroupedBackground })
@@ -42,37 +43,36 @@ export function SettingsScreenChrome({ children, detailTitle, refresh, refreshin
   const ground = isRetro
     ? RETRO_SETTINGS_GROUND[scheme === 'dark' ? 'dark' : 'light']
     : skinGround ?? GROUPED_GROUND[scheme === 'dark' ? 'dark' : 'light']
+  const screenOptions = useMemo<StackScreenOptions>(() => ({
+    headerShown: !isChrome,
+    headerBackButtonDisplayMode: 'minimal',
+    headerShadowVisible: false,
+    hidesBottomBarWhenPushed: true,
+    // the stack merges options, so dropping a key would leave the prior skin in place
+    headerBackground: isRetro ? RETRO_HEADER_OPTIONS.headerBackground : undefined,
+    headerTintColor: isRetro ? RETRO_HEADER_OPTIONS.headerTintColor : undefined,
+    headerTitleStyle: isRetro ? RETRO_HEADER_OPTIONS.headerTitleStyle : undefined,
+    statusBarStyle: isRetro ? RETRO_HEADER_OPTIONS.statusBarStyle : undefined,
+    scrollEdgeEffects: isRetro ? { top: 'hidden', bottom: 'soft' } : undefined,
+    headerStyle: isRetro ? undefined : { backgroundColor: ground },
+    title: detailTitle ?? 'Settings',
+    unstable_headerRightItems: refresh
+      ? () => [
+          {
+            type: 'button',
+            identifier: 'settings-refresh-connection-info',
+            label: 'Refresh',
+            'aria-label': 'Refresh connection info',
+            icon: { type: 'sfSymbol', name: 'arrow.clockwise' },
+            disabled: refreshing,
+            onClick: refresh,
+          },
+        ]
+      : () => [],
+  }), [detailTitle, ground, isChrome, isRetro, refresh, refreshing])
   return (
     <>
-      <Stack.Screen
-        options={{
-          headerShown: !isChrome,
-          headerBackButtonDisplayMode: 'minimal',
-          headerShadowVisible: false,
-          hidesBottomBarWhenPushed: true,
-          // the stack merges options, so dropping a key would leave the prior skin in place
-          headerBackground: isRetro ? RETRO_HEADER_OPTIONS.headerBackground : undefined,
-          headerTintColor: isRetro ? RETRO_HEADER_OPTIONS.headerTintColor : undefined,
-          headerTitleStyle: isRetro ? RETRO_HEADER_OPTIONS.headerTitleStyle : undefined,
-          statusBarStyle: isRetro ? RETRO_HEADER_OPTIONS.statusBarStyle : undefined,
-          scrollEdgeEffects: isRetro ? { top: 'hidden', bottom: 'soft' } : undefined,
-          headerStyle: isRetro ? undefined : { backgroundColor: ground },
-          title: detailTitle ?? 'Settings',
-          unstable_headerRightItems: refresh
-            ? () => [
-                {
-                  type: 'button',
-                  identifier: 'settings-refresh-connection-info',
-                  label: 'Refresh',
-                  'aria-label': 'Refresh connection info',
-                  icon: { type: 'sfSymbol', name: 'arrow.clockwise' },
-                  disabled: refreshing,
-                  onClick: refresh,
-                },
-              ]
-            : () => [],
-        }}
-      />
+      <Stack.Screen options={screenOptions} />
       <UI.SafeArea.Provider style={{ flex: 1, minHeight: 0 }}>
         <SettingsScroll
           ground={ground}

@@ -1,10 +1,6 @@
-//! Grok Build session-log decoder.
-//!
-//! Interactive Grok writes ACP `session/update` rows to
-//! `~/.grok/sessions/<cwd>/<id>/updates.jsonl`. This module maps one JSONL
-//! row onto Team Machine turn and activity events. The live ACP client in
-//! `embedded_session.rs` stays the authority for configured `tm run grok`
-//! sessions; this decoder is the TUI wrapper's native source.
+//! Grok Build session-log decoder: maps ACP `session/update` rows from
+//! `~/.grok/sessions/<cwd>/<id>/updates.jsonl` onto turn and activity events. The live ACP client in
+//! `embedded_session.rs` stays the authority for configured `tm run grok` sessions.
 
 use std::collections::HashMap;
 
@@ -166,12 +162,8 @@ impl GrokNativeState {
     }
 }
 
-/// The provider-limit failure the Grok TUI writes into `updates.jsonl`, e.g.
-/// a `retry_state` row with `type: failed` and `message: "API error (status
-/// 402 Payment Required): Grok Build usage balance exhausted"`. Structured
-/// like the muse `reason` record, so the transport records it against the
-/// launch account the same way; the message match stays the shared hard-limit
-/// narrow shape, never transcript text.
+/// the provider-limit failure the TUI writes (a `retry_state` row with `type: failed` and the 402
+/// usage-balance message). only this narrow shape refuses the account, never transcript text.
 pub(crate) fn quota_refusal_message(row: &Json) -> Option<&str> {
     let method = row.get("method").and_then(Json::as_str)?;
     if method != "session/update" && method != "_x.ai/session/update" {
@@ -455,9 +447,7 @@ mod tests {
 
     #[test]
     fn grok_native_rows_report_session_binding_edits_and_provider_refusals() {
-        // The exact failed row a spent Grok Build balance writes: `retry_state`
-        // with `type: failed` and the 402 message. Only this narrow shape
-        // refuses the account; anything else failed-shaped stays a turn event.
+        // only the narrow 402 failed row refuses the account; anything else failed-shaped stays a turn event.
         {
             let row = serde_json::json!({
                 "timestamp": 1788411984,

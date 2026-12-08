@@ -1,19 +1,12 @@
 use super::*;
 
-// ===========================================================================
-// participant federation client (remote.md §7)
-// ===========================================================================
-
-/// Drains outbound federation frames to the coordinator socket, bounding each
-/// flush by FED_WRITE_STALL. A coordinator that stops draining our writes fills
-/// the OS send buffer, after which `tx.send` pends forever on an
-/// ESTABLISHED-but-dead socket; the writer would then never error and the link
-/// would never be torn down. Returning on the stall (or a send error) drops
-/// both receivers, so the caller's select loop breaks and
-/// `participant_client_loop` reconnects instead of every federated command to
-/// this machine timing out. control frames have priority at each frame boundary.
-/// Frame kind label for writer diagnostics. One static string per variant, so
-/// classifying costs nothing on the success path.
+/// drains outbound federation frames to the coordinator socket, bounding each flush by
+/// FED_WRITE_STALL.
+/// a coordinator that stops draining fills the OS send buffer, after which `tx.send` pends forever
+/// on an
+/// ESTABLISHED-but-dead socket; returning on the stall drops both receivers so
+/// `participant_client_loop`
+/// reconnects. control frames have priority at each frame boundary.
 fn tung_frame_kind(msg: &TungMessage) -> &'static str {
     match msg {
         TungMessage::Text(_) => "text",
@@ -35,10 +28,9 @@ where
     S::Error: std::fmt::Display,
 {
     loop {
-        // sends, command acknowledgements, and heartbeats must not sit behind
-        // terminal snapshots or the live event stream. A snapshot poll storm
-        // can fill the bulk queue, but one completed bulk write always yields
-        // back to this biased select before the next frame starts.
+        // sends, acknowledgements and heartbeats must not sit behind terminal snapshots or the
+        // event stream;
+        // one completed bulk write always yields back to this biased select.
         let msg = tokio::select! {
             biased;
             Some(msg) = control_rx.recv() => msg,
@@ -83,19 +75,16 @@ where
     FedWriterClose::Drained
 }
 
-/// How one `run_participant_session` cycle ended.
 enum SessionOutcome {
-    /// The connection closed cleanly (coordinator restart etc.) — reconnect.
     Ended,
-    /// The coordinator rejected this connection (`kick`). Authentication still
-    /// gates every retry, but the peer record may be restored without requiring
-    /// an otherwise-unrelated participant daemon restart.
+    /// authentication still gates every retry, but the peer record may be restored without a daemon
+    /// restart.
     Kicked,
 }
 
-// filesystem capacity and owner records can block indefinitely on an unhealthy
-// volume. one sampler survives reconnects; the socket loop only reads its latest
-// completed sample, preserving the measurement time used by placement.
+// filesystem capacity and owner records can block on an unhealthy volume: one sampler survives
+// reconnects and
+// the socket loop reads its latest completed sample.
 fn participant_load_samples(
     state: AppState,
 ) -> watch::Receiver<Option<crate::machine::MachineLoad>> {
@@ -119,9 +108,8 @@ fn participant_load_samples(
                 };
                 last_full = Some(Instant::now());
                 last_stamp = stamp;
-                // a failed sample keeps the last good one: its age reports it
-                // stale, where a published None read as "no load" on every peer
-                // and overwrote the coordinator's copy.
+                // a failed sample keeps the last good one, whose age reports it stale; a published
+                // None read as "no load".
                 if let Some(load) = load {
                     sender.send_if_modified(|latest| {
                         if latest.as_ref().is_some_and(|previous| {
@@ -159,14 +147,10 @@ fn participant_load_samples(
     receiver
 }
 
-/// The participant's persistent federation client. Runs as a task inside
-/// `serve`: dials the coordinator's `/federation`, sends a *signed* hello,
-/// streams local events, adopts rotated tokens, drains the offline queue,
-/// and reconnects with backoff (every few seconds at first, 60s cap).
-///
-/// R6: `network.json` is reloaded each cycle so a token rotated mid-stream
-/// is picked up on the next reconnect. A `kick` closes the current connection
-/// and backs off before authenticating again.
+/// dials the coordinator's `/federation`, sends a signed hello, streams local events, adopts
+/// rotated tokens,
+/// drains the offline queue and reconnects with backoff (60s cap). `network.json` is reloaded each
+/// cycle.
 pub(super) async fn participant_client_loop(
     state: AppState,
     network: Network,
@@ -174,17 +158,12 @@ pub(super) async fn participant_client_loop(
 ) {
     let mut backoff = Backoff::new();
     let load_samples = participant_load_samples(state.clone());
-    // The initial network config; refreshed from disk after each cycle so
-    // a `rotate`-adopted token is used on the next dial.
     let mut current = network;
-    // Owner-side federated-read bounds live OUTSIDE the reconnect cycle. A
-    // coordinator restart ends the session (SessionOutcome::Ended) but leaves
-    // detached DataRequest tasks still running; the replacement connection must
-    // share the SAME semaphore and in-flight map so that still-running old work
-    // keeps holding its slots. Scoping these per-session would let every
-    // reconnect admit a fresh 8 permits / 4 slots on top of the old work,
-    // multiplying real owner load across reconnects — the exact restart event
-    // this isolation gates.
+    // owner-side federated-read bounds live outside the reconnect cycle: detached DataRequest tasks
+    // outlive a
+    // coordinator restart, and a replacement connection must share their semaphore and in-flight
+    // map or every
+    // reconnect would admit fresh permits on top of the old work.
     let read_limits = FederatedReadLimits {
         bulk: Arc::new(tokio::sync::Semaphore::new(FED_DATA_CONCURRENCY)),
         metadata: Arc::new(tokio::sync::Semaphore::new(FED_METADATA_CONCURRENCY)),
@@ -204,7 +183,6 @@ pub(super) async fn participant_client_loop(
         .await
         {
             Ok(SessionOutcome::Ended) => {
-                // Clean close (coordinator restart etc.) — reconnect soon.
                 tracing::info!("federation client: session ended, reconnecting");
                 backoff.reset();
             }
@@ -223,9 +201,7 @@ pub(super) async fn participant_client_loop(
                 .coordinator_link
                 .send_replace((false, crate::commands::federated::coordinator_link_now()));
         }
-        // The uplink dropped: coordinator-pushed shares start their retained
-        // grace window now instead of serving stale with no bound. The next
-        // snapshot receipt clears it again.
+        // the uplink dropped: coordinator-pushed shares start their retained grace window now.
         let uplink = state
             .share_uplink_machine
             .lock()
@@ -237,8 +213,6 @@ pub(super) async fn participant_client_loop(
         let delay = backoff.next();
         tracing::info!("federation client: reconnecting in {:?}", delay);
         tokio::time::sleep(delay).await;
-        // Reload network.json — a `rotate` rewrote the bearer; `leave`
-        // would have removed the file entirely.
         match Network::load() {
             Ok(Some(net)) => current = net,
             Ok(None) => {
@@ -250,20 +224,15 @@ pub(super) async fn participant_client_loop(
     }
 }
 
-/// One connect → signed-hello → stream cycle of the participant client.
 async fn run_participant_session(
     state: &AppState,
     network: &Network,
     machine: &Arc<crate::machine::Machine>,
-    // Owner-side federated-read bounds, owned by the reconnect loop so they
-    // outlive any single connection epoch (see participant_client_loop).
     read_limits: &FederatedReadLimits,
     reconnect_backoff: &mut Backoff,
     load_samples: &watch::Receiver<Option<crate::machine::MachineLoad>>,
 ) -> Result<SessionOutcome> {
-    // Prefer a cached LAN route: same coordinator, faster medium. Each LAN
-    // candidate gets a short dial budget; the tailnet URL is the final
-    // fallback with the handshake budget.
+    // prefer a cached LAN route with a short dial budget; the tailnet URL is the final fallback.
     let mut candidates: Vec<(String, Duration)> = network
         .coordinator_lan_routes()
         .iter()
@@ -279,8 +248,7 @@ async fn run_participant_session(
         let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         ws_config.max_message_size = Some(FEDERATION_WS_MAX_BYTES);
         ws_config.max_frame_size = Some(FEDERATION_WS_MAX_BYTES);
-        // disable Nagle. federation carries terminal keystrokes, and a
-        // delayed small write is the lag the user feels on the relay hop.
+        // disable Nagle: federation carries terminal keystrokes.
         let attempt = tokio_tungstenite::connect_async_with_config(ws_url, Some(ws_config), true);
         match tokio::time::timeout(*budget, attempt).await {
             Ok(Ok((socket, _))) => {
@@ -296,11 +264,9 @@ async fn run_participant_session(
     };
     let (mut tx, mut rx) = ws.split();
 
-    // hello — carries this machine's public identity + the bearer + our
-    // local cursors for resume. R6: the frame is signed. We sign the
-    // canonical challenge (machine_id:token:signed_at_ms) with this
-    // machine's ed25519 private key; the coordinator verifies it against
-    // our stored pubkey before trusting anything else in the frame.
+    // the hello carries this machine's identity, the bearer and local resume cursors, signed over
+    // the
+    // canonical challenge (machine_id:token:signed_at_ms) with this machine's ed25519 key.
     let resume = participant_resume_cursors().unwrap_or_default();
     let signed_at_ms = events::now_ms();
     let signature = machine
@@ -336,9 +302,9 @@ async fn run_participant_session(
         .await
         .context("send hello")?;
 
-    // Expect a hello_ack (or a kick). A kick rejects this connection; the
-    // reconnect loop keeps authenticating with bounded backoff so an operator
-    // can restore/re-pair the peer without restarting its daemon.
+    // a kick rejects this connection; the reconnect loop keeps authenticating with bounded backoff
+    // so an
+    // operator can restore the peer without restarting its daemon.
     let Ok(ack) = tokio::time::timeout(FED_HANDSHAKE_TIMEOUT, rx.next()).await else {
         bail!("no hello_ack from coordinator within {FED_HANDSHAKE_TIMEOUT:?}");
     };
@@ -376,10 +342,9 @@ async fn run_participant_session(
                 state
                     .coordinator_link
                     .send_replace((true, crate::commands::federated::coordinator_link_now()));
-                // reaching hello_ack proves the route and credentials work.
-                // forget failures from older connection epochs so a later
-                // transient reset reconnects in 1s instead of leaving the peer
-                // falsely offline for the stale 60s backoff cap.
+                // reaching hello_ack proves the route and credentials work; forget older failures
+                // so a transient reset
+                // reconnects in 1s instead of the stale 60s cap.
                 reconnect_backoff.reset();
                 resume_from
             }
@@ -392,7 +357,6 @@ async fn run_participant_session(
         other => bail!("no hello_ack from coordinator: {other:?}"),
     };
 
-    // Drain the offline queue first, then start streaming live events.
     let queued = OfflineQueue::drain_all().unwrap_or_default();
     for ev in queued {
         if ev.seq <= resume_from.get(&ev.session_id).copied().unwrap_or(0) {
@@ -415,7 +379,6 @@ async fn run_participant_session(
         let _ = OfflineQueue::ack(&ev.session_id, ev.seq);
     }
 
-    // The live-event tailer pushes new local events into `event_rx`.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<FedClientMsg>(256);
     let tailer_machine = Arc::clone(machine);
     let tailer = tokio::spawn(participant_event_tailer(
@@ -425,9 +388,7 @@ async fn run_participant_session(
         state.participant_identity_notify.clone(),
     ));
 
-    // keep command traffic independent from terminal snapshots and event
-    // replication. A burst of large snapshots may fill the bulk queue, but it
-    // cannot stop the participant from reading or acknowledging a send.
+    // keep command traffic independent from terminal snapshots and event replication.
     let (control_tx, control_rx) = tokio::sync::mpsc::channel::<TungMessage>(64);
     let (bulk_tx, bulk_rx) = tokio::sync::mpsc::channel::<TungMessage>(256);
     let mut writer = tokio::spawn(federation_writer_loop(control_rx, bulk_rx, tx));
@@ -435,8 +396,7 @@ async fn run_participant_session(
     flush_pending_coordinator_alerts(&control_tx, machine.id(), &mut sent_alerts).await?;
     flush_pending_coordinator_inbox(&control_tx, machine.id()).await?;
 
-    // forward durable local events on their own task. awaiting bulk backpressure
-    // here preserves event order without blocking the coordinator receive loop.
+    // awaiting bulk backpressure here preserves event order without blocking the receive loop.
     let event_out = bulk_tx.clone();
     let mut event_writer = tokio::spawn(async move {
         while let Some(frame) = event_rx.recv().await {
@@ -451,21 +411,17 @@ async fn run_participant_session(
         }
     });
 
-    // Commands mutate session input (keystrokes, sends) — their arrival order
-    // is part of the contract, so they execute on one ordered lane (shared
-    // with TermCtl, so attach → input → detach can never reorder). Data
-    // data operations run concurrently under a bound, so a slow transcript or
-    // respawn cannot head-of-line-block the next command or live event frame.
+    // commands execute on one ordered lane (shared with TermCtl, so attach, input and detach never
+    // reorder);
+    // data operations run concurrently under a bound so a slow transcript cannot
+    // head-of-line-block.
     let fed_term_clients: FedTermClientMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<FedServerMsg>(64);
     let cmd_out = control_tx.clone();
-    // A terminal's byte stream is the highest-volume thing this machine sends.
-    // It rode the command lane because TermCtl is ordered with commands, but
-    // that put every command/read ack behind a streaming remote terminal's
-    // output on one FIFO — the exact coupling the control/bulk split exists to
-    // prevent. Ordering is a property of the *ops* (attach -> input -> detach
-    // stay ordered on the command lane); the bytes the engine emits for an
-    // attached client belong on the bulk lane.
+    // a terminal's byte stream is the highest-volume thing this machine sends: ordering belongs to
+    // the ops on the
+    // command lane, but the bytes an attached client receives ride the bulk lane so acks never
+    // queue behind them.
     let cmd_stream = bulk_tx.clone();
     let cmd_state = state.clone();
     let cmd_terms = Arc::clone(&fed_term_clients);
@@ -484,10 +440,9 @@ async fn run_participant_session(
         }
     });
 
-    // Multiplex: forward local events out, dispatch inbound frames.
     let mut last_inbound = Instant::now();
-    // a sleep inside select restarts on every inbound frame, so a busy link
-    // can prevent the coordinator from receiving load samples.
+    // a sleep inside select restarts on every inbound frame, so a busy link could starve load
+    // samples.
     let heartbeat_budget_ms = federation::PEER_OFFLINE_MS / 3;
     let heartbeat_ms = crate::config_engine::runtime_global_snapshot()
         .ok()
@@ -502,7 +457,6 @@ async fn run_participant_session(
     let mut load_stream_open = true;
     let result: Result<SessionOutcome> = loop {
         tokio::select! {
-            // Coordinator -> participant.
             msg = rx.next() => {
                 if matches!(msg, Some(Ok(_))) {
                     last_inbound = Instant::now();
@@ -538,7 +492,6 @@ async fn run_participant_session(
                             .await;
                             match frame_action {
                                 FrameAction::Continue => {}
-                                // A `kick` revokes us — tear the client down.
                                 FrameAction::Kicked => break Ok(SessionOutcome::Kicked),
                             }
                         }
@@ -548,9 +501,6 @@ async fn run_participant_session(
                     Some(Err(e)) => break Err(anyhow::anyhow!("federation recv: {e}")),
                 }
             }
-            // The socket writer ended (send error or stalled flush) — the
-            // connection is gone. The reason names which, with the failed
-            // frame's metadata; reconnect behavior is unchanged.
             writer_close = &mut writer => {
                 break match writer_close {
                     Ok(close) => {
@@ -598,8 +548,6 @@ async fn run_participant_session(
                     break Err(error.context("flush newly queued coordinator inbox item"));
                 }
             }
-            // a completed sample can satisfy the heartbeat; stalled sampling
-            // still leaves the connection's normal liveness checks running.
             _ = async {
                 tokio::select! {
                     _ = heartbeat.tick() => {}
@@ -643,10 +591,9 @@ async fn run_participant_session(
     event_writer.abort();
     command_worker.abort();
     writer.abort();
-    // The coordinator connection is gone: every federated terminal client it
-    // owned is dead. Detach their viewports so local PTYs renegotiate, and
-    // stop their stream tasks. Clients re-attach through the coordinator's
-    // watchdog after the reconnect.
+    // the coordinator connection is gone: detach every federated terminal client's viewport so
+    // local PTYs renegotiate;
+    // clients re-attach through the coordinator's watchdog.
     {
         let mut map = fed_term_clients.lock().await;
         for (_client_id, client) in map.drain() {
@@ -678,8 +625,8 @@ async fn flush_pending_coordinator_alerts(
     sent: &mut HashMap<String, Instant>,
 ) -> Result<()> {
     for pending in crate::commands::alert::pending_for_coordinator()? {
-        // The 5-minute spacing is per-connection; the attempt BOUND is read
-        // from disk, so a reconnect cannot hand this alert a fresh budget.
+        // the attempt bound is read from disk, so a reconnect cannot hand this alert a fresh
+        // budget.
         if sent
             .get(&pending.id)
             .is_some_and(|sent_at| sent_at.elapsed() < Duration::from_secs(5 * 60))
@@ -687,10 +634,8 @@ async fn flush_pending_coordinator_alerts(
             continue;
         }
         let count = pending.attempts;
-        // An alert the coordinator has never confirmed after this many tries is
-        // a broken route, not a slow one. Keep the content in a durable marker,
-        // say so once on this machine, and stop — an unbounded retry spends a
-        // coordinator turn per attempt and never adds information.
+        // an alert never confirmed after this many tries is a broken route: keep a durable marker,
+        // say so once, stop.
         if count >= crate::commands::alert::MAX_COORDINATOR_ATTEMPTS {
             let marker = crate::commands::alert::abandon_coordinator_delivery(
                 &pending.id,
@@ -711,9 +656,8 @@ async fn flush_pending_coordinator_alerts(
                     pending.request.message.trim(),
                 ),
                 tier: crate::commands::alert::AlertTier::Strong,
-                // `severity()` derives `warn` from Strong. This one is
-                // delivered straight to this machine and never re-enters the
-                // coordinator queue it is reporting a failure to reach.
+                // delivered straight to this machine; never re-enters the coordinator queue it
+                // reports a failure to reach.
                 severity: None,
                 reference: None,
                 session_id: pending.request.session_id.clone(),
@@ -721,18 +665,16 @@ async fn flush_pending_coordinator_alerts(
                 machine: pending.request.machine.clone(),
                 project: pending.request.project.clone(),
             };
-            // Same reason as the federated paths: this runs inside the
-            // participant's federation session loop, and a blocking sound here
-            // stops the heartbeats that keep the coordinator connection alive.
+            // a blocking sound would stop the heartbeats that keep the coordinator connection
+            // alive.
             tokio::task::spawn_blocking(move || {
                 crate::commands::alert::deliver_on_this_machine(&local);
             });
             sent.remove(&pending.id);
             continue;
         }
-        // Count the attempt before sending it. Crediting it only on success
-        // would let a send that always fails mid-flight loop without ever
-        // spending budget.
+        // count the attempt before sending: crediting only success would let an always-failing send
+        // loop for free.
         crate::commands::alert::record_coordinator_attempt(&pending.id)?;
         let frame = FedClientMsg::Alert {
             machine_id: machine_id.to_string(),
@@ -765,20 +707,16 @@ async fn flush_pending_coordinator_inbox(
     Ok(())
 }
 
-/// Per-session monotonic event tailer for the participant: watches every
-/// local live session's `events.jsonl`, lifts each new row onto the wire
-/// with a federation envelope, and pushes it to `event_tx`. When the
-/// channel is closed (coordinator gone) events are written to the offline
-/// queue instead — handled by the caller's reconnect.
+/// watches every live session's `events.jsonl` and pushes each new row to `event_tx`; when the
+/// channel is closed
+/// events go to the offline queue instead.
 async fn participant_event_tailer(
     machine: Arc<crate::machine::Machine>,
     event_tx: tokio::sync::mpsc::Sender<FedClientMsg>,
     resume_from: HashMap<String, u64>,
     identity_notify: Arc<tokio::sync::Notify>,
 ) {
-    // session_id -> byte offset into events.jsonl already forwarded.
     let mut offsets: HashMap<String, u64> = HashMap::new();
-    // session_id -> raw 1-based events.jsonl line seq already scanned.
     let mut event_line_seqs: HashMap<String, u64> = HashMap::new();
     let mut summary_offsets: HashMap<String, u64> = HashMap::new();
     let mut item_sources = HashMap::new();
@@ -793,16 +731,14 @@ async fn participant_event_tailer(
     let mut announced_settings: HashMap<String, OwnerSettings> = HashMap::new();
     let mut identity_refresh_due: HashMap<String, Instant> = HashMap::new();
     let mut last_shares: Option<Vec<ShareItem>> = None;
-    // the store directory's mtime moves on every share write, so an unchanged
-    // generation skips re-reading and re-parsing every share file each gap.
+    // the store directory's mtime moves on every share write, so an unchanged generation skips
+    // re-reading.
     let mut last_share_generation: Option<u128> = None;
-    // the share list goes out on connect and on change only. a frame on a live
-    // link is never lost (both ends await their queues), and this tailer is
-    // rebuilt per connection, so a reconnect resends it; an unchanged resend
-    // was primary-64's whole ~1 MB list every 5 minutes, repairing nothing.
+    // the share list goes out on connect and on change only: a frame on a live link is never lost
+    // and this tailer is
+    // rebuilt per connection.
     let mut next_share_sync = Instant::now();
-    // Starts one gap out: a fresh connection announces every session anyway, so
-    // the first snapshot would be pure duplication.
+    // a fresh connection announces every session anyway.
     let mut next_session_sync = Instant::now() + SESSION_SYNC_GAP;
     let mut last_session_sync_key: Option<u64> = None;
     let mut next_periodic_session_sync = Instant::now() + UNCHANGED_RESYNC_GAP;
@@ -860,14 +796,10 @@ async fn participant_event_tailer(
                 return;
             }
         }
-        // Repair pass: re-offer every live session so a `SessionStart` the
-        // coordinator never accepted stops being a permanent disappearance.
-        // Deliberately not gated on the session set having changed — the frames
-        // this heals are lost on the coordinator, so the peer's own view looks
-        // identical and a change-gated resend would never fire.
-        // the coordinator reads a snapshot only for sessions it is missing and
-        // for the identity fields below, so an unchanged set waits for the
-        // periodic resend instead of re-enriching and resending every record.
+        // repair pass: re-offer every live session so a `SessionStart` the coordinator never
+        // accepted is not a permanent
+        // disappearance. not gated on the set changing: the lost frames look identical from the
+        // peer's side.
         let session_sync_due = Instant::now() >= next_session_sync && {
             next_session_sync = Instant::now() + SESSION_SYNC_GAP;
             let key = session_sync_key(&records);
@@ -885,10 +817,7 @@ async fn participant_event_tailer(
                 snapshot
                     .into_iter()
                     .map(|mut session| {
-                        // Enrich exactly like the announce path below: a
-                        // backfilled mirror must not be a degraded one, and the
-                        // identity refresh may never republish an already
-                        // announced session whose model has not changed.
+                        // enrich like the announce path: a backfilled mirror must not be degraded.
                         session::enrich_latest_summary(&mut session);
                         session::enrich_session_list_from_events(&mut session);
                         session::enrich_pty_retention(&mut session);
@@ -898,8 +827,6 @@ async fn participant_event_tailer(
             })
             .await
             .unwrap_or_default();
-            // sent even when empty: the coordinator keeps this machine's
-            // last-known rows until a snapshot arrives on the connection.
             let frame = FedClientMsg::SessionSync {
                 machine_id: machine.id().to_string(),
                 sessions,
@@ -909,11 +836,9 @@ async fn participant_event_tailer(
             }
         }
         for record in records {
-            // Announce new sessions, then periodically refresh their public
-            // runtime identity. A terminal repaint can make the first bounded
-            // read temporarily unresolved; retry unknowns quickly and known
-            // identities cheaply so the coordinator converges without a
-            // reconnect. Never publish a known -> unknown regression.
+            // announce new sessions, then periodically refresh their runtime identity: retry
+            // unknowns quickly and known
+            // identities cheaply, and never publish a known -> unknown regression.
             let first_announcement = announced.insert(record.id.clone());
             let slug_changed = announced_slugs
                 .get(&record.id)
@@ -931,8 +856,6 @@ async fn participant_event_tailer(
                 .get(&record.id)
                 .map(|parent| parent != &record.parent_id)
                 .unwrap_or(true);
-            // owner settings change no identity, but the coordinator projects
-            // them from this record, so they go out at once.
             let settings_changed = announced_settings
                 .get(&record.id)
                 .is_none_or(|settings| *settings != OwnerSettings::of(&record));
@@ -947,12 +870,9 @@ async fn participant_event_tailer(
             if first_announcement || identity_changed || refresh_due {
                 let mut session = record.clone();
                 session::enrich_latest_summary(&mut session);
-                // Durable records intentionally omit read-time identity such as
-                // the current model. Federation's SessionStart is a public
-                // session view, so enrich it exactly like local list/API views
-                // before shipping it to the coordinator. Otherwise every peer
-                // model starts blank and stays blank until a later event happens
-                // to carry model metadata.
+                // durable records omit read-time identity such as the current model; enrich like
+                // local list views or every
+                // peer model stays blank until a later event carries one.
                 session::enrich_session_list_from_events(&mut session);
                 session::enrich_pty_retention(&mut session);
                 if first_announcement {
@@ -1111,7 +1031,6 @@ async fn participant_event_tailer(
                 continue;
             }
             let (shares, generation) = tokio::task::spawn_blocking(|| {
-                // read before the files so a write landing mid-read is re-read.
                 let generation = share::explicit_store_generation();
                 let mut items: Vec<ShareItem> = share::read_all_explicit()
                     .into_iter()
@@ -1327,8 +1246,6 @@ pub(super) fn parse_federated_event(line: &str) -> Option<Json> {
     Some(value)
 }
 
-/// read complete JSONL rows past `offset`, keeping their raw line sequence
-/// numbers even when the caller skips a row.
 pub(crate) async fn read_new_event_rows<T>(
     path: &FsPath,
     offset: u64,
@@ -1358,15 +1275,12 @@ pub(crate) async fn read_new_event_rows<T>(
     Some((consumed, line_seq, rows))
 }
 
-/// the participant's resume cursors reported in `hello`. the coordinator's
-/// per-peer cursor file is authoritative, so the participant starts with no
-/// local opinion and uses the `HelloAck` map for replay filtering.
+/// the coordinator's per-peer cursor file is authoritative, so the participant starts with no local
+/// opinion.
 fn participant_resume_cursors() -> Result<HashMap<String, u64>> {
     Ok(HashMap::new())
 }
 
-/// Turn an `http(s)://host:port` coordinator URL into the `/federation`
-/// websocket URL.
 fn federation_ws_url(coordinator_url: &str) -> String {
     let trimmed = coordinator_url.trim_end_matches('/');
     let ws = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -1374,7 +1288,6 @@ fn federation_ws_url(coordinator_url: &str) -> String {
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         format!("ws://{rest}")
     } else {
-        // assume a bare host:port — default to ws://
         format!("ws://{trimmed}")
     };
     format!("{ws}/federation")

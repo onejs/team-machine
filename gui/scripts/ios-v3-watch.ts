@@ -654,32 +654,46 @@ async function checkInstalledHealth() {
     const { message = 'render error', stack = '' } = fresh.at(-1)!.details ?? {}
     alertPhoneLane(`iPhone ${deployed} hit "${message}" ${fresh.length}x since install:\n${symbolicateRenderError(stack)}`, 'render error')
   }
-  const crashes = (state.installCrashes ?? []).filter((at) => at > installedAt)
-  const crashLoop = crashes.some((at, index) => index > 0 && at - crashes[index - 1]! < 5 * 60_000)
-  if (errors.length || crashLoop) {
-    await rollBack(errors.length ? 'a render error' : 'two crashes')
-    return
-  }
   const launches = readJournalRows(join(dir, 'ota-launches.jsonl')).filter((row) => row.tsMs > installedAt)
   const latest = launches.at(-1)
   const reportedAt = Math.max(state.reportedRelaunchAt ?? 0, installedAt)
   const previous = join(dir, 'previous-timeline')
+  let startupCrash = false
   if (latest && latest.tsMs > reportedAt && existsSync(previous) && Math.round(statSync(previous).mtimeMs) >= latest.tsMs) {
     const journal = await readJournal(previous)
     // a JS host reload also emits ota.launch. only a new native process rotates the journal.
     const launch = launches.find(row => row.tsMs > journal.lastEventAt)
-    if (launch && journal.start >= installedAt && journal.lastEventAt >= reportedAt && journal.lastLifecycle() !== 3) {
+    const lifecycle = journal.lastLifecycle()
+    if (launch && journal.start >= installedAt && journal.lastEventAt >= reportedAt && lifecycle !== 3) {
+      const lifetimeMs = Math.max(0, journal.lastEventAt - journal.start)
       const gapS = Math.round((launch.tsMs - journal.start) / 1000)
       alertPhoneLane(
-        `[auto-relaunch] iPhone ${deployed} relaunched at ${new Date(launch.tsMs).toISOString()} after the previous process started at ${new Date(journal.start).toISOString()} (${gapS}s apart). Inspect OneDiagnostics.previous and team-machine-diagnostics.jsonl on pro-64.`,
+        `[auto-relaunch] iPhone ${deployed} relaunched at ${new Date(launch.tsMs).toISOString()} after the previous process started at ${new Date(journal.start).toISOString()} (${gapS}s apart, lived ${Math.round(lifetimeMs / 1000)}s). Inspect OneDiagnostics.previous and team-machine-diagnostics.jsonl on pro-64.`,
         'unexpected relaunch',
       )
+      // Bun's crash handler can exit before iOS writes an .ips report; count active foreground deaths as crashes.
+      if (lifecycle === 1) {
+        const recorded = state.installCrashes ?? []
+        if (!recorded.includes(journal.lastEventAt)) {
+          state.installCrashes = [...recorded, journal.lastEventAt].sort((a, b) => a - b)
+        }
+        if (lifetimeMs < 15_000) startupCrash = true
+      }
     }
     state.reportedRelaunchAt = latest.tsMs
     save()
   }
+  const crashes = (state.installCrashes ?? []).filter((at) => at > installedAt)
+  const crashLoop = crashes.some((at, index) => index > 0 && at - crashes[index - 1]! < 5 * 60_000)
+  if (errors.length || startupCrash || crashLoop) {
+    await rollBack(errors.length ? 'a render error' : startupCrash ? 'a startup crash' : 'two crashes')
+    return
+  }
   const launch = launches[0]
-  if (!launch || Date.now() - launch.tsMs < 2 * 60_000 || state.lastGood?.sources === deployed || !existsSync(installedApp)) return
+  if (!launch || crashes.length > 0 || Date.now() - launch.tsMs < 2 * 60_000 || state.lastGood?.sources === deployed || !existsSync(installedApp)) return
+  // require live profiler telemetry after launch so a dead or startup-crashing build never overwrites lastGood.
+  const ranHealthy = readJournalRows(join(dir, 'profiler.jsonl')).some((row) => row.tsMs >= launch.tsMs + 60_000)
+  if (!ranHealthy) return
   rmSync(lastGoodApp, { recursive: true, force: true })
   renameSync(installedApp, lastGoodApp)
   const build = plistValue(join(lastGoodApp, 'Info.plist'), 'CFBundleVersion') ?? '?'
@@ -693,7 +707,7 @@ async function rollBack(reason: string) {
   const bad = state.deployed
   if (!good || !bad || good.sources === bad || !existsSync(lastGoodApp)) return
   const { installPreparedDevice } = await import(join(app.tree, 'gui/scripts/ios-v3-device.ts'))
-  if (await installPreparedDevice(framework.tree, lastGoodApp, device) !== true) return
+  if (await installPreparedDevice(framework.tree, lastGoodApp, device, { rollback: true }) !== true) return
   state.skipped = bad
   state.deployed = good.sources
   if (good.installedOTA) state.installedOTA = good.installedOTA

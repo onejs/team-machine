@@ -101,6 +101,8 @@ type WebAudioContext = {
 
 type NativePlayer = ReturnType<typeof One.Audio.createPlayer>
 const nativePlayers = new Map<HardwareSoundKind, NativePlayer>()
+const pendingNativePlayers = new Set<HardwareSoundKind>()
+const nativePlayedAt = new Map<HardwareSoundKind, number>()
 let webCtx: WebAudioContext | null | undefined
 const webBuffers = new Map<HardwareSoundKind, WebAudioBuffer>()
 const rawSamples = new Map<HardwareSoundKind, Float32Array<ArrayBuffer>>()
@@ -149,20 +151,45 @@ function playWebSound(kind: HardwareSoundKind) {
   }
 }
 
+const REWIND_WINDOW_MS = 50
+
+function startNativePlayer(kind: HardwareSoundKind, player: NativePlayer) {
+  const now = performance.now()
+  const lastPlayed = nativePlayedAt.get(kind) ?? 0
+  nativePlayedAt.set(kind, now)
+  // avoid synchronous getPlayerStatus IPC on press/release; micro-sounds are 16-36ms
+  if (now - lastPlayed < REWIND_WINDOW_MS) {
+    void player.seekTo(0).then(() => player.play()).catch(() => {})
+  } else {
+    player.play()
+  }
+}
+
 function playNativeSound(kind: HardwareSoundKind) {
   try {
-    let player = nativePlayers.get(kind)
-    if (!player) {
-      const uri = encodeSkinSound(getSamples(kind))
-      player = One.Audio.createPlayer(uri)
-      player.volume = SOUND_VOLUME[kind]
-      nativePlayers.set(kind, player)
+    const existing = nativePlayers.get(kind)
+    if (existing) {
+      startNativePlayer(kind, existing)
+      return
     }
-    if (player.isLoaded && player.currentTime > 0) {
-      void player.seekTo(0).then(() => player?.play()).catch(() => {})
-    } else {
-      player.play()
-    }
+    if (pendingNativePlayers.has(kind)) return
+    pendingNativePlayers.add(kind)
+    // keep first-tap WAV encoding and AVPlayer creation off the pointer-down frame
+    setTimeout(() => {
+      pendingNativePlayers.delete(kind)
+      try {
+        let player = nativePlayers.get(kind)
+        if (!player) {
+          const uri = encodeSkinSound(getSamples(kind))
+          player = One.Audio.createPlayer(uri)
+          player.volume = SOUND_VOLUME[kind]
+          nativePlayers.set(kind, player)
+        }
+        startNativePlayer(kind, player)
+      } catch {
+        nativePlayers.delete(kind)
+      }
+    }, 0)
   } catch {
     nativePlayers.delete(kind)
   }

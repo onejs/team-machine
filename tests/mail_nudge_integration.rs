@@ -1,20 +1,11 @@
-//! End-to-end coverage for the two ways a durable message reaches an agent's
-//! PTY through the real binary:
-//!
-//! 1. The **idle auto-nudge**. A durable message sitting in an agent's store
-//!    (a held send to an attached/offline target, a `handoff`, or a policy
-//!    message) is never injected by the writer itself. A non-polling harness
-//!    (codex) would otherwise never see it. When the agent goes idle, its own
-//!    state ticker inlines the message behind the `[team-machine] mail #` envelope.
-//!    This needs no daemon — the ticker reads the store off the filesystem.
-//!
-//! 2. The unified **`tm send`**. Sending to a live, unattended agent
-//!    routes through the daemon's one safe-send decision point and injects the
-//!    prompt inline, prefixed `[team-machine] message from agent <sender>:` so the
-//!    recipient's transcript can't mistake it for a human turn. These tests
-//!    stand up a real `tm serve` (the only place attachment state lives,
-//!    so `send` requires it) and assert both the recipient PTY bytes and the
-//!    sender's structured delivery line.
+//! End-to-end coverage for the two ways a durable message reaches an agent's PTY through the real
+//! binary. The idle auto-nudge: a durable message in an agent's store (a held send, a `handoff`, a
+//! policy message) is never injected by the writer, so a non-polling harness (codex) sees it only when
+//! its own state ticker inlines it behind the `[team-machine] mail #` envelope once the agent goes idle;
+//! no daemon is needed. The unified `tm send`: sending to a live, unattended agent routes through the
+//! daemon's safe-send decision point and injects the prompt prefixed `[team-machine] message from
+//! agent <sender>:`; these tests stand up a real `tm serve` and assert the recipient PTY bytes and the
+//! sender's structured delivery line.
 
 mod support;
 
@@ -31,21 +22,16 @@ fn tm_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tm"))
 }
 
-/// A `tm` invocation that lives entirely inside `home`.
-///
-/// The working directory matters as much as `TM_HOME`: a local CLI
-/// principal resolves its permissions from the effective configuration at the
-/// caller's cwd, so a command left in the repository worktree authorizes
-/// against this repository's project agents while reading an empty isolated
-/// home. That mismatch makes a test's outcome depend on the developer's
-/// checkout, so both are set here rather than at each call site.
+/// a `tm` invocation that lives entirely inside `home`. a local CLI principal resolves its permissions
+/// from the effective configuration at the caller's cwd, so both `TM_HOME` and the cwd are set here:
+/// a command left in the repository worktree would authorize against this repository's project agents
+/// while reading an empty isolated home.
 fn isolated_tm_command(home: &Path) -> Command {
     let fixture_exe = home.join("bin/tm");
     if !fixture_exe.exists() {
         support::install_fixture_executables(&tm_exe(), home);
         support::install_fixture_contract(&tm_exe(), home);
         support::install_local_operator_authority(home, "mail-nudge");
-        // fixture human sends verify a PIN without opening a Touch ID dialog.
         let pin = team_machine::human_auth::PinRecord {
             version: 1,
             kdf: "argon2id".into(),
@@ -70,14 +56,9 @@ fn isolated_tm_command(home: &Path) -> Command {
         .unwrap();
     }
     let mut command = Command::new(&fixture_exe);
-    // A test run from inside a Team Machine session inherits that session's
-    // launch metadata, and `tm _session` refuses to start when the inherited
-    // receipt names a different machine than the isolated home it is booting
-    // ("launch receipt belongs to machine ... but this session is owned by
-    // ..."). Every worker spawn in this file then times out waiting for a
-    // socket that was never going to appear, so the whole file was unrunnable
-    // for exactly the agents who maintain it. Scrub the launch metadata along
-    // with the session identity.
+    // a test run inside a Team Machine session inherits its launch metadata, and `tm _session` refuses to
+    // start when the inherited receipt names a different machine than the isolated home. scrub the launch
+    // metadata along with the session identity.
     for key in [
         "TM_SESSION",
         "TM_TOKEN",
@@ -119,15 +100,12 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
-/// Distinct loopback port per daemon so the file's tests can run in parallel.
 fn unique_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
     48100 + NEXT.fetch_add(1, Ordering::SeqCst)
 }
 
-/// A running `tm serve` bound to a temp `TM_HOME`. The CLI `send`
-/// subprocess finds it via the `serve.info` the daemon writes under that home.
 struct Daemon {
     child: Child,
     port: u16,
@@ -202,7 +180,6 @@ fn send_claude_hook(home: &Path, session_id: &str, event: &str, prompt: Option<&
     assert!(child.wait().expect("wait for Claude hook shim").success());
 }
 
-/// Find the live worker session id by scanning the global session records.
 fn worker_session_ids(sessions_dir: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
     let Ok(entries) = fs::read_dir(sessions_dir) else {
@@ -223,8 +200,6 @@ fn worker_session_ids(sessions_dir: &Path) -> HashSet<String> {
     ids
 }
 
-/// The scope directory the worker registered under (the one holding its pty
-/// log), or `None` until it appears.
 fn worker_scope_dir(scopes_dir: &Path, session_id: &str) -> Option<PathBuf> {
     for scope in fs::read_dir(scopes_dir).ok()?.flatten() {
         let log = scope
@@ -244,11 +219,9 @@ fn worker_pty_log(scopes_dir: &Path, session_id: &str) -> Option<PathBuf> {
         .filter(|log| log.exists())
 }
 
-/// Drop a durable message straight into the recipient's mailbox store, the way
-/// a held send / `handoff` / policy message lands there. Mirrors
-/// `mailbox::deliver`'s on-disk format (`<scope>/mailbox/<to>/000001.json`) so
-/// the idle nudge surfaces it without us going through a writer. Bodies must be
-/// JSON-safe (no `"`/`\`) — the test bodies are.
+/// drop a durable message straight into the recipient's mailbox store, mirroring `mailbox::deliver`'s
+/// on-disk format (`<scope>/mailbox/<to>/000001.json`) so the idle nudge surfaces it without a writer.
+/// bodies must be JSON-safe (no `"`/`\`).
 fn deliver_to_store(scope_dir: &Path, to: &str, from: &str, body: &str) {
     let dir = scope_dir.join("mailbox").join(to);
     fs::create_dir_all(&dir).expect("create mailbox dir");
@@ -262,10 +235,8 @@ fn deliver_to_store(scope_dir: &Path, to: &str, from: &str, body: &str) {
     fs::write(dir.join("000001.json"), json).expect("write mailbox message");
 }
 
-/// Block until the daemon would inject a send into this worker rather than
-/// hold it as durable mail. `is_send_ready` turns on with the durable
-/// `input_ready_at_ms` marker the wrapper writes once the harness reaches its
-/// first prompt.
+/// block until the daemon would inject a send into this worker rather than hold it as durable mail:
+/// `is_send_ready` turns on with the `input_ready_at_ms` marker the wrapper writes at the first prompt.
 fn wait_for_send_ready(home: &Path, session_id: &str) {
     let record = home.join("sessions").join(format!("{session_id}.json"));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -288,7 +259,6 @@ fn wait_for_send_ready(home: &Path, session_id: &str) {
     }
 }
 
-// a coalescing probe needs an existing turn; a worker's first kick is immediate.
 /// First index of `needle` in `haystack`, or `None`.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -309,9 +279,8 @@ fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
-/// spawn a headless harness worker that announces once then blocks on
-/// stdin — quiet enough that the state machine marks it idle. Returns the child
-/// plus the discovered session id (waiting for the control socket when asked).
+/// spawn a headless harness worker that announces once then blocks on stdin, quiet enough that the
+/// state machine marks it idle. returns the child plus the discovered session id.
 fn spawn_worker(
     home: &Path,
     args: &[(&str, &str)],
@@ -319,11 +288,13 @@ fn spawn_worker(
     need_socket: bool,
 ) -> (Child, String) {
     let mut cmd = isolated_tm_command(home);
+    fs::create_dir_all(home.join("config/permissions")).unwrap();
     fs::write(
         home.join("config/permissions/mail-nudge.yaml"),
         "schema: 1\ngrants:\n  - action: session.send\n    scope: network\n  - action: session.send.urgent\n    scope: network\n",
     )
     .expect("sender permission set");
+    support::tree_fixture::convert(&home.join("config"));
     let sessions_dir = home.join("sessions");
     let existing_sessions = worker_session_ids(&sessions_dir);
     cmd.arg("_session")
@@ -450,9 +421,6 @@ fn idle_agent_with_unread_mail_gets_a_read_mail_nudge() {
 
     let scopes_dir = team_machine_home.join("scopes");
 
-    // The worker's scope dir appears once it writes its pty log. Drop a durable
-    // message into its store — the worker never polls, so the only way it
-    // surfaces is the idle nudge.
     let mut scope_dir = None;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(15) {
@@ -470,9 +438,8 @@ fn idle_agent_with_unread_mail_gets_a_read_mail_nudge() {
         "coordination test from the integration suite",
     );
 
-    // Poll the worker's PTY log for the injected nudge. A single unread message
-    // is delivered inline, so the body itself — not just a "go read your mail"
-    // pointer — must surface behind the `[team-machine] mail #` prefix.
+    // a single unread message is delivered inline, so the body itself, not just a "go read your mail"
+    // pointer, must surface behind the `[team-machine] mail #` prefix.
     let mut nudged = false;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(25) {
@@ -501,10 +468,9 @@ fn idle_agent_with_unread_mail_gets_a_read_mail_nudge() {
     );
 }
 
-/// A spawned harness binds its control socket before its composer can accept
-/// input. An immediate send must therefore enter the durable mailbox and be
-/// submitted by the idle nudge after startup, never written into the booting
-/// TUI and reported as delivered.
+/// a spawned harness binds its control socket before its composer can accept input, so an immediate
+/// send must enter the durable mailbox and be submitted by the idle nudge after startup, never written
+/// into the booting TUI and reported as delivered.
 #[test]
 fn immediate_send_is_queued_until_the_spawned_worker_is_ready() {
     let tmp = tempfile::Builder::new()
@@ -622,11 +588,9 @@ with open(os.environ["PROBE_OUT"], "wb") as out:
     let _ = sender.wait();
 }
 
-/// claude queues PTY input submitted while another turn is active and may not
-/// expose the authoritative transcript row until a later hook rereads the
-/// transcript. The durable row must stay pending during that gap without
-/// injecting the same body again, then move to consumed when the delayed
-/// acknowledgement arrives.
+/// claude queues PTY input submitted during an active turn and may not expose the transcript row until
+/// a later hook rereads it. the durable row must stay pending in that gap without injecting the same
+/// body again, then move to consumed when the delayed acknowledgement arrives.
 #[test]
 fn delayed_claude_ack_consumes_mail_without_reinjecting_it() {
     let tmp = tempfile::Builder::new()
@@ -671,10 +635,9 @@ with open(os.environ["PROBE_OUT"], "wb") as out:
         true,
     );
 
-    // open one native turn, then put mail in the durable store while that turn
-    // is running. stop followed immediately by a new prompt creates the
-    // zero-width idle edge from the production reproduction: the ticker sees
-    // the idle epoch advance after the next turn is already running.
+    // open one native turn, then put mail in the durable store while it runs. stop followed immediately
+    // by a new prompt creates a zero-width idle edge: the ticker sees the idle epoch advance after the
+    // next turn is already running.
     thread::sleep(Duration::from_secs(3));
     send_claude_hook(
         &team_machine_home,
@@ -790,13 +753,9 @@ while IFS= read -r line; do
 done
 "#;
 
-/// The escape hatch on the duplicate suppression above.
-///
-/// An urgent send is asking for an interrupt, not for the words. Its first copy
-/// can sit unread in a composer for the rest of a long turn, so matching text
-/// must not swallow the escalation — that would drop the only part of it that
-/// mattered. It is also the one way a sender can deliberately put the same
-/// words in twice.
+/// the escape hatch on the duplicate suppression above. an urgent send asks for an interrupt, not for
+/// the words: its first copy can sit unread in a composer for a long turn, so matching text must not
+/// swallow the escalation. it is also the one way a sender can deliberately put the same words in twice.
 #[test]
 fn an_urgent_resend_is_never_suppressed_as_a_duplicate() {
     let tmp = tempfile::Builder::new()
@@ -895,11 +854,9 @@ fn an_urgent_resend_is_never_suppressed_as_a_duplicate() {
     );
 }
 
-/// one client identity must reach the harness once, however many routes carry
-/// it. these tests overlap the two real routes (a direct control-socket send,
-/// the way the daemon injects, and the wrapper's idle mail nudge draining the
-/// durable row the same identity was held under) in both orders, with
-/// synthetic text.
+/// one client identity must reach the harness once, however many routes carry it. these tests overlap
+/// the two real routes (a direct control-socket send and the wrapper's idle mail nudge draining the
+/// held row) in both orders, with synthetic text.
 struct DuplicateDeliveryRig {
     _tmp: tempfile::TempDir,
     _daemon: Daemon,
@@ -973,8 +930,6 @@ with open(os.environ["PROBE_OUT"], "wb") as out:
         send_claude_hook(&self.home, &self.session_id, event, prompt);
     }
 
-    /// hold a send under its client identity, the way the daemon does when the
-    /// target is not ready to take it.
     fn hold(&self, seq: u64, body: &str, client_message_id: &str) {
         let dir = self.scope_dir.join("mailbox").join(&self.session_id);
         fs::create_dir_all(&dir).expect("create mailbox dir");
@@ -997,8 +952,6 @@ with open(os.environ["PROBE_OUT"], "wb") as out:
         .expect("write held message");
     }
 
-    /// a direct send over the wrapper's control socket, exactly the request
-    /// the daemon's injector writes. returns the wrapper's one-line reply.
     fn direct_send(&self, text: &str, client_message_id: &str) -> String {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(
@@ -1075,8 +1028,6 @@ fn a_direct_send_of_an_identity_the_nudge_awaits_an_acknowledgement_for_is_not_w
     let id = "local:cli:duplicate-nudge-first:1";
     rig.hook("UserPromptSubmit", Some("existing busy turn"));
     rig.hold(1, marker, id);
-    // a zero-width idle edge puts the nudge's write behind a running turn, so
-    // its acknowledgement stays outstanding (the production shape).
     rig.hook("Stop", None);
     rig.hook("UserPromptSubmit", Some("next turn already running"));
     rig.wait_for_marker(marker, 1, "mail nudge");
@@ -1093,8 +1044,6 @@ fn a_direct_send_of_an_identity_the_nudge_awaits_an_acknowledgement_for_is_not_w
         "a direct send wrote an identity the nudge already had in flight",
     );
 
-    // the harness acknowledges the nudge's prompt: the row is consumed and
-    // the identity is delivered for good.
     let delivered = rig.received();
     let raw = String::from_utf8_lossy(&delivered).to_string();
     let prompt = raw

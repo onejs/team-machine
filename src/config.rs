@@ -872,14 +872,10 @@ struct GlobalConfigSources {
 }
 
 impl Config {
-    /// Load `~/.team-machine/config/config.yaml` if present, else return defaults.
-    /// Env overrides applied last so callers can short-circuit.
     pub fn load() -> Result<Self> {
         Self::load_with_artifact_overrides(&ArtifactConfigOverrides::default())
     }
 
-    /// Load global config plus a project `.team-machine/config.yaml`, if one is
-    /// found by walking up from `cwd` to the repo root.
     pub fn load_for_cwd(cwd: &Path) -> Result<Self> {
         Self::load_for_cwd_with_artifact_overrides(cwd, &ArtifactConfigOverrides::default())
     }
@@ -912,7 +908,6 @@ impl Config {
             .as_ref()
             .map(|engine| engine.value.worktree.clone())
             .unwrap_or_default();
-        // stamp before reading so an edit that races the parse invalidates it.
         let sources = cwd.is_none().then(|| GlobalConfigSources {
             tree: tree.stamp.clone(),
             worktree: worktree.clone(),
@@ -981,7 +976,6 @@ impl Config {
         {
             merge_json(&mut value, project);
         }
-        // managed values override only the fields they explicitly configure.
         merge_json(
             &mut value,
             serde_json::json!({
@@ -1003,9 +997,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Persist *only* the `tunnel` key back to `~/.team-machine/config/config.yaml`,
-    /// preserving every other configured value. We deliberately do NOT
-    /// round-trip the whole `Config`: doing so would freeze the resolved defaults.
+    /// persist only the `tunnel` key; round-tripping the whole `Config` would freeze resolved defaults.
     pub fn save_tunnel(&self) -> Result<()> {
         update_global_config(|_, object| {
             match &self.tunnel {
@@ -1031,7 +1023,6 @@ impl Config {
         })
     }
 
-    /// The model URI the `resume` matcher uses; empty turns the matcher off.
     pub fn resume_model_uri(&self) -> String {
         self.resume
             .model
@@ -1058,9 +1049,7 @@ pub fn save_speech_config(speech: SpeechConfig) -> Result<SpeechConfig> {
     load_speech_config()
 }
 
-/// merge the mappings of a YAML preferences file into this machine's
-/// `settings.json`, leaving every other key alone. the merged result must still
-/// parse as a `Config`, otherwise nothing is written. returns the top-level keys applied.
+/// the merged result must still parse as a `Config`, otherwise nothing is written; returns the top-level keys applied.
 pub fn apply_global_config_yaml(file: &Path) -> Result<Vec<String>> {
     let text = fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let overlay: Json =
@@ -1116,11 +1105,7 @@ fn parse_config_bytes(path: &Path, bytes: &[u8]) -> Result<Json> {
     Ok(value)
 }
 
-/// a global or project JSON read during wrapper initialization runs off the
-/// initializing thread; an external volume that stops responding fails with
-/// its path instead of holding the spawn silence budget with no progress. a
-/// blocked kernel call cannot be cancelled; the worker exits when it returns
-/// or when the wrapper exits.
+/// runs off the initializing thread so an unresponsive external volume fails with its path instead of consuming the spawn silence budget; a blocked kernel call cannot be cancelled, so the worker exits when it returns.
 fn bounded_startup_read(path: &Path, silence: Duration) -> Result<std::io::Result<Vec<u8>>> {
     let owned = path.to_path_buf();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1130,7 +1115,6 @@ fn bounded_startup_read(path: &Path, silence: Duration) -> Result<std::io::Resul
     match receiver.recv_timeout(silence) {
         Ok(read) => Ok(read),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // derive the volume without querying the same filesystem that stalled.
             let volume = path
                 .strip_prefix("/Volumes")
                 .ok()
@@ -1242,7 +1226,6 @@ fn resolve_config_cwd(cwd: &Path) -> Result<PathBuf> {
             if crate::diag::startup_operation("config_git_file", &marker, || marker.is_file()) {
                 let primary = crate::scope::primary_root(dir)
                     .with_context(|| format!("resolve primary checkout for {}", dir.display()))?;
-                // submodules also have a .git file but are their own primary checkout.
                 if !crate::bundle::is_same_dir(&primary, dir) {
                     return Ok(primary);
                 }
@@ -1286,7 +1269,6 @@ fn project_config_path_uncached(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// this machine's own settings, `~/.team-machine/settings.json`
 pub fn config_path() -> Result<PathBuf> {
     crate::tree::local_settings_path()
 }
@@ -1431,7 +1413,6 @@ fn write_settings(path: &Path, settings: &Json) -> Result<()> {
     Ok(())
 }
 
-/// change this machine's `settings.json`; the result must still parse as a `Config`.
 fn update_global_config<T>(
     update: impl FnOnce(&Path, &mut serde_json::Map<String, Json>) -> Result<T>,
 ) -> Result<T> {
@@ -1447,17 +1428,9 @@ fn update_global_config<T>(
     })
 }
 
-/// Resolution of a `resume.model` URI into a concrete matcher plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatcherPlan {
-    /// Run a provider CLI headless.
-    Sidecar {
-        /// The CLI binary (e.g. "claude" or "codex").
-        cli: String,
-        /// Extra args (e.g. ["--model", "haiku"]).
-        args: Vec<String>,
-    },
-    /// Call the provider API directly.
+    Sidecar { cli: String, args: Vec<String> },
     Api { provider: String, model: String },
 }
 
@@ -1488,8 +1461,6 @@ pub fn resolve_model_uri(uri: &str) -> Result<MatcherPlan> {
         });
     }
 
-    // Strip the canonical `api://` prefix; bare `<provider>/<model>` is also
-    // accepted for backwards compatibility.
     let body = uri
         .strip_prefix("api://")
         .or_else(|| uri.strip_prefix("api:"))
@@ -1515,8 +1486,7 @@ mod tests {
 
     #[test]
     fn startup_json_read_names_a_blocked_file_instead_of_stalling() {
-        // a fifo with no writer blocks the open inside fs::read the way a
-        // hung external volume blocked config_project_yaml on stowe-64.
+        // a fifo with no writer blocks the open inside fs::read like a hung external volume.
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("config.json");
         use std::os::unix::ffi::OsStrExt;
@@ -1530,7 +1500,6 @@ mod tests {
             "names the blocked path: {message}"
         );
         assert!(start.elapsed() < Duration::from_secs(1));
-        // release the worker blocked in open so the test leaves no thread behind.
         let _writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
     }
 }

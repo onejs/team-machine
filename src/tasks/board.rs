@@ -29,16 +29,6 @@ fn private_path(category: &str, key: impl Serialize) -> Result<PathBuf> {
     Ok(dir.join(format!("{hash}.json")))
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))?,
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
-}
-
 fn write_json(path: &Path, value: impl Serialize) -> Result<()> {
     paths::atomic_write_private(path, &serde_json::to_vec(&value)?)
 }
@@ -54,7 +44,7 @@ fn inbox_path(record: &SessionRecord) -> Result<PathBuf> {
 }
 
 pub(crate) fn inbox_task(record: &SessionRecord) -> Result<Option<String>> {
-    Ok(match read_json(&inbox_path(record)?)? {
+    Ok(match crate::paths::read_json_opt(&inbox_path(record)?)? {
         Some(InboxOverride::Lane(task)) => Some(task),
         Some(InboxOverride::Off) => None,
         None => crate::delivery::agent_inbox(record)?.and_then(|inbox| inbox.task),
@@ -65,9 +55,9 @@ pub(crate) fn inherit_inbox_override(from: &SessionRecord, to: &SessionRecord) -
     if from.project_id != to.project_id || reader_name(from) == reader_name(to) {
         return Ok(());
     }
-    if let Some(value) = read_json::<InboxOverride>(&inbox_path(from)?)? {
+    if let Some(value) = crate::paths::read_json_opt::<InboxOverride>(&inbox_path(from)?)? {
         let path = inbox_path(to)?;
-        if read_json::<InboxOverride>(&path)?.is_none() {
+        if crate::paths::read_json_opt::<InboxOverride>(&path)?.is_none() {
             write_json(&path, value)?;
         }
     }
@@ -728,7 +718,7 @@ pub(crate) fn show(lane: &str, json: bool, peek: bool, full: bool) -> Result<i32
     let reader = reader(None)?;
     let path = private_path("readers", (&lane, &reader))?;
     let _lock = crate::session_id::FileLock::acquire(&path.with_extension("lock"))?;
-    let seen = read_json::<Cursor>(&path)?.unwrap_or_default();
+    let seen = crate::paths::read_json_opt::<Cursor>(&path)?.unwrap_or_default();
     let (next, changes, claims) = observe(&dir, &lane, &reader, &seen, None)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&changes)?);
@@ -766,8 +756,8 @@ fn load_watch_cursor(
     reported_path: &Path,
     initial: Option<&Cursor>,
 ) -> Result<Cursor> {
-    let current = read_json::<Cursor>(readers_path)?;
-    let mut seen = read_json::<Cursor>(reported_path)?.unwrap_or_default();
+    let current = crate::paths::read_json_opt::<Cursor>(readers_path)?;
+    let mut seen = crate::paths::read_json_opt::<Cursor>(reported_path)?.unwrap_or_default();
     let state_source = match (modified_time(readers_path), modified_time(reported_path)) {
         (Some(read_at), Some(reported_at)) if read_at > reported_at => std::cmp::Ordering::Greater,
         (Some(read_at), Some(reported_at)) if reported_at > read_at => std::cmp::Ordering::Less,
@@ -859,8 +849,8 @@ pub(crate) fn watch(lane: &str, reader: &str, done: usize, digest_ms: u64) -> Re
         RecursiveMode::NonRecursive,
     )?;
     let initial = match (
-        read_json::<Cursor>(&path)?,
-        read_json::<Cursor>(&reported_path)?,
+        crate::paths::read_json_opt::<Cursor>(&path)?,
+        crate::paths::read_json_opt::<Cursor>(&reported_path)?,
     ) {
         (None, None) => Some(observe(&dir, &lane, reader, &Cursor::new(), Some(&author))?.0),
         _ => None,

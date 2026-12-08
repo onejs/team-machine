@@ -9,12 +9,9 @@ const statValue = style(textSize[5], { fontWeight: '600', fontVariant: 'tabular-
 
 const card = style(column, {
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderColor: IS_MACOS ? 'var(--color4)' : 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
-  backgroundColor: IS_MACOS ? 'transparent' : 'light-dark(#ffffff, #141519)',
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.055))',
   padding: 'var(--c-space-3) var(--c-space-4)',
   gap: 'var(--c-space-3)',
-  borderStyle: 'solid',
 })
 
 const headline = style(row, { alignItems: 'flex-end', gap: 'var(--c-space-4)' })

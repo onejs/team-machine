@@ -102,7 +102,6 @@ fn owning_machine_lookup_reports_live_archive_absent_and_unknown() {
                 .contains("unreadable session record")
         );
 
-        // a known match remains conclusive even beside an unreadable record.
         let (output, value) = inspect(home.path(), "lt-fixture");
         assert!(output.status.success(), "{output:?}");
         assert_eq!(value["status"], "found");
@@ -151,7 +150,6 @@ fn repair_ages_a_stale_orphan_but_leaves_a_fresh_pending_alone() {
         "the file carries the canonical outcome"
     );
 
-    // a launch that may still be running stays unsettled.
     let fresh = write_pending_receipt(home.path(), "lt-fresh", false);
     let (output, value) = inspect_with(home.path(), "lt-fresh", true);
     assert!(output.status.success(), "{output:?}");
@@ -160,7 +158,6 @@ fn repair_ages_a_stale_orphan_but_leaves_a_fresh_pending_alone() {
     assert_eq!(value["resolve"], "tm show lt-fresh");
     assert_eq!(fs::read(&fresh).unwrap(), br#"{"state":"pending"}"#);
 
-    // inspecting a token that never arrived mints no receipt.
     let (output, value) = inspect_with(home.path(), "lt-never-seen", true);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(value["status"], "absent");
@@ -212,11 +209,8 @@ fn show_token_resolves_a_callers_receipt_to_the_targets_real_record() {
     }).to_string()).unwrap();
     let server = std::thread::spawn(move || {
         use std::os::fd::AsRawFd;
-        // a stray connect-and-close (an ephemeral-port collision on a shared
-        // box, not the lookup: `tm show` opens exactly one connection and
-        // sends its POST on it) must not fail the suite. skip a bounded
-        // number of empty arrivals; the first connection carrying bytes is
-        // the lookup and keeps every strict assertion below.
+        // a stray connect-and-close (ephemeral-port collision on a shared box) must not fail the suite:
+        // skip a bounded number of empty arrivals; the first connection carrying bytes is the lookup.
         let mut request = Vec::new();
         let mut skipped_empty = 0;
         let mut stream = loop {
@@ -286,11 +280,9 @@ fn show_token_resolves_a_callers_receipt_to_the_targets_real_record() {
     assert!(!home.path().join("machine.json").exists());
 }
 
-/// Serve `answers` in order to launch-lookup POSTs, collecting each request
-/// body. Every response closes its connection, so one request arrives per
-/// connection; a stray connect-and-close is skipped like the single-shot mock
-/// above. The server ends after the last answer: any further lookup fails to
-/// connect instead of hanging the suite.
+/// serve `answers` in order to launch-lookup POSTs, collecting each request body. every response
+/// closes its connection; the server ends after the last answer so a further lookup fails to connect
+/// instead of hanging the suite.
 fn lookup_mock(
     listener: std::net::TcpListener,
     answers: Vec<Value>,
@@ -338,7 +330,6 @@ fn lookup_response_mock(
                     assert!(skipped_empty <= 2, "too many empty arrivals");
                     continue;
                 }
-                // the first bytes already arrived; continue the request from them.
                 let mut request = first[..n].to_vec();
                 let mut buffer = [0; 4096];
                 while !request.windows(4).any(|part| part == b"\r\n\r\n") {
@@ -420,7 +411,6 @@ fn point_home_at_mock_daemon(home: &Path) -> std::net::TcpListener {
 #[test]
 fn show_token_settles_a_window_closed_absence_and_rewrites_the_origin_receipt() {
     let home = tempfile::tempdir().unwrap();
-    // the stuck shape: a legacy receipt with no stamp, saved long ago.
     let receipt = write_caller_receipt(home.path(), "lt-stuck", None);
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     fs::File::options()
@@ -439,8 +429,6 @@ fn show_token_settles_a_window_closed_absence_and_rewrites_the_origin_receipt() 
         ],
         seen_tx,
     );
-    // a plain read, no --repair: read-only first, then the same settling
-    // round trip repair makes once the window has closed.
     let (output, value) = inspect_with(home.path(), "lt-stuck", false);
     server.join().unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -460,8 +448,6 @@ fn show_token_settles_a_window_closed_absence_and_rewrites_the_origin_receipt() 
     assert_eq!(settled["machine"], "stowe-64");
     assert!(!home.path().join("launch-attempts/lt-stuck.json").exists());
 
-    // the rewrite settles later reads locally: the mock is gone, yet the
-    // same plain read still reports the terminal outcome.
     let (output, value) = inspect_with(home.path(), "lt-stuck", false);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(value["status"], "absent");

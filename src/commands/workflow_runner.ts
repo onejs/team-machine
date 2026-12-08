@@ -10,8 +10,7 @@ let nextId = 0;
 let start: (message: any) => void;
 const ready = new Promise<any>((resolve) => { start = resolve; });
 const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const standing = process.env.TM_STANDING_SCRIPT === '1';
-delete process.env.TM_STANDING_SCRIPT;
+const standing = process.argv.includes('--standing');
 if (!standing) lines.on('line', (line: string) => {
   const message = JSON.parse(line);
   if (message.start) return start(message);

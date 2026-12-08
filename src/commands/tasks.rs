@@ -1,12 +1,4 @@
-//! `tm task …`, the durable, git-friendly work unit
-//! (`plans/tasks-feature.md`). In a Git project, each task is stored as a
-//! markdown blob behind `refs/team-machine/tasks/<id>` during edits, and in the
-//! `refs/team-machine/task-archive` tree when compacted, with a cache under the
-//! Git common directory. Tasks travel through Git and never dirty the source
-//! worktree.
-//!
-//! Writes go through `crate::tasks`, the one implementation the daemon REST
-//! routes also use (DRY). Task list and show read through the local daemon.
+//! `tm task …` (`plans/tasks-feature.md`). tasks live behind `refs/team-machine/tasks/<id>` (or `task-archive` when compacted) with a cache under the git common dir, so they never dirty the worktree. writes go through `crate::tasks`, shared with the daemon REST routes; list and show read through the local daemon.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -48,8 +40,7 @@ pub fn run(request: TaskRequest) -> Result<i32> {
         } => tasks::board::watch(&lane, &reader, done, digest_ms),
         TaskRequest::Slots(args) => crate::task_slots::run(args),
         TaskRequest::Publish { id, json } => {
-            // the daemon resolves the id the same way (project lane first,
-            // then global, prefixes expanded), so send the original id.
+            // the daemon resolves the id the same way (project lane first, then global, prefixes expanded).
             let cwd = std::env::current_dir().context("resolve current dir")?;
             let client = crate::commands::federated::DaemonClient::load()?;
             let mut url = reqwest::Url::parse("http://localhost/api/tasks/").expect("static URL");
@@ -89,9 +80,6 @@ pub fn run(request: TaskRequest) -> Result<i32> {
             let count = crate::task_store_local::import(snapshot.as_deref())?;
             println!("initialized the local task store with {count} exported records");
             Ok(0)
-        }
-        TaskRequest::CloudWrites { paused, confirm } => {
-            crate::commands::cloud_spend::task_writes(paused, confirm.as_deref())
         }
         TaskRequest::ArchiveClosed => {
             let cwd = std::env::current_dir()?;
@@ -210,7 +198,6 @@ struct TaskPublishReceipt {
     published: bool,
 }
 
-/// Parse a `--priority` value: a name (none/low/med/high/urgent) or 0..4.
 fn parse_priority(value: &str) -> Result<u8> {
     let v = value.trim().to_ascii_lowercase();
     Ok(match v.as_str() {
@@ -234,8 +221,6 @@ fn priority_label(priority: Option<u8>) -> &'static str {
     }
 }
 
-/// Resolve the acting session for `--claim`/`--link`: an explicit id/alias,
-/// else the calling agent's `$TM_SESSION`.
 fn resolve_session(explicit: Option<String>) -> Result<String> {
     if let Some(id) = explicit {
         return session::resolve_id(&id);
@@ -245,8 +230,7 @@ fn resolve_session(explicit: Option<String>) -> Result<String> {
     session::resolve_id(&id)
 }
 
-/// slots launch a series at its `effort:` label, so an unknown level is refused
-/// here rather than stopping that lane's launches later.
+/// slots launch a series at its `effort:` label, so an unknown level is refused here rather than stopping the lane's launches later.
 fn check_effort_labels(labels: &[String]) -> Result<()> {
     let levels: Vec<&str> = labels
         .iter()
@@ -296,9 +280,6 @@ fn create(
     } else {
         tasks::project_dir_for_create(&cwd, parent.as_deref())?
     };
-    // a project create carries the caller's cwd the way updates and links
-    // do, byte-encoded on unix when it is not utf-8; a global create sends
-    // no caller directory.
     let mut request = if global {
         serde_json::json!({})
     } else {
@@ -337,7 +318,6 @@ fn create(
         })?;
     let (response, publication) = match response {
         LinkResponse::Receipt { task, publication } => (task, Some(publication)),
-        // a daemon that predates receipts ignores the opt-in
         LinkResponse::Legacy(task) => (task, None),
     };
     let mut record = response.record;
@@ -347,25 +327,19 @@ fn create(
     } else {
         println!("created {} — {}", record.id, record.title);
     }
-    // the lane is already resolved locally, so an unknown or missing receipt
-    // reads its refs there as before.
     if publication_pending(publication.as_ref(), || {
         tasks::task_publication_pending(&dir, &record.id)
     }) {
         print_queued_note(&record.id);
     }
-    // Own output first: sync notices (other tasks' push/fetch trouble) flush
-    // to stderr only after the `created` line above.
+    // own output first: sync notices flush to stderr after the `created` line.
     tasks::flush_task_sync_notices();
     Ok(0)
 }
 
-/// one lane `tm task list` reads.
 #[derive(Clone)]
 enum ListRead {
-    /// the current directory's project, read the way a command reads its own lane.
     Current(PathBuf, String),
-    /// a configured project's lane.
     Other(PathBuf, crate::projects::ProjectRecord),
     Global(PathBuf),
 }
@@ -378,7 +352,6 @@ impl ListRead {
         }
     }
 
-    /// the lane's directory and the tasks `filter` keeps.
     fn records(&self, filter: &tasks::TaskFilter) -> Result<(PathBuf, Vec<TaskRecord>)> {
         match self {
             ListRead::Current(cwd, project_id) => {
@@ -466,9 +439,7 @@ fn list(
     let path = format!("{}?{}", url.path(), url.query().expect("task query"));
     if output != crate::cli::TaskListOutput::Text {
         let mut listing = request_task_list::<serde_json::Value>(&path)?;
-        // a partial listing must never print an array: `[]` reads as an empty
-        // queue to a caller that ignores stderr. stdout stays empty and the
-        // exit code says the answer is incomplete.
+        // a partial listing must never print an array: `[]` reads as an empty queue to a caller that ignores stderr.
         if listing.partial {
             return Ok(1);
         }
@@ -506,8 +477,7 @@ fn list(
     }
     if tasks.is_empty() {
         println!("no tasks");
-        // --global reads as "everywhere" but is the global lane only;
-        // say where matching project tasks are instead of a bare empty list.
+        // `--global` is the global lane only; say where matching project tasks are instead of a bare empty list.
         if let Some(elsewhere) = listing.other_project_count
             && elsewhere > 0
         {
@@ -644,7 +614,6 @@ struct ListFreshness {
     note: String,
 }
 
-/// The ordered lane reads used by the daemon list endpoint.
 pub(crate) struct TaskListing {
     pub tasks: Vec<TaskRecord>,
     pub dirs: Vec<PathBuf>,
@@ -677,9 +646,7 @@ pub(crate) fn read_task_list(
     filter: tasks::TaskFilter,
 ) -> Result<TaskListing> {
     let reads = list_reads(cwd, all_projects, global)?;
-    // a blocked or open status is derived from blockers below, so the lanes
-    // only drop what that derivation cannot change. every other lane task stays
-    // in its parse cache instead of being copied for each listing.
+    // blocked or open status derives from blockers below, so the lanes drop only what that derivation cannot change.
     let candidates = tasks::TaskFilter {
         status: filter
             .status
@@ -687,10 +654,7 @@ pub(crate) fn read_task_list(
         ..filter.clone()
     };
     let (mut tasks, dirs, mut errors) = read_listing_lanes(&reads, candidates.clone());
-    // each lane filtered with `candidates` before `merge_copies`, so a stale
-    // copy in one lane can survive while a newer closed or relabeled copy in
-    // another lane was dropped. re-read those candidate ids unfiltered across
-    // the same lanes so `merge_copies` folds every copy before `filter.keep`.
+    // a stale copy in one lane can survive while a newer closed copy in another was filtered out: re-read those candidate ids unfiltered so `merge_copies` folds every copy before `filter.keep`.
     if reads.len() >= 2 && !tasks.is_empty() && !candidates.keeps_everything() {
         let ids: std::collections::BTreeSet<String> =
             tasks.iter().map(|task| task.id.clone()).collect();
@@ -779,8 +743,6 @@ fn read_listing_lanes(reads: &[ListRead], filter: tasks::TaskFilter) -> ListingL
 }
 
 fn list_reads(cwd: &Path, all_projects: bool, global: bool) -> Result<Vec<ListRead>> {
-    // every lane read goes through one parallel pass, so the command costs its
-    // slowest lane and any lane that lingers is named on stderr.
     let mut reads: Vec<ListRead> = Vec::new();
     if !global {
         let current = crate::projects::ProjectRecord::derive(cwd, None);
@@ -842,8 +804,7 @@ impl ListRead {
             std::sync::Arc<std::sync::Mutex<Snapshot>>,
         >;
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-        // keyed by the lane, not the caller's directory: every worktree of a
-        // project reads the same lane and must share one snapshot of it.
+        // keyed by the lane, not the caller's directory: every worktree of a project shares one snapshot.
         let (key, dir, git_root) = match self {
             ListRead::Current(cwd, project) => {
                 let (dir, git) = tasks::project_read_dir(cwd);
@@ -870,7 +831,6 @@ impl ListRead {
             }
             cache.entry(key).or_default().clone()
         };
-        // serialize cold reads of the same lane so a burst shares one rebuild.
         let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = tasks::dependency_lane_stamp(&dir, git_root);
         if let Some((seen, snapshot)) = cached.as_ref()
@@ -978,9 +938,7 @@ fn select_task_dependencies(
     records
 }
 
-/// a configured project's tasks `filter` keeps, from canonical refs merged
-/// with its cache, read-only; a wiped or never-run cache must not read as
-/// absent tasks. a Git lane answers a filtered read from its read index.
+/// read-only, from canonical refs merged with the cache; a wiped cache must not read as absent tasks.
 fn project_lane_records(
     project: &crate::projects::ProjectRecord,
     filter: &tasks::TaskFilter,
@@ -997,7 +955,6 @@ fn project_lane_records(
     }
 }
 
-/// one place assignments live: the global store or a project's task lane.
 #[derive(Clone)]
 enum TaskLane {
     Global(PathBuf),
@@ -1014,7 +971,6 @@ impl TaskLane {
         }
     }
 
-    /// this lane's copies of the named tasks, whatever their state.
     fn records_with_ids(
         &self,
         ids: &std::collections::BTreeSet<String>,
@@ -1039,13 +995,10 @@ impl TaskLane {
     }
 }
 
-/// every configured lane plus a worker's launch project, each once.
 fn task_lanes(cwd: &Path, tolerate_unreadable: bool) -> Result<Vec<TaskLane>> {
     let global = crate::tasks::global_tasks_dir()?;
     let own = crate::projects::ProjectRecord::derive(cwd, None);
-    // skipping an unreadable project is only for other projects: when Git
-    // rejects the checkout the session sits in, its own lane would read as an
-    // empty cache and hide the tasks it holds.
+    // skipping an unreadable project is only for other projects: when git rejects the session's own checkout, its lane would read as an empty cache and hide the tasks it holds.
     if tolerate_unreadable && own.git_root.is_none() && crate::scope::in_git_project(cwd) {
         anyhow::bail!(
             "git rejected the checkout {} this session works in, so its tasks cannot be read; fix git there (ownership, safe.directory, mount) and finish again; nothing was finished",
@@ -1069,8 +1022,6 @@ fn task_lanes(cwd: &Path, tolerate_unreadable: bool) -> Result<Vec<TaskLane>> {
     Ok(lanes)
 }
 
-/// open tasks claimed by or assigned to any of `holders` (ids or slugs), across
-/// every lane a session in `cwd` reads. an unreadable project is skipped.
 pub(crate) fn open_tasks_held_by_any(holders: Vec<String>, cwd: &Path) -> Result<Vec<TaskRecord>> {
     open_tasks_held_by_in(
         &tasks::TaskFilter {
@@ -1088,14 +1039,12 @@ pub(crate) fn open_tasks_held_by_any(holders: Vec<String>, cwd: &Path) -> Result
     )
 }
 
-/// open work still held at finish, or whose last claim was released by this
-/// session. an outstanding claim gets the settle window to clear.
+/// an outstanding claim gets the settle window to clear.
 pub(crate) fn open_tasks_for_finish(
     record: &crate::session::SessionRecord,
     check_steps: bool,
 ) -> Result<Vec<TaskRecord>> {
     let lanes = task_lanes(Path::new(&record.cwd), true)?;
-    // a series keeps its slug assignment and session history when its lease is released.
     let holds = held_tasks_filter(&record.id, check_steps);
     let mut candidates = holds.clone();
     candidates.released_by = Some(record.id.clone());
@@ -1204,12 +1153,9 @@ fn held_tasks_filter(session: &str, include_terminal: bool) -> tasks::TaskFilter
     }
 }
 
-/// how many times the finish guard re-reads still-held tasks before refusing:
-/// a concurrent local release lands in the cache mid-scan, so the first pass
-/// can be stale (t-mvpku1h7-1c170).
+/// a concurrent local release lands in the cache mid-scan, so the first pass can be stale.
 const HELD_SETTLE_ATTEMPTS: u32 = 4;
 
-/// pause between settle re-reads, bounding the extra wait on a genuine hold.
 const HELD_SETTLE_INTERVAL: Duration = Duration::from_secs(1);
 
 fn open_tasks_held_by_in(
@@ -1232,10 +1178,7 @@ fn open_tasks_held_by_in(
     if held.is_empty() {
         return Ok(held);
     }
-    // a lane's copy of a task can trail the release the session recorded in
-    // another lane's copy (a peer launch materializes the spawner's task in
-    // the worker's project, and each copy then takes its own writes). a task
-    // is held only when its copies, folded together, still hold it.
+    // a lane's copy can trail a release recorded in another lane's copy (a peer launch materializes the spawner's task in the worker's project): a task is held only when its folded copies still hold it.
     let mut held = if lanes.len() < 2 {
         held
     } else {
@@ -1243,9 +1186,6 @@ fn open_tasks_held_by_in(
             held.iter().map(|task| task.id.clone()).collect();
         reread_held(lanes, tolerate_unreadable, holds, &ids)?
     };
-    // a concurrent local release lands in the cache while finish scans, so a
-    // still-held id is re-read before it refuses: only a hold that survives
-    // the window is real.
     for _ in 0..settle_attempts {
         if !held.iter().any(&refuses) {
             return Ok(held);
@@ -1259,9 +1199,6 @@ fn open_tasks_held_by_in(
     Ok(held)
 }
 
-/// re-read the named tasks in every lane and keep the ones still held: the
-/// copies are folded again, so a release that landed since the last read
-/// clears the hold instead of refusing on it.
 fn reread_held(
     lanes: &[TaskLane],
     tolerate_unreadable: bool,
@@ -1282,7 +1219,6 @@ fn reread_held(
         .collect())
 }
 
-/// how long a lane read runs before a note names the lanes still being read.
 const LANE_READ_NOTE_AFTER: Duration = Duration::from_secs(3);
 
 impl LaneLabel for TaskLane {
@@ -1291,11 +1227,7 @@ impl LaneLabel for TaskLane {
     }
 }
 
-/// read every lane for the finish guard. a finishing session reads each
-/// configured project, and one project whose Git is slow or wedged (for example, when it has
-/// thousands of packs) held every other session's finish for minutes
-/// and then failed it. a bounded read waits [`tasks::lane_read_deadline`] per lane
-/// and refuses unknown ownership; a strict read waits for every lane.
+/// one project whose git is slow or wedged (thousands of packs) once held every other session's finish for minutes. a bounded read waits [`tasks::lane_read_deadline`] per lane and refuses unknown ownership; a strict read waits for every lane.
 fn read_held_lanes<T: Send + 'static>(
     lanes: &[TaskLane],
     tolerate_unreadable: bool,
@@ -1317,7 +1249,6 @@ fn read_held_lanes<T: Send + 'static>(
     Ok(out)
 }
 
-/// something a bounded lane read can name in a note.
 trait LaneLabel {
     fn lane_label(&self) -> String;
 }
@@ -1334,10 +1265,7 @@ impl LaneLabel for (PathBuf, Option<String>) {
     }
 }
 
-/// read every lane at once on detached threads, results in lane order. a lane that
-/// misses the deadline (a dead volume, a hung git) returns an error naming the
-/// wait instead of holding the whole listing; its thread is abandoned and ends
-/// with the process. reads take no lane-sync lock.
+/// a lane that misses the deadline returns an error naming the wait; its thread is abandoned and ends with the process. reads take no lane-sync lock.
 fn read_lanes_bounded<I, T, F>(
     items: Vec<I>,
     filter: tasks::TaskFilter,
@@ -1444,13 +1372,7 @@ where
         .collect()
 }
 
-/// read every lane at once, results in lane order. a lane costs a pass over
-/// all of its tasks, so reading lanes one after another made a command's wall
-/// time the sum of every configured project; this makes it the slowest lane.
-/// a read that outlasts [`LANE_READ_NOTE_AFTER`] names the lanes still running
-/// on stderr every interval, so a slow disk or git shows which lane it is
-/// waiting on instead of silence. no deadline is added: the lane reads keep
-/// their own git bounds.
+/// reading lanes in parallel makes a command's wall time the slowest lane, not the sum. a read past [`LANE_READ_NOTE_AFTER`] names the lanes still running on stderr. no deadline: lane reads keep their own git bounds.
 fn read_lanes_in_parallel<I: Sync, T: Send>(
     items: &[I],
     label: impl Fn(&I) -> String + Sync,
@@ -1503,22 +1425,13 @@ fn read_lanes_in_parallel<I: Sync, T: Send>(
         .collect()
 }
 
-/// how long a lane's holder set answers background maintenance before the
-/// lane is read again.
 const HOLDER_MEMO_TTL: Duration = Duration::from_secs(20);
 
-/// whether the session holds an open assignment, for background maintenance
-/// that asks once per idle session on every pass. a lane read costs a stat and
-/// a parse per task file plus git ref scans, so each lane keeps its set of
-/// holders for [`HOLDER_MEMO_TTL`]; a pass over many sessions reads each lane
-/// once instead of once per session. an assignment made inside the window is
-/// seen on the next pass. command paths use [`open_tasks_held_by`], which
-/// always reads fresh.
+/// for background maintenance that asks once per idle session per pass: a lane read costs a stat and parse per task plus git ref scans, so each lane memoizes its holders for [`HOLDER_MEMO_TTL`]. command paths use [`open_tasks_held_by`], which reads fresh.
 pub(crate) fn holds_open_task_recent(session: &str, cwd: &Path) -> Result<bool> {
     type Holders = std::collections::HashSet<String>;
     type Memo = (Instant, std::sync::Arc<Holders>);
     static MEMO: OnceLock<Mutex<std::collections::HashMap<PathBuf, Memo>>> = OnceLock::new();
-    // the lock spans the read so concurrent passes share one scan.
     let mut memo = MEMO
         .get_or_init(Default::default)
         .lock()
@@ -1528,9 +1441,6 @@ pub(crate) fn holds_open_task_recent(session: &str, cwd: &Path) -> Result<bool> 
         let holders = match memo.get(&dir) {
             Some((at, holders)) if at.elapsed() < HOLDER_MEMO_TTL => holders.clone(),
             _ => {
-                // holders need status, assignees, claims, labels and owner
-                // status, all of which the lane read index keeps, so only
-                // changed tasks are merged instead of every task in the lane.
                 let open = lane.records_matching(&tasks::TaskFilter {
                     include_terminal: false,
                     bodies: false,
@@ -1557,12 +1467,7 @@ pub(crate) fn holds_open_task_recent(session: &str, cwd: &Path) -> Result<bool> 
     Ok(false)
 }
 
-/// The open tasks' assignees and claimants that are sessions which have ended,
-/// so an orphaned task reads as orphaned instead of owned (t-mv2s2dfv: a
-/// validator task sat open for hours under an exited owner). Liveness comes
-/// from the one fleet snapshot `tm list --all` reads. A session counts as ended
-/// only when its owner machine's projection is complete and does not show it
-/// live; an unreadable fleet or a stale owner proves nothing, so it is left out.
+/// so an orphaned task reads as orphaned. liveness comes from the fleet snapshot `tm list --all` reads; a session counts as ended only when its owner machine's projection is complete and does not show it live.
 fn ended_holders(tasks: &[ListTask]) -> std::collections::BTreeSet<String> {
     let candidates: std::collections::BTreeSet<&str> = tasks
         .iter()
@@ -1587,10 +1492,7 @@ fn ended_holders(tasks: &[ListTask]) -> std::collections::BTreeSet<String> {
         );
         return Default::default();
     };
-    // only the live record is read. an archived-record lookup walks every
-    // archive scope per holder (thousands of stats each), which made a cold
-    // `task list` spend seconds proving legacy holders ended. a holder with
-    // no live record and no owner prefix proves nothing and stays unflagged.
+    // only the live record is read: an archived lookup walks every archive scope per holder and made a cold `task list` take seconds.
     ended_from_snapshot(&snapshot, candidates, |id| {
         crate::session_move::moved_owner(id)
             .or_else(|| {
@@ -1602,14 +1504,10 @@ fn ended_holders(tasks: &[ListTask]) -> std::collections::BTreeSet<String> {
     })
 }
 
-/// how long the human listing waits for the fleet snapshot behind its
-/// ended-holder note. The note is advisory, so a daemon that is restarting,
-/// wedged or holding the request must not hold the listing of local records.
+/// the note is advisory, so a restarting or wedged daemon must not hold the listing of local records.
 const ENDED_HOLDER_BUDGET: Duration = Duration::from_secs(3);
 
-/// the fleet snapshot, or `None` when the daemon does not answer in `budget`.
-/// The whole lookup (daemon discovery, restart wait, request) runs off-thread
-/// so no stage can outlast the budget; an abandoned lookup ends with the process.
+/// the whole lookup runs off-thread so no stage outlasts the budget; an abandoned lookup ends with the process.
 pub(crate) struct PendingFleetSnapshot {
     started: std::time::Instant,
     budget: Duration,
@@ -1660,7 +1558,6 @@ fn start_fleet_snapshot_within(
                             )
                         })
                     });
-                    // an unbounded ended read lingers on the coordinator after the caller exits.
                     let sessions = client.get_json_with_timeout::<Vec<serde_json::Value>>(
                         &format!(
                             "/api/sessions?all=true&ended=false&recent_exited={recent_exited}&kind=all",
@@ -1729,9 +1626,7 @@ fn ended_from_snapshot<'a>(
         .filter(|row| row.get("state").and_then(serde_json::Value::as_str) == Some("complete"))
         .filter_map(|row| row.get("machine_id")?.as_str())
         .collect();
-    // machine completeness says the replica is caught up, not that the session
-    // window held every row: a truncated (or unreadable) window omits sessions
-    // it never listed, so only a listed, not-live row proves an end then.
+    // completeness says the replica is caught up, not that the session window held every row: a truncated window omits sessions it never listed.
     let whole_window = snapshot
         .get("truncated")
         .and_then(serde_json::Value::as_bool)
@@ -1777,8 +1672,6 @@ fn task_ended_holders(task: &ListTask, ended: &std::collections::BTreeSet<String
     gone
 }
 
-/// Say how fresh the listed data is (stderr, after the rows): the project
-/// lane's last fetch age, so a list never silently serves stale state.
 fn emit_freshness(freshness: &[ListFreshness]) {
     for item in freshness {
         use std::io::Write as _;
@@ -1787,9 +1680,7 @@ fn emit_freshness(freshness: &[ListFreshness]) {
     }
 }
 
-/// a finished worker's result lives on its session record, so the task shows it
-/// after the worker exits instead of leaving leads to chase the session.
-/// sessions on other machines or already pruned print nothing.
+/// a finished worker's result lives on its session record; sessions on other machines or pruned print nothing.
 fn print_session_outcome(session: &str) {
     let Ok(record) = crate::session::load_record(session) else {
         return;
@@ -1810,14 +1701,11 @@ fn print_session_outcome(session: &str) {
     }
 }
 
-/// whether the commit is reachable from origin/main in this checkout; `None`
-/// when the commit or ref is unknown here.
 fn commit_on_origin_main(cwd: &std::path::Path, commit: &str) -> Option<bool> {
     let status = std::process::Command::new("git")
         .args(["merge-base", "--is-ancestor", commit, "origin/main"])
         .current_dir(cwd)
-        // a commit linked from another repository is absent here; in a partial
-        // clone git would fetch it from the promisor for ~35s, then fail.
+        // a commit linked from another repository is absent here; in a partial clone git would fetch it from the promisor for ~35s, then fail.
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1830,11 +1718,7 @@ fn commit_on_origin_main(cwd: &std::path::Path, commit: &str) -> Option<bool> {
     }
 }
 
-/// Ancestry of every linked commit in one git pass instead of one
-/// `merge-base` process per commit: `rev-list --not <tip>` prints exactly
-/// the inputs that are not reachable from the tip, so an input absent from
-/// the output is on main. A failed batch (bad sha, unreadable graph) falls
-/// back to one `merge-base` per commit, keeping the old exact answers.
+/// `rev-list --not <tip>` prints exactly the inputs not reachable from the tip, so one git pass replaces a `merge-base` per commit. a failed batch falls back to `merge-base` per commit.
 fn commits_on_origin_main(
     cwd: &std::path::Path,
     commits: &[String],
@@ -1898,9 +1782,7 @@ fn commits_on_origin_main(
     }
     if batch_ok {
         for commit in commits {
-            // rev-list prints full lowercase shas, so only full shas can be
-            // decided by set membership in its output; legacy abbreviated
-            // commit links resolve through merge-base.
+            // rev-list prints full shas, so only full shas decide by set membership; abbreviated links resolve through merge-base.
             let on_main = if tasks::is_full_commit_sha(commit) {
                 Some(!off_main.contains(&commit.to_ascii_lowercase()))
             } else {
@@ -1916,27 +1798,16 @@ fn commits_on_origin_main(
     out
 }
 
-/// How a linked commit relates to origin/main, following an authoritative
-/// landing rewrite when the authored object itself is no longer an ancestor.
-/// An unreadable or missing identity keeps the plain answer; it never invents
-/// membership.
+/// follows an authoritative landing rewrite when the authored object is no longer an ancestor. an unreadable or missing identity keeps the plain answer and never invents membership.
 enum LandingStatus {
     Unknown,
     NotOnMain,
     OnMain,
-    /// the authored commit is retained off-main while its mapped rewrite is
-    /// on main. the original sha stays the stored provenance.
-    MappedOnMain {
-        landed: String,
-        kind: String,
-    },
+    MappedOnMain { landed: String, kind: String },
 }
 
 fn landing_status(cwd: &std::path::Path, commit: &str, on_main: Option<bool>) -> LandingStatus {
-    // resolve_original only answers when the mapped landing sits behind the
-    // tip, so a positive here is membership, not a guess. identity upgrades a
-    // definite non-ancestor only; an unknown ref stays unknown, exactly as
-    // before (in particular a checkout without origin/main prints no claim).
+    // identity upgrades a definite non-ancestor only; an unknown ref stays unknown (a checkout without origin/main prints no claim).
     match on_main {
         Some(true) => LandingStatus::OnMain,
         Some(false) => match crate::source_identity::resolve_original(cwd, commit) {
@@ -1957,8 +1828,7 @@ struct ShowTask {
     body: String,
 }
 
-/// Publication state a daemon reports for a write it applied. Only a
-/// publish acknowledgement establishes remote acceptance; none of these does.
+/// only a publish acknowledgement establishes remote acceptance.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PublicationState {
@@ -1975,8 +1845,6 @@ struct PublicationReceipt {
     state: PublicationState,
 }
 
-/// `POST /api/task-updates`: the receipt shape when the daemon honors the
-/// opt-in, else the bare record list of an older daemon.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum UpdateResponse {
@@ -1987,7 +1855,6 @@ enum UpdateResponse {
     Legacy(Vec<ShowTask>),
 }
 
-/// `POST /api/tasks/{id}/link` and `POST /api/tasks`, same two shapes.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum LinkResponse {
@@ -2013,7 +1880,6 @@ struct ShowResponse {
 const SHOW_LINE_CHARS: usize = 300;
 const SHOW_SECTION_BYTES: usize = 4096;
 
-// bounds one text section: long lines are cut and the section stops at the byte cap.
 fn bounded_text(text: &str) -> String {
     let mut out = String::new();
     let mut shortened = 0usize;
@@ -2163,7 +2029,6 @@ fn show(id: String, json: bool, all: bool, full: bool, no_notes: bool) -> Result
     }
     if !record.commits.is_empty() {
         println!("commits:   {}", record.commits.join(", "));
-        // one git pass for every linked commit, not one process each.
         let membership = commits_on_origin_main(&cwd, &record.commits);
         for commit in &record.commits {
             match landing_status(&cwd, commit, membership.get(commit).copied().flatten()) {
@@ -2256,16 +2121,11 @@ fn update(
         bail!("claim one task at a time");
     }
     check_effort_labels(&labels)?;
-    // Fail fast on a bad owner line before anything mutates, with the same
-    // message the record path would report.
     if let Some(report) = owner_status.as_deref() {
         let _ = tasks::OwnerReport::parse(report)?;
     }
     let cwd = std::env::current_dir().context("resolve current dir")?;
-    // the daemon resolves and authorizes every id before it writes any, so a
-    // typo'd or repeated id fails before a half-applied batch exists.
-    // claims obtain a remote lease receipt before saving. all other edits
-    // return once durable; the lane worker publishes their saved outbox.
+    // the daemon resolves and authorizes every id before it writes any, so a bad id fails before a half-applied batch. claims obtain a remote lease receipt before saving; other edits return once durable and the lane worker publishes.
     let patch = TaskPatch {
         title,
         status,
@@ -2329,7 +2189,6 @@ fn update(
             tasks,
             publications,
         } => (tasks, publications),
-        // a daemon that predates receipts ignores the opt-in
         UpdateResponse::Legacy(tasks) => (tasks, Vec::new()),
     };
     let records: Vec<_> = responses
@@ -2420,10 +2279,7 @@ fn post_task_update(
     Ok(response)
 }
 
-/// an assignment and a claim are separate holds: changing assignees never
-/// moves the claim, and `tm finish` keeps refusing on the holder until its
-/// claim is released. say so on stderr when an assignee edit leaves a claim
-/// with a session that is no longer assigned.
+/// an assignment and a claim are separate holds: changing assignees never moves the claim, and `tm finish` keeps refusing on the holder until it is released. warn on stderr when an edit leaves a claim with an unassigned session.
 fn report_retained_claim(record: &TaskRecord, patch: &TaskPatch) {
     if patch.add_assignees.is_empty() && patch.remove_assignees.is_empty() {
         return;
@@ -2442,7 +2298,6 @@ fn report_retained_claim(record: &TaskRecord, patch: &TaskPatch) {
 }
 
 fn report_queued_publication(cwd: &Path, id: &str, receipt: Option<&PublicationReceipt>) {
-    // an unreadable snapshot reads as queued.
     let pending = publication_pending(receipt, || {
         tasks::locate_for_read(cwd, id)
             .map(|(dir, id)| tasks::task_publication_pending(&dir, &id))
@@ -2453,9 +2308,7 @@ fn report_queued_publication(cwd: &Path, id: &str, receipt: Option<&PublicationR
     }
 }
 
-/// stdout keeps its result shape; a queued write never claims remote
-/// acceptance. no receipt, or a state this client does not know, is unknown:
-/// `inspect` reads the local refs as before.
+/// a queued write never claims remote acceptance; no receipt, or an unknown state, is unknown.
 fn publication_pending(
     receipt: Option<&PublicationReceipt>,
     inspect: impl FnOnce() -> bool,
@@ -2470,31 +2323,24 @@ fn publication_pending(
 fn print_queued_note(id: &str) {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    // every edit returns before its publish, so the line must not read as
-    // a failure: agents filed a working sync as a defect from "will retry".
+    // every edit returns before its publish, so the line must not read as a failure.
     eprintln!("Team Machine: {id} saved; the lane sync publishes it in the background");
 }
 
-/// `--session` and `--commit` are both repeatable: one task routinely covers a
-/// worker plus its reviewer, and a fix plus its follow-up, and splitting that
-/// into N invocations re-reads and rewrites the record N times.
+/// both repeatable: one task covers a worker plus reviewer, and splitting into N invocations rewrites the record N times.
 fn link(id: String, sessions: Vec<String>, commits: Vec<String>, json: bool) -> Result<i32> {
     if sessions.is_empty() && commits.is_empty() {
         bail!("link needs --session <id> and/or --commit <sha>");
     }
     let cwd = std::env::current_dir().context("resolve current dir")?;
     let client = crate::commands::federated::DaemonClient::load()?;
-    // the daemon resolves the id in the caller's lane; only the last request
-    // asks for a receipt, since it reports the state after every write. after
-    // the first write the canonical id pins the rest, so a task created
-    // mid-loop under the same prefix cannot divert or strand them.
+    // only the last request asks for a receipt, since it reports the state after every write. after the first write the canonical id pins the rest, so a task created mid-loop under the same prefix cannot divert them.
     let mut target = id;
     let total = commits.len() + sessions.len();
     let mut sent = 0;
     let mut last = None;
     for commit in &commits {
-        // resolve in the caller's checkout, whose HEAD may differ from the
-        // primary checkout sharing this task lane.
+        // resolve in the caller's checkout, whose HEAD may differ from the primary checkout sharing this lane.
         let sha = resolve_commit_link(&cwd, commit)?;
         sent += 1;
         let (record, receipt) =
@@ -2502,8 +2348,7 @@ fn link(id: String, sessions: Vec<String>, commits: Vec<String>, json: bool) -> 
         target = record.id.clone();
         last = Some((record, receipt));
     }
-    // resolve sessions AFTER commits so a bad session id doesn't lose a commit
-    // link.
+    // resolve sessions after commits so a bad session id does not lose a commit link.
     for requested in &sessions {
         let sid = session::resolve_id(requested)?;
         sent += 1;
@@ -2513,8 +2358,6 @@ fn link(id: String, sessions: Vec<String>, commits: Vec<String>, json: bool) -> 
         last = Some((record, receipt));
     }
     let (record, receipt) = last.context("link needs --session <id> and/or --commit <sha>")?;
-    // provenance does not transfer ownership; its durable write already
-    // scheduled the same detached sync as an ordinary metadata update.
     if json {
         println!("{}", serde_json::to_string_pretty(&record.to_json()?)?);
     } else {
@@ -2529,16 +2372,13 @@ fn link(id: String, sessions: Vec<String>, commits: Vec<String>, json: bool) -> 
     Ok(0)
 }
 
-/// `--commit` is repeatable: one correction can drop several bad SHAs at
-/// once. Abbreviations are resolved against the task's linked commits, not git.
+/// abbreviations resolve against the task's linked commits, not git.
 fn unlink(id: String, commits: Vec<String>, json: bool) -> Result<i32> {
     if commits.is_empty() {
         bail!("unlink needs --commit <sha>");
     }
     let cwd = std::env::current_dir().context("resolve current dir")?;
     let client = crate::commands::federated::DaemonClient::load()?;
-    // after the first write the canonical id pins the rest, so a task created
-    // mid-loop under the same prefix cannot divert or strand them.
     let mut target = id;
     let mut last = None;
     for (index, commit) in commits.iter().enumerate() {
@@ -2554,8 +2394,6 @@ fn unlink(id: String, commits: Vec<String>, json: bool) -> Result<i32> {
         last = Some((record, receipt));
     }
     let (record, receipt) = last.context("unlink needs --commit <sha>")?;
-    // provenance does not transfer ownership; its durable write already
-    // scheduled the same detached sync as an ordinary metadata update.
     if json {
         println!("{}", serde_json::to_string_pretty(&record.to_json()?)?);
     } else {
@@ -2591,7 +2429,6 @@ fn link_task_via_daemon(
         .push("link");
     let (response, publication) = match client.post_json(url.path(), &body)? {
         LinkResponse::Receipt { task, publication } => (task, Some(publication)),
-        // a daemon that predates receipts ignores the opt-in
         LinkResponse::Legacy(task) => (task, None),
     };
     let mut record = response.record;
@@ -2621,8 +2458,6 @@ fn caller_cwd_body(cwd: &Path) -> Result<serde_json::Value> {
 fn resolve_commit_link(cwd: &Path, reference: &str) -> Result<String> {
     let reference = reference.trim();
     if tasks::is_full_commit_sha(reference) {
-        // stored provenance stays the exact authored sha: logical identity
-        // never rewrites what a task links, membership follows it separately.
         return Ok(reference.to_string());
     }
     let mut command = std::process::Command::new("git");
@@ -2832,10 +2667,8 @@ mod tests {
             }
             crate::tasks::write_record(dir, &task).unwrap();
         };
-        // stale open copy in the project lane, newer canceled copy in the global lane.
         write(&project_dir, "t-moved", "open", 100, 0);
         write(&global_dir, "t-moved", "canceled", 200, 200);
-        // genuinely open task in the project lane must stay visible.
         write(&project_dir, "t-still-open", "open", 150, 0);
 
         let filter = crate::tasks::TaskFilter {
@@ -3079,8 +2912,6 @@ mod tests {
                 "live p1 stays; p4/p5 sit on a stale owner and p6 has no known owner, so neither proves an end"
             );
 
-            // a truncated window omits sessions it never listed: a known complete
-            // owner no longer proves p3 ended, while listed rows still decide.
             let truncated = serde_json::json!({
                 "truncated": true,
                 "fleet": snapshot["fleet"].clone(),
@@ -3138,7 +2969,6 @@ mod tests {
                     &listener,
                     &[machine_request, &session_request],
                 );
-                // both requests must be in flight before either response arrives.
                 let (machines_stream, sessions_stream) =
                     if request.starts_with(machine_request.as_bytes()) {
                         let (second, _) =
@@ -3327,7 +3157,6 @@ mod tests {
         assert!(resolve_commit_link(&worktree, "missing-reference").is_err());
         assert!(resolve_commit_link(&worktree, "HEAD^{tree}").is_err());
         assert!(resolve_commit_link(&worktree, "--all").is_err());
-        // an abbreviation resolves to the full id, or fails where it names nothing.
         assert_eq!(
             resolve_commit_link(&worktree, &first_sha[..10]).unwrap(),
             first_sha

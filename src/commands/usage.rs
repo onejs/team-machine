@@ -1,19 +1,9 @@
-//! `tm account usage`: the fresh-token scoreboard.
+//! `tm account usage`: the fresh-token scoreboard. counts what each session spent in a window from per-session event logs: fresh input (input minus cached replay), cached input and output, by account, session, lane, agent and runner group.
+//! cumulative provider counters and resumed native threads inflate sums, so rows are deduplicated first:
+//! - a row with a provider message id is one model invocation however often it repeats; repeats keep the largest figure per field because streamed partial rows understate output.
+//! - a row without one (codex token counts, muse) is keyed by native thread and exact figures; codex re-emits the same count several times and a resumed thread shares one native id.
 //!
-//! Counts what each session actually spent in a time window from the per
-//! session event logs: fresh input (input minus cached replay), cached input
-//! and output, grouped by account, session, lane, agent and runner group.
-//! Cumulative provider counters and resumed native threads inflate every other number, so rows are
-//! deduplicated before they are summed:
-//!
-//! - a row with a provider message id is one model invocation however many
-//!   transcript rows or resumed sessions repeat it; repeats keep the largest
-//!   figure per field because streamed partial rows understate output.
-//! - a row without one (codex token counts, muse) is keyed by its native
-//!   thread and exact token figures. codex re-emits the same count several
-//!   times per response, and a resumed thread shares one native id.
-//!
-//! The first session in start order owns a deduplicated row.
+//! the first session in start order owns a deduplicated row.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -38,11 +28,15 @@ pub enum UsageGroup {
     Group,
 }
 
-#[derive(Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct UsageRequest {
+    #[arg(long, default_value = "24h", help = "Window to count, e.g. 24h or 7d")]
     pub since: String,
+    #[arg(long, default_value_t = 8, help = "Rows to show per table")]
     pub top: usize,
-    pub by: Option<UsageGroup>,
+    #[arg(long, value_enum, help = "Show one table")]
+    pub by: Option<crate::commands::usage::UsageGroup>,
+    #[arg(long, help = "Output the full data as JSON")]
     pub json: bool,
 }
 
@@ -68,7 +62,6 @@ impl Tally {
         self.output_tokens += other.output_tokens;
     }
 
-    /// the efficiency scoreboard number: tokens that were not cached replay.
     fn fresh_total(self) -> u64 {
         self.fresh_input_tokens + self.output_tokens
     }
@@ -83,7 +76,6 @@ enum DedupKey {
     },
 }
 
-/// One usage row read from an event log.
 #[derive(Serialize, Deserialize)]
 struct UsageRow {
     ts_ms: u64,
@@ -92,7 +84,6 @@ struct UsageRow {
     usage: ModelUsage,
 }
 
-/// One session's identity and rows, ready to meter.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SessionRows {
     id: String,
@@ -750,7 +741,6 @@ mod tests {
             );
             first.runner_group = Some("standard".into());
             first.runner_member = Some("selected-runner".into());
-            // the resume replays msg-1 and adds one new message.
             let resumed = session(
                 "b",
                 "t1",

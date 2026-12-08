@@ -93,11 +93,8 @@ fn recorded_bin_dir(snippet: &str) -> Option<PathBuf> {
     Some(PathBuf::from(dir.replace("'\\''", "'")))
 }
 
-/// Rewrite every shell setup this home already has from what it installed: the
-/// shell whose rc file carries the setup block, the wrapper dir its snippet
-/// records, and the wrappers present there. The daemon runs this at boot, so a
-/// deployed binary brings its shell files to every machine without changing a
-/// machine's choices or opting a new one in.
+/// rewrite every shell setup this home already has from what it installed. the daemon
+/// runs this at boot without changing a machine's choices or opting a new one in.
 pub(crate) fn refresh_installed_setup(home: &Path) -> Result<()> {
     let state_dir = crate::paths::state_dir()?;
     let tm_bin = crate::paths::installed_binary()?;
@@ -157,10 +154,8 @@ pub fn run(request: SetupShellRequest) -> Result<i32> {
     let shell_dir = state_dir.join("shell");
     let shell_snippet = shell_dir.join(format!("team-machine.{}.sh", shell.as_str()));
     let rc_path = shell.rc_path(&home);
-    // the wrappers are long-lived and exec this path on every `claude`/`codex`
-    // launch, so they must name the installed binary. `current_exe()` here meant
-    // running setup-shell from a fresh `target/release` build baked cargo's
-    // output path into every wrapped session's launcher.
+    // the wrappers exec this path on every `claude`/`codex` launch, so they must name the
+    // installed binary, never `current_exe()` of a fresh cargo build.
     let tm_bin = crate::paths::installed_binary()?;
     let commands = parse_wrap_commands(request.wrap.as_deref())?;
     let daemon = request.daemon.as_deref().unwrap_or("none");
@@ -185,7 +180,6 @@ pub fn run(request: SetupShellRequest) -> Result<i32> {
         plan = prompt_for_plan(plan)?;
     }
 
-    // unspecified daemon args preserve the current bind, port, and token.
     apply_plan(&plan, || crate::commands::daemon::install(None, None, None))?;
     Ok(0)
 }
@@ -247,12 +241,9 @@ struct InstallPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonInstall {
     None,
-    /// Install under whichever supervisor this platform has. There is exactly
-    /// one, so the choice is the platform's, not the user's.
     Supervisor,
 }
 
-/// The word `--daemon` accepts for this platform's supervisor.
 #[cfg(target_os = "macos")]
 const SUPERVISOR: &str = "launchd";
 #[cfg(target_os = "linux")]
@@ -377,9 +368,8 @@ fn apply_plan(plan: &InstallPlan, install_daemon: impl FnOnce() -> Result<i32>) 
     }
 
     if plan.daemon != DaemonInstall::None {
-        // daemon installation is the bootstrap for `.deploy/tm`. run it before
-        // shell setup so a fresh install cannot validate a canonical binary
-        // that has not been promoted yet.
+        // daemon installation bootstraps `.deploy/tm`; run it before shell setup so the
+        // canonical binary is promoted first.
         install_daemon()?;
     }
     write_setup(plan)?;
@@ -458,11 +448,8 @@ fn validate_installed_binary_name(installed: &Path) -> Result<()> {
 }
 
 fn write_shell_snippet(plan: &InstallPlan) -> Result<()> {
-    // this snippet only sets up PATH so the wrappers in TM_BIN_DIR are
-    // found, plus the env vars they need. it deliberately does NOT define any
-    // account/convenience shell functions (c, cx, cwork, ...). those are
-    // user-owned: define them in your own ~/.zshrc using the `tm account
-    // env <provider> <account>` and `tm account use ...` subcommands.
+    // this snippet only sets up PATH and the env the wrappers need; account shell functions
+    // (c, cx, ...) are user-owned.
     let interactive_path_guard = match plan.shell {
         ShellKind::Zsh => {
             r#"# Repository toolchain hooks such as mise can rebuild PATH after this file is
@@ -583,17 +570,10 @@ TM_RUNNER="{command}" PATH=$clean_path exec {tm_bin} _session --permissions admi
     Ok(())
 }
 
-/// The credential backend a wrapped CLI must run with on every path through
-/// its wrapper.
-///
-/// The pass-through branches and the `TM_NO_WRAP` branch exec the real binary
-/// directly, so they run with whatever environment the caller's shell happens
-/// to carry. That is safe for most CLIs but not for Muse Code: its default
-/// backend pulls the profile's `auth.json` token into one macOS keychain item
-/// shared by every profile, silently collapsing them all onto one account
-/// (see `accounts::muse_profile_env`). Pin the file backend for the whole
-/// wrapper — the account environment a Team Machine launch carries sets the
-/// same value, so both routes agree.
+/// the pass-through and `TM_NO_WRAP` branches exec the real binary with the caller's
+/// environment. Muse Code's default backend would pull every profile's `auth.json`
+/// token into one shared macOS keychain item (see `accounts::muse_profile_env`), so
+/// pin the file backend on every path through the wrapper.
 fn wrapper_credential_pin(command: &str) -> &'static str {
     match command {
         "muse" => "export TBH_CREDENTIAL_BACKEND=file\n",
@@ -710,16 +690,10 @@ fn update_rc_file(plan: &InstallPlan) -> Result<()> {
     Ok(())
 }
 
-/// Make `tm` and the mise toolchain (node) reachable for non-login ssh
-/// commands (`ssh <machine> tm ...`), which source `~/.zshenv` but never
-/// `~/.zshrc` or `~/.zprofile`. Appends the tm symlink dir (`~/.local/bin`)
-/// and the mise shims dir when missing, and only those dirs: never the wrapper
-/// dir, so wrapped `claude`/`codex` launches keep resolving through their
-/// wrappers, and never anything already on PATH, so no existing resolution
-/// order changes. Appending (not prepending) is what makes that safe: the
-/// lookup only gains a fallback. zsh-only: bash has no equivalent file for
-/// non-interactive non-login shells (it reads only `$BASH_ENV`, which the
-/// session owns per-launch), so a bash setup leaves remote `tm` to `zsh -lc`.
+/// make `tm` and the mise toolchain reachable for non-login ssh commands, which source
+/// `~/.zshenv` only. appends `~/.local/bin` and the mise shims dir when missing, never
+/// the wrapper dir, so wrapped `claude`/`codex` keep resolving through their wrappers.
+/// zsh-only: bash has no equivalent file for non-interactive non-login shells.
 fn update_tm_path_file(home: &Path, shell: ShellKind) -> Result<()> {
     if shell != ShellKind::Zsh {
         return Ok(());
@@ -751,11 +725,9 @@ fn update_tm_path_file(home: &Path, shell: ShellKind) -> Result<()> {
     Ok(())
 }
 
-/// Source the git guard's PATH snippet (src/git_guard.rs) from the tail of
-/// the zsh files that run after anything can reorder PATH: `~/.zshenv` for
-/// every zsh, `~/.zlogin` for login shells after /etc/zprofile's path_helper.
-/// The zsh block stays last. bash reads .bashrc for ssh commands, so its block
-/// precedes any early return for noninteractive shells.
+/// source the git guard's PATH snippet (src/git_guard.rs) from the tail of the zsh files
+/// that run after anything can reorder PATH. bash reads .bashrc for ssh commands, so its
+/// block precedes any early return for noninteractive shells.
 pub(crate) fn update_git_guard_files(home: &Path) -> Result<()> {
     crate::git_guard::install_shims()?;
     let marker_start = GIT_GUARD_START;
@@ -786,7 +758,6 @@ pub(crate) fn update_git_guard_files(home: &Path) -> Result<()> {
 const GIT_GUARD_START: &str = "# >>> tm git-guard >>>";
 
 fn refresh_git_guard_files(home: &Path) -> Result<()> {
-    // keep deployed guards current without opting a new user into shell edits.
     if [".zshenv", ".zlogin", ".bashrc"].iter().any(|name| {
         fs::read_to_string(home.join(name)).is_ok_and(|text| text.contains(GIT_GUARD_START))
     }) {
@@ -893,8 +864,6 @@ mod tests {
         std::fs::set_permissions(path, permissions).unwrap();
     }
 
-    // a deploy refreshes every machine's shell setup at daemon boot; it must keep
-    // the machine's own wrapper set (a default set would unwrap opencode).
     #[test]
     fn installed_plan_keeps_the_recorded_wrapper_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -1020,10 +989,8 @@ mod tests {
             assert!(target_text.contains("# existing"));
         }
 
-        // Non-login `zsh -c` (what sshd runs) sources `~/.zshenv` on its own, so
-        // this exercises the production path: `tm` resolves out of the appended
-        // dir while a wrapper-dir `claude` keeps its existing precedence. It is
-        // the live half of "cannot unwrap claude/codex fleet-wide".
+        // non-login `zsh -c` (what sshd runs) sources `~/.zshenv` on its own: this exercises the
+        // production path.
         {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path();
@@ -1075,12 +1042,6 @@ mod tests {
         }
     }
 
-    /// The Muse CLI's default credential backend migrates a profile's
-    /// `auth.json` token into one macOS keychain item shared by every profile,
-    /// collapsing them onto one account. `accounts::muse_profile_env` pins the
-    /// file backend for Team Machine sessions; the shell wrapper is the other
-    /// way a bare `muse` starts, so every path through it must pin the same
-    /// value and must override a caller that has it unset or wrong.
     #[test]
     fn muse_wrapper_pins_credentials_and_disables_self_update() {
         assert!(parse_wrap_commands(Some("muse")).is_ok());
@@ -1112,8 +1073,6 @@ mod tests {
             real_bin.display()
         );
 
-        // every direct-exec path: one-shot pass-throughs, --help, and the
-        // no-wrap shortcut for a shell already inside a Team Machine launch.
         for (label, args, no_wrap) in [
             ("exec", vec!["exec", "hi"], false),
             ("help", vec!["--help"], false),
@@ -1144,8 +1103,6 @@ mod tests {
         }
     }
 
-    // a shell that inherits a PATH already holding the wrapper dir behind
-    // another `claude` runs the real CLI and is never captured: no session, no
-    // banner, and nothing to notice. run the snippet for real in both shells we
-    // generate for and check where the dir lands.
+    // a shell inheriting a PATH that already holds the wrapper dir behind another `claude`
+    // must not capture it; run the snippet for real in both shells and check where the dir lands.
 }

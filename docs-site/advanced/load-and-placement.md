@@ -1,10 +1,10 @@
 ---
 title: Load and placement
-description: Keep every machine fast with live capacity placement, multi-account headroom scoring, heavy/quiet execution windows and the CPU governor.
+description: How Team Machine keeps every machine fast by placing sessions on live capacity, scoring accounts by headroom, scheduling heavy and quiet windows and governing CPU.
 order: 1
 ---
 
-With one machine and one account you can skip this page. With tens of agents on several computers, builds compete with live chats, one account runs out of 5-hour quota while another goes unused, and background work skews benchmarks. This page covers how Team Machine handles placement, account choice, execution windows and CPU priority.
+When tens of agents run across several computers, builds compete with live chats, one account hits its 5-hour limit while another sits unused, and background jobs skew benchmarks. Team Machine handles placement, account choice, execution windows and CPU priority together.
 
 ## Session placement
 

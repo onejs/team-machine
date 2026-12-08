@@ -410,98 +410,229 @@ pub struct SearchRequest {
     pub session: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DriftRequest {
-    /// Inspect one owner machine by id or label.
+    #[arg(
+        long,
+        value_name = "MACHINE_ID",
+        conflicts_with = "all_machines",
+        help = "Inspect one federated machine by id or label"
+    )]
     pub machine: Option<String>,
-    /// Inspect this owner and every connected peer.
+    #[arg(
+        long,
+        visible_alias = "all",
+        help = "Inspect every connected machine using owner-side projections"
+    )]
     pub all_machines: bool,
-    /// Scan only the local worktrees holding these paths (files or trees).
+    #[arg(
+        long = "path",
+        value_name = "PATH",
+        action = ArgAction::Append,
+        conflicts_with_all = ["machine", "all_machines"],
+        help = "Also inspect this local repository (repeatable)"
+    )]
     pub paths: Vec<PathBuf>,
-    /// Keep only projects matching this id, name, or path substring.
+    #[arg(
+        long,
+        value_name = "PROJECT",
+        help = "Filter by project id, name, or path"
+    )]
     pub project: Option<String>,
-    /// Include rows with no reported risk state in text output.
+    #[arg(long, help = "Include clean rows in text output")]
     pub include_clean: bool,
-    /// Bypass the owner-local 60 second scan cache.
+    #[arg(long, help = "Bypass the owner-local 60 second scan cache")]
     pub refresh: bool,
-    /// Maximum changed paths returned per worktree.
+    #[arg(long, default_value_t = crate::drift::DEFAULT_PATH_LIMIT, value_name = "N")]
     pub path_limit: usize,
+    #[arg(long, help = "Emit the bounded drift projection as JSON")]
     pub json: bool,
-    /// Exit nonzero when drift or incomplete evidence is present.
+    #[arg(
+        long,
+        help = "Exit nonzero when drift or incomplete evidence is present"
+    )]
     pub check: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeRequest {
+    #[command(hide = true)]
     LandedSources {
+        #[arg(long)]
         ledger: String,
+        #[arg(long)]
         base: String,
     },
+    #[command(hide = true)]
     PruneStep {
         request: PathBuf,
         response: PathBuf,
+        #[arg(long)]
         execute: bool,
     },
+    #[command(
+        about = "Release only this authenticated session's attachment, preserving the worktree and other owners"
+    )]
     Release {
+        #[arg(value_name = "PATH_OR_ID")]
         target: String,
+        #[arg(long, value_name = "MACHINE")]
         machine: Option<String>,
+        #[arg(long)]
         json: bool,
     },
+    #[command(about = "Attach this authenticated session to an existing linked worktree")]
     Adopt {
+        #[arg(value_name = "PATH_OR_ID")]
         target: String,
+        #[arg(long, value_name = "MACHINE")]
         machine: Option<String>,
+        #[arg(long)]
         json: bool,
     },
+    #[command(about = "Create a managed worktree under the machine root (default: ~/.worktrees)")]
     Add {
+        #[arg(value_name = "SLUG")]
         slug: String,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Project checkout (default: current directory)"
+        )]
         project: Option<String>,
+        #[arg(
+            long,
+            value_name = "REF",
+            help = "Base commit (defaults to the configured branch, or origin/main with origin and HEAD without it)"
+        )]
         base: Option<String>,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Branch to create (default: tm/<slug>)"
+        )]
         branch: Option<String>,
+        #[arg(long, help = "Detach HEAD instead of creating a branch")]
         detach: bool,
-        no_hydrate: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Managed root for this invocation (default: the machine worktree root)"
+        )]
         root: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Create a new checkout without copying ignored paths or running worktree.setup"
+        )]
+        no_hydrate: bool,
+        #[arg(long, help = "Print path and ids as JSON")]
         json: bool,
     },
+    #[command(
+        about = "Release a worktree: removed when clean and published, snapshotted when not, kept while held (hand-made trees too)"
+    )]
     Remove {
+        #[arg(value_name = "PATH_OR_ID")]
         target: String,
+        #[arg(long, value_name = "MACHINE")]
         machine: Option<String>,
+        #[arg(long)]
         json: bool,
     },
-    List {
-        project: Option<String>,
-        all: bool,
-        json: bool,
-    },
-    Prune {
-        all: bool,
-        entry: Option<PathBuf>,
-        apply: bool,
-        budget_secs: Option<u64>,
-        scheduled: Option<crate::worktree_lifecycle::prune::ScheduledPass>,
-        drain_width: u16,
-        json: bool,
-    },
+    #[command(about = "Observe managed root setup readiness without starting setup")]
     SetupStatus {
+        #[arg(value_name = "PATH")]
         path: PathBuf,
+        #[arg(long)]
         json: bool,
     },
+    #[command(about = "Wait on one exact setup attempt using events, without running setup")]
     SetupWait {
+        #[arg(value_name = "PATH")]
         path: PathBuf,
+        #[arg(long)]
         worktree_id: String,
+        #[arg(long)]
         generation: String,
+        #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            help = "Wait for this owner to release its lock instead of root readiness"
+        )]
         released: bool,
     },
+    #[command(about = "Run dependency writes under the existing exclusive setup owner lock")]
     DependencyWrite {
+        #[arg(value_name = "PATH")]
         path: PathBuf,
+        #[arg(long)]
         worktree_id: String,
+        #[arg(
+            long,
+            help = "Expected setup generation; omit only for a null generation"
+        )]
         generation: Option<String>,
+        #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
-    /// the detached install `add` starts for one existing tree.
+    #[command(name = "_setup", hide = true)]
     Setup {
+        #[arg(value_name = "WORKTREE_ID")]
         worktree_id: String,
+        #[arg(long, value_name = "PATH")]
         project: String,
+    },
+    #[command(about = "List managed worktrees for this project")]
+    List {
+        #[arg(long, value_name = "PATH")]
+        project: Option<String>,
+        #[arg(long, help = "Include archived worktrees")]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Apply the daemon sweep rules (dry-run unless --apply)")]
+    Prune {
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "all",
+            help = "Drain only this exact v2 .archive/.trash entry, without sweeping worktrees or compacting other entries"
+        )]
+        entry: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Also evaluate unmanaged trees (with --apply, remove those proven clean and published; dirty ones are snapshotted first, after their grace)"
+        )]
+        all: bool,
+        #[arg(long, help = "Perform removals instead of printing the plan")]
+        apply: bool,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            conflicts_with = "entry",
+            help = "Bound the entire pass, including discovery and apply (default: 120); later runs resume unfinished work"
+        )]
+        budget_secs: Option<u64>,
+        #[arg(
+            long,
+            value_enum,
+            requires = "apply",
+            conflicts_with_all = ["entry", "all"],
+            help = "Run as a background pass that yields to quiet windows and retry timers: discover queues a fresh sweep, resume only continues queued work"
+        )]
+        scheduled: Option<crate::worktree_lifecycle::prune::ScheduledPass>,
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u16).range(1..),
+            help = "Retired entries to delete concurrently"
+        )]
+        drain_width: u16,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -583,11 +714,6 @@ pub enum TaskRequest {
     LocalImport {
         snapshot: Option<PathBuf>,
     },
-    CloudWrites {
-        paused: Option<bool>,
-        confirm: Option<String>,
-    },
-
     Publish {
         id: String,
         json: bool,
@@ -693,47 +819,114 @@ pub enum ShareRequest {
     Watch,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct WhyRequest {
+    #[arg(value_name = "COMMIT", help = "Commit-ish (sha, HEAD, tag, …)")]
     pub rev: String,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Repository to resolve the commit in (default: current directory)"
+    )]
     pub repo: Option<PathBuf>,
+    #[arg(long, help = "Emit the attribution as JSON")]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct ExplainRequest {
-    /// `path:line`.
+    #[arg(value_name = "PATH:LINE", help = "Source location, e.g. src/lib.rs:42")]
     pub target: String,
+    #[arg(long, help = "Emit the attribution as JSON")]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct OriginRequest {
-    /// Session id (or `latest`) whose origin to trace.
+    #[arg(value_name = "SESSION", help = "Session id (or `latest`)")]
     pub session: String,
-    /// Also show the N most recent human turns in the session (the current
-    /// mandate, not just genesis). 0 omits the section.
+    #[arg(
+        short = 'n',
+        long = "recent",
+        default_value_t = 3,
+        value_name = "N",
+        help = "Also show the N most recent human turns (the CURRENT mandate, not just genesis; 0 to omit)"
+    )]
     pub recent: usize,
+    #[arg(long, help = "Emit the origin as JSON")]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct CommitsRequest {
+    #[arg(value_name = "SESSION", help = "Session id (or `latest`)")]
     pub session: String,
+    #[arg(
+        short = 'n',
+        long = "limit",
+        default_value_t = 50,
+        help = "Maximum number of attributed commits to show"
+    )]
     pub limit: usize,
+    #[arg(long, help = "Emit the commit links as JSON")]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct SummaryRequest {
+    #[arg(
+        value_name = "SESSION",
+        default_value = "latest",
+        hide_default_value = true,
+        help = "Session id (or `latest`)"
+    )]
     pub session: String,
+    #[arg(
+        long,
+        value_name = "MACHINE_ID",
+        help = "Require the session to belong to this federated machine"
+    )]
     pub machine: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["session", "machine", "consumer", "since_seq", "advance"],
+        help = "List latest summaries across the coordinator and every peer"
+    )]
     pub all_machines: bool,
+    #[arg(
+        short = 'n',
+        long = "limit",
+        default_value_t = 50,
+        help = "Maximum native Codex activity entries or --all-machines sessions shown"
+    )]
     pub limit: usize,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        conflicts_with_all = ["consumer", "since_seq"],
+        help = "Only include summary chunks from the last duration (for example 2h, 45m, 3d)"
+    )]
     pub since: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["consumer", "since"],
+        help = "Only include summary chunks after this raw event-log cursor"
+    )]
     pub since_seq: Option<u64>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Read the since cursor for this consumer from the scope cursor store"
+    )]
     pub consumer: Option<String>,
+    #[arg(
+        long,
+        requires = "consumer",
+        help = "Advance the named consumer cursor after reading"
+    )]
     pub advance: bool,
+    #[arg(long, help = "Emit JSON")]
     pub json: bool,
 }
 
@@ -749,18 +942,38 @@ pub struct HistoryRequest {
 }
 
 /// `tm git why checkpoint <…>` provides M3a local checkpoint records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointRequest {
-    /// Freeze attribution for a commit into a durable record.
-    Create { rev: String, repo: Option<PathBuf> },
-    /// Render a stored checkpoint.
-    Inspect { id: String, json: bool },
-    /// List checkpoints in the current repo's scope.
-    List { json: bool },
-    /// Copy a linked session's raw + summary log prefix at checkpoint time.
-    Fork {
+    #[command(about = "Freeze attribution for a commit into a durable record")]
+    Create {
+        #[arg(value_name = "COMMIT", help = "Commit-ish to checkpoint")]
+        rev: String,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Repository (default: current directory)"
+        )]
+        repo: Option<PathBuf>,
+    },
+    #[command(about = "Render a stored checkpoint")]
+    Inspect {
+        #[arg(value_name = "ID", help = "Checkpoint id (chk-…)")]
         id: String,
+        #[arg(long, help = "Emit the checkpoint as JSON")]
+        json: bool,
+    },
+    #[command(about = "List checkpoints in the current repo's scope")]
+    List {
+        #[arg(long, help = "Emit the list as JSON")]
+        json: bool,
+    },
+    #[command(about = "Fork a linked session at the checkpoint event cursor")]
+    Fork {
+        #[arg(value_name = "ID", help = "Checkpoint id (chk-…)")]
+        id: String,
+        #[arg(long, value_name = "SESSION", help = "Linked session to fork")]
         session: Option<String>,
+        #[arg(long, help = "Emit the forked session metadata as JSON")]
         json: bool,
     },
 }
@@ -798,8 +1011,6 @@ pub enum ArtifactsRequest {
         dry_run: bool,
         scope: Option<String>,
         history: bool,
-        legacy_source: Option<String>,
-        delete_legacy: bool,
     },
     /// Index the stored compact history for `tm search --archive`.
     IndexHistory {
@@ -880,57 +1091,114 @@ pub enum ScheduledCommandsRequest {
 }
 
 /// `tm machine network <subcommand>` provides federation control (remote.md §7).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum NetworkRequest {
-    /// Coordinator: mint a one-shot pairing token + print/render the join URL.
+    #[command(about = "Coordinator: mint a one-shot pairing token + print the join URL")]
     Invite {
+        #[arg(
+            long,
+            value_name = "NAME",
+            required = true,
+            help = "Label for the joining machine"
+        )]
         label: String,
-        /// Coordinator URL embedded in the join URL/QR (defaults to the
-        /// running daemon's advertised address).
+        #[arg(
+            long = "url",
+            value_name = "URL",
+            help = "Coordinator URL embedded in the join link (default: the running daemon's address)"
+        )]
         coordinator_url: Option<String>,
-        /// Suppress the terminal QR render.
+        #[arg(long, help = "Suppress the terminal QR code")]
         no_qr: bool,
     },
-    /// participant: join a network via a `tm machine network join <url>/pair/<token>` URL.
+    #[command(about = "Participant: join a network via a pairing URL")]
     Join {
-        /// The full pairing URL `<coordinator-url>/pair/<token>`.
+        #[arg(
+            value_name = "PAIR_URL",
+            help = "The `<coordinator-url>/pair/<token>` URL"
+        )]
         url: String,
-        /// Enroll under a fresh encryption key (a kicked machine rejoining).
+        #[arg(
+            long,
+            help = "Enroll under a fresh encryption key. A kicked machine's old key stays revoked, so it rejoins only this way; re-enroll its relay writer afterward"
+        )]
         new_key: bool,
     },
-    /// Show this machine's connection status (role, network, peers).
-    Status { json: bool },
-    /// List paired machines.
-    Peers { json: bool },
-    /// Remove a paired machine.
-    Kick { machine_id: String },
-    /// Coordinator: push a binary to one peer or all peers, then restart.
-    Update { target: String },
-    /// Restart daemons on paired machines.
-    RestartDaemon { target: String },
-    /// Participant: leave the network (drop `network.json`).
+    #[command(about = "Show this machine's connection status")]
+    Status {
+        #[arg(long, help = "Emit status as JSON")]
+        json: bool,
+    },
+    #[command(about = "List paired machines")]
+    Peers {
+        #[arg(long, help = "Emit peers as JSON")]
+        json: bool,
+    },
+    #[command(about = "Remove a paired machine")]
+    Kick {
+        #[arg(value_name = "MACHINE_ID", help = "Machine id of the peer to revoke")]
+        machine_id: String,
+    },
+    #[command(about = "Update binaries on paired machines and restart their daemons")]
+    Update {
+        #[arg(
+            value_name = "MACHINE_ID|all",
+            help = "Remote machine id to update, or `all` to attempt every remote machine"
+        )]
+        target: String,
+    },
+    #[command(about = "Restart daemons on paired machines")]
+    RestartDaemon {
+        #[arg(
+            value_name = "MACHINE_ID|all",
+            help = "Remote machine id to target, or `all` for every remote machine"
+        )]
+        target: String,
+    },
+    #[command(about = "Participant: leave the network")]
     Leave,
 }
 
-/// `tm app connect` pairs a phone (the app) to this machine's daemon
-/// Prints a phone pairing link and QR code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct ConnectRequest {
-    /// open the pairing link in this simulator's dev app without displaying it.
+    #[arg(
+        long,
+        value_name = "UDID",
+        conflicts_with = "setup",
+        help = "Pair the Dev (or else Release) app on an explicit booted simulator without printing credentials"
+    )]
     pub simulator: Option<String>,
-    /// First bring the daemon up phone-ready (rebind + token) via `daemon install`.
+    #[arg(
+        long,
+        help = "First make the daemon phone-reachable (rebind + token) via `daemon install`"
+    )]
     pub setup: bool,
-    /// Bind to use when `--setup` (default 0.0.0.0 — LAN + tailnet).
+    #[arg(
+        long,
+        default_value = "0.0.0.0",
+        help = "Bind address to use with --setup (default 0.0.0.0 = LAN + tailnet)"
+    )]
     pub bind: String,
-    /// Token to use when `--setup` (auto-generated if omitted).
+    #[arg(
+        long,
+        value_name = "HEX",
+        help = "Token to use with --setup (auto-generated if omitted)"
+    )]
     pub token: Option<String>,
-    /// Override the embedded URL entirely (skip interface auto-detection).
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Override the embedded daemon URL (skip interface auto-detect)"
+    )]
     pub url: Option<String>,
-    /// Only advertise the tailnet (Tailscale) address.
+    #[arg(
+        long = "tailnet",
+        help = "Only advertise the tailnet (Tailscale) address"
+    )]
     pub tailnet_only: bool,
-    /// Only advertise the LAN address.
+    #[arg(long = "lan", help = "Only advertise the LAN address")]
     pub lan_only: bool,
-    /// Suppress the terminal QR render.
+    #[arg(long = "no-qr", help = "Suppress the terminal QR render")]
     pub no_qr: bool,
 }
 
@@ -1194,6 +1462,7 @@ pub enum Invocation {
     CloudWriter(i32),
     /// configure external messenger identities and Team Machine bindings.
     Messenger(crate::commands::messenger::MessengerRequest),
+    MessengerSetup(crate::commands::messenger::MessengerSetupRequest),
     /// approve/deny a phone's pending device pairing.
     Cloud(i32),
     Setup {
@@ -1365,7 +1634,8 @@ enum Command {
     },
     // pinned runtime sources still invoke this spelling during build preparation.
     #[command(hide = true)]
-    Worktree(WorktreeArgs),
+    #[command(subcommand)]
+    Worktree(WorktreeRequest),
     #[command(about = "The phone and desktop apps: connect, relay, alert, secret, messenger, open")]
     App {
         #[command(subcommand)]
@@ -1398,9 +1668,7 @@ enum Command {
     List(ListArgs),
     #[command(
         visible_alias = "msg",
-        // `message` is what agents and people reach for; it was an unknown verb
-        // whose suggestion list never mentioned `send`, so the obvious spelling
-        // routes here instead of costing a round trip.
+        // `message` is what agents and people reach for: route it to `send` instead of an unknown-verb error.
         alias = "message",
         about = "Send text into a live session (labelled as a send event)"
     )]
@@ -1435,8 +1703,6 @@ enum Command {
         long_about = "Create, track, link, and staff tasks in this project or the global lane."
     )]
     Task(TaskArgs),
-    #[command(about = "List, validate, or run configured workflows")]
-    Workflow(WorkflowArgs),
     #[command(about = "List, inspect, edit, and control profiles")]
     Profile(AgentArgs),
     #[command(
@@ -1523,7 +1789,7 @@ const SECRET_LONG_ABOUT: &str = "Print a password saved on the owner's phone onc
 #[command(args_conflicts_with_subcommands = true)]
 struct SessionVerbArgs {
     #[command(flatten)]
-    whoami: WhoamiArgs,
+    whoami: crate::commands::whoami::WhoamiRequest,
     #[command(subcommand)]
     command: Option<SessionCommand>,
 }
@@ -1556,7 +1822,7 @@ enum SessionCommand {
     )]
     Pause(PauseArgs),
     #[command(about = "Wake a sleeping session now, or after a delay")]
-    Wake(WakeArgs),
+    Wake(crate::commands::wait::WakeRequest),
     #[command(
         visible_alias = "reply",
         about = "Answer a session's question (labelled as an answer event)"
@@ -1571,7 +1837,7 @@ enum SessionCommand {
     #[command(about = "Low-level raw input into a session's terminal (key | type | bytes)")]
     Input(InputArgs),
     #[command(about = "Hand off a session's summary + recent activity to another agent")]
-    Handoff(HandoffArgs),
+    Handoff(crate::commands::handoff::HandoffRequest),
     #[command(
         name = "rename",
         alias = "slug",
@@ -1615,11 +1881,13 @@ struct ParentArgs {
 #[derive(Subcommand, Debug)]
 enum GitCommand {
     #[command(about = "Create, list, remove, and prune managed worktrees")]
-    Worktree(WorktreeArgs),
+    #[command(subcommand)]
+    Worktree(WorktreeRequest),
     #[command(about = "Inspect uncommitted, unpublished, diverged, and unowned Git work")]
-    Drift(DriftArgs),
+    Drift(DriftRequest),
     #[command(about = "Archive uncommitted primary work or reconcile stale dirty checkouts")]
-    Recovery(RecoveryArgs),
+    #[command(subcommand)]
+    Recovery(crate::commands::recovery::RecoveryRequest),
     #[command(about = "Trace why a commit, line, or session exists")]
     Why(WhyArgs),
 }
@@ -1627,7 +1895,7 @@ enum GitCommand {
 #[derive(Subcommand, Debug)]
 enum AppCommand {
     #[command(about = "Pair the Team Machine phone app to this machine and print a QR and link")]
-    Connect(ConnectArgs),
+    Connect(ConnectRequest),
     #[command(about = "Manage relay access and phone pairing")]
     Relay(RelaySubcommand),
     #[command(about = "Alert the user in connected apps; --strong also uses system notifications")]
@@ -1636,44 +1904,14 @@ enum AppCommand {
         about = "Print a password saved on the owner's phone once they approve it with Face ID",
         long_about = SECRET_LONG_ABOUT
     )]
-    Secret(SecretArgs),
-    #[command(about = "Manage connected Slack and Telegram bots")]
-    Messenger(MessengerSubcommand),
+    Secret(crate::commands::secret::SecretGetRequest),
+    #[command(subcommand, about = "Manage connected Slack and Telegram bots")]
+    Messenger(crate::commands::messenger::MessengerRequest),
     #[command(
         name = "open",
         about = "Open the web app, or start its dev server from a source build"
     )]
     Open(GuiArgs),
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct UsageArgs {
-    #[arg(long, default_value = "24h", help = "Window to count, e.g. 24h or 7d")]
-    pub since: String,
-    #[arg(long, default_value_t = 8, help = "Rows to show per table")]
-    pub top: usize,
-    #[arg(long, value_enum, help = "Show one table")]
-    pub by: Option<crate::commands::usage::UsageGroup>,
-    #[arg(long, help = "Output the full data as JSON")]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct WhoamiArgs {
-    #[arg(long, help = "Output identity as JSON")]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct LoadArgs {
-    #[arg(long, help = "Output machine and governor state as JSON")]
-    pub json: bool,
-    #[arg(long, help = "Inspect local machine directly without calling daemon")]
-    pub local: bool,
-    #[arg(long, conflicts_with_all = ["json", "local"], help = "Read only local VM memory pressure")]
-    pub memory_pressure: bool,
-    #[arg(long, hide = true, conflicts_with_all = ["json", "local", "memory_pressure"])]
-    pub agent_screen_recording: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1848,32 +2086,6 @@ struct WaitArgs {
         help = "Internal: run the detached supervisor for a job"
     )]
     supervise: Option<String>,
-}
-
-#[derive(Args, Debug)]
-struct WakeArgs {
-    #[arg(value_name = "SESSION", help = "Session to wake")]
-    session: String,
-    #[arg(
-        short = 'm',
-        long = "message",
-        value_name = "TEXT",
-        help = "What to tell the session on wake"
-    )]
-    message: String,
-    #[arg(
-        long,
-        value_name = "DURATION",
-        help = "Wake after this long instead of now (max 12h)"
-    )]
-    r#in: Option<String>,
-    #[arg(
-        long,
-        help = "Deliver even when the target has been idle over an hour and its prompt cache is cold"
-    )]
-    wake_cold: bool,
-    #[arg(long, help = "Emit the result as JSON")]
-    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2084,19 +2296,6 @@ struct ArtifactsBackfillArgs {
         help = "Write compact redacted conversation history to the retention destination instead of ordinary artifact copies; ignores --kind and --destination"
     )]
     history: bool,
-    #[arg(
-        long,
-        value_name = "REMOTE",
-        requires = "history",
-        help = "Compact the legacy artifact bucket at this rclone path instead of local sessions; raises the concurrency limit to 32"
-    )]
-    legacy_source: Option<String>,
-    #[arg(
-        long,
-        requires = "legacy_source",
-        help = "After a session's compact history is stored and read back, delete its legacy raw and log objects when the history carries the provider's own prose; other sessions stay untouched"
-    )]
-    delete_legacy: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2816,7 +3015,7 @@ enum AccountCommand {
     #[command(
         about = "Fresh input, cached input and output tokens by account, lane, agent, group or session"
     )]
-    Usage(UsageArgs),
+    Usage(crate::commands::usage::UsageRequest),
     #[command(about = "Add an account, sign in, and sync it to the fleet")]
     Add {
         provider: String,
@@ -2856,8 +3055,7 @@ enum AccountCommand {
         )]
         selector: Option<String>,
     },
-    // `default` (per-project account policy) was removed: it overrode the
-    // active pointer `tm account use` writes. Use `tm account use` instead.
+    // no `default` account policy: it would override the active pointer `tm account use` writes.
     #[command(
         visible_aliases = ["list", "ls"],
         about = "Table of configured accounts: sign-in, rate limits, reset, staleness"
@@ -3093,32 +3291,6 @@ struct PauseArgs {
 }
 
 #[derive(Args, Debug)]
-struct ThrottleArgs {
-    #[arg(
-        value_name = "SESSION",
-        help = "Session id, slug, or alias whose inbox to configure (default: $TM_SESSION)"
-    )]
-    session: Option<String>,
-    #[arg(
-        long,
-        value_name = "DURATION",
-        help = "Coalesce inbound agent messages into one delivery per window, e.g. `5m`"
-    )]
-    interval: Option<String>,
-    #[arg(long, help = "Stop coalescing and release anything already queued")]
-    off: bool,
-    #[arg(
-        long,
-        help = "Deliver the queued window now. On your own session this pulls it into the \
-                current turn. On another session it releases the window at that session's \
-                next idle or errored moment."
-    )]
-    flush: bool,
-    #[arg(long, help = "Emit the throttle state as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
 struct RespawnArgs {
     #[arg(long, requires_all = ["resume", "machine"], help = "Carry descendants to the target too")]
     tree: bool,
@@ -3299,70 +3471,6 @@ struct ContinueArgs {
     all: bool,
     #[arg(long, value_name = "TEXT", help = "Resume text (default: continue)")]
     text: Option<String>,
-}
-
-#[derive(Args, Debug)]
-struct HandoffArgs {
-    #[arg(
-        value_name = "TO",
-        help = "Recipient session id or alias that should resume the work (omit with --native)"
-    )]
-    to: Option<String>,
-    #[arg(
-        long,
-        value_name = "FROM",
-        help = "Source session id (default: TM_SESSION when invoked by an agent)"
-    )]
-    from: Option<String>,
-    #[arg(
-        short = 'm',
-        long,
-        value_name = "TEXT",
-        help = "Extra context appended to the handoff prompt"
-    )]
-    message: Option<String>,
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = 50,
-        help = "How many denoised recent lines to include from the source PTY"
-    )]
-    lines: usize,
-    #[arg(
-        long,
-        conflicts_with = "native",
-        help = "Full fidelity: park the source's whole transcript in a durable file and point the recipient at it. With no recipient, also spawns the fresh session that receives it."
-    )]
-    full: bool,
-    #[arg(
-        long = "profile",
-        value_name = "PROFILE",
-        requires = "full",
-        conflicts_with = "to",
-        help = "Profile for the session --full spawns (default: the source session's profile)"
-    )]
-    agent: Option<String>,
-    #[arg(
-        long,
-        conflicts_with = "native",
-        help = "Record the durable handoff only; don't inject as a prompt into the recipient"
-    )]
-    passive: bool,
-    #[arg(
-        long,
-        help = "Spawn a fresh session that resumes the original provider session (claude --resume or codex resume) and restores its uncommitted work, with the summary as the first message. Needs no recipient."
-    )]
-    native: bool,
-    #[arg(
-        long,
-        help = "Stop the source session after the handoff is delivered (cascades to its sub-agents). Skipped when the handoff could not be delivered."
-    )]
-    stop_source: bool,
-    #[arg(
-        long,
-        help = "Deliver even when the recipient has been idle over an hour and its prompt cache is cold"
-    )]
-    wake_cold: bool,
 }
 
 #[derive(Args, Debug)]
@@ -3680,101 +3788,6 @@ enum MachineGrantCommand {
 }
 
 #[derive(Args, Debug)]
-struct NetworkArgs {
-    #[command(subcommand)]
-    command: NetworkCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum NetworkCommand {
-    #[command(about = "Coordinator: mint a one-shot pairing token + print the join URL")]
-    Invite(NetworkInviteArgs),
-    #[command(about = "Participant: join a network via a pairing URL")]
-    Join(NetworkJoinArgs),
-    #[command(about = "Show this machine's connection status")]
-    Status(NetworkStatusArgs),
-    #[command(about = "List paired machines")]
-    Peers(NetworkPeersArgs),
-    #[command(about = "Remove a paired machine")]
-    Kick(NetworkKickArgs),
-    #[command(about = "Update binaries on paired machines and restart their daemons")]
-    Update(NetworkUpdateArgs),
-    #[command(about = "Restart daemons on paired machines")]
-    RestartDaemon(NetworkPeerTargetArgs),
-    #[command(about = "Participant: leave the network")]
-    Leave,
-}
-
-#[derive(Args, Debug)]
-struct NetworkInviteArgs {
-    #[arg(
-        long,
-        value_name = "NAME",
-        required = true,
-        help = "Label for the joining machine"
-    )]
-    label: String,
-    #[arg(
-        long = "url",
-        value_name = "URL",
-        help = "Coordinator URL embedded in the join link (default: the running daemon's address)"
-    )]
-    coordinator_url: Option<String>,
-    #[arg(long, help = "Suppress the terminal QR code")]
-    no_qr: bool,
-}
-
-#[derive(Args, Debug)]
-struct NetworkJoinArgs {
-    #[arg(
-        value_name = "PAIR_URL",
-        help = "The `<coordinator-url>/pair/<token>` URL"
-    )]
-    url: String,
-    #[arg(
-        long,
-        help = "Enroll under a fresh encryption key. A kicked machine's old key stays revoked, so it rejoins only this way; re-enroll its relay writer afterward"
-    )]
-    new_key: bool,
-}
-
-#[derive(Args, Debug)]
-struct NetworkStatusArgs {
-    #[arg(long, help = "Emit status as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct NetworkPeersArgs {
-    #[arg(long, help = "Emit peers as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct NetworkKickArgs {
-    #[arg(value_name = "MACHINE_ID", help = "Machine id of the peer to revoke")]
-    machine_id: String,
-}
-
-#[derive(Args, Debug)]
-struct NetworkUpdateArgs {
-    #[arg(
-        value_name = "MACHINE_ID|all",
-        help = "Remote machine id to update, or `all` to attempt every remote machine"
-    )]
-    target: String,
-}
-
-#[derive(Args, Debug)]
-struct NetworkPeerTargetArgs {
-    #[arg(
-        value_name = "MACHINE_ID|all",
-        help = "Remote machine id to target, or `all` for every remote machine"
-    )]
-    target: String,
-}
-
-#[derive(Args, Debug)]
 struct MachineArgs {
     #[command(subcommand)]
     command: MachineCommand,
@@ -3809,7 +3822,8 @@ struct ScheduledCommandsRunArgs {
 #[derive(Subcommand, Debug)]
 enum MachineCommand {
     #[command(about = "Connect and manage machines")]
-    Network(NetworkArgs),
+    #[command(subcommand)]
+    Network(NetworkRequest),
     #[command(about = "Inspect artifact manifests and run manual rclone sync")]
     Artifacts(ArtifactsArgs),
     #[command(about = "Print this machine's identity record")]
@@ -3834,7 +3848,7 @@ enum MachineCommand {
     #[command(about = "List windows held and waiting on this machine, or a summary per machine")]
     Windows(WindowStatusArgs),
     #[command(about = "Show host load and governor status, reniced processes, and recent actions")]
-    Load(LoadArgs),
+    Load(crate::commands::load::LoadRequest),
     #[command(
         about = "Read the cached local disk inventory or request a bounded background refresh"
     )]
@@ -4710,7 +4724,7 @@ enum ShowCommand {
         visible_alias = "sum",
         about = "Print the whole rolling summary for a session"
     )]
-    Summary(SummaryArgs),
+    Summary(SummaryRequest),
     #[command(about = "Inspect a launch token in this machine's own records; emits JSON")]
     LaunchToken {
         #[arg(value_name = "TOKEN")]
@@ -4743,59 +4757,6 @@ enum ShowCommand {
         about = "Verbatim human turns (--feedback for mid-session send/command/answer control turns)"
     )]
     Prompts(PromptsArgs),
-}
-
-#[derive(Args, Debug)]
-struct SummaryArgs {
-    #[arg(value_name = "SESSION", help = "Session id (or `latest`)")]
-    session: Option<String>,
-    #[arg(
-        long,
-        value_name = "MACHINE_ID",
-        help = "Require the session to belong to this federated machine"
-    )]
-    machine: Option<String>,
-    #[arg(
-        long,
-        conflicts_with_all = ["session", "machine", "consumer", "since_seq", "advance"],
-        help = "List latest summaries across the coordinator and every peer"
-    )]
-    all_machines: bool,
-    #[arg(
-        short = 'n',
-        long = "limit",
-        default_value_t = 50,
-        help = "Maximum native Codex activity entries or --all-machines sessions shown"
-    )]
-    limit: usize,
-    #[arg(
-        long,
-        value_name = "DURATION",
-        conflicts_with_all = ["consumer", "since_seq"],
-        help = "Only include summary chunks from the last duration (for example 2h, 45m, 3d)"
-    )]
-    since: Option<String>,
-    #[arg(
-        long,
-        value_name = "N",
-        conflicts_with_all = ["consumer", "since"],
-        help = "Only include summary chunks after this raw event-log cursor"
-    )]
-    since_seq: Option<u64>,
-    #[arg(
-        long,
-        value_name = "NAME",
-        help = "Read the since cursor for this consumer from the scope cursor store"
-    )]
-    consumer: Option<String>,
-    #[arg(
-        long,
-        requires = "consumer",
-        help = "Advance the named consumer cursor after reading"
-    )]
-    advance: bool,
-    #[arg(long, help = "Emit JSON")]
-    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -4965,238 +4926,6 @@ struct SearchArgs {
 }
 
 #[derive(Args, Debug)]
-struct DriftArgs {
-    #[arg(
-        long,
-        value_name = "MACHINE_ID",
-        conflicts_with = "all_machines",
-        help = "Inspect one federated machine by id or label"
-    )]
-    machine: Option<String>,
-    #[arg(
-        long,
-        visible_alias = "all",
-        help = "Inspect every connected machine using owner-side projections"
-    )]
-    all_machines: bool,
-    #[arg(
-        long,
-        value_name = "PATH",
-        action = ArgAction::Append,
-        conflicts_with_all = ["machine", "all_machines"],
-        help = "Also inspect this local repository (repeatable)"
-    )]
-    path: Vec<PathBuf>,
-    #[arg(
-        long,
-        value_name = "PROJECT",
-        help = "Filter by project id, name, or path"
-    )]
-    project: Option<String>,
-    #[arg(long, help = "Include clean rows in text output")]
-    include_clean: bool,
-    #[arg(long, help = "Bypass the owner-local 60 second scan cache")]
-    refresh: bool,
-    #[arg(long, default_value_t = crate::drift::DEFAULT_PATH_LIMIT, value_name = "N")]
-    path_limit: usize,
-    #[arg(long, help = "Emit the bounded drift projection as JSON")]
-    json: bool,
-    #[arg(
-        long,
-        help = "Exit nonzero when drift or incomplete evidence is present"
-    )]
-    check: bool,
-}
-
-#[derive(Args, Debug)]
-struct WorktreeArgs {
-    #[command(subcommand)]
-    command: WorktreeCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum WorktreeCommand {
-    #[command(hide = true)]
-    LandedSources {
-        #[arg(long)]
-        ledger: String,
-        #[arg(long)]
-        base: String,
-    },
-    #[command(hide = true)]
-    PruneStep {
-        request: PathBuf,
-        response: PathBuf,
-        #[arg(long)]
-        execute: bool,
-    },
-    #[command(
-        about = "Release only this authenticated session's attachment, preserving the worktree and other owners"
-    )]
-    Release {
-        #[arg(value_name = "PATH_OR_ID")]
-        target: String,
-        #[arg(long, value_name = "MACHINE")]
-        machine: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Attach this authenticated session to an existing linked worktree")]
-    Adopt {
-        #[arg(value_name = "PATH_OR_ID")]
-        target: String,
-        #[arg(long, value_name = "MACHINE")]
-        machine: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Create a managed worktree under the machine root (default: ~/.worktrees)")]
-    Add {
-        #[arg(value_name = "SLUG")]
-        slug: String,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Project checkout (default: current directory)"
-        )]
-        project: Option<String>,
-        #[arg(
-            long,
-            value_name = "REF",
-            help = "Base commit (defaults to the configured branch, or origin/main with origin and HEAD without it)"
-        )]
-        base: Option<String>,
-        #[arg(
-            long,
-            value_name = "NAME",
-            help = "Branch to create (default: tm/<slug>)"
-        )]
-        branch: Option<String>,
-        #[arg(long, help = "Detach HEAD instead of creating a branch")]
-        detach: bool,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Managed root for this invocation (default: the machine worktree root)"
-        )]
-        root: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "Create a new checkout without copying ignored paths or running worktree.setup"
-        )]
-        no_hydrate: bool,
-        #[arg(long, help = "Print path and ids as JSON")]
-        json: bool,
-    },
-    #[command(
-        about = "Release a worktree: removed when clean and published, snapshotted when not, kept while held (hand-made trees too)"
-    )]
-    Remove {
-        #[arg(value_name = "PATH_OR_ID")]
-        target: String,
-        #[arg(long, value_name = "MACHINE")]
-        machine: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Observe managed root setup readiness without starting setup")]
-    SetupStatus {
-        #[arg(value_name = "PATH")]
-        path: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Wait on one exact setup attempt using events, without running setup")]
-    SetupWait {
-        #[arg(value_name = "PATH")]
-        path: PathBuf,
-        #[arg(long)]
-        worktree_id: String,
-        #[arg(long)]
-        generation: String,
-        #[arg(long)]
-        json: bool,
-        #[arg(
-            long,
-            help = "Wait for this owner to release its lock instead of root readiness"
-        )]
-        released: bool,
-    },
-    #[command(about = "Run dependency writes under the existing exclusive setup owner lock")]
-    DependencyWrite {
-        #[arg(value_name = "PATH")]
-        path: PathBuf,
-        #[arg(long)]
-        worktree_id: String,
-        #[arg(
-            long,
-            help = "Expected setup generation; omit only for a null generation"
-        )]
-        generation: Option<String>,
-        #[arg(last = true, required = true, num_args = 1..)]
-        command: Vec<String>,
-    },
-    #[command(name = "_setup", hide = true)]
-    Setup {
-        #[arg(value_name = "WORKTREE_ID")]
-        worktree_id: String,
-        #[arg(long, value_name = "PATH")]
-        project: String,
-    },
-    #[command(about = "List managed worktrees for this project")]
-    List {
-        #[arg(long, value_name = "PATH")]
-        project: Option<String>,
-        #[arg(long, help = "Include archived worktrees")]
-        all: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Apply the daemon sweep rules (dry-run unless --apply)")]
-    Prune {
-        #[arg(
-            long,
-            value_name = "PATH",
-            conflicts_with = "all",
-            help = "Drain only this exact v2 .archive/.trash entry, without sweeping worktrees or compacting other entries"
-        )]
-        entry: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "Also evaluate unmanaged trees (with --apply, remove those proven clean and published; dirty ones are snapshotted first, after their grace)"
-        )]
-        all: bool,
-        #[arg(long, help = "Perform removals instead of printing the plan")]
-        apply: bool,
-        #[arg(
-            long,
-            value_name = "SECONDS",
-            conflicts_with = "entry",
-            help = "Bound the entire pass, including discovery and apply (default: 120); later runs resume unfinished work"
-        )]
-        budget_secs: Option<u64>,
-        #[arg(
-            long,
-            value_enum,
-            requires = "apply",
-            conflicts_with_all = ["entry", "all"],
-            help = "Run as a background pass that yields to quiet windows and retry timers: discover queues a fresh sweep, resume only continues queued work"
-        )]
-        scheduled: Option<crate::worktree_lifecycle::prune::ScheduledPass>,
-        #[arg(
-            long,
-            value_name = "N",
-            default_value_t = 1,
-            value_parser = clap::value_parser!(u16).range(1..),
-            help = "Retired entries to delete concurrently"
-        )]
-        drain_width: u16,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Args, Debug)]
 struct GlobalContextArgs {
     #[arg(long, hide = true)]
     git_lock_fd: Option<i32>,
@@ -5237,17 +4966,15 @@ enum GlobalContextSubcommand {
     },
     #[command(about = "Stage project Agent Skills into the global context repository")]
     Skill(SkillsArgs),
+    /// Inspect and test event hooks.
+    #[command(subcommand)]
+    Hooks(crate::hooks::Command),
     #[command(flatten)]
-    LocalConfig(LocalConfigCommand),
+    Config(crate::config_engine::ConfigRequest),
     #[command(about = "Validate local configuration and the synced context repository")]
     Check(ConfigCheckArgs),
     #[command(hide = true)]
     Validate,
-    #[command(about = "Merge a YAML or JSON preferences file into this machine's settings.json")]
-    Import {
-        #[arg(value_name = "FILE")]
-        file: PathBuf,
-    },
     #[command(about = "Apply the validated local snapshot to all configured targets")]
     Apply {
         #[arg(
@@ -5360,50 +5087,6 @@ enum GlobalContextAuthorityCommand {
 }
 
 #[derive(Args, Debug)]
-struct WorkflowArgs {
-    #[command(subcommand)]
-    command: WorkflowCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum WorkflowCommand {
-    #[command(about = "List schedules or run one now")]
-    Schedules(ScheduledCommandsArgs),
-    #[command(about = "List workflows effective for a repository")]
-    List {
-        #[arg(long, value_name = "PATH", help = "Repository path (default: cwd)")]
-        cwd: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Show one effective workflow definition")]
-    Show {
-        #[arg(value_name = "WORKFLOW")]
-        workflow: String,
-        #[arg(long, value_name = "PATH", help = "Repository path (default: cwd)")]
-        cwd: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Validate workflows effective for a repository")]
-    Validate {
-        #[arg(long, value_name = "PATH", help = "Repository path (default: cwd)")]
-        cwd: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(
-        about = "Stop a workflow run: cancel it (no future spawns) and stop its workers. `tm stop <run>` does the same."
-    )]
-    Stop {
-        #[arg(value_name = "RUN", help = "Workflow run id (wr-...)")]
-        run: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Args, Debug)]
 struct RetentionArgs {
     #[command(subcommand)]
     command: RetentionCommand,
@@ -5436,43 +5119,6 @@ struct ConfigCheckArgs {
     cwd: Option<PathBuf>,
     #[arg(long)]
     json: bool,
-}
-
-#[derive(Subcommand, Debug)]
-enum LocalConfigCommand {
-    /// Inspect and test event hooks.
-    #[command(subcommand)]
-    Hooks(crate::hooks::Command),
-    #[command(about = "Read a value from the global settings file")]
-    Get {
-        #[arg(value_name = "KEY")]
-        key: Option<String>,
-    },
-    #[command(about = "Set a global setting from a YAML value")]
-    Set {
-        #[arg(value_name = "KEY")]
-        key: String,
-        #[arg(value_name = "VALUE", allow_hyphen_values = true)]
-        value: String,
-    },
-    #[command(about = "Edit global settings in $VISUAL or $EDITOR")]
-    Edit,
-    #[command(about = "Print the configuration JSON Schema")]
-    Schema,
-    #[command(about = "Show an effective value and its source")]
-    Explain {
-        #[arg(value_name = "PATH")]
-        path: String,
-        #[arg(long, value_name = "PATH", help = "Repository path (default: cwd)")]
-        cwd: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Show context Git history for a configuration file")]
-    History {
-        #[arg(value_name = "FILE")]
-        file: PathBuf,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -5603,28 +5249,6 @@ struct AskArgs {
 }
 
 #[derive(Args, Debug)]
-struct SecretArgs {
-    #[arg(
-        value_name = "NAME",
-        help = "The password's name as saved on the phone"
-    )]
-    name: String,
-    #[arg(
-        long,
-        value_name = "TEXT",
-        help = "Why the password is needed, shown with the request"
-    )]
-    reason: Option<String>,
-    #[arg(
-        long,
-        value_name = "SECONDS",
-        default_value_t = 300,
-        help = "Give up after this long"
-    )]
-    timeout: u64,
-}
-
-#[derive(Args, Debug)]
 struct InboxArgs {
     #[command(subcommand)]
     command: Option<InboxCommand>,
@@ -5641,7 +5265,7 @@ enum InboxCommand {
                       Use --off to disable the throttle and release the queue.\n\n\
                       With no flags, prints the current setting and what is queued."
     )]
-    Throttle(ThrottleArgs),
+    Throttle(crate::commands::throttle::ThrottleRequest),
     #[command(about = "List inbox threads and their items")]
     List {
         #[arg(long, help = "Only unread items")]
@@ -5897,16 +5521,6 @@ enum TaskCommand {
         snapshot: Option<PathBuf>,
         #[arg(long)]
         empty: bool,
-    },
-    #[command(
-        hide = true,
-        about = "Inspect or pause synced task writes for migration"
-    )]
-    CloudWrites {
-        #[arg(long, requires = "confirm")]
-        paused: Option<bool>,
-        #[arg(long, requires = "paused")]
-        confirm: Option<String>,
     },
     #[command(about = "Publish a task and confirm remote acceptance before sharing its id")]
     Publish {
@@ -6294,174 +5908,18 @@ struct WhyArgs {
 #[derive(Subcommand, Debug)]
 enum WhyCommand {
     #[command(about = "Create, inspect, or list durable attribution checkpoints")]
-    Checkpoint(CheckpointArgs),
+    #[command(subcommand)]
+    Checkpoint(CheckpointRequest),
     #[command(about = "Explain why a commit exists — the session(s)/prompt behind it")]
-    Commit(WhyCommitArgs),
+    Commit(WhyRequest),
     #[command(about = "Trace a source line (path:line) to the session/prompt that wrote it")]
-    Line(ExplainArgs),
+    Line(ExplainRequest),
     #[command(
         about = "Trace what a session was asked to do — its launch/relay instruction + the human turn behind it"
     )]
-    Session(OriginArgs),
+    Session(OriginRequest),
     #[command(about = "List commits attributed to a session")]
-    Commits(CommitsArgs),
-}
-
-#[derive(Args, Debug)]
-struct WhyCommitArgs {
-    #[arg(value_name = "COMMIT", help = "Commit-ish (sha, HEAD, tag, …)")]
-    rev: String,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Repository to resolve the commit in (default: current directory)"
-    )]
-    repo: Option<PathBuf>,
-    #[arg(long, help = "Emit the attribution as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct ExplainArgs {
-    #[arg(value_name = "PATH:LINE", help = "Source location, e.g. src/lib.rs:42")]
-    target: String,
-    #[arg(long, help = "Emit the attribution as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct OriginArgs {
-    #[arg(value_name = "SESSION", help = "Session id (or `latest`)")]
-    session: String,
-    #[arg(
-        short = 'n',
-        long = "recent",
-        default_value_t = 3,
-        value_name = "N",
-        help = "Also show the N most recent human turns (the CURRENT mandate, not just genesis; 0 to omit)"
-    )]
-    recent: usize,
-    #[arg(long, help = "Emit the origin as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct CommitsArgs {
-    #[arg(value_name = "SESSION", help = "Session id (or `latest`)")]
-    session: String,
-    #[arg(
-        short = 'n',
-        long = "limit",
-        default_value_t = 50,
-        help = "Maximum number of attributed commits to show"
-    )]
-    limit: usize,
-    #[arg(long, help = "Emit the commit links as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct CheckpointArgs {
-    #[command(subcommand)]
-    command: CheckpointCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum CheckpointCommand {
-    #[command(about = "Freeze attribution for a commit into a durable record")]
-    Create(CheckpointCreateArgs),
-    #[command(about = "Render a stored checkpoint")]
-    Inspect(CheckpointInspectArgs),
-    #[command(about = "List checkpoints in the current repo's scope")]
-    List(CheckpointListArgs),
-    #[command(about = "Fork a linked session at the checkpoint event cursor")]
-    Fork(CheckpointForkArgs),
-}
-
-#[derive(Args, Debug)]
-struct CheckpointCreateArgs {
-    #[arg(value_name = "COMMIT", help = "Commit-ish to checkpoint")]
-    rev: String,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Repository (default: current directory)"
-    )]
-    repo: Option<PathBuf>,
-}
-
-#[derive(Args, Debug)]
-struct CheckpointInspectArgs {
-    #[arg(value_name = "ID", help = "Checkpoint id (chk-…)")]
-    id: String,
-    #[arg(long, help = "Emit the checkpoint as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct CheckpointListArgs {
-    #[arg(long, help = "Emit the list as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct CheckpointForkArgs {
-    #[arg(value_name = "ID", help = "Checkpoint id (chk-…)")]
-    id: String,
-    #[arg(long, value_name = "SESSION", help = "Linked session to fork")]
-    session: Option<String>,
-    #[arg(long, help = "Emit the forked session metadata as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct RecoveryArgs {
-    #[command(subcommand)]
-    command: RecoveryCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum RecoveryCommand {
-    #[command(about = "Archive-first reconciliation of stale primary checkout paths")]
-    Reconcile(RecoveryReconcileArgs),
-    #[command(about = "Archive uncommitted primary checkout paths to a recovery ref")]
-    Preserve(RecoveryPreserveArgs),
-    #[command(about = "Restore sessions interrupted by the last reboot")]
-    Reboot(RecoveryRebootArgs),
-}
-
-#[derive(Args, Debug)]
-struct RecoveryRebootArgs {
-    #[arg(long, help = "List candidates without restoring them")]
-    list: bool,
-    #[arg(long, help = "Print result as JSON")]
-    json: bool,
-}
-
-#[derive(Args, Debug)]
-struct RecoveryReconcileArgs {
-    #[arg(long, help = "Directory of the repository (defaults to current dir)")]
-    cwd: Option<PathBuf>,
-    #[arg(long, help = "Existing verified archive ref containing exact variants")]
-    r#ref: Option<String>,
-    #[arg(long, help = "Reason for reconciliation")]
-    reason: Option<String>,
-    #[arg(long, help = "Print result as JSON")]
-    json: bool,
-    #[arg(num_args = 0.., help = "Specific paths to reconcile")]
-    paths: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-struct RecoveryPreserveArgs {
-    #[arg(long, help = "Directory of the repository (defaults to current dir)")]
-    cwd: Option<PathBuf>,
-    #[arg(long, help = "Session id or label")]
-    session: Option<String>,
-    #[arg(long, help = "Reason for preservation")]
-    reason: Option<String>,
-    #[arg(long, help = "Print result as JSON")]
-    json: bool,
+    Commits(CommitsRequest),
 }
 
 #[derive(Args, Debug)]
@@ -6485,46 +5943,6 @@ struct ServeArgs {
         help = "Run against an explicit temporary TM_HOME without requiring landed build provenance"
     )]
     isolated: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct ConnectArgs {
-    #[arg(
-        long,
-        value_name = "UDID",
-        conflicts_with = "setup",
-        help = "Pair the Dev (or else Release) app on an explicit booted simulator without printing credentials"
-    )]
-    simulator: Option<String>,
-    #[arg(
-        long,
-        help = "First make the daemon phone-reachable (rebind + token) via `daemon install`"
-    )]
-    setup: bool,
-    #[arg(
-        long,
-        default_value = "0.0.0.0",
-        help = "Bind address to use with --setup (default 0.0.0.0 = LAN + tailnet)"
-    )]
-    bind: String,
-    #[arg(
-        long,
-        value_name = "HEX",
-        help = "Token to use with --setup (auto-generated if omitted)"
-    )]
-    token: Option<String>,
-    #[arg(
-        long,
-        value_name = "URL",
-        help = "Override the embedded daemon URL (skip interface auto-detect)"
-    )]
-    url: Option<String>,
-    #[arg(long, help = "Only advertise the tailnet (Tailscale) address")]
-    tailnet: bool,
-    #[arg(long, help = "Only advertise the LAN address")]
-    lan: bool,
-    #[arg(long = "no-qr", help = "Suppress the terminal QR render")]
-    no_qr: bool,
 }
 
 #[derive(Args, Debug)]
@@ -6764,129 +6182,6 @@ enum DeploymentWriterCommand {
     },
 }
 
-#[derive(Args, Debug)]
-struct MessengerSetupSubcommand {
-    #[command(subcommand)]
-    command: MessengerSetupCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum MessengerSetupCommand {
-    #[command(about = "Connect a Slack bot to a session or configured agent")]
-    AddSlack {
-        #[arg(value_name = "ID")]
-        id: String,
-        #[arg(
-            long,
-            value_name = "TARGET",
-            help = "Live session ID or slug, or a configured agent"
-        )]
-        session: String,
-        #[arg(
-            long = "team-id",
-            value_name = "TEAM_ID",
-            help = "Require the bot to belong to this Slack workspace"
-        )]
-        team_id: Option<String>,
-        #[arg(
-            long,
-            value_name = "MEMBER_ID",
-            help = "Use one private Slack DM with this member for messages, questions and shares"
-        )]
-        owner: Option<String>,
-        #[arg(
-            long = "allow-channel-posts",
-            help = "Allow explicit top-level channel posts without an inbound thread"
-        )]
-        allow_channel_posts: bool,
-        #[arg(
-            long = "tokens-stdin",
-            help = "Read Slack botToken and appToken as JSON from stdin"
-        )]
-        tokens_stdin: bool,
-    },
-    #[command(about = "Start pairing a Telegram bot")]
-    AddTelegram {
-        #[arg(
-            long,
-            value_name = "TARGET",
-            help = "Live session ID or slug, or a configured agent"
-        )]
-        session: String,
-        #[arg(long, help = "Read the Telegram bot token from stdin")]
-        token_stdin: bool,
-    },
-    #[command(about = "Complete pairing after sending the Telegram connection command")]
-    ConfirmTelegram { id: String },
-    #[command(about = "Cancel a pending Telegram pairing")]
-    CancelTelegram { id: String },
-}
-
-#[derive(Args, Debug)]
-struct MessengerSubcommand {
-    #[command(subcommand)]
-    command: MessengerCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum MessengerCommand {
-    #[command(about = "Post a message through a configured messenger account")]
-    Post {
-        #[arg(value_name = "ID")]
-        id: String,
-        #[arg(
-            long,
-            value_name = "MESSAGE_ID",
-            help = "Accepted inbound route to reply to in its own channel thread"
-        )]
-        route: Option<String>,
-        #[arg(
-            long,
-            value_name = "CHANNEL_ID",
-            conflicts_with = "route",
-            help = "Channel for a top-level post (needs allowChannelPosts)"
-        )]
-        channel: Option<String>,
-        #[arg(long = "text-stdin", help = "Read post text from stdin")]
-        text_stdin: bool,
-        #[arg(
-            value_name = "TEXT",
-            required_unless_present = "text_stdin",
-            conflicts_with = "text_stdin",
-            help = "Message text to post"
-        )]
-        text: Vec<String>,
-    },
-    #[command(about = "Change the Team Machine target for a configured bot")]
-    Bind {
-        #[arg(value_name = "ID")]
-        id: String,
-        #[arg(value_name = "SESSION")]
-        session: String,
-        #[arg(
-            long,
-            value_name = "CHANNEL",
-            help = "Bind only this Slack channel to SESSION; other channels keep the account's binding"
-        )]
-        channel: Option<String>,
-    },
-    #[command(about = "List configured messenger identities without secrets")]
-    List {
-        #[arg(long, help = "Emit JSON")]
-        json: bool,
-    },
-    #[command(about = "Remove a configured messenger identity")]
-    Remove {
-        #[arg(value_name = "ID")]
-        id: String,
-    },
-    #[command(about = "Show bridge and account connection state")]
-    Status {
-        #[arg(long, help = "Emit JSON")]
-        json: bool,
-    },
-}
-
 #[derive(Parser, Debug)]
 pub struct RelaySubcommand {
     #[command(subcommand)]
@@ -6916,8 +6211,6 @@ pub enum RelayCommand {
     },
     #[command(about = "Approve or deny a phone's pending device pairing")]
     Device(CloudDeviceSubcommand),
-    #[command(about = "Inspect or change relay write limits")]
-    Spend(CloudSpendSubcommand),
     #[command(about = "Arm a short window so the designated phone can finish pairing remotely")]
     Pair(CloudPairSubcommand),
     #[command(about = "Start, stop, or repair the local relay writer")]
@@ -6936,39 +6229,6 @@ pub enum CloudPairCommand {
     Open,
     #[command(about = "Close the pairing window immediately")]
     Close,
-}
-
-#[derive(Parser, Debug)]
-pub struct CloudSpendSubcommand {
-    #[command(subcommand)]
-    pub command: CloudSpendCommand,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum CloudSpendCommand {
-    #[command(about = "Show effective limits, current usage, and retry times")]
-    Inspect {
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Set a durable network override without clearing current usage")]
-    Set {
-        #[arg(long)]
-        window_units: u64,
-        #[arg(long)]
-        day_units: u64,
-        #[arg(long, value_name = "NETWORK-ID")]
-        confirm: String,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Remove the override and return to compiled defaults without clearing usage")]
-    Reset {
-        #[arg(long, value_name = "NETWORK-ID")]
-        confirm: String,
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Parser, Debug)]
@@ -7009,25 +6269,20 @@ pub enum TunnelSetupCommand {
         #[arg(
             long,
             value_name = "quick|named",
-            help = "Tunnel type. Defaults to named when provisioning args are present, else quick"
+            help = "Tunnel type. Defaults to named when tunnel arguments are present, else quick"
         )]
         cf_type: Option<String>,
-        #[arg(long, help = "Cloudflare zone domain, such as example.com")]
-        domain: Option<String>,
+        #[arg(long, help = "Tunnel name, recorded for reference")]
+        tunnel_name: Option<String>,
         #[arg(
             long,
-            value_name = "ACCOUNT_ID",
-            help = "Cloudflare account ID (inferred from --domain when omitted)"
+            help = "Stable hostname the tunnel serves (required with --tunnel-id)"
         )]
-        account: Option<String>,
-        #[arg(long, help = "Tunnel name (default: team-machine-<hostname>)")]
-        tunnel_name: Option<String>,
-        #[arg(long, help = "Stable hostname (default: team-machine.<domain>)")]
         hostname: Option<String>,
         #[arg(
             long,
             value_name = "UUID",
-            help = "Adopt an already-provisioned tunnel by UUID instead of creating one"
+            help = "UUID of a tunnel created with `cloudflared tunnel create` (required for named)"
         )]
         tunnel_id: Option<String>,
         #[arg(
@@ -7084,8 +6339,8 @@ enum SetupCommand {
         about = "Install git hooks + note sync so commits are tied to their Team Machine session"
     )]
     Git(SetupGitArgs),
-    #[command(about = "Connect a Slack or Telegram bot")]
-    Messenger(MessengerSetupSubcommand),
+    #[command(subcommand, about = "Connect a Slack or Telegram bot")]
+    Messenger(crate::commands::messenger::MessengerSetupRequest),
     #[command(about = "Inspect, plan, or apply ended PTY history retention")]
     Retention(RetentionArgs),
 }
@@ -7333,95 +6588,6 @@ fn cloud_writer_invocation(args: CloudWriterSubcommand) -> Result<Invocation> {
     }))
 }
 
-fn messenger_setup_invocation(args: MessengerSetupSubcommand) -> Result<Invocation> {
-    use crate::commands::messenger::MessengerRequest;
-    Ok(Invocation::Messenger(match args.command {
-        MessengerSetupCommand::AddSlack {
-            id,
-            session,
-            team_id,
-            owner,
-            allow_channel_posts,
-            tokens_stdin,
-        } => MessengerRequest::AddSlack {
-            id,
-            session,
-            team_id,
-            owner,
-            allow_channel_posts,
-            tokens_stdin,
-        },
-        MessengerSetupCommand::AddTelegram {
-            session,
-            token_stdin,
-        } => MessengerRequest::AddTelegram {
-            session,
-            token_stdin,
-        },
-        MessengerSetupCommand::ConfirmTelegram { id } => MessengerRequest::ConfirmTelegram { id },
-        MessengerSetupCommand::CancelTelegram { id } => MessengerRequest::CancelTelegram { id },
-    }))
-}
-
-fn messenger_invocation(args: MessengerSubcommand) -> Result<Invocation> {
-    use crate::commands::messenger::MessengerRequest;
-    Ok(Invocation::Messenger(match args.command {
-        MessengerCommand::Post {
-            id,
-            route,
-            channel,
-            text_stdin,
-            text,
-        } => MessengerRequest::Post {
-            id,
-            route,
-            channel,
-            text: if text.is_empty() {
-                None
-            } else {
-                Some(text.join(" "))
-            },
-            text_stdin,
-        },
-        MessengerCommand::Bind {
-            id,
-            session,
-            channel,
-        } => MessengerRequest::Bind {
-            id,
-            session,
-            channel,
-        },
-        MessengerCommand::List { json } => MessengerRequest::List { json },
-        MessengerCommand::Remove { id } => MessengerRequest::Remove { id },
-        MessengerCommand::Status { json } => MessengerRequest::Status { json },
-    }))
-}
-
-fn local_config_invocation(command: LocalConfigCommand) -> Result<Invocation> {
-    Ok(Invocation::Config(match command {
-        LocalConfigCommand::Hooks(command) => {
-            return Ok(Invocation::Hooks(command));
-        }
-        LocalConfigCommand::Get { key } => crate::config_engine::ConfigRequest::Get { key },
-        LocalConfigCommand::Set { key, value } => {
-            crate::config_engine::ConfigRequest::Set { key, value }
-        }
-        LocalConfigCommand::Edit => crate::config_engine::ConfigRequest::Edit,
-        LocalConfigCommand::Schema => crate::config_engine::ConfigRequest::Schema,
-        LocalConfigCommand::Explain { path, cwd, json } => {
-            crate::config_engine::ConfigRequest::Explain {
-                cwd: cwd.map_or_else(std::env::current_dir, Ok)?,
-                path,
-                json,
-            }
-        }
-        LocalConfigCommand::History { file } => {
-            crate::config_engine::ConfigRequest::History { file }
-        }
-    }))
-}
-
 fn cli_command() -> clap::Command {
     with_alpha_subcommand_order(Cli::command())
 }
@@ -7461,29 +6627,19 @@ where
         bail!("`tm roster` has been removed; use `tm list`");
     }
 
-    // Internal claude hook-bridge shim. `tm _harness-hook <id>` is
-    // registered as a claude hook command; it forwards the stdin hook
-    // payload to the session's hook socket. Detected before clap so the
-    // leading underscore can't collide with a user-facing subcommand.
+    // internal claude hook-bridge shim, registered as a claude hook command: forwards the stdin hook payload to the session's hook socket. detected before clap so the leading underscore can't collide with a user subcommand.
     if args.len() >= 3 && args[1].to_string_lossy() == "_harness-hook" {
         let session_id = args[2].to_string_lossy().to_string();
         return Ok(Invocation::HarnessHook { session_id });
     }
 
-    // Internal muse mail-bridge shim. `tm _muse-mail-hook <id>` is
-    // registered as a muse UserPromptSubmit hook command; it forwards the
-    // stdin hook payload to the session's mail socket. Detected before
-    // clap so the leading underscore can't collide with a user-facing
-    // subcommand.
+    // internal muse mail-bridge shim, registered as a muse UserPromptSubmit hook command: forwards the stdin hook payload to the session's mail socket. detected before clap, as above.
     if args.len() >= 3 && args[1].to_string_lossy() == "_muse-mail-hook" {
         let session_id = args[2].to_string_lossy().to_string();
         return Ok(Invocation::MuseMailHook { session_id });
     }
 
-    // Internal agy hook. `tm _agy-hook` is registered as an agy
-    // `PreInvocation` hook command; it routes by the payload's conversation
-    // id, so it takes no session argument. Detected before clap so the
-    // leading underscore can't collide with a user-facing subcommand.
+    // internal agy `PreInvocation` hook: routes by the payload's conversation id, so it takes no session argument. detected before clap, as above.
     if args.len() == 2 && args[1].to_string_lossy() == "_agy-hook" {
         return Ok(Invocation::AgyHook);
     }
@@ -7555,8 +6711,7 @@ where
         return Ok(Invocation::ClearDirtyOwner { paths, session });
     }
 
-    // Undocumented internal debug tools. `tm --_debug=canary [args]` is
-    // the coordination-substrate proof; keep it off the public command list.
+    // undocumented internal debug tools: `tm --_debug=canary [args]` is the coordination-substrate proof, kept off the public command list.
     if let Some((tool, rest)) = debug_tool_from_args(&args)? {
         return match tool.as_str() {
             "canary" => parse_debug_canary(rest),
@@ -7564,11 +6719,7 @@ where
         };
     }
 
-    // Internal policy verdict probe. `tm _policy-check --event E
-    // [--tool T] [--cwd D]` evaluates the effective policy against the tool
-    // command read from stdin; `--codex-hook`, `--muse-hook` and `--grok-hook`
-    // read those harnesses' native hook payloads instead. Detected before clap
-    // (leading underscore).
+    // internal policy verdict probe: `tm _policy-check --event E [--tool T] [--cwd D]` evaluates the effective policy against the tool command on stdin; `--codex-hook`, `--muse-hook` and `--grok-hook` read those harnesses' native hook payloads instead. detected before clap.
     if args.len() >= 2 && args[1].to_string_lossy() == "_policy-check" {
         let mut privilege_shim = None;
         let mut codex_hook = false;
@@ -7813,13 +6964,7 @@ fn session_invocation(command: SessionCommand) -> Result<Invocation> {
                 json: args.json,
             }))
         }
-        SessionCommand::Wake(args) => Ok(Invocation::Wake(crate::commands::wait::WakeRequest {
-            session: args.session,
-            message: args.message,
-            delay: args.r#in,
-            wake_cold: args.wake_cold,
-            json: args.json,
-        })),
+        SessionCommand::Wake(request) => Ok(Invocation::Wake(request)),
         SessionCommand::Answer(answer) => {
             let selection = match (
                 answer.option_index,
@@ -7867,20 +7012,7 @@ fn session_invocation(command: SessionCommand) -> Result<Invocation> {
                 bytes,
             }))
         }
-        SessionCommand::Handoff(args) => Ok(Invocation::Handoff(
-            crate::commands::handoff::HandoffRequest {
-                from: args.from,
-                to: args.to,
-                message: args.message,
-                lines: args.lines,
-                full: args.full,
-                agent: args.agent,
-                passive: args.passive,
-                native: args.native,
-                stop_source: args.stop_source,
-                wake_cold: args.wake_cold,
-            },
-        )),
+        SessionCommand::Handoff(request) => Ok(Invocation::Handoff(request)),
         SessionCommand::Slug(args) => {
             validate_explicit_slug_arg("new name", &args.name)?;
             Ok(Invocation::Slug(SlugRequest {
@@ -7911,7 +7043,7 @@ fn session_invocation(command: SessionCommand) -> Result<Invocation> {
                 all: false,
                 json: false,
             }) {
-                InboxCommand::Throttle(args) => return throttle_invocation(args),
+                InboxCommand::Throttle(args) => return Ok(Invocation::Throttle(args)),
                 InboxCommand::List {
                     unread,
                     kind,
@@ -7995,198 +7127,22 @@ fn session_invocation(command: SessionCommand) -> Result<Invocation> {
 
 fn git_invocation(command: GitCommand) -> Result<Invocation> {
     match command {
-        GitCommand::Worktree(args) => Ok(Invocation::Worktree(match args.command {
-            WorktreeCommand::LandedSources { ledger, base } => {
-                WorktreeRequest::LandedSources { ledger, base }
-            }
-            WorktreeCommand::Release {
-                target,
-                machine,
-                json,
-            } => WorktreeRequest::Release {
-                target,
-                machine,
-                json,
-            },
-            WorktreeCommand::Adopt {
-                target,
-                machine,
-                json,
-            } => WorktreeRequest::Adopt {
-                target,
-                machine,
-                json,
-            },
-            WorktreeCommand::Add {
-                slug,
-                project,
-                base,
-                branch,
-                detach,
-                no_hydrate,
-                root,
-                json,
-            } => WorktreeRequest::Add {
-                slug,
-                project,
-                base,
-                branch,
-                detach,
-                no_hydrate,
-                root,
-                json,
-            },
-            WorktreeCommand::Remove {
-                target,
-                machine,
-                json,
-            } => WorktreeRequest::Remove {
-                target,
-                machine,
-                json,
-            },
-            WorktreeCommand::List { project, all, json } => {
-                WorktreeRequest::List { project, all, json }
-            }
-            WorktreeCommand::Prune {
-                all,
-                entry,
-                apply,
-                budget_secs,
-                scheduled,
-                drain_width,
-                json,
-            } => WorktreeRequest::Prune {
-                all,
-                entry,
-                apply,
-                budget_secs,
-                scheduled,
-                drain_width,
-                json,
-            },
-            WorktreeCommand::PruneStep {
-                request,
-                response,
-                execute,
-            } => WorktreeRequest::PruneStep {
-                request,
-                response,
-                execute,
-            },
-            WorktreeCommand::SetupStatus { path, json } => {
-                WorktreeRequest::SetupStatus { path, json }
-            }
-            WorktreeCommand::SetupWait {
-                path,
-                worktree_id,
-                generation,
-                json,
-                released,
-            } => WorktreeRequest::SetupWait {
-                path,
-                worktree_id,
-                generation,
-                json,
-                released,
-            },
-            WorktreeCommand::DependencyWrite {
-                path,
-                worktree_id,
-                generation,
-                command,
-            } => WorktreeRequest::DependencyWrite {
-                path,
-                worktree_id,
-                generation,
-                command,
-            },
-            WorktreeCommand::Setup {
-                worktree_id,
-                project,
-            } => WorktreeRequest::Setup {
-                worktree_id,
-                project,
-            },
-        })),
-        GitCommand::Drift(args) => Ok(Invocation::Drift(DriftRequest {
-            machine: args.machine,
-            all_machines: args.all_machines,
-            paths: args.path,
-            project: args.project,
-            include_clean: args.include_clean,
-            refresh: args.refresh,
-            path_limit: args.path_limit,
-            json: args.json,
-            check: args.check,
-        })),
-        GitCommand::Recovery(args) => {
-            let request = match args.command {
-                RecoveryCommand::Reconcile(a) => {
-                    crate::commands::recovery::RecoveryRequest::Reconcile(
-                        crate::commands::recovery::RecoveryReconcileRequest {
-                            cwd: a.cwd,
-                            r#ref: a.r#ref,
-                            reason: a.reason,
-                            json: a.json,
-                            paths: a.paths,
-                        },
-                    )
-                }
-                RecoveryCommand::Preserve(a) => {
-                    crate::commands::recovery::RecoveryRequest::Preserve(
-                        crate::commands::recovery::RecoveryPreserveRequest {
-                            cwd: a.cwd,
-                            session: a.session,
-                            reason: a.reason,
-                            json: a.json,
-                        },
-                    )
-                }
-                RecoveryCommand::Reboot(a) => crate::commands::recovery::RecoveryRequest::Reboot {
-                    list: a.list,
-                    json: a.json,
-                },
-            };
-            Ok(Invocation::Recovery(request))
-        }
+        GitCommand::Worktree(request) => Ok(Invocation::Worktree(request)),
+        GitCommand::Drift(request) => Ok(Invocation::Drift(request)),
+        GitCommand::Recovery(request) => Ok(Invocation::Recovery(request)),
         GitCommand::Why(args) => match args.command {
-            WhyCommand::Checkpoint(args) => checkpoint_invocation(args),
-            WhyCommand::Commit(args) => Ok(Invocation::Why(WhyRequest {
-                rev: args.rev,
-                repo: args.repo,
-                json: args.json,
-            })),
-            WhyCommand::Line(args) => Ok(Invocation::Explain(ExplainRequest {
-                target: args.target,
-                json: args.json,
-            })),
-            WhyCommand::Session(args) => Ok(Invocation::Origin(OriginRequest {
-                session: args.session,
-                recent: args.recent,
-                json: args.json,
-            })),
-            WhyCommand::Commits(args) => Ok(Invocation::Commits(CommitsRequest {
-                session: args.session,
-                limit: args.limit,
-                json: args.json,
-            })),
+            WhyCommand::Checkpoint(request) => Ok(Invocation::Checkpoint(request)),
+            WhyCommand::Commit(request) => Ok(Invocation::Why(request)),
+            WhyCommand::Line(request) => Ok(Invocation::Explain(request)),
+            WhyCommand::Session(request) => Ok(Invocation::Origin(request)),
+            WhyCommand::Commits(request) => Ok(Invocation::Commits(request)),
         },
     }
 }
 
 fn app_invocation(command: AppCommand) -> Result<Invocation> {
     match command {
-        AppCommand::Connect(args) => Ok(Invocation::Connect(ConnectRequest {
-            simulator: args.simulator,
-            setup: args.setup,
-            bind: args.bind,
-            token: args.token,
-            url: args.url,
-            tailnet_only: args.tailnet,
-            lan_only: args.lan,
-            no_qr: args.no_qr,
-        })),
+        AppCommand::Connect(request) => Ok(Invocation::Connect(request)),
         AppCommand::Relay(args) => Ok(Invocation::Cloud(match args.command {
             RelayCommand::Off => crate::commands::cloud_writer::set_fleet_cloud(false)?,
             RelayCommand::On => crate::commands::cloud_writer::set_fleet_cloud(true)?,
@@ -8216,18 +7172,6 @@ fn app_invocation(command: AppCommand) -> Result<Invocation> {
                 CloudPairCommand::Close => crate::commands::cloud_device::pair_close()?,
             },
             RelayCommand::Writer(args) => return cloud_writer_invocation(args),
-            RelayCommand::Spend(spend) => match spend.command {
-                CloudSpendCommand::Inspect { json } => crate::commands::cloud_spend::inspect(json)?,
-                CloudSpendCommand::Set {
-                    window_units,
-                    day_units,
-                    confirm,
-                    json,
-                } => crate::commands::cloud_spend::set(window_units, day_units, &confirm, json)?,
-                CloudSpendCommand::Reset { confirm, json } => {
-                    crate::commands::cloud_spend::reset(&confirm, json)?
-                }
-            },
         })),
         AppCommand::Alert(alert) => {
             let severity = alert
@@ -8240,11 +7184,7 @@ fn app_invocation(command: AppCommand) -> Result<Invocation> {
                     require_coordinator: alert.require.as_deref() == Some("accepted"),
                     title: alert.title,
                     message: alert.message,
-                    // Loudness and severity are different questions ("wake me"
-                    // versus "an agent should look at this"), so an explicit
-                    // --strong or --subtle wins and severity only supplies a
-                    // default. With neither flag and no severity this is
-                    // Subtle, exactly as it was before severity existed.
+                    // loudness and severity are different questions ("wake me" versus "an agent should look at this"): an explicit --strong or --subtle wins and severity only supplies a default; with neither, Subtle.
                     tier: match (alert.strong, alert.subtle, severity) {
                         (true, _, _) => crate::commands::alert::AlertTier::Strong,
                         (_, true, _) => crate::commands::alert::AlertTier::Subtle,
@@ -8267,14 +7207,8 @@ fn app_invocation(command: AppCommand) -> Result<Invocation> {
                 agents: alert.agents,
             }))
         }
-        AppCommand::Secret(args) => Ok(Invocation::Secret(
-            crate::commands::secret::SecretGetRequest {
-                name: args.name,
-                reason: args.reason,
-                timeout_seconds: args.timeout,
-            },
-        )),
-        AppCommand::Messenger(args) => messenger_invocation(args),
+        AppCommand::Secret(request) => Ok(Invocation::Secret(request)),
+        AppCommand::Messenger(request) => Ok(Invocation::Messenger(request)),
         AppCommand::Open(args) => Ok(Invocation::Gui(GuiRequest { args: args.args })),
     }
 }
@@ -8349,23 +7283,7 @@ fn session_respawn_invocation(args: RespawnArgs) -> Result<Invocation> {
     }
 }
 
-fn summary_invocation(args: SummaryArgs) -> Result<Invocation> {
-    Ok(Invocation::Summary(SummaryRequest {
-        session: args.session.unwrap_or_else(|| "latest".to_string()),
-        machine: args.machine,
-        all_machines: args.all_machines,
-        limit: args.limit,
-        since: args.since,
-        since_seq: args.since_seq,
-        consumer: args.consumer,
-        advance: args.advance,
-        json: args.json,
-    }))
-}
-
 fn tail_invocation(args: TailArgs) -> Result<Invocation> {
-    // `--full` reroutes through the transcript pipeline: print the
-    // entire transcript and exit instead of tailing the tail.
     if args.full {
         Ok(Invocation::Transcript(TranscriptRequest {
             session: args.session,
@@ -8382,53 +7300,6 @@ fn tail_invocation(args: TailArgs) -> Result<Invocation> {
             strip_ansi: args.no_ansi,
         }))
     }
-}
-
-fn checkpoint_invocation(args: CheckpointArgs) -> Result<Invocation> {
-    let request = match args.command {
-        CheckpointCommand::Create(a) => CheckpointRequest::Create {
-            rev: a.rev,
-            repo: a.repo,
-        },
-        CheckpointCommand::Inspect(a) => CheckpointRequest::Inspect {
-            id: a.id,
-            json: a.json,
-        },
-        CheckpointCommand::List(a) => CheckpointRequest::List { json: a.json },
-        CheckpointCommand::Fork(a) => CheckpointRequest::Fork {
-            id: a.id,
-            session: a.session,
-            json: a.json,
-        },
-    };
-    Ok(Invocation::Checkpoint(request))
-}
-
-fn throttle_invocation(args: ThrottleArgs) -> Result<Invocation> {
-    Ok(Invocation::Throttle(
-        crate::commands::throttle::ThrottleRequest {
-            session: args.session,
-            interval: args.interval,
-            off: args.off,
-            flush: args.flush,
-            json: args.json,
-        },
-    ))
-}
-
-fn whoami_invocation(args: WhoamiArgs) -> Result<Invocation> {
-    Ok(Invocation::Whoami(crate::commands::whoami::WhoamiRequest {
-        json: args.json,
-    }))
-}
-
-fn usage_invocation(args: UsageArgs) -> Result<Invocation> {
-    Ok(Invocation::Usage(crate::commands::usage::UsageRequest {
-        since: args.since,
-        top: args.top,
-        by: args.by,
-        json: args.json,
-    }))
 }
 
 fn doctor_invocation(doctor: DoctorArgs) -> Result<Invocation> {
@@ -8453,37 +7324,6 @@ fn release_update_invocation(
     Ok(Invocation::ReleaseUpdate(channel.unwrap_or_else(
         crate::commands::release_update::Channel::installed,
     )))
-}
-
-fn load_invocation(args: LoadArgs) -> Result<Invocation> {
-    Ok(Invocation::Load(crate::commands::load::LoadRequest {
-        json: args.json,
-        local: args.local,
-        memory_pressure: args.memory_pressure,
-        agent_screen_recording: args.agent_screen_recording,
-    }))
-}
-
-fn network_invocation(args: NetworkArgs) -> Result<Invocation> {
-    Ok(Invocation::Network(match args.command {
-        NetworkCommand::Invite(a) => NetworkRequest::Invite {
-            label: a.label,
-            coordinator_url: a.coordinator_url,
-            no_qr: a.no_qr,
-        },
-        NetworkCommand::Join(a) => NetworkRequest::Join {
-            url: a.url,
-            new_key: a.new_key,
-        },
-        NetworkCommand::Status(a) => NetworkRequest::Status { json: a.json },
-        NetworkCommand::Peers(a) => NetworkRequest::Peers { json: a.json },
-        NetworkCommand::Kick(a) => NetworkRequest::Kick {
-            machine_id: a.machine_id,
-        },
-        NetworkCommand::Update(a) => NetworkRequest::Update { target: a.target },
-        NetworkCommand::RestartDaemon(a) => NetworkRequest::RestartDaemon { target: a.target },
-        NetworkCommand::Leave => NetworkRequest::Leave,
-    }))
 }
 
 fn artifacts_invocation(args: ArtifactsArgs) -> Result<Invocation> {
@@ -8543,9 +7383,8 @@ fn artifacts_invocation(args: ArtifactsArgs) -> Result<Invocation> {
             }
         }
         ArtifactsCommand::Backfill(a) => {
-            let max_concurrency = if a.legacy_source.is_some() { 32 } else { 6 };
-            if a.concurrency == 0 || a.concurrency > max_concurrency {
-                bail!("artifact backfill concurrency must be between 1 and {max_concurrency}");
+            if a.concurrency == 0 || a.concurrency > 6 {
+                bail!("artifact backfill concurrency must be between 1 and 6");
             }
             let mut kinds = Vec::new();
             for raw in &a.kinds {
@@ -8566,8 +7405,6 @@ fn artifacts_invocation(args: ArtifactsArgs) -> Result<Invocation> {
                 dry_run: a.dry_run,
                 scope: a.scope,
                 history: a.history,
-                legacy_source: a.legacy_source,
-                delete_legacy: a.delete_legacy,
             }
         }
         ArtifactsCommand::IndexHistory(a) => {
@@ -8654,7 +7491,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
             let args = *args;
             match args.command {
                 Some(command) => session_invocation(command),
-                None => whoami_invocation(args.whoami),
+                None => Ok(Invocation::Whoami(args.whoami)),
             }
         }
         Command::Git { command } => git_invocation(command),
@@ -9001,7 +7838,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                 ),
             };
             match command {
-                ShowCommand::Summary(args) => summary_invocation(args),
+                ShowCommand::Summary(args) => Ok(Invocation::Summary(args)),
                 ShowCommand::Tail(args) => tail_invocation(args),
                 ShowCommand::LaunchToken { token, repair } => {
                     Ok(Invocation::LaunchToken(LaunchTokenRequest {
@@ -9137,8 +7974,11 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                         },
                     }));
                 }
-                GlobalContextSubcommand::LocalConfig(command) => {
-                    return local_config_invocation(command);
+                GlobalContextSubcommand::Hooks(command) => {
+                    return Ok(Invocation::Hooks(command));
+                }
+                GlobalContextSubcommand::Config(request) => {
+                    return Ok(Invocation::Config(request));
                 }
                 GlobalContextSubcommand::Check(check) => GlobalContextCommand::Check {
                     cwd: check.cwd,
@@ -9150,11 +7990,6 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                     json: false,
                     mode: ContextCheckMode::Synced,
                 },
-                GlobalContextSubcommand::Import { file } => {
-                    return Ok(Invocation::Config(
-                        crate::config_engine::ConfigRequest::Import { file },
-                    ));
-                }
                 GlobalContextSubcommand::Apply { sets } => GlobalContextCommand::Apply { sets },
                 GlobalContextSubcommand::Adopt {
                     path,
@@ -9290,9 +8125,6 @@ fn command_invocation(command: Command) -> Result<Invocation> {
             }
             TaskCommand::LocalImport { snapshot, empty: _ } => {
                 TaskRequest::LocalImport { snapshot }
-            }
-            TaskCommand::CloudWrites { paused, confirm } => {
-                TaskRequest::CloudWrites { paused, confirm }
             }
             TaskCommand::Publish { id, json } => TaskRequest::Publish { id, json },
             TaskCommand::Create {
@@ -9432,35 +8264,6 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                 json,
             },
             TaskCommand::Unlink { id, commits, json } => TaskRequest::Unlink { id, commits, json },
-        })),
-        Command::Workflow(args) => Ok(Invocation::Workflow(match args.command {
-            WorkflowCommand::Schedules(args) => {
-                return command_invocation(Command::ScheduledCommands(args));
-            }
-            WorkflowCommand::List { cwd, json } => {
-                crate::commands::workflow::WorkflowRequest::List {
-                    cwd: cwd.map_or_else(std::env::current_dir, Ok)?,
-                    json,
-                }
-            }
-            WorkflowCommand::Show {
-                workflow,
-                cwd,
-                json,
-            } => crate::commands::workflow::WorkflowRequest::Show {
-                cwd: cwd.map_or_else(std::env::current_dir, Ok)?,
-                workflow,
-                json,
-            },
-            WorkflowCommand::Validate { cwd, json } => {
-                crate::commands::workflow::WorkflowRequest::Validate {
-                    cwd: cwd.map_or_else(std::env::current_dir, Ok)?,
-                    json,
-                }
-            }
-            WorkflowCommand::Stop { run, json } => {
-                crate::commands::workflow::WorkflowRequest::Stop { run_id: run, json }
-            }
         })),
         Command::Profile(args) => {
             let default_cwd = || std::env::current_dir();
@@ -9788,7 +8591,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
         Command::Account(args) => {
             use crate::commands::account::AccountRequest;
             Ok(Invocation::Account(match args.command {
-                AccountCommand::Usage(args) => return usage_invocation(args),
+                AccountCommand::Usage(args) => return Ok(Invocation::Usage(args)),
                 AccountCommand::Add {
                     provider,
                     account,
@@ -9976,16 +8779,12 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                             }
                             TunnelSetupCommand::Cloudflare {
                                 cf_type,
-                                domain,
-                                account,
                                 tunnel_name,
                                 hostname,
                                 tunnel_id,
                                 credentials_file,
                             } => super::commands::daemon_tunnel::TunnelSetup::Cloudflare {
                                 cf_type,
-                                domain,
-                                account,
                                 tunnel_name,
                                 hostname,
                                 tunnel_id,
@@ -10032,7 +8831,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                 yes: args.yes,
                 dry_run: args.dry_run,
             })),
-            Some(SetupCommand::Messenger(args)) => messenger_setup_invocation(args),
+            Some(SetupCommand::Messenger(request)) => Ok(Invocation::MessengerSetup(request)),
             Some(SetupCommand::Retention(args)) => Ok(Invocation::Retention(match args.command {
                 RetentionCommand::Status { json } => {
                     crate::commands::retention::RetentionRequest::Status { json }
@@ -10064,11 +8863,11 @@ fn command_invocation(command: Command) -> Result<Invocation> {
             },
         })),
         Command::Machine(args) => Ok(Invocation::Machine(match args.command {
-            MachineCommand::Network(args) => return network_invocation(args),
+            MachineCommand::Network(request) => return Ok(Invocation::Network(request)),
             MachineCommand::Artifacts(args) => {
                 return artifacts_invocation(args);
             }
-            MachineCommand::Load(args) => return load_invocation(args),
+            MachineCommand::Load(args) => return Ok(Invocation::Load(args)),
             MachineCommand::Disk { command } => {
                 return Ok(Invocation::Disk(command));
             }
@@ -10222,24 +9021,6 @@ mod tests {
         .err()
         .expect("an unreadable append file must fail before mutation");
         assert!(format!("{error:#}").contains("read task append file"));
-    }
-
-    #[test]
-    fn tunnel_provisioning_refuses_api_tokens_in_process_arguments() {
-        assert!(matches!(
-            parse_from([
-                "tm",
-                "daemon",
-                "tunnel",
-                "setup",
-                "cloudflare",
-                "--api-token",
-                "secret",
-                "--domain",
-                "example.com",
-            ]),
-            Ok(Invocation::Exit(2))
-        ));
     }
 
     #[test]

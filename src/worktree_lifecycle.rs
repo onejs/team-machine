@@ -1,16 +1,8 @@
 //! Lock, release, and sweep managed worktrees created by `tm git worktree`.
 //!
-//! GitOperations is the durable create/archive path. This module is the
-//! lifetime: session lock, last-session release, daemon sweep, and the CLI
-//! prune that prints the same plan.
+//! GitOperations owns create/archive; this module owns the lifetime: session lock, last-session release, daemon sweep, and the CLI prune that prints the same plan.
 //!
-//! Removal never deletes a tree in place: the tree is renamed into `.trash`
-//! or `.archive` on the source volume (the configured root when that volume
-//! matches, otherwise the source parent). Regenerable ignored
-//! output is staged at retirement and drained immediately, so retaining
-//! recovery files does not retain installs and builds. A marker inside each
-//! retirement entry proves it is a former worktree. The sweep can delete clean,
-//! published source without waiting out the remaining recovery grace.
+//! Removal never deletes a tree in place: the tree is renamed into `.trash` or `.archive` on the source volume (the configured root when it matches, else the source parent). Regenerable ignored output is staged at retirement and drained immediately. A marker in each entry proves it is a former worktree. The sweep can delete clean, published source without waiting out the recovery grace.
 
 pub(crate) mod prune;
 
@@ -46,10 +38,7 @@ const RETIRE_COMPACT_BUDGET: Duration = Duration::from_secs(30);
 
 static PHASE_SINK: OnceLock<fn(&str)> = OnceLock::new();
 
-/// name the slow step now running to the command that asked for it. a release
-/// can wait on a remote or a large delete for minutes; the CLI shows the phase
-/// so a quiet terminal is never mistaken for a wedged one. only the CLI sets a
-/// sink, so the daemon's sweeps and exits stay silent.
+/// names the slow step now running to the command that asked, so a quiet terminal is not mistaken for a wedged one. only the CLI sets a sink; daemon sweeps stay silent.
 pub fn report_phases_with(sink: fn(&str)) {
     let _ = PHASE_SINK.set(sink);
 }
@@ -95,9 +84,7 @@ pub struct SweepReport {
     retry_cleanup: bool,
 }
 
-/// releases at session exit, explicit remove, and task close run in the
-/// wrapper or the CLI, where no tracing subscriber is installed, so every
-/// decision lands in the process-hygiene log the sweep's browser kills use.
+/// releases at session exit, explicit remove and task close run in the wrapper or CLI with no tracing subscriber, so every decision lands in the process-hygiene log.
 fn record_release(report: &ReleaseReport, owner: &str, reason: &str) {
     crate::process_hygiene::append_log(serde_json::json!({
         "ts_ms": crate::events::now_ms(),
@@ -118,11 +105,7 @@ fn record_release(report: &ReleaseReport, owner: &str, reason: &str) {
     }));
 }
 
-/// Every removal, preserve, and unlock goes to the process-hygiene log, and to
-/// the daemon log when the sweep runs it, with its path, owner, and reason.
-/// `serve.rs` discards the sweep report, so without this there is no record of
-/// who removed what. The sweep keeps most trees every tick, so a keep is
-/// recorded only where it is a one-off decision (see `release_on_exit`).
+/// Every removal, preserve and unlock goes to the process-hygiene log (and the daemon log in a sweep) with path, owner and reason; `serve.rs` discards the sweep report. a keep is recorded only as a one-off decision (see `release_on_exit`).
 fn log_release(report: &ReleaseReport, owner: &str, reason: &str) {
     match report.action {
         ReleaseAction::Removed
@@ -151,10 +134,7 @@ type CachedRootProbe = (bool, Instant, Option<String>);
 static ROOT_RESPONSIVE_CACHE: Mutex<std::collections::BTreeMap<PathBuf, CachedRootProbe>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-/// touches and removes a file in the root, or in its nearest existing ancestor.
-/// stat stays fast on a stalled volume while opens and creates block, so only a
-/// create answers whether a root can host a worktree. exit 1 names the touch
-/// stage and 2 the remove stage; stderr is kept so a refusal can quote it.
+/// touches and removes a file in the root or its nearest existing ancestor. stat stays fast on a stalled volume while opens and creates block, so only a create shows a root can host a worktree. exit 1 is the touch stage, 2 the remove stage; stderr is kept to quote in a refusal.
 const ROOT_PROBE_SCRIPT: &str = r#"target="$1"
 while [ ! -d "$target" ] && [ "$target" != "/" ] && [ "$target" != "." ]; do
     target="$(dirname "$target")"
@@ -179,10 +159,7 @@ pub fn is_root_responsive(root: &Path) -> bool {
     probe_root(root).0
 }
 
-/// bounded create/remove probe with exact failure evidence for refusals.
-/// same 2s timeout and same admission as before: success only when both
-/// touch and rm succeed; timeout, spawn failure and nonzero exit all stay
-/// unresponsive. the detail names the stage plus a shell stderr snippet.
+/// bounded create/remove probe with exact failure evidence for refusals: success only when touch and rm both succeed; timeout, spawn failure and nonzero exit stay unresponsive.
 pub(crate) fn probe_root(root: &Path) -> (bool, Option<String>) {
     #[cfg(not(test))]
     {
@@ -267,7 +244,6 @@ pub(crate) fn probe_root(root: &Path) -> (bool, Option<String>) {
     (responsive, detail)
 }
 
-/// single-line bounded snippet for refusal text.
 fn trim_probe_text(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -417,9 +393,7 @@ pub fn managed_worktree_root() -> Result<PathBuf> {
         if root == default_root {
             return Ok(root);
         }
-        // a stalled external root fails the launch unless the host configured a
-        // fallback root, which local_policy already swapped in. falling back to the
-        // internal default refilled the disk the external root exists to spare.
+        // a stalled external root fails the launch unless a fallback root is configured (local_policy already swapped it in): falling back to the internal default refilled the disk the external root exists to spare.
         let (responsive, detail) = probe_root(&root);
         if !responsive {
             let detail = detail
@@ -480,10 +454,7 @@ pub fn validate_managed_root_fs(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// absolute path, no `.` or `..` components, and a plain directory when it
-/// already exists. a symlink or file is refused. missing is allowed so the
-/// create path can make the directory. policy and an explicit invocation share
-/// this check.
+/// absolute path, no `.` or `..` components, and a plain directory when it exists (symlink or file refused); missing is allowed so create can make it. policy and explicit invocation share this check.
 pub fn validate_managed_root(configured: &Path) -> Result<PathBuf> {
     let root = lexical_validate_managed_root(configured)?;
     validate_managed_root_fs(&root)?;
@@ -567,16 +538,7 @@ fn extra_retirement_roots_from_records<'a>(
     roots
 }
 
-/// roots the retirement drain and legacy migration sweep: the active managed
-/// root, the default internal root and the configured fallback root when they
-/// still hold a retirement bin, and
-/// any receipt-known extra roots. retirements land beside their source when
-/// its volume differs from the active root, so after the root moves to an
-/// external volume legacy internal trees retire into `~/.worktrees/.trash`
-/// and `.archive`; without the default root here only a receipt from a
-/// snapshot-touched repository would ever drain them, and a fully retired
-/// repository has no snapshot rows. the existence gate keeps the extra root
-/// (and its idle sample) out of sweeps with nothing stranded there.
+/// roots the retirement drain: the active managed root, the default internal root and configured fallback root when they still hold a retirement bin, and receipt-known extra roots. retirements land beside their source, so after the root moves to an external volume legacy internal trees retire into `~/.worktrees/.trash` and `.archive`, and a fully retired repository has no snapshot rows to name them. the existence gate keeps idle extra roots out of sweeps.
 fn retirement_drain_roots(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(root) = managed_worktree_root() {
@@ -656,11 +618,7 @@ struct ResumeMarkerRead {
     marker: Option<TrashMarker>,
 }
 
-/// read the resume marker with no lock held. the filesystem read can block on
-/// a stalled volume, and under the repository mutation lock it stalls every
-/// disjoint operation on the repository. callers read before locking and hand
-/// the result to [`resume_archive_pending_locked`], which revalidates the
-/// receipt under the lock before trusting it.
+/// read the resume marker with no lock held: the read can block on a stalled volume and, under the repository lock, stalls every disjoint operation. [`resume_archive_pending_locked`] revalidates the receipt under the lock.
 fn pre_read_resume_marker(managed: &ManagedWorktree) -> Option<ResumeMarkerRead> {
     let entry = PathBuf::from(managed.retirement.as_ref()?.entry_path.clone());
     Some(ResumeMarkerRead {
@@ -803,12 +761,7 @@ fn prepare_retirement_entry(
     Ok(dest)
 }
 
-/// retire a tree whose caller already read its status (the release
-/// observation), so no whole-tree scan runs under the repository lock. an
-/// edit that lands after that read is in the moved tree, and
-/// [`finish_retirement`] reads the moved tree and keeps it for the archive
-/// window. a held `lock` is released for that scan and reacquired to record
-/// the finish.
+/// retire a tree whose caller already read its status, so no whole-tree scan runs under the repository lock. an edit after that read lands in the moved tree and [`finish_retirement`] keeps it for the archive window. a held `lock` is released for the scan and reacquired to record the finish.
 fn retire_worktree_observed(
     service: &GitOperations,
     managed: &ManagedWorktree,
@@ -914,14 +867,8 @@ fn begin_retirement_locked(
         if !pending.safety_refs.contains(&head_ref) {
             pending.safety_refs.push(head_ref);
         }
-        // working bytes can match HEAD while the index still holds unique staged
-        // source. pin that tree before pruning the worktree's admin directory.
-        // an unmerged index cannot be written as a tree. drop the conflicted paths
-        // from a temp copy of the index (their working bytes move into the archive
-        // entry intact) so every other staged blob still gets a recovery ref.
-        // a missing index file holds no staged entries (write-tree on a missing
-        // temp index writes the empty tree, which differs from HEAD^{tree} and
-        // would record a bogus *-index ref that blocks clean-entry disposal).
+        // working bytes can match HEAD while the index holds unique staged source: pin that tree before pruning the admin directory.
+        // an unmerged index cannot be written as a tree: drop the conflicted paths from a temp copy (their working bytes move into the archive entry) so every other staged blob still gets a recovery ref. a missing index holds no staged entries (write-tree on it writes the empty tree, a bogus *-index ref).
         let index_file =
             crate::recovery::git_checked(path, &["rev-parse", "--git-path", "index"], None)?;
         let index_file = path.join(String::from_utf8(index_file.stdout)?.trim());
@@ -981,11 +928,7 @@ fn begin_retirement_locked(
             prepared_at_ms: now_ms(),
         });
         pending.updated_at_ms = now_ms();
-        // old wrappers also recognize this as a human lock. an interrupted pending
-        // transition must survive cleanup by binaries without retirement receipts.
-        // the caller's hold check already found any owner lock's holder finished
-        // (a live or unseen holder refuses earlier), so that stale claim is
-        // replaced by the pending mark. a human lock never reaches here.
+        // old wrappers also read this as a human lock, so an interrupted pending transition survives their cleanup. the caller's hold check already found the owner lock's holder finished, so the pending mark replaces that stale claim. a human lock never reaches here.
         match lock_reason(path)?.as_deref() {
             Some("archive pending") => {}
             Some(reason) if reason.starts_with(LOCK_REASON_PREFIX) => {
@@ -1039,11 +982,7 @@ fn begin_retirement_locked(
     })
 }
 
-/// the part of a retirement after the move aside. nothing can reach the tree
-/// now, so the scan of its status and the staging of regenerable output need no
-/// repository lock: a held `lock` is released for them, then reacquired to
-/// record the finish. an interruption leaves the `ArchivePending` receipt the
-/// sweep resumes.
+/// the part of a retirement after the move aside. nothing can reach the tree, so the status scan and staging need no repository lock: a held `lock` is released for them and reacquired to record the finish. an interruption leaves the `ArchivePending` receipt the sweep resumes.
 fn finish_retirement(
     service: &GitOperations,
     moved: MovedRetirement,
@@ -1110,22 +1049,13 @@ fn finish_retirement(
     {
         tracing::warn!(entry = %dest.display(), %error, "retired source not salvaged yet; the purge retries");
     }
-    // keep ArchivePending and the retirement fence through compaction, so a
-    // concurrent sweep cannot delete the entry while it is being inspected.
-    // published source is already recoverable; on a volume under its
-    // maintenance floor, do not leave a full checkout waiting for the
-    // background sweep while the next worktree needs its space. with room to
-    // spare the drain reclaims it and the removal returns without spending the
-    // budget. raw blob proof preserves edits, evidence and materialized LFS payloads.
+    // keep ArchivePending and the retirement fence through compaction so a concurrent sweep cannot delete the entry mid-inspection. published source is already recoverable, but on a volume under its maintenance floor a full checkout must not wait for the background sweep: with room to spare the drain reclaims it and the removal returns without spending the budget. raw blob proof preserves edits, evidence and materialized LFS payloads.
     if compact_source
         && below_maintenance_floor(&dest)
         && ProcessPins::load().hold_detail(&dest).is_none()
     {
         phase("reclaiming reconstructible retired source");
-        // best effort inside a budget: a slow or stalled volume must not hold
-        // the removal open until its caller times out and strands the receipt.
-        // whatever is left stays in the entry for the trash drain, which runs
-        // the same proof and strip.
+        // best effort inside a budget: a stalled volume must not hold the removal open until its caller times out and strands the receipt. what is left stays for the trash drain, which runs the same proof and strip.
         let deadline = Instant::now() + RETIRE_COMPACT_BUDGET;
         match restorable_source_paths(
             &repository,
@@ -1256,20 +1186,7 @@ fn retired_entry_custody(
     Ok(())
 }
 
-/// Resume a retirement that persisted its `ArchivePending` receipt but never
-/// finished the move aside (or never recorded the finish). The receipt's own
-/// entry is the only destination, and only when the tree is clean, published,
-/// and held by nobody: anything needing a snapshot, a live holder, a foreign
-/// lock, or a changed source stays kept with its reason. `Planned` trees never
-/// resume here; only exclusive creation proof may clean those up. The caller
-/// holds the repository mutation lock and verified its release authority.
-/// The marker arrives pre-read outside the lock ([`pre_read_resume_marker`]):
-/// a blocked marker read under the lock stalls every disjoint operation, so
-/// no filesystem marker I/O happens here. A pre-read for another entry, or
-/// none at all, means the ledger moved under the read and keeps the tree as
-/// changed; a missing or unreadable marker keeps it for repair, exactly as a
-/// locked read did. Returns `None` when `managed` is not an interrupted
-/// retirement.
+/// Resume a retirement that persisted its `ArchivePending` receipt but never finished the move aside or recorded the finish. The receipt's entry is the only destination, and only for a clean, published tree held by nobody; anything needing a snapshot, live holder, foreign lock or changed source stays kept with its reason. `Planned` trees never resume here. The caller holds the repository lock and verified release authority. The marker arrives pre-read ([`pre_read_resume_marker`]) so no marker I/O runs under the lock; a pre-read for another entry, or none, means the ledger moved and keeps the tree as changed; a missing or unreadable marker keeps it for repair. Returns `None` when `managed` is not an interrupted retirement.
 #[allow(clippy::too_many_arguments)]
 fn resume_archive_pending_locked(
     service: &GitOperations,
@@ -1359,10 +1276,7 @@ fn resume_archive_pending_locked(
     }
 }
 
-/// Finish an interrupted retirement whose source still stands: the receipt's
-/// own entry is the only destination, and only for a clean, published tree
-/// nobody holds. Mirrors the tail of `commit_retirement_locked` without
-/// preparing a second entry.
+/// Finish an interrupted retirement whose source still stands: the receipt's entry is the only destination, and only for a clean, published, unheld tree. Mirrors the tail of `commit_retirement_locked`.
 #[allow(clippy::too_many_arguments)]
 fn resume_pending_source_locked(
     service: &GitOperations,
@@ -1467,8 +1381,7 @@ fn resume_pending_source_locked(
         fs::File::open(path.parent().context("worktree has no parent")?)?.sync_all()?;
         fs::File::open(entry)?.sync_all()?;
         let mut done = managed.clone();
-        // an edit that raced the rename is in the moved tree now; its receipt
-        // keeps it for the archive window too, as in the canonical path.
+        // an edit that raced the rename is in the moved tree; its receipt keeps it for the archive window.
         if !receipt.retains_files
             && worktree_is_dirty(&entry.join("tree"))
             && let Some(resumed) = done.retirement.as_mut()
@@ -1577,13 +1490,7 @@ fn resume_pending_moved_locked(
 
 const DRY_RUN_RESUME_DETAIL: &str = "interrupted retirement; an applied sweep resumes it";
 
-/// Finalize stranded `ArchivePending` retirements whose source is already
-/// gone: the scan only yields rows for live checkouts, so these records never
-/// reach the row flow. Each candidate re-reads its record under the mutation
-/// lock and runs the same resume, with the same receipt, holder, and race
-/// fences; anything unresumable stays kept with its reason. Records no live
-/// row can reference are the only ones finalized here, so the row flow never
-/// reports the same tree twice.
+/// Finalize stranded `ArchivePending` retirements whose source is already gone: the scan only yields live checkouts, so these never reach the row flow. Each candidate re-reads its record under the mutation lock and runs the same resume with the same fences; anything unresumable stays kept with its reason.
 fn resume_stranded_retirements(
     service: &GitOperations,
     live: &LiveSessions,
@@ -1828,371 +1735,6 @@ fn reconcile_superseded_marker(
     }))
 }
 
-/// v1 marker: the pre-receipt shape. [`TrashMarker`] parses these bytes but
-/// version-gates them out of the drain; this shape names exactly the five v1
-/// fields and rejects anything else, so unknown versions and shapes never
-/// reach the migration below.
-const LEGACY_TRASH_MARKER_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyTrashMarker {
-    version: u32,
-    worktree_id: Option<String>,
-    original_path: String,
-    trashed_at_ms: u64,
-    pid: u32,
-}
-
-/// read a version-1 marker, `None` for anything else: a missing or non-plain
-/// marker, malformed json, an unknown shape, or any version that is not 1.
-/// those entries are not legacy retirements; the sweep leaves them exactly as
-/// the drain does today.
-fn legacy_trash_marker(entry: &Path) -> Option<LegacyTrashMarker> {
-    let marker_path = entry.join(TRASH_MARKER_FILE);
-    if !fs::symlink_metadata(&marker_path)
-        .ok()?
-        .file_type()
-        .is_file()
-    {
-        return None;
-    }
-    let text = fs::read_to_string(marker_path).ok()?;
-    let marker: LegacyTrashMarker = serde_json::from_str(&text).ok()?;
-    if marker.version != LEGACY_TRASH_MARKER_VERSION {
-        return None;
-    }
-    Some(marker)
-}
-
-/// one legacy entry's migration outcome. a migrated entry carries a v2 marker
-/// and a durable receipt the drain owns from here. a kept entry stays
-/// untouched with the gate that refused it. an unknown id names no record in
-/// this repository, so the driver tries the next one.
-#[derive(Debug)]
-enum LegacyMigration {
-    NotLegacy,
-    /// migrated and unknown entries carry no id: the driver test pins the
-    /// migrated path row-less and the unknown row id-less, so the upgraded
-    /// marker and the drain's later verdict are what carry the identity.
-    /// kept entries report their id in their row instead.
-    Migrated,
-    Kept {
-        worktree_id: Option<String>,
-        detail: String,
-    },
-    UnknownId,
-}
-
-/// Migrate one verified version-1 trash entry onto the native retirement path:
-/// the same registry match, entry boundary, hold, and preservation gates as
-/// any release, then the same durable receipt the drain deletes on. `None`
-/// (via [`LegacyMigration::NotLegacy`]) when the entry carries no v1 marker
-/// at all: stray files, v2 entries, and malformed or unknown markers are not
-/// legacy retirements and stay exactly as the drain leaves them. Anything
-/// v1-shaped but unverifiable is kept with the gate that refused it. In
-/// particular a tree whose git metadata is gone is never declared clean from
-/// its age, its empty safety refs, or its marker: only a live git linkage
-/// that proves clean and published, with no untracked files and no holder,
-/// earns the receipt. The caller holds no lock; the transition re-validates
-/// and persists under the repository mutation lock, receipt before marker, so
-/// a retry completes either half.
-fn migrate_legacy_trash_entry(
-    service: &GitOperations,
-    entry: &Path,
-    pins: &ProcessPins,
-) -> Result<LegacyMigration> {
-    let Some(marker) = legacy_trash_marker(entry) else {
-        return Ok(LegacyMigration::NotLegacy);
-    };
-    // entry boundary: a plain directory directly under a `.trash` or
-    // `.archive` dir. symlinks are never followed here.
-    if !plain_directory(entry)
-        || entry.parent().is_none_or(|trash| {
-            trash
-                .file_name()
-                .is_none_or(|name| name != ".trash" && name != ".archive")
-        })
-    {
-        return Ok(LegacyMigration::Kept {
-            worktree_id: marker.worktree_id,
-            detail:
-                "legacy trash entry is not directly under a retirement directory; kept for repair"
-                    .into(),
-        });
-    }
-    let Some(id) = marker.worktree_id.clone().filter(|id| !id.is_empty()) else {
-        return Ok(LegacyMigration::Kept {
-            worktree_id: None,
-            detail: "legacy trash has no registry identity; kept for repair".into(),
-        });
-    };
-    if marker.original_path.is_empty()
-        || !Path::new(&marker.original_path).is_absolute()
-        || Path::new(&marker.original_path).components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Ok(LegacyMigration::Kept {
-            worktree_id: Some(id),
-            detail: "legacy trash names an invalid original path; kept for repair".into(),
-        });
-    }
-    let Ok(managed) = service.inspect_worktree(&id) else {
-        return Ok(LegacyMigration::UnknownId);
-    };
-    let kept = |detail: &str| {
-        Ok(LegacyMigration::Kept {
-            worktree_id: Some(id.clone()),
-            detail: detail.into(),
-        })
-    };
-    // only an archived record without a competing receipt can migrate: any
-    // other lifecycle belongs to its own recovery, and a receipt for another
-    // entry means this entry is not the retired tree. a receipt for this very
-    // entry is a previous attempt that persisted the receipt but never
-    // upgraded the marker; it re-verifies and completes below.
-    if managed.lifecycle != ManagedLifecycle::Archived {
-        return kept("registry lifecycle does not authorize a legacy migration; kept");
-    }
-    if managed.repo_id != service.repo_id() {
-        return kept("legacy trash belongs to another repository; kept");
-    }
-    if managed.canonical_path != marker.original_path {
-        return kept("legacy trash does not match its registry record; kept");
-    }
-    if !managed.attached_sessions.is_empty() {
-        return kept("live sessions still claim this tree; kept");
-    }
-    if let Some(receipt) = managed.retirement.as_ref()
-        && Path::new(&receipt.entry_path) != entry
-    {
-        return kept("legacy trash does not match its registry receipt; kept");
-    }
-    // a tree recreated at the original path since the move-aside owns the
-    // path now; the legacy entry is not it.
-    let original = Path::new(&marker.original_path);
-    match fs::symlink_metadata(original) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => {
-            return kept("original path is live again; kept for an explicit decision");
-        }
-        Err(_) => return kept("cannot verify the original path; kept"),
-    }
-    let tree = entry.join("tree");
-    if !plain_directory(&tree) {
-        return kept("legacy trash holds no tree; kept for repair");
-    }
-    // the `.git` pointer must be a plain file: a symlink, a directory, or a
-    // missing pointer is not a worktree admin link, and without it no git
-    // read below can prove anything about the tree.
-    if !fs::symlink_metadata(tree.join(".git")).is_ok_and(|meta| meta.file_type().is_file()) {
-        return kept("legacy trash git metadata is gone; kept for repair");
-    }
-    // live linkage, proven against this repository by genuine git: a pruned
-    // admin directory fails here, and a failed proof keeps the tree instead
-    // of reading its silence as clean.
-    let expected = git_common_dir(service.repo_root());
-    if expected.is_none() || git_common_dir(&tree) != expected {
-        return kept("legacy trash git metadata is gone; kept for repair");
-    }
-    match git_registers(service.repo_root(), original) {
-        Ok(false) => {}
-        Ok(true) => {
-            return kept("git still registers the original path; kept for explicit linkage repair");
-        }
-        Err(_) => return kept("cannot verify git registration; kept"),
-    }
-    // a live process with its cwd or an open file in the entry keeps it, as
-    // it would have kept the tree: a cwd follows the rename.
-    if let Some(detail) = pins.hold_detail(entry) {
-        return Ok(LegacyMigration::Kept {
-            worktree_id: Some(id),
-            detail: format!("trash; {detail}"),
-        });
-    }
-    // only a clean, published tree with no untracked files is disposable from
-    // the entry itself. dirt, unpublished commits, and untracked work all
-    // keep the whole tree for an explicit snapshot-first decision; the
-    // archive window cannot cover them because it already elapsed years ago.
-    if worktree_is_dirty(&tree) {
-        return kept("legacy trash holds uncommitted work; kept for an explicit snapshot release");
-    }
-    if unpublished_commits(&tree) {
-        return kept(
-            "legacy trash holds unpublished commits; kept for an explicit snapshot release",
-        );
-    }
-    match worktree_has_nontracked_files(&tree) {
-        Ok(false) => {}
-        Ok(true) => {
-            return kept("legacy trash holds untracked files; kept whole for an explicit decision");
-        }
-        Err(_) => return kept("cannot verify untracked files; kept"),
-    }
-    // the preservation gate runs even though the tree reads clean: a failure
-    // here keeps the tree, and dirt that raced the checks above lands in a
-    // snapshot and keeps the tree instead of disposing it.
-    match recovery::preserve_tracked_worktree(
-        &tree.to_string_lossy(),
-        &format!("worktrees/{id}"),
-        "legacy trash migration",
-    ) {
-        PreserveOutcome::Clean => {}
-        PreserveOutcome::Preserved { refname, .. } => {
-            return Ok(LegacyMigration::Kept {
-                worktree_id: Some(id),
-                detail: format!(
-                    "legacy trash changed during preservation; snapshotted to {refname}, tree kept"
-                ),
-            });
-        }
-        PreserveOutcome::Error { error } => {
-            return Ok(LegacyMigration::Kept {
-                worktree_id: Some(id),
-                detail: format!("preserve failed: {error}"),
-            });
-        }
-    }
-    let _lock = service.lock()?;
-    // re-validate under the lock: a concurrent ledger or filesystem change
-    // keeps the tree instead of migrating a stale read.
-    let current = match service.inspect_worktree(&id) {
-        Ok(current) => current,
-        Err(_) => return kept("registry record changed while verifying; kept"),
-    };
-    if current != managed
-        || legacy_trash_marker(entry).as_ref() != Some(&marker)
-        || fs::symlink_metadata(original).is_ok()
-        || worktree_is_dirty(&tree)
-    {
-        return kept("legacy trash changed while verifying; kept");
-    }
-    let mut done = current;
-    done.retirement = Some(WorktreeRetirement {
-        entry_path: entry.to_string_lossy().into_owned(),
-        retains_files: false,
-        prepared_at_ms: now_ms(),
-    });
-    done.updated_at_ms = now_ms();
-    service.persist_managed(&done)?;
-    // the earned upgrade: the same history, plus the repository this service
-    // just proved. written atomically; a crash before it retries from the
-    // receipt above.
-    let upgraded = TrashMarker {
-        version: TRASH_MARKER_VERSION,
-        worktree_id: Some(id.clone()),
-        original_path: marker.original_path.clone(),
-        trashed_at_ms: marker.trashed_at_ms,
-        pid: marker.pid,
-        repository_path: Some(service.repo_root().to_string_lossy().into_owned()),
-        repo_id: Some(service.repo_id().to_string()),
-    };
-    let text = serde_json::to_string(&upgraded).context("encode trash marker")?;
-    let staging = entry.join(".tm-trash.migrating");
-    fs::write(&staging, text.as_bytes())
-        .with_context(|| format!("stage upgraded marker for {}", entry.display()))?;
-    fs::rename(&staging, entry.join(TRASH_MARKER_FILE))
-        .with_context(|| format!("upgrade marker for {}", entry.display()))?;
-    // the canonical tail drops the stale registration the same way.
-    let _ = git(service.repo_root(), &["worktree", "prune"]);
-    Ok(LegacyMigration::Migrated)
-}
-
-/// Migrate verified v1 trash entries at the known retirement roots onto the
-/// native path, before the drain deletes what the migration receipted. Runs
-/// only on applying sweeps: it writes the ledger. The owning repository is
-/// the one whose ledger names the marker's worktree id; an entry no opened
-/// repository names is kept once, not once per repository. Anything
-/// unverifiable stays kept with its reason, exactly like an unconfirmable v2
-/// entry.
-fn migrate_legacy_trash(
-    report: &mut SweepReport,
-    capacity: &mut impl FnMut(&Path) -> bool,
-    services: &std::collections::HashMap<PathBuf, GitOperations>,
-    extra_roots: &[PathBuf],
-) {
-    let roots = retirement_drain_roots(extra_roots);
-    let pins = ProcessPins::load();
-    let mut ordered: Vec<&GitOperations> = services.values().collect();
-    ordered.sort_by(|left, right| left.store_path().cmp(right.store_path()));
-    let mut remaining = Config::load()
-        .unwrap_or_default()
-        .worktree
-        .cleanup_batch_size;
-    for root in &roots {
-        if !capacity(root) {
-            continue;
-        }
-        for dir in [".trash", ".archive"] {
-            let trash = root.join(dir);
-            if !trash_is_directory(&trash) {
-                continue;
-            }
-            let entries = match fs::read_dir(&trash) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .collect();
-            paths.sort();
-            for path in paths {
-                if !plain_directory(&path) || legacy_trash_marker(&path).is_none() {
-                    continue;
-                }
-                if remaining == 0 || !capacity(&path) {
-                    return;
-                }
-                remaining -= 1;
-                let mut unknown = false;
-                for service in &ordered {
-                    let outcome = migrate_legacy_trash_entry(service, &path, &pins);
-                    unknown = matches!(&outcome, Ok(LegacyMigration::UnknownId));
-                    match outcome {
-                        Err(error) => {
-                            report.rows.push(ReleaseReport {
-                                path: path.to_string_lossy().into_owned(),
-                                worktree_id: None,
-                                action: ReleaseAction::Kept,
-                                detail: format!("legacy trash; migration failed: {error:#}"),
-                            });
-                            break;
-                        }
-                        Ok(LegacyMigration::NotLegacy) => break,
-                        Ok(LegacyMigration::UnknownId) => {}
-                        Ok(LegacyMigration::Migrated) => break,
-                        Ok(LegacyMigration::Kept {
-                            worktree_id,
-                            detail,
-                        }) => {
-                            report.rows.push(ReleaseReport {
-                                path: path.to_string_lossy().into_owned(),
-                                worktree_id,
-                                action: ReleaseAction::Kept,
-                                detail: format!("legacy trash; {detail}"),
-                            });
-                            break;
-                        }
-                    }
-                }
-                if unknown {
-                    report.rows.push(ReleaseReport {
-                        path: path.to_string_lossy().into_owned(),
-                        worktree_id: None,
-                        action: ReleaseAction::Kept,
-                        detail: "legacy trash names an unknown worktree; kept".into(),
-                    });
-                }
-            }
-        }
-    }
-}
-
 /// configured executable shared by trash and install-cache deletion.
 pub(crate) fn configured_worktree_delete() -> Result<Option<PathBuf>> {
     let snapshot = crate::config_engine::current_runtime_global_snapshot()?;
@@ -2271,9 +1813,7 @@ pub(crate) fn empty_trash_scoped(
     )
 }
 
-/// the expired entries a drain would delete, as rows, with nothing deleted,
-/// migrated or rewritten. the drain's own guards decide, so this lists what
-/// the apply pass is about to remove.
+/// the expired entries a drain would delete, as rows, with nothing changed; the drain's own guards decide.
 pub(crate) fn plan_expired_retirements(
     report: &mut SweepReport,
     idle: impl FnMut() -> Option<f64>,
@@ -2607,9 +2147,7 @@ fn strip_retired_output(
     let regenerable = (|| -> Result<Vec<String>> {
         let service = open_retired_entry_repository(marker, entry)?;
         let repo = service.repo_root();
-        // the lock confirms the receipt and nothing more: the scan below walks
-        // an unbounded ignored tree and must never run while it is held, or
-        // every worktree remove and prune on the repository queues behind it.
+        // the lock confirms the receipt only: the scan below walks an unbounded ignored tree and must not run under it, or every remove and prune on the repository queues behind it.
         let retired = {
             let _registry = service.try_lock()?.context("archive repository is busy")?;
             retired_trash_record(&service, marker, entry)?
@@ -2656,9 +2194,7 @@ fn strip_retired_output(
             )));
         }
     };
-    // this directory was staged under the repository lock using the live index
-    // and evidence globs. its receipt was verified above; deletion holds only
-    // the maintenance window and drain lock, including during the recovery grace.
+    // staged under the repository lock from the live index and evidence globs; deletion holds only the maintenance window and drain lock, including during the recovery grace.
     let staged = fs::symlink_metadata(entry.join(RETIRED_OUTPUT_DIR)).is_ok();
     let commands = staged
         .then(|| archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()]))
@@ -2864,13 +2400,7 @@ fn drain_retired_entries(
         let retired = (|| -> Result<_> {
             let service = open_retired_entry_repository(&marker, &path)?;
             let observed = retired_trash_record(&service, &marker, &path)?;
-            // proof of recoverability only matters to an entry the grace or a
-            // retaining receipt would otherwise keep, or an earlier salvage
-            // attempt failed and the upstream may already hold the source.
-            // the walks run outside the repository lock. the remote answer can take long
-            // enough for the source to change without touching the registry
-            // record, so the tree is proven clean again after it; only an
-            // entry clean on both sides of the remote proof is disposable.
+            // proof of recoverability matters only to an entry the grace or a retaining receipt would keep, or whose earlier salvage failed (upstream may already hold the source). the walks run outside the repository lock; the remote answer can outlast a source change, so the tree is proven clean again after it, and only an entry clean on both sides is disposable.
             let receipt_holds = observed
                 .retirement
                 .as_ref()
@@ -2913,11 +2443,7 @@ fn drain_retired_entries(
                     && !young
                     && pins.hold_detail(&path).is_none() =>
             {
-                // no repository remains to salvage into or to hold a receipt:
-                // the archive window is the only retention left, and it expired.
-                // a receipt pruned before its entry drained leaves the repository
-                // but no record; that entry goes once salvage proves its source
-                // clean against its recovery head or puts it on origin.
+                // no repository remains to salvage into: the archive window is the only retention left, and it expired. an entry whose receipt was pruned first goes once salvage proves its source clean against its recovery head or puts it on origin.
                 let reason = if error.is::<RepositoryGone>() {
                     "repository gone"
                 } else {
@@ -3019,9 +2545,7 @@ fn drain_retired_entries(
                 continue;
             }
         };
-        // a receipt from an older binary can have retained a clean interrupted
-        // creation unconditionally. prove recoverability from the archived
-        // bytes and fresh remote refs rather than trusting that classification.
+        // an older receipt can have retained a clean interrupted creation unconditionally: prove recoverability from archived bytes and fresh remote refs instead.
         if disposable
             && !dry_run
             && pins.hold_detail(&path).is_none()
@@ -3573,9 +3097,7 @@ fn recover_worktree(
     })
 }
 
-/// a relaunch cut off while it recreated this session's tree (tm session resume piped
-/// to head died mid-hydration) leaves that creation Planned; the next relaunch
-/// of the same session finishes it instead of refusing every retry.
+/// a relaunch cut off while it recreated this session's tree leaves that creation Planned; the next relaunch finishes it instead of refusing every retry.
 pub(crate) fn finish_interrupted_relaunch_tree(path: &Path, session_id: &str) -> Result<()> {
     if let Some(service) = open_for_path(path)?
         && let Some(managed) = service.find_managed_by_path(path)?
@@ -3632,13 +3154,7 @@ pub(crate) fn hold_relaunch_worktree(
     Ok(Some(fence))
 }
 
-/// the sweep deletes an expired archive entry without touching its receipt, so
-/// `retains_files` outlives the files. the entry counts as purged only when
-/// reads positively answer NotFound for it and for its `.held` twin while the
-/// archive bin is a readable plain directory. any other answer (permission or
-/// io error, a vanished mount) leaves the archive protected. a file moved by
-/// hand anywhere but `.held` cannot be told from a purge; the documented way to
-/// keep an archive is `.held`.
+/// the sweep deletes an expired archive entry without touching its receipt, so `retains_files` outlives the files. the entry counts as purged only when reads positively answer NotFound for it and its `.held` twin while the archive bin is a readable plain directory; any other answer leaves the archive protected. a file moved by hand anywhere but `.held` cannot be told from a purge.
 fn archive_purged(entry: &Path) -> bool {
     let (Some(bin), Some(name)) = (entry.parent(), entry.file_name()) else {
         return false;
@@ -3658,11 +3174,7 @@ fn archive_purged(entry: &Path) -> bool {
         && not_found(&root.join(".held").join(name))
 }
 
-/// Record the finish of a stranded `ArchivePending` retirement before relaunch
-/// recovery. The source is already gone, so this runs the same receipt,
-/// holder, and race fences as the sweep's resume and moves nothing. A live
-/// finalizer or an unresumable receipt stays a refusal with its reason; the
-/// sweep finishes the former on its next pass.
+/// Record the finish of a stranded `ArchivePending` retirement before relaunch recovery. The source is already gone, so this runs the sweep resume's fences and moves nothing. A live finalizer or unresumable receipt stays a refusal; the sweep finishes the former next pass.
 const RELAUNCH_FINALIZER_WAIT: Duration = Duration::from_secs(60);
 
 fn finalize_pending_retirement_for_relaunch(
@@ -3747,11 +3259,7 @@ fn recreate_relaunch_worktree(
     let Some(managed) = service.find_managed_by_path(path)? else {
         bail!("no managed record for removed worktree");
     };
-    // a retirement that persisted its `ArchivePending` receipt but never
-    // recorded the finish strands a relaunch for the whole window: the source
-    // is already moved aside, so there is nothing left to recover from the old
-    // tree. the sweep finalizes exactly this state, so the relaunch does the
-    // same before recovering.
+    // a retirement that persisted its `ArchivePending` receipt but never recorded the finish would strand a relaunch for the whole window (the source is already aside); finalize it first, as the sweep does.
     let managed = if managed.lifecycle == ManagedLifecycle::ArchivePending {
         finalize_pending_retirement_for_relaunch(&service, record, &managed, retirement_wait)?
     } else {
@@ -3811,19 +3319,13 @@ fn recreate_relaunch_worktree(
         .as_ref()
         .filter(|receipt| receipt.retains_files && !archive_purged(Path::new(&receipt.entry_path)))
         .map(|receipt| receipt.entry_path.clone());
-    // the tree keeps its exact name: one created before the project was
-    // renamed (`agentbus-*` trees of team-machine) carries the old prefix.
+    // the tree keeps its exact name: one created before the project rename carries the old prefix.
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .context("worktree path has no name")?;
     let root = path.parent().context("worktree path has no root")?;
-    // git can retain a registration after external deletion. remove only this
-    // absent tree's registration; a lock or live branch holder refuses recovery.
-    // a prune after the directory went missing drops git's registration while
-    // the ledger still says Active. that leaves no index behind, so there is
-    // no staged source to preserve and no registration left to remove: only
-    // skip the release when git no longer names the path.
+    // git can retain a registration after external deletion: remove only this absent tree's registration; a lock or live branch holder refuses recovery. a prune after the directory went missing leaves the ledger Active with no registration and no index, so nothing staged needs preserving and only the release is skipped.
     if managed.lifecycle == ManagedLifecycle::Active || Path::new(&managed.git_dir).exists() {
         let _lock = service.lock()?;
         if service
@@ -3837,12 +3339,7 @@ fn recreate_relaunch_worktree(
         if fs::symlink_metadata(path).is_ok() {
             bail!("worktree path appeared during recovery");
         }
-        // the admin dir holds the worktree's index. a missing directory can
-        // still have staged source in it, so keep that registration rather
-        // than discarding its last copy. a missing admin dir or absent index
-        // file holds no staged entries (diff-index against a missing index
-        // compares HEAD to an empty index and always fails), so recovery
-        // proceeds from the recorded source below.
+        // the admin dir holds the worktree's index: a missing directory can still hold staged source, so keep that registration. a missing admin dir or index file holds no staged entries (diff-index against a missing index always fails), so recovery proceeds from the recorded source.
         if !matches!(
             fs::symlink_metadata(Path::new(&managed.git_dir).join("index")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -3913,21 +3410,13 @@ fn recreate_relaunch_worktree(
             recovered.canonical_path
         );
     }
-    // a recreate on the same branch, or at the archive's own pinned head,
-    // continues the same committed lineage, so retained scratch (probes, captures) comes back with the tree instead of
-    // stranding the session without it. strictly additive: nothing present is
-    // ever overwritten, and anything unproven stays note-only. runs before
-    // the setup kick below, so the install reconciles the restored tree.
+    // a recreate on the same branch or the archive's pinned head continues the same committed lineage, so retained scratch (probes, captures) comes back with the tree. strictly additive: nothing present is overwritten and anything unproven stays note-only. runs before the setup kick so the install reconciles the restored tree.
     let restored = if on_branch || branch_lost_head {
         restore_relaunch_working_files(&managed, path)
     } else {
         0
     };
-    // unlike `tm git worktree add`, no caller follows this path, so without an
-    // explicit kick the recreated tree's pending install sits dormant
-    // forever: resumed sessions found node_modules missing with no install
-    // coming (t-mw1iveld-18oq0). restart it detached; the resume never fails
-    // for a kick that fails.
+    // unlike `tm git worktree add`, no caller follows this path, so without an explicit kick the recreated tree's pending install sits dormant and resumed sessions find node_modules missing. restart it detached; a failed kick never fails the resume.
     let setup_note = restart_setup_for_recovered_tree(&service, path, &recovered);
     let archive_note = match (archived_files, restored) {
         (Some(entry), count) if count > 0 => format!(
@@ -3946,10 +3435,7 @@ fn recreate_relaunch_worktree(
     )))
 }
 
-/// Opening line of the relaunch recovery note. A native resume drops its
-/// first prompt by design, so the note also stages as pending context; this
-/// marker lets that staging be recognized (and stale copies cleared) without
-/// touching idle-start deferred prompts.
+/// Opening line of the relaunch recovery note. A native resume drops its first prompt, so the note also stages as pending context; this marker recognizes it (and clears stale copies) without touching idle-start deferred prompts.
 pub(crate) const RECOVERY_NOTE_MARKER: &str = "[team-machine] Worktree recovery.";
 
 pub(crate) fn is_recovery_note(note: &str) -> bool {
@@ -3957,17 +3443,7 @@ pub(crate) fn is_recovery_note(note: &str) -> bool {
         || note.starts_with("[team-machine] Recreated your removed managed worktree")
 }
 
-/// Copy retained working files from the retired generation back into a
-/// recreated tree. Custody is the ledger receipt plus the retirement marker:
-/// the entry must retain files, sit in `.archive`, and name this exact
-/// worktree id; the caller additionally requires the same branch. `.trash`
-/// entries stay note-only even when they retain files: that bin is where
-/// explicit discards land, and an auto-restore must not resurrect what the
-/// owner deliberately removed.
-/// Strictly additive: only paths absent in the new tree are copied (tracked
-/// files are already there, possibly newer), symlinks replicate as symlinks
-/// without descending, and every per-file failure only skips. Returns the
-/// restored count; 0 keeps the existing note-only behavior.
+/// Copy retained working files from the retired generation back into a recreated tree. Custody is the ledger receipt plus the retirement marker: the entry must retain files, sit in `.archive` and name this worktree id; the caller also requires the same branch. `.trash` entries stay note-only, since explicit discards land there. Strictly additive: only absent paths are copied, symlinks replicate without descending, and a per-file failure only skips. Returns the restored count.
 fn restore_relaunch_working_files(managed: &ManagedWorktree, path: &Path) -> usize {
     let tree = (|| -> Option<PathBuf> {
         let receipt = managed.retirement.as_ref()?;
@@ -4109,10 +3585,7 @@ fn restart_setup_for_recovered_tree(
     )
 }
 
-/// The active managed worktree rooted at `path` on this machine: the one kind
-/// of tree an existing session may be relocated into. Reads the ledger only;
-/// the caller prepared the tree with `tm git worktree add` and the launch that
-/// follows attaches to it like any other.
+/// The active managed worktree rooted at `path` on this machine: the only kind an existing session may be relocated into. Reads the ledger only.
 pub fn active_managed_root(path: &Path) -> Result<ManagedWorktree> {
     let canonical = fs::canonicalize(path)
         .with_context(|| format!("workspace {} does not exist", path.display()))?;
@@ -4584,18 +4057,7 @@ impl std::fmt::Display for CustodyChanged {
 
 impl std::error::Error for CustodyChanged {}
 
-/// Trees whose exit release would snapshot ownerless work: dirty or
-/// unpublished commits with no other live holder and no open task naming
-/// the tree. `tm finish` refuses on these instead of producing another
-/// orphan snapshot; `tm stop --successor` already verifies adoption, and
-/// the exit release still snapshots whatever the gate lets through.
-/// Local first — git status plus local refs, live session rows, the ledger
-/// and lock files — so a loaded host or an unreachable remote never strands
-/// a finisher: that evidence alone refuses exactly like before. Only a
-/// clean tree that still reads unpublished gets one bounded remote read,
-/// the shared remote publication check, which fails closed. No process scan,
-/// no reaping. Unknown holder evidence keeps the tree (a keeper), exactly
-/// like the releaser.
+/// Trees whose exit release would snapshot ownerless work: dirty or unpublished commits with no other live holder and no open task naming the tree. `tm finish` refuses on these instead of producing another orphan snapshot. Local evidence first (git status, local refs, live session rows, ledger, lock files) so a loaded host or unreachable remote never strands a finisher; only a clean tree that still reads unpublished gets one bounded remote read via the shared publication check, which fails closed. Unknown holder evidence keeps the tree, like the releaser.
 pub(crate) fn finish_custody_blockers(record: &session::SessionRecord) -> Result<Vec<String>> {
     let trees = successor_custody_inventory(std::slice::from_ref(record), false)?;
     if trees.is_empty() {
@@ -4605,10 +4067,7 @@ pub(crate) fn finish_custody_blockers(record: &session::SessionRecord) -> Result
     let live = LiveSessions::load()?;
     let mut blockers = Vec::new();
     for tree in &trees {
-        // a retirement that moved the root aside left its receipt behind and
-        // nothing on disk to lose: git failing in a missing directory reads
-        // as dirty, which refused finishers over trees already in .trash.
-        // only a tree proven gone counts; a stalled or unmounted volume keeps it.
+        // a retirement that moved the root aside left its receipt and nothing on disk to lose; git failing in a missing directory reads as dirty. only a tree proven gone counts; a stalled or unmounted volume keeps it.
         if tree_directory(&tree.path, &mounts) == TreeDirectory::Gone {
             continue;
         }
@@ -4639,11 +4098,7 @@ pub(crate) fn finish_custody_blockers(record: &session::SessionRecord) -> Result
     Ok(blockers)
 }
 
-/// Whether anything besides the finisher keeps `tree`: another live session
-/// standing in it, a live or unanswerable holder attached to it, a human
-/// lock, or an open task naming it. The caller's own shell or child cannot
-/// take custody when it exits. The process scan would always see the
-/// finisher's own harness, so it is left to exit release.
+/// Whether anything besides the finisher keeps `tree`: another live session in it, a live or unanswerable holder, a human lock, or an open task naming it. The finisher's own shell or child cannot take custody on exit; the process scan is left to exit release since it would always see the finisher's harness.
 fn finish_tree_kept(live: &LiveSessions, tree: &CustodyTree, caller: &str) -> Result<bool> {
     if live
         .owners_of(&tree.path)
@@ -4800,15 +4255,7 @@ fn remote_default_base(path: &Path) -> Option<String> {
         .map(|_| "refs/remotes/origin/main".to_string())
 }
 
-/// Local-only publication proof for the finish gate: ahead of the locally
-/// known upstream, or (with no upstream) HEAD contained in no
-/// remote-tracking ref. Never touches the network: a stale upstream ref errs
-/// toward unpublished, which only asks the finisher to fetch or push. A
-/// repository with no remotes has no publication target, and an unborn HEAD
-/// has no commits, so neither is unpublished. `tm run land` cherry-picks onto
-/// origin/main under a new sha, so a landed worker reads as ahead with its
-/// old sha contained nowhere: patch-ids (`git cherry` with no `+`) prove
-/// that case published in both branches below.
+/// Local-only publication proof for the finish gate: ahead of the known upstream, or (no upstream) HEAD contained in no remote-tracking ref. Never touches the network: a stale ref errs toward unpublished. No remotes or an unborn HEAD is not unpublished. `tm run land` cherry-picks under a new sha, so a landed worker reads ahead with its old sha contained nowhere: patch-ids (`git cherry` with no `+`) prove that case published in both branches.
 fn locally_unpublished(path: &Path) -> bool {
     let git = |args: &[&str]| finish_gate_git(path, args);
     let Ok(head) = crate::git::git_output(path, &["rev-parse", "--verify", "HEAD"]) else {
@@ -4929,14 +4376,7 @@ fn open_for_custody(path: &Path) -> Result<GitOperations> {
     )
 }
 
-/// whether a custody tree's directory is on disk. `Gone` needs a definite
-/// NotFound for the tree under a parent that answers as a directory, and the
-/// tree not sitting under a configured storage mount that is currently
-/// unmounted: the same NotFound for an absent ancestor, or for a child of the
-/// empty mountpoint directory an unmount leaves behind on Linux, or any other
-/// error is `Unknown` (the volume may return with unpublished work) and keeps
-/// the tree. Mountpoints are configuration (`storage_mounts`), so a volume the
-/// host does not declare cannot be told from an ordinary empty directory.
+/// whether a custody tree's directory is on disk. `Gone` needs a definite NotFound under a parent that answers as a directory, and the tree not under a configured storage mount (`storage_mounts`) that is currently unmounted. NotFound for an absent ancestor, for a child of an unmount's empty mountpoint on Linux, or any other error is `Unknown` (the volume may return with unpublished work) and keeps the tree.
 #[derive(Debug, PartialEq, Eq)]
 enum TreeDirectory {
     Present,
@@ -4984,13 +4424,7 @@ fn custody_projects(
     Ok((machine, projects))
 }
 
-/// use the existing project, git-registration and preferred-ledger readers.
-/// cwd alone misses trees a session explicitly retained elsewhere. malformed
-/// inventory refuses rather than treating an unreadable claim as no claim.
-/// a successor handoff is `strict` because it moves custody on that inventory.
-/// a finish is not: it only refuses on work it can see, so a configured
-/// project on a stalled volume is skipped with a note instead of trapping the
-/// session (its own project always comes from `inventory(targets)` below).
+/// use the existing project, git-registration and preferred-ledger readers; cwd alone misses trees a session retained elsewhere. malformed inventory refuses rather than reading an unreadable claim as no claim. a successor handoff is `strict` because it moves custody on that inventory; a finish only refuses on work it can see, so a configured project on a stalled volume is skipped with a note.
 fn successor_custody_inventory(
     targets: &[session::SessionRecord],
     strict: bool,
@@ -5070,11 +4504,7 @@ fn successor_custody_inventory(
                 continue;
             }
             let directory = tree_directory(&path, &mounts);
-            // a tree whose directory is positively gone holds no work on disk to
-            // carry. git calls a locked admin entry prunable never, so a
-            // holder's lock keeps a vanished tree in the registry; adopting it
-            // fails on canonicalize and aborts the respawn after the successor
-            // launched, stranding its staged prompt (s183493 -> s191772).
+            // a tree whose directory is positively gone holds no work to carry. a holder's lock keeps a vanished tree in the registry (git never calls a locked admin entry prunable); adopting it fails on canonicalize and aborts the respawn after the successor launched, stranding its staged prompt.
             if directory == TreeDirectory::Gone {
                 continue;
             }
@@ -5289,16 +4719,7 @@ pub(crate) fn on_remote_remove(
     .context("path is not a current managed worktree")
 }
 
-/// Open the repository owning a missing worktree path through its retirement
-/// receipt. A post-rename source has no live git under it, so the normal
-/// open fails; the receipt's trash marker beside the missing path names the
-/// owning repository, the ledger record re-validates the marker, and the
-/// receipt re-validates the entry, exactly like the trash drain resolves its
-/// registry. Returns the service, the record, and the entry dir, or `None`
-/// when the path still exists or nothing links it to a pending retirement.
-/// Missing, changed, mismatched, and symlink paths stay `None`: the marker
-/// must name this path, the record must be pending for this worktree, and
-/// the receipt must name this entry.
+/// Open the repository owning a missing worktree path through its retirement receipt. A post-rename source has no live git, so the receipt's trash marker beside the missing path names the owning repository, the ledger record re-validates the marker, and the receipt re-validates the entry, as the trash drain does. Returns the service, the record and the entry dir, or `None` when the path still exists or nothing links it to a pending retirement (missing, changed, mismatched and symlink paths included).
 fn open_service_for_missing_source(
     cwd: &Path,
 ) -> Result<Option<(GitOperations, ManagedWorktree, PathBuf)>> {
@@ -5381,13 +4802,7 @@ fn open_service_for_missing_source(
     Ok(None)
 }
 
-/// Retire a record whose tree and git registration are both gone (a tree
-/// moved or deleted by hand, or a creation that died before `git worktree
-/// add` registered it). Nothing is left to snapshot or hold, so only the
-/// record changes; a path git still registers, or one that exists again, is
-/// left for the normal release. A live creation holds the mutation lock from
-/// planning through registration, so a planned record seen unregistered under
-/// the lock has no creator left. Explicit removes only.
+/// Retire a record whose tree and git registration are both gone (moved or deleted by hand, or a creation that died before `git worktree add` registered it). Nothing is left to snapshot or hold, so only the record changes; a path git still registers, or that exists again, is left for the normal release. A live creation holds the mutation lock from planning through registration, so a planned record seen unregistered under the lock has no creator. Explicit removes only.
 pub fn retire_vanished(
     service: &GitOperations,
     session_id: &str,
@@ -5523,15 +4938,7 @@ fn git_registers(repo: &Path, path: &Path) -> Result<bool> {
         .any(|listed| Path::new(listed) == path))
 }
 
-/// Resume an interrupted retirement whose source is already gone. The normal
-/// flow cannot open, observe, or reconcile a missing path, so this re-reads
-/// the marker-selected record under the mutation lock and runs the same
-/// resume, with the same receipt, holder, and race fences; the resume's
-/// moved branch moves and deletes nothing, it only records the finish.
-/// Explicit removes still authorize; the drift reconcile is skipped because
-/// there is no live source to reconcile, and it only ever patches active
-/// records. Returns `None` when no pending retirement owns the path, which
-/// is today's behavior for paths no repository owns.
+/// Resume an interrupted retirement whose source is already gone. The normal flow cannot open or reconcile a missing path, so this re-reads the marker-selected record under the mutation lock and runs the same resume with the same fences; the moved branch moves and deletes nothing, it only records the finish. Explicit removes still authorize; the drift reconcile is skipped (no live source, and it only patches active records). Returns `None` when no pending retirement owns the path.
 fn release_missing_source(
     session_id: &str,
     cwd: &Path,
@@ -5854,10 +5261,7 @@ fn release_terminal_planned(
             ),
         ));
     }
-    // borrow the observed HEAD for verification without rewriting provenance.
-    // this retains the jail, git registration and branch checks. an unfinished
-    // checkout (missing or truncated files from a killed creator) is the usual
-    // reason to retire, and the retirement archives every file as it stands.
+    // borrow the observed HEAD for verification without rewriting provenance; the jail, git registration and branch checks stay. an unfinished checkout (missing or truncated files from a killed creator) is the usual reason to retire, and the retirement archives every file as it stands.
     let mut release_source = managed.clone();
     release_source.created_head = head.into();
     if let Err(error) = service.verify_planned_registration(&release_source) {
@@ -5916,10 +5320,7 @@ fn drop_retired_registration(common: Option<&Path>) {
     }
 }
 
-// explicit removal retires a tree whose creation failed after registering it
-// (a checkout that timed out leaves only missing files). nothing authored
-// exists: HEAD is still the creation base and the only changes are deletions
-// of tracked files. the retirement preserves the tree, so no file is lost.
+// explicit removal retires a tree whose creation failed after registering it (a timed-out checkout leaves only missing files): nothing authored exists, HEAD is still the creation base and the only changes are tracked-file deletions. the retirement preserves the tree, so no file is lost.
 fn release_failed_creation(
     service: &GitOperations,
     session_id: &str,
@@ -6174,24 +5575,11 @@ enum Hold {
     Held(String),
 }
 
-/// Whether anything still uses `path`: the one predicate every deleter and
-/// releaser asks (session exit, explicit remove, task close, archive, prune
-/// and the daemon sweep), so none of them decides "in use" its own way.
+/// Whether anything still uses `path`: the one predicate every deleter and releaser asks (session exit, explicit remove, task close, archive, prune, daemon sweep).
 ///
-/// Held by: a live session standing in the tree, a git lock, an open task, a
-/// live or recently seen session holding its lock or attached to it, the
-/// live creator (or the creator's parent while dirty or unpublished work is at
-/// stake), and any live process with its cwd or an open file
-/// under it (checked last, with path-scoped process inspection). A path
-/// quoted in some session's text is never a hold: naming a tree is not using
-/// it, and the census and cleanup tools that name every tree could otherwise
-/// never release one. What keeps work safe once the tree is free is the
-/// release's own step: dirty or unpublished content is snapshotted, and
-/// untracked files archived, before the tree moves.
+/// Held by: a live session standing in the tree, a git lock, an open task, a live or recently seen session holding its lock or attached to it, the live creator (or its parent while dirty or unpublished work is at stake), and any live process with its cwd or an open file under it (checked last, with path-scoped inspection). A path quoted in a session's text is never a hold: naming a tree is not using it, or census and cleanup tools could never release one. Once the tree is free the release's own step keeps work safe: dirty or unpublished content is snapshotted and untracked files archived before the tree moves.
 ///
-/// `caller` is the session releasing its own tree; its own cwd, lock,
-/// attachment and creation never hold against it.
-///
+/// `caller` is the session releasing its own tree; its own cwd, lock, attachment and creation never hold against it.
 fn release_hold(
     path: &Path,
     managed: Option<&ManagedWorktree>,
@@ -6228,13 +5616,7 @@ fn release_hold_with_idle(
         return Ok(Hold::Held("session exit grace".into()));
     }
     if human_lock(path)? {
-        // the canonical retirement writer marks its own intermediate state
-        // with the literal `archive pending` lock before persisting the
-        // pending receipt, so an interrupted retirement carries that mark
-        // instead of an owner lock. only a ledger `ArchivePending` record
-        // resumes through this hold, and the resume re-validated its receipt
-        // before and re-checks its lock after, so any other non-tm lock
-        // still holds here.
+        // the canonical retirement writer marks its intermediate state with the literal `archive pending` lock before persisting the receipt, so an interrupted retirement carries that mark instead of an owner lock. only a ledger `ArchivePending` record resumes through this hold (it re-validates its receipt before and re-checks its lock after); any other non-tm lock still holds.
         let own_pending_mark = managed
             .is_some_and(|m| m.lifecycle == ManagedLifecycle::ArchivePending)
             && lock_reason(path)?.as_deref() == Some("archive pending");
@@ -6296,24 +5678,7 @@ fn release_hold_with_idle(
     Ok(Hold::Free)
 }
 
-/// End the process shapes a tree's own lifecycle leaves behind, so an
-/// orphan of its own making never blocks its own removal: an ssh control master
-/// (`ssh: <path> [mux]`) a fetch or push left behind once its parent exited
-/// (ppid 1) — git-lfs's own socket (`lfs.sock`) and git's default
-/// `ControlPath` (`cm-<hash>`) both end in `[mux]`, so this matches the
-/// shape rather than one socket name. An xcodebuildmcp daemon
-/// (`.../xcodebuildmcp/.../build/daemon.js`, always ppid 1) serves the
-/// workspace it was started in and idles ten minutes after its last call, so
-/// a finished capture's daemon holds the tree that long; it counts when its
-/// cwd is the tree or inside it. Attribution is `ps -eo pid,ppid,args`
-/// first, matching cwd second (path-scoped inspection), exactly as any other
-/// reap on this machine; anything not matching both stays untouched.
-/// A process of a finished session that outlived it (ppid 1, `TM_SESSION`
-/// proving that session owns it, its record no longer live) and holds the
-/// tree is that session's leftover too, so a stray `bash` or sim helper in
-/// the tree no longer keeps it; a live session's processes are never touched.
-/// Returns whether it attempted to end anything, so the caller knows to
-/// re-check the hold rather than whether that attempt actually freed it.
+/// End the process shapes a tree's own lifecycle leaves behind, so an orphan of its own making never blocks its removal: an ssh control master (`ssh: <path> [mux]`) a fetch or push left behind once its parent exited (ppid 1), matched by shape since git-lfs's socket and git's default `ControlPath` both end in `[mux]`; and an xcodebuildmcp daemon (`.../xcodebuildmcp/.../build/daemon.js`, always ppid 1), which idles ten minutes after its last call and counts when its cwd is the tree or inside it. A process of a finished session that outlived it (ppid 1, `TM_SESSION` proving that session owns it, its record no longer live) and holds the tree is that session's leftover too; a live session's processes are never touched. Attribution is `ps -eo pid,ppid,args` first, matching cwd second, as any other reap on this machine. Returns whether it attempted to end anything, so the caller re-checks the hold.
 fn reap_safe_holders(path: &Path, pins: &ProcessPins) -> bool {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut ps_cmd = Command::new("ps");
@@ -6492,13 +5857,7 @@ fn ancestor_depth(mut pid: u32, parents: &std::collections::HashMap<u32, u32>) -
     depth
 }
 
-/// the releasing session, bare or qualified with this machine.
-/// a holder is the caller under its bare id or `<id>@<machine>`: session ids
-/// are unique fleet-wide, and a session that adopted a peer's tree holds it as
-/// `<id>@<its own machine>`. a turnless shell the caller runs (`tm exec` on
-/// the tree's machine) is the caller too: `tm git worktree add` from that shell
-/// attaches the shell and its agent, and the shell still running the agent's
-/// `tm git worktree remove` is the agent.
+/// the releasing session, bare or qualified with this machine. a holder is the caller under its bare id or `<id>@<machine>` (ids are unique fleet-wide; a session that adopted a peer's tree holds it as `<id>@<its own machine>`). a turnless shell the caller runs (`tm exec` on the tree's machine) is the caller too: `tm git worktree add` from it attaches the shell and its agent.
 fn is_caller(holder: &str, caller: Option<&str>) -> bool {
     let Some(caller) = caller else {
         return false;
@@ -6662,13 +6021,6 @@ fn release_due_exits(entry: &Path) -> Result<SweepReport> {
 }
 
 const RETIRED_CHECK_TREE_PREFIX: &str = ".tm-retired-check-tree-";
-
-fn retired_entry_marker(entry: &Path) -> Option<(u64, Option<TrashMarker>)> {
-    if let Some(marker) = trash_marker(entry) {
-        return Some((marker.trashed_at_ms, Some(marker)));
-    }
-    legacy_trash_marker(entry).map(|marker| (marker.trashed_at_ms, None))
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct RetirementInventory {
@@ -7073,7 +6425,7 @@ fn sweep_with_snapshot_scoped(
     apply: bool,
     apply_unmanaged: bool,
     drain: DrainMode<'_>,
-    mut idle: impl FnMut() -> Option<f64>,
+    idle: impl FnMut() -> Option<f64>,
     maintenance: bool,
 ) -> Result<SweepReport> {
     let config = Config::load()?;
@@ -7094,19 +6446,11 @@ fn sweep_with_snapshot_scoped(
         tracing::warn!(path = %error.path, error = %error.error, live_sessions = ?owners,
             "worktree scan failed; tree kept for repair");
     }
-    // the first, unlocked look at each row reads one ledger index per
-    // repository; a per-row ledger read was the sweep's main cost (hundreds of
-    // rows times hundreds of records). the lookups under the lock below stay
-    // fresh reads, so a ledger change mid-sweep still skips the row.
+    // the first, unlocked look at each row reads one ledger index per repository (a per-row ledger read was the sweep's main cost); lookups under the lock below stay fresh reads, so a ledger change mid-sweep still skips the row.
     let mut ledgers: std::collections::HashMap<
         PathBuf,
         std::collections::HashMap<PathBuf, ManagedWorktree>,
     > = std::collections::HashMap::new();
-    // every repository the rows open, for the legacy trash migration below:
-    // a v1 marker names no repository, so the ledgers already read for this
-    // snapshot are the only registries it can match without new discovery.
-    let mut services: std::collections::HashMap<PathBuf, GitOperations> =
-        std::collections::HashMap::new();
     let mut extra_roots = Vec::new();
 
     let mut sorted_rows: Vec<&WorktreeDrift> = snapshot.rows.iter().collect();
@@ -7120,9 +6464,6 @@ fn sweep_with_snapshot_scoped(
         let Ok(Some(service)) = open_for_path(path) else {
             continue;
         };
-        services
-            .entry(service.store_path().to_path_buf())
-            .or_insert_with(|| service.clone());
         let ledger = match ledgers.entry(service.store_path().to_path_buf()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -7346,12 +6687,7 @@ fn sweep_with_snapshot_scoped(
         if clean_only && unmanaged {
             continue;
         }
-        // A hand-made tree is proven work the same way a managed one is, but
-        // the daemon sweep only acts on the strict proof below (clean,
-        // published, idle past the long grace, snapshot first). Anything
-        // weaker stays an explicit `prune --all` decision. a husk of a retired
-        // record is not hand-made: its retirement already snapshotted the head,
-        // so it takes the dirty grace and a snapshot like a managed tree.
+        // a hand-made tree is proven work the same way a managed one is, but the daemon sweep acts only on the strict proof below (clean, published, idle past the long grace, snapshot first); anything weaker stays an explicit `prune --all` decision. a husk of a retired record is not hand-made: its retirement already snapshotted the head, so it takes the dirty grace and a snapshot like a managed tree.
         let unmanaged_strict = unmanaged && !apply_unmanaged && !husk;
         let lock_holder = lock_reason(path)?
             .and_then(|reason| reason.strip_prefix(LOCK_REASON_PREFIX).map(str::to_string));
@@ -7378,9 +6714,7 @@ fn sweep_with_snapshot_scoped(
         };
         let idle = Duration::from_millis(now_ms.saturating_sub(idle_base_ms));
         if !path.exists() {
-            // `git worktree prune` only means anything inside the repository
-            // that registered the tree. The tree's own parent is `~/.worktrees`,
-            // which is not a repo, so running it there prunes nothing at all.
+            // `git worktree prune` only works inside the repository that registered the tree; the tree's parent `~/.worktrees` is not a repo.
             if apply {
                 ledgers.remove(service.store_path());
                 if service.find_managed_by_path(path)? != managed {
@@ -7422,17 +6756,7 @@ fn sweep_with_snapshot_scoped(
         let due = if idle_expired {
             true
         } else if unmanaged_strict {
-            // never on a lock claim, never on unpublished work: only a clean
-            // tree idle past the long grace whose commits the remote is asked
-            // for again here. The scan reports zero unpublished commits for a
-            // checkout with no remotes, which reads as published; that door
-            // counts all of its history as unpublished, so trusting the row
-            // alone would remove local-only commits on a timer. A stale lock
-            // from a dead session still pins the tree; `prune --all` is the
-            // escape hatch that releases it. The clean grace, not the dirty
-            // one: a clean published tree holds nothing to lose, and hand-made
-            // proof trees (7 GB each) filled the host while they
-            // waited out a day.
+            // never on a lock claim, never on unpublished work: only a clean tree idle past the long grace whose commits the remote is asked for again here. the scan reports zero unpublished commits for a checkout with no remotes, which reads as published, but that door counts all of its history as unpublished, so trusting the row would remove local-only commits on a timer. a stale lock from a dead session still pins the tree; `prune --all` releases it. the clean grace, not the dirty one: a clean published tree holds nothing to lose, and hand-made proof trees (7 GB each) filled the host waiting out a day.
             lock_holder.is_none() && clean && idle.as_millis() > u128::from(clean_idle)
         } else if clean {
             managed
@@ -7636,15 +6960,6 @@ fn sweep_with_snapshot_scoped(
     }
 
     if maintenance && apply {
-        // first, so the drain below deletes what the migration just
-        // receipted on this same pass. dry runs never migrate: the transition
-        // writes the ledger.
-        migrate_legacy_trash(
-            &mut report,
-            &mut retirement_capacity(&mut idle),
-            &services,
-            &extra_roots,
-        );
         if let Some(days) = config.worktree.recovery_expire_days {
             expire_recovery_refs(
                 snapshot
@@ -7866,13 +7181,7 @@ fn release_unattached_with_live(
     )
 }
 
-/// the caller holds the repository lock and prepared `live` outside it. the
-/// retirement marker also arrives pre-read outside the lock (`None` when the
-/// row looked active before locking); a resume without its pre-read keeps the
-/// tree as changed. dirt and untracked files come from the observation, so the
-/// lock covers no whole-tree scan. a caller that owns its guard passes it as
-/// `lock` and the retirement releases it for the moved tree's scan; a caller
-/// whose lock sits further up passes `None` and keeps it throughout.
+/// the caller holds the repository lock and prepared `live` outside it. the retirement marker also arrives pre-read (`None` when the row looked active before locking); a resume without its pre-read keeps the tree as changed. dirt and untracked files come from the observation, so the lock covers no whole-tree scan. a caller that owns its guard passes it as `lock` and the retirement releases it for the moved tree's scan; a caller whose lock sits further up passes `None`.
 #[allow(clippy::too_many_arguments)]
 fn release_unattached_observed(
     service: &GitOperations,
@@ -7939,8 +7248,7 @@ fn release_unattached_observed(
     let retains_files = observation.retains_files(cwd)?;
     let mut preserved_refs = Vec::new();
     if dirty || unpublished || force_preserve {
-        // The ref this actually writes. Naming any other one in the report is
-        // worse than saying nothing: the snapshot exists to be found again.
+        // the ref this actually writes: naming any other in the report is worse than silence, since the snapshot exists to be found again.
         let refname = format!("refs/recovery/worktrees/{}", managed.managed_worktree_id);
         phase("snapshotting worktree changes");
         let snapshot_ref = match recovery::preserve_tracked_worktree(
@@ -8134,14 +7442,7 @@ fn creator_dependency_holder(
     Ok(None)
 }
 
-/// Release a registered worktree tm did not create. Same proof as the managed
-/// path (no live session, no lock, clean and published, or a snapshot first),
-/// reached both by the daemon's strict unmanaged sweep (`apply_unmanaged`
-/// false, the long grace) and by an explicit `prune --all`.
-///
-/// [`release_hold`] decides use under the lock, as for every release. No
-/// managed record is written: adopting the tree would rewrite
-/// history about who created it, and the removal needs no record.
+/// Release a registered worktree tm did not create. Same proof as the managed path (no live session, no lock, clean and published, or a snapshot first), reached by the daemon's strict unmanaged sweep (`apply_unmanaged` false, the long grace) and by an explicit `prune --all`. [`release_hold`] decides use under the lock. No managed record is written: adopting the tree would rewrite who created it.
 fn release_unmanaged(path: &Path, session_id: &str, force_preserve: bool) -> Result<ReleaseReport> {
     let service = open_for_path(path)?.context("worktree repository is unavailable")?;
     let live = LiveSessions::load()?;
@@ -8300,11 +7601,7 @@ fn release_unmanaged_locked(
     };
     managed.safety_refs.extend(preserved_refs);
     let archive_files = retains_files || dirty || unpublished;
-    // one identity derivation, retired directly. the tail holds the
-    // repository lock and fenced the live tree above, so re-deriving inside
-    // the observed retire adds no safety: worse, a second synthesis mints a
-    // different random id whenever the deterministic record file already
-    // exists, refusing a removal that was already decided.
+    // one identity derivation, retired directly: the tail holds the repository lock and fenced the live tree above, and re-deriving would mint a different random id whenever the deterministic record file already exists, refusing a removal that was already decided.
     let retired = begin_retirement_locked(&service, &managed, archive_files)
         .and_then(|moved| finish_retirement(&service, moved, false, lock));
     let destination = match retired {
@@ -8364,11 +7661,7 @@ fn unmanaged_slug(path: &Path) -> String {
     }
 }
 
-/// Pin HEAD under `refs/recovery/` before removing a tree whose commits no
-/// remote holds and whose working tree wrote no snapshot. The dirt snapshot's
-/// commit has `-p HEAD`, so a dirty tree already pins its chain — this is for
-/// the clean tree that wrote no ref. A detached HEAD has no branch to survive
-/// on; without this its commits dangle and gc takes them.
+/// Pin HEAD under `refs/recovery/` before removing a tree whose commits no remote holds and whose working tree wrote no snapshot (a dirty tree's snapshot commit already pins its chain). A detached HEAD has no branch to survive on: without this its commits dangle and gc takes them.
 fn pin_head(path: &Path, refname: &str) -> Result<()> {
     let output = Command::new("git")
         .args(["-C"])
@@ -8484,9 +7777,7 @@ impl ProcessPins {
         #[cfg(not(target_os = "macos"))]
         let program = Path::new("lsof");
         phase("inspecting process files and cwd (5s deadline)");
-        // a loaded host can stall the host-wide scan past the first deadline
-        // (t-mvhsomeo-x390). a timeout says nothing about holders, so rerun it
-        // once with a longer deadline; any other failure still holds the tree.
+        // a loaded host can stall the host-wide scan past the first deadline. a timeout says nothing about holders, so rerun it once with a longer deadline; any other failure still holds the tree.
         let mut snapshot = match Self::scan_with(program, Duration::from_secs(5)) {
             Err(error) if error.contains("timed out") => {
                 phase("process inspection timed out; retrying (30s deadline)");
@@ -8547,12 +7838,7 @@ impl ProcessPins {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // on linux -X skips tcp/udp inspection but retains cwd and mappings.
-            // lsof lists every renamed thread as its own process with every
-            // mapping, which made the walk 45-60s on a Linux builder (12k threads,
-            // load 60+) and outlasted both deadlines (t-mw53opgv-1vrb0). -K i
-            // reports each process once; threads that unshared their cwd or fd
-            // table are read from /proc below, which takes under 1s.
+            // on linux -X skips tcp/udp inspection but retains cwd and mappings. lsof lists every renamed thread as its own process with every mapping, which made the walk outlast both deadlines on a loaded builder. -K i reports each process once; threads that unshared their cwd or fd table are read from /proc below, in under 1s.
             let deadline = Instant::now() + budget;
             let mut snapshot = runner(program, &["-X", "-K", "i"], deadline)?;
             snapshot.pins.extend(thread_only_pins(deadline)?);
@@ -8792,10 +8078,7 @@ fn pin_is_setup_owner(pin_pid: u32, owner: u32) -> bool {
     false
 }
 
-/// Drop `git` processes this tm process or the local daemon started: the
-/// daemon's status and remote scans re-enter every tree, so counting them made
-/// each removal find a fresh holder (t-muzgbnd3). they are tm's own readers,
-/// and a removed tree only ends their read.
+/// Drop `git` processes this tm process or the local daemon started: the daemon's status and remote scans re-enter every tree, so counting them made each removal find a fresh holder. they are tm's own readers, and a removed tree only ends their read.
 fn without_own_git_readers(
     pins: Vec<ProcessPin>,
     parents: &std::collections::HashMap<u32, u32>,
@@ -9054,10 +8337,7 @@ fn classify_unregistered(path: &Path) -> Option<String> {
     Some("not a worktree; remove by hand".into())
 }
 
-/// Recovery refs live in the repository, not the worktree, so this walks one
-/// path per REPOSITORY. Keying on the worktree path instead did nothing useful:
-/// every tree of a repo shares one ref namespace, and only the first row was
-/// ever visited.
+/// Recovery refs live in the repository, not the worktree, so this walks one path per repository: every tree of a repo shares one ref namespace.
 fn expire_recovery_refs<'a>(
     paths: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     days: u64,
@@ -9141,12 +8421,7 @@ fn expire_recovery_refs<'a>(
     }
 }
 
-/// The worktree to act on. `git worktree lock`/`unlock` take the worktree as an
-/// argument and do not default to the current directory: without it git prints
-/// its usage and exits 129, which every caller of these two discards, so no
-/// managed tree was ever locked and no stale lock was ever released. Measured
-/// 2026-09-15: `git worktree list --porcelain` reported 0 locked trees across 38
-/// in a repo running managed workers.
+/// The worktree to act on. `git worktree lock`/`unlock` take the worktree as an argument and do not default to the current directory: without it git prints usage and exits 129.
 fn worktree_argument(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -9254,9 +8529,7 @@ fn human_lock(path: &Path) -> Result<bool> {
     })
 }
 
-/// the repository a retirement marker names, with the reason when it cannot be
-/// opened: a bare "unavailable" hid whether git timed out, the path moved, or
-/// the machine identity was missing.
+/// the repository a retirement marker names, with the reason when it cannot be opened (git timed out, the path moved, or the machine identity was missing).
 fn open_retirement_repository(path: &Path) -> Result<GitOperations> {
     let machine = crate::machine::this_machine_id().context("machine identity unavailable")?;
     let project = ProjectRecord::derive(path, Some(&machine));
@@ -9409,11 +8682,7 @@ fn task_keeps_tree(task_id: Option<&str>, cwd: &Path) -> bool {
     }
 }
 
-/// Every live session on this machine with its canonical cwd, listed ONCE.
-///
-/// The sweep asks "is anyone inside this tree" for every worktree it sees, and
-/// there are around a hundred of them on this Mac. Re-listing sessions per row
-/// turned that into a hundred full scans of the session directory per sweep.
+/// Every live session on this machine with its canonical cwd, listed once: re-listing per row made the sweep a hundred full scans of the session directory.
 struct LiveSessions {
     rows: Vec<(String, PathBuf)>,
     /// `None` once a read fails: holder checks treat that as unknown, never
@@ -10042,10 +9311,7 @@ fn worktree_has_staged_changes(path: &Path) -> bool {
 }
 
 fn worktree_is_dirty(path: &Path) -> bool {
-    // t-mv9nldpn-1yqd0: the release path runs this in the tree; it must
-    // never take index.lock: a plain status rewrites the index, failing
-    // a concurrent rebase's picks. the flag precedes the subcommand;
-    // the env covers git children.
+    // the release path runs this in the tree and must never take index.lock: a plain status rewrites the index, failing a concurrent rebase's picks. the flag precedes the subcommand; the env covers git children.
     Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["-C"])
@@ -10683,18 +9949,7 @@ fn regenerable_ignored_entries(ignored: Vec<String>, globs: &[String]) -> Vec<St
 
 /// Does this tree hold commits no reachable remote has?
 ///
-/// The release rules need "can this work be recovered from the remote", and
-/// `drift` already answers that by asking the remote itself. This is the only
-/// caller that needs it for a single tree, so it borrows that answer rather than
-/// growing a second one: a `@{upstream}` check here read every ordinary managed
-/// tree as unpublished, because its branch is `tm/<slug>` and nobody pushes it
-/// under that name. Agents commit in the tree and push to `origin/main`. So a
-/// finished tree took the 24-hour dirty path instead of the one-hour clean one,
-/// and `tm git worktree remove` kept a tree whose work was fully published, telling
-/// Claude Code's WorktreeRemove hook it had failed.
-///
-/// An unanswerable remote counts as unpublished, which keeps a tree that could
-/// have gone. That is the safe direction.
+/// Borrows `drift`'s answer (it asks the remote itself) rather than growing a second one: a `@{upstream}` check read every ordinary managed tree as unpublished, because its branch is `tm/<slug>` and nobody pushes it under that name; agents push to `origin/main`. An unanswerable remote counts as unpublished, the safe direction.
 fn unpublished_commits(path: &Path) -> bool {
     drift::unpublished_local_commits(path).is_none_or(|count| count > 0)
 }
@@ -10891,38 +10146,32 @@ mod tests {
     }
 
     fn register_fixture_primary(repo: &Path) {
-        let config = crate::paths::config_dir().unwrap();
-        fs::create_dir_all(&config).unwrap();
-        if !config.join("defaults.yaml").exists() {
-            fs::write(
-                config.join("defaults.yaml"),
-                "worktree:
-  clean_idle: 1h
-  dirty_idle: 24h
-  recovery_expire_days: 30
-  archive_expire_hours: 1
-  trash_expire_hours: 1
-",
-            )
-            .unwrap();
-        }
-        if !config.join("engine.yaml").exists() {
-            fs::write(config.join("engine.yaml"), "schema: 1\n").unwrap();
-        }
-        let mut projects = crate::config_engine::runtime_global_engine()
-            .unwrap()
-            .projects;
         let repo = fs::canonicalize(repo).unwrap();
-        if !projects.roots.contains(&repo) {
-            projects.roots.push(repo);
-        }
-        // keep ownership separate from the policy files individual tests replace.
-        let overlays = config.join("engine.d");
-        fs::create_dir_all(&overlays).unwrap();
-        fs::write(
-            overlays.join("00-fixture-projects.yaml"),
-            serde_json::to_vec(&serde_json::json!({ "projects": projects })).unwrap(),
-        )
+        crate::tree::update_local_settings(|settings| {
+            settings.entry("worktree").or_insert_with(|| {
+                serde_json::json!({
+                    "clean_idle": "1h",
+                    "dirty_idle": "24h",
+                    "recovery_expire_days": 30,
+                    "archive_expire_hours": 1,
+                    "trash_expire_hours": 1,
+                })
+            });
+            let roots = settings
+                .entry("projects")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .unwrap()
+                .entry("roots")
+                .or_insert_with(|| serde_json::json!([]))
+                .as_array_mut()
+                .unwrap();
+            let repo = serde_json::json!(repo);
+            if !roots.contains(&repo) {
+                roots.push(repo);
+            }
+            Ok(())
+        })
         .unwrap();
         crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
     }
@@ -10982,14 +10231,7 @@ mod tests {
         }
     }
 
-    /// Release keeps a tree with uncommitted work, and removes a clean one whose
-    /// commits the remote already has.
-    ///
-    /// This is the rule that stands between the sweep and somebody's unpushed
-    /// work, so it is worth a real repository rather than a unit stub: the
-    /// decision reads `git status` and asks the remote which commits it holds.
-    /// The two clean cases are the two ways an ordinary managed tree ends, and
-    /// neither one ever pushes the `tm/<slug>` branch under its own name.
+    /// Release keeps a tree with uncommitted work and removes a clean one whose commits the remote already has. This rule stands between the sweep and unpushed work, so it uses a real repository: the decision reads `git status` and asks the remote which commits it holds. Neither clean case ever pushes the `tm/<slug>` branch under its own name.
     #[test]
     fn release_preserves_dirty_work_and_removes_a_published_clean_tree() {
         // `~/.worktrees` is where managed trees land, so the test needs its own
@@ -11035,8 +10277,7 @@ mod tests {
             &["cat-file", "-e", &format!("{snapshot}^{{commit}}")],
         );
 
-        // p54451: a clean tree a detached run still stands in outlives the
-        // session that made it, and goes once that run ends.
+        // a clean tree a detached run still stands in outlives the session that made it, and goes once that run ends.
         let held =
             crate::commands::worktree::ensure(&repo, "held", None, Some("HEAD"), false, false)
                 .expect("create held tree");
@@ -11278,10 +10519,7 @@ mod tests {
         assert!(path.is_dir());
     }
 
-    /// Relaunch restore copies only paths absent in the new tree from a proven
-    /// archive entry, and stays at zero for every custody failure
-    /// (t-mw1iveld-18oq0 follow-up: retained scratch must come back, newer
-    /// files must never be overwritten).
+    /// Relaunch restore copies only paths absent in the new tree from a proven archive entry, and stays at zero for every custody failure (newer files are never overwritten).
     #[test]
     fn relaunch_restore_copies_only_absent_files_from_a_proven_archive() {
         let root = tempfile::tempdir().unwrap();
@@ -11684,11 +10922,7 @@ mod tests {
         drop(moved);
     }
 
-    /// A crash between the pending-receipt write and the rename aside leaves an
-    /// `ArchivePending` record with its entry prepared and its source still
-    /// standing. The real strand: the owner's `team-machine:` lock is still on
-    /// the tree, and every release refuses the non-active lifecycle, so the
-    /// verified clean tree sits on disk forever.
+    /// A crash between the pending-receipt write and the rename aside leaves an `ArchivePending` record with its entry prepared and its source standing. The owner's `team-machine:` lock is still on the tree and every release refuses the non-active lifecycle, so the verified clean tree would sit on disk forever.
     fn pending_repo() -> (crate::machine::TempStateHome, tempfile::TempDir, PathBuf) {
         let home = crate::machine::TempStateHome::new();
         let root = tempfile::tempdir().expect("temp root");
@@ -11912,10 +11146,12 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let overlay = crate::paths::state_dir()
+            .unwrap()
+            .join("config/engine.d/50-execution-fixture.yaml");
+        fs::create_dir_all(overlay.parent().unwrap()).unwrap();
         fs::write(
-            crate::paths::state_dir()
-                .unwrap()
-                .join("config/engine.d/50-execution-fixture.yaml"),
+            overlay,
             serde_json::to_vec(&serde_json::json!({
                 "execution_targets": {"shared-fixture": {"label": "fixture", "adapter": adapter}}
             }))

@@ -13,6 +13,7 @@ import { One, Stack, useRouter, type Href, style } from 'one'
 import { useCallback, useEffect, useMemo } from 'react'
 import { useHeaderHeight, useSafeAreaInsets, useSystemScheme } from 'one'
 import * as UI from 'one/ui'
+import '../one-ui-menu.css'
 import { appThemes } from '~/theme/themes'
 import { useSharesByIds } from '~/features/share/useShare'
 import { sharedMarkdownIds } from '~/features/tm/feed/sharedMarkdown'
@@ -518,23 +519,25 @@ export default function InboxThreadScreen({
                   </Glass>
                 </div>
               </UI.Menu.Trigger>
-              <UI.Menu.Popup>
+              <UI.Menu.Popup className="tm-menu">
                 <UI.Menu.SubmenuRoot>
                   <UI.Menu.SubmenuTrigger
+                    className="tm-menu-item"
                     label="Existing Chat"
                     disabled={activeSessions.length === 0}
                   >
                     Existing Chat
                   </UI.Menu.SubmenuTrigger>
-                  <UI.Menu.Popup>
+                  <UI.Menu.Popup className="tm-menu tm-menu-scroll">
                     {activeSessions.map((session) => (
                       <UI.Menu.Item
                         key={session.id}
+                        className="tm-menu-item"
                         label={sessionDisplaySlug(session)}
                         onClick={() => forwardToSession(session.id)}
                       >
                         {sessionDisplaySlug(session)}
-                        <UI.Menu.ItemSubtitle>
+                        <UI.Menu.ItemSubtitle className="tm-menu-subtitle">
                           {[
                             session.project_id
                               ? projectNames.get(session.project_id)
@@ -553,25 +556,28 @@ export default function InboxThreadScreen({
                 {threadNewChatProject ? (
                   <UI.Menu.Item
                     key="new-chat"
+                    className="tm-menu-item"
                     label="New Chat"
                     onClick={() => forwardToNewChat(threadNewChatProject.project.project_id)}
                   >
                     New Chat
-                    <UI.Menu.ItemSubtitle>{threadNewChatProject.project.name}</UI.Menu.ItemSubtitle>
+                    <UI.Menu.ItemSubtitle className="tm-menu-subtitle">{threadNewChatProject.project.name}</UI.Menu.ItemSubtitle>
                   </UI.Menu.Item>
                 ) : (
                   <UI.Menu.SubmenuRoot>
                     <UI.Menu.SubmenuTrigger
+                      className="tm-menu-item"
                       label="New Chat"
                       disabled={newChatProjects.length === 0}
                     >
                       New Chat
                     </UI.Menu.SubmenuTrigger>
-                    <UI.Menu.Popup>
+                    <UI.Menu.Popup className="tm-menu tm-menu-scroll">
                       <UI.Menu.Group>
                         {newChatProjects.map((option) => (
                           <UI.Menu.Item
                             key={option.project.project_id}
+                            className="tm-menu-item"
                             label={option.project.name}
                             onClick={() => forwardToNewChat(option.project.project_id)}
                           >
@@ -659,9 +665,10 @@ function InboxItemCard({
           >
             <Ellipsis size={17} color="color9" />
           </UI.Menu.Trigger>
-          <UI.Menu.Popup>
+          <UI.Menu.Popup className="tm-menu">
             <UI.Menu.Item
               key="open-pip"
+              className="tm-menu-item"
               label="Open in PiP"
               disabled={!pipShare}
               onClick={() => pipShare && onOpenInPip(pipShare)}
@@ -670,6 +677,7 @@ function InboxItemCard({
             </UI.Menu.Item>
             <UI.Menu.Item
               key="reply"
+              className="tm-menu-item"
               label="Reply"
               disabled={!item.session_id}
               onClick={() => openReply()}

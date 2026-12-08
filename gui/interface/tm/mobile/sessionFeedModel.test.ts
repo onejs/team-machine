@@ -19,7 +19,6 @@ import {
   normalizeSummaryMarkdown,
   noticeParts,
   partitionEventGroupItems,
-  shouldShowUserMessagePreview,
   stripUserMetadataWrappers,
   trailingToolGroup,
   userMessageAccessibilityPreview,
@@ -916,7 +915,7 @@ const inboxAnswerRows = buildSessionChat([
     id: 'r42:evt-000123',
     kind: 'user',
     title: 'user',
-    body: 'inbox answer i-123 (Which account?): Use mine.',
+    body: 'The user answered your question "Which account?" (i-123): Use mine.',
   },
   {
     id: 'r42:evt-000124',
@@ -1397,7 +1396,7 @@ const userMailReply = buildSessionChat([
     id: 'share-ans-1',
     kind: 'user',
     title: 'user',
-    body: '[team-machine] agent mail from user\ninbox answer i-1796158260272-4431-0 (static-frame-path-plan.md): OK, yeah keep an eye on the stub\n[team-machine] end agent mail',
+    body: '[team-machine] agent mail from user\nThe user answered your question "static-frame-path-plan.md" (i-1796158260272-4431-0): OK, yeah keep an eye on the stub\n[team-machine] end agent mail',
     tsMs: 500,
     seq: 1,
   },
@@ -1703,6 +1702,19 @@ assert(
   })
   assert(eStream && eStream.live, 'a live streaming reply after open latches live motion')
 
+  const missedWhileAway: ChatRow = { type: 'assistant', id: 'a2b', tsMs: 8_500, text: 'arrived while away' }
+  const eCatchupAfterStream = nextFeedEntry({
+    entry: eStream,
+    sessionId: 's1',
+    timelineRows: [cachedRow, newerCachedRow, missedWhileAway],
+    pendingRows: [],
+    trailingGroup: undefined,
+    liveSlotTsMs: 10_500,
+    loaded: true,
+    now: 10_700,
+  })
+  assert(eCatchupAfterStream && !eCatchupAfterStream.live && eCatchupAfterStream.newest === 8_500, 'a catch-up batch written before open suppresses spring motion even after a stream arrived')
+
   const eSwitch = nextFeedEntry({
     entry: e3,
     sessionId: 's2',
@@ -1715,24 +1727,5 @@ assert(
   })
   assert(eSwitch && eSwitch.sessionId === 's2' && !eSwitch.live && eSwitch.settled, 'switching sessions resets live motion')
 }
-
-// desktop incoming/medium user bubbles must not flash plain-text preview while
-// waiting on ResizeObserver measurement; mobile retains preview while measuring.
-assert(
-  shouldShowUserMessagePreview({ expanded: false, collapsible: false, needsMeasurement: true, desktop: true }) === false,
-  'desktop skips plain-text preview while measuring ambiguous-length user messages',
-)
-assert(
-  shouldShowUserMessagePreview({ expanded: false, collapsible: false, needsMeasurement: true, desktop: false }) === true,
-  'mobile keeps collapsed preview while measuring ambiguous-length user messages',
-)
-assert(
-  shouldShowUserMessagePreview({ expanded: false, collapsible: true, needsMeasurement: false, desktop: true }) === true,
-  'definitely collapsible desktop user messages show preview when collapsed',
-)
-assert(
-  shouldShowUserMessagePreview({ expanded: true, collapsible: true, needsMeasurement: false, desktop: true }) === false,
-  'expanded user messages never show collapsed preview',
-)
 
 console.log(`SESSION_FEED_MODEL_PASS cases=${cases}`)

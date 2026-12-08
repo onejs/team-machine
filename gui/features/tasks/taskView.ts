@@ -120,7 +120,7 @@ export function taskDetailFacts(task: TaskRow) {
   const people: { id: string; role: 'claimed' | 'previous' | 'filed'; caption: string; at?: number }[] = []
   if (task.claimed_by) people.push({ id: task.claimed_by, role: 'claimed', caption: 'On it now', at: task.claimed_at ?? undefined })
   if (lastId) people.push({ id: lastId, role: 'previous', caption: task.claimed_by ? 'Also worked on it' : 'Last on it' })
-  if (extra.created_by) people.push({ id: extra.created_by, role: 'filed', caption: 'Filed by', at: task.created_at })
+  if (extra.created_by) people.push({ id: extra.created_by, role: 'filed', caption: 'Filed it', at: task.created_at })
   const report = extra.activity?.owner_status
   return {
     people,

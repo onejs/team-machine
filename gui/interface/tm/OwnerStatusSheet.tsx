@@ -1,40 +1,26 @@
 import { Check, Mic, Plus, Square, Trash2 } from '~/interface/icons/lucide'
 import { memo, useEffect, useRef } from 'react'
-import { style, systemColor } from 'one'
+import { style } from 'one'
 import * as UI from 'one/ui'
 import { useTeamMachineCommands, useTeamMachineConnection } from '~/features/tm/store'
 import { Dialog } from '~/ui/Dialog'
 import { DialogField } from '~/ui/DialogField'
 import { useOwnerStatusDraft } from '~/features/policy/ownerStatusModel'
-import { IS_MACOS } from '~/features/tm/platform'
+import { PopoverPanel } from '~/interface/PopoverPanel'
 import { column, fill, row, singleLine, textSize } from '../layout'
-import { hairline, useShadowScheme } from './style'
 import { useVoiceTranscription } from './useVoiceTranscription'
+import { ink } from '~/interface/ink'
 
 const OWNER_STATUS_VOICE_ID = 'owner-status-sheet'
 
 const sheet = style(column, { gap: 'var(--c-space-3)' })
 
-const popoverPopup = style(column, {
-  boxSizing: 'border-box',
-  width: 360,
-  padding: 14,
-  gap: 'var(--c-space-3)',
-  borderRadius: IS_MACOS ? 0 : 12,
-  backgroundColor: IS_MACOS ? 'transparent' : 'var(--color2)',
-  borderWidth: IS_MACOS ? 0 : 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color5)',
-  boxShadow: IS_MACOS ? 'none' : '0 10px 30px rgba(0, 0, 0, 0.24)',
-  outlineStyle: 'none',
-})
-
 const popoverHeader = style(column, {
   gap: 2,
 })
 
-const popoverTitle = style(textSize[4], { fontWeight: '600', color: IS_MACOS ? systemColor.label : 'var(--color12)' })
-const popoverSubtitle = style(textSize[2], { color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)' })
+const popoverTitle = style(textSize[4], { fontWeight: '600', color: ink.label })
+const popoverSubtitle = style(textSize[2], { color: ink.secondary })
 
 const popoverSave = style(row, {
   alignItems: 'center',
@@ -125,9 +111,9 @@ const errorText = style(textSize[2], { color: 'var(--red10)' })
 
 const activeList = style(column, { gap: 'var(--c-space-1-5)' })
 
-const activeTitle = style(textSize[2], { fontWeight: '600', color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)' })
+const activeTitle = style(textSize[2], { fontWeight: '600', color: ink.secondary })
 
-const activeEmpty = style(textSize[2], { color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color9)' })
+const activeEmpty = style(textSize[2], { color: ink.secondary })
 
 const activeScroll = style(activeList, { maxHeight: 220, overflowY: 'auto' })
 
@@ -136,12 +122,10 @@ const note = style(row, {
   gap: 'var(--c-space-2)',
   padding: 'var(--c-space-2) var(--c-space-3)',
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderStyle: 'solid',
   backgroundColor: { default: 'var(--color2)', hover: 'var(--color3)' },
 })
 
-const noteSelected = style(note, { borderColor: 'var(--color8)', backgroundColor: 'var(--color3)' })
+const noteSelected = style(note, { backgroundColor: { default: 'var(--color4)', hover: 'var(--color4)' } })
 
 const noteText = style(column, fill, { gap: 'var(--c-space-0-5)' })
 
@@ -164,7 +148,6 @@ export const OwnerStatusSheet = memo(function OwnerStatusSheet({
   onOpenChange: (open: boolean) => void
   anchor?: HTMLElement | null
 }) {
-  const scheme = useShadowScheme()
   const commands = useTeamMachineCommands()
   const { connection } = useTeamMachineConnection()
   const connected = connection.status === 'live'
@@ -251,6 +234,12 @@ export const OwnerStatusSheet = memo(function OwnerStatusSheet({
             data-testid="owner-status-input"
             value={body}
             onChange={(event) => setBody(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canSave) {
+                event.preventDefault()
+                void save()
+              }
+            }}
             placeholder="e.g. Run tests before pushing"
           />
           <div {...fieldFooter}>
@@ -281,15 +270,14 @@ export const OwnerStatusSheet = memo(function OwnerStatusSheet({
             </UI.Button>
             <div {...fill} />
             {anchor ? (
-              <div
+              <UI.Button
                 {...(canSave ? popoverSave : popoverSaveDisabled)}
-                role="button"
-                aria-disabled={!canSave}
+                disabled={!canSave}
                 data-testid="owner-status-save"
                 onClick={canSave ? () => void save() : undefined}
               >
                 <span>{saving ? 'Saving…' : editing ? 'Update' : 'Save'}</span>
-              </div>
+              </UI.Button>
             ) : null}
           </div>
         </div>
@@ -301,12 +289,10 @@ export const OwnerStatusSheet = memo(function OwnerStatusSheet({
         </span>
       ) : null}
 
-      <div {...activeList}>
+      {policies && standing.length === 0 ? null : <div {...activeList}>
         <span {...activeTitle}>Active ({standing.length})</span>
         {!policies ? (
           <span {...activeEmpty}>{loading ? 'Loading status notes…' : 'Status notes unavailable.'}</span>
-        ) : standing.length === 0 ? (
-          <span {...activeEmpty}>No active standing notes yet.</span>
         ) : (
           <div {...activeScroll}>
             {standing.map((item) => {
@@ -315,10 +301,18 @@ export const OwnerStatusSheet = memo(function OwnerStatusSheet({
                 <div
                   {...(selected ? noteSelected : note)}
                   key={item.id}
+                  role="button"
+                  tabIndex={0}
                   data-tm-clickable
                   data-testid={`owner-status-item-${item.id}`}
-                  style={selected ? undefined : { borderColor: hairline(scheme, 0.08) }}
                   onClick={() => resetDraft(selected ? undefined : item)}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      resetDraft(selected ? undefined : item)
+                    }
+                  }}
                 >
                   <div {...noteText}>
                     <span {...noteTopic}>{item.topic}</span>
@@ -341,20 +335,20 @@ export const OwnerStatusSheet = memo(function OwnerStatusSheet({
             })}
           </div>
         )}
-      </div>
+      </div>}
     </div>
   )
 
   if (anchor) {
     return (
       <UI.Popover.Root open={open} onOpenChange={onOpenChange} anchor={anchor}>
-        <UI.Popover.Popup {...popoverPopup} side="bottom" align={IS_MACOS ? 'end' : 'start'} sideOffset={6} data-testid="owner-status-popover">
+        <PopoverPanel width={360} gap="var(--c-space-3)" data-testid="owner-status-popover">
           <div {...popoverHeader}>
             <UI.Popover.Title {...popoverTitle}>Status notes</UI.Popover.Title>
             <span {...popoverSubtitle}>Added to your agents on their next turn.</span>
           </div>
           {content}
-        </UI.Popover.Popup>
+        </PopoverPanel>
       </UI.Popover.Root>
     )
   }

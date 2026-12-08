@@ -1,17 +1,4 @@
-//! Turn- and change-views over a session's `events.jsonl` (M1 closeout).
-//!
-//! W1a stamped every activity row with a `turn_id` and emitted
-//! `Event::TurnStart` / `Event::TurnEnd` boundaries. This module is the
-//! read side: it folds the flat event log into the user-visible M1
-//! shapes — a list of turns (each grouping its prompt, tool calls, and
-//! file changes) and a flat list of file changes.
-//!
-//! `events.jsonl` is the single source of truth. There is deliberately no
-//! second `changes/<session>.changes.jsonl` stream: the file_change rows
-//! already live in the event log with full provenance, and a parallel copy
-//! would be a second path to keep in sync. Content-addressed patch storage
-//! (`changes/patches/`) is a dedup optimization for huge sessions and can
-//! be layered on later without changing this read API.
+//! builds turns, changesets, and timelines from `events.jsonl` as the single source of truth.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -31,16 +18,13 @@ use crate::session::SessionRecord;
 /// One conversation turn with the activity rows that reference it.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Turn {
-    /// team-machine-local turn id, or `None` for the synthetic bucket holding
-    /// activity that referenced no turn (e.g. pi PTY rows, or rows written
-    /// before a `TurnStart`).
+    /// Local turn id, or `None` for the orphan bucket.
     pub turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TurnTrigger>,
-    /// `None` while the turn is still open (no `TurnEnd` seen), which the wire
-    /// carries as `"running"` so every turn has a status.
+    /// Serialized as `"running"` when `None` (no `TurnEnd` seen yet).
     #[serde(default, with = "open_turn_status")]
     #[schema(value_type = String)]
     pub status: Option<TurnStatus>,
@@ -48,7 +32,7 @@ pub struct Turn {
     pub started_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<u64>,
-    /// The harness's reason when the turn failed, from its `TurnEnd`.
+    /// Failure reason from `TurnEnd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub activities: Vec<TurnActivity>,
@@ -86,13 +70,9 @@ mod open_turn_status {
 }
 
 impl Turn {
-    /// True when this turn contains substantive agent activity (a tool call,
-    /// an assistant prose message, a file mutation, a question, or non-zero output tokens).
-    /// An empty turn, a turn containing only user messages, or a turn ending in a
-    /// hard provider limit / quota refusal does not count as completed agent work.
+    /// true when the turn has non-user agent activity and was not refused for provider quota
     pub fn has_agent_work(&self) -> bool {
-        // A hard provider limit or quota refusal on the turn takes precedence over
-        // the presence of usage or other rows.
+        // quota refusal overrides other rows in the same turn
         let is_refused = self.activities.iter().any(|a| match &a.activity {
             Activity::AccountQuotaRefusal { .. } => true,
             Activity::AssistantMessage { text, .. } => {
@@ -116,10 +96,7 @@ impl Turn {
     }
 }
 
-/// whether the session's latest transcript row is the agent speaking: a
-/// non-empty assistant message or a question. a tool call, a tool result or a
-/// user prompt after it means work is still in flight, however quiet the
-/// terminal is. no rows at all proves nothing, so it is not a reply.
+/// true when the latest row is a non-empty assistant reply or question (false if empty log)
 pub fn last_activity_is_reply(turns: &[Turn]) -> bool {
     turns
         .iter()
@@ -143,11 +120,7 @@ pub struct CanonicalToolCall {
     pub status: ToolStatus,
 }
 
-// tracks running tool invocations using canonical turn-slot and timestamp ordering.
-// events are ordered primarily by producer timestamp (ts_ms), secondarily by turn
-// slot order (order of first turn appearance), and tertiarily by activity sequence
-// within that turn. identified calls pair by call_id so repeated running snapshots
-// stay idempotent; anonymous calls fall back to per-tool counts.
+// orders running tool calls by (ts_ms, turn slot order, seq); pairs identified calls idempotently and anonymous calls by count
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenToolTracker {
     turn_slots: HashMap<String, usize>,
@@ -165,7 +138,6 @@ impl OpenToolTracker {
         Self::default()
     }
 
-    // drop every call of the harness processes before a session start.
     pub fn start_process(&mut self) {
         self.tool_calls.clear();
         self.open_call_ids.clear();
@@ -196,7 +168,6 @@ impl OpenToolTracker {
         slot
     }
 
-    // append a tool call during batch loading without immediate recompute
     pub fn push_tool_call_uncomputed(
         &mut self,
         ts_ms: u64,
@@ -218,14 +189,12 @@ impl OpenToolTracker {
         });
     }
 
-    // sort and compute open state once after batch ingestion
     pub fn finish_batch(&mut self) {
         self.tool_calls
             .sort_by_key(|c| (c.ts_ms, c.turn_slot, c.seq_in_turn));
         self.recompute();
     }
 
-    // canonical appends advance counts once; older arrivals need an ordered replay.
     pub fn insert_tool_call(
         &mut self,
         ts_ms: u64,
@@ -312,10 +281,7 @@ impl OpenToolTracker {
     }
 }
 
-// a tool call recorded as running with no finish after it. a harness that
-// backgrounds a slow command (agy's `WaitMsBeforeAsync`) replies while the
-// command still runs, so a reply after it does not settle it.
-// native ids pair each edge; anonymous historical edges use identifiable args.
+// checks open tool calls separately because backgrounded shell commands can stay running after assistant replies
 pub fn has_open_tool_call(turns: &[Turn]) -> bool {
     let mut rows: Vec<_> = turns
         .iter()
@@ -355,7 +321,6 @@ pub struct TurnActivity {
     pub activity: Activity,
 }
 
-/// The literal final assistant output from a session turn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct FinalOutput {
     pub session_id: String,
@@ -366,10 +331,6 @@ pub struct FinalOutput {
     pub ts_ms: u64,
 }
 
-/// Extract the literal final assistant message or question from a slice of turns.
-///
-/// Scans turns and their activities in reverse, returning the last assistant message
-/// or question prompt without truncation or PTY scraping.
 pub fn extract_final_output(session_id: &str, turns: &[Turn]) -> Option<FinalOutput> {
     for turn in turns.iter().rev() {
         for row in turn.activities.iter().rev() {
@@ -399,7 +360,7 @@ pub fn extract_final_output(session_id: &str, turns: &[Turn]) -> Option<FinalOut
     None
 }
 
-/// A file mutation attributed to a turn (M2 attributes commits from these).
+/// File mutation attributed to a turn.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Change {
     pub ts_ms: u64,
@@ -490,8 +451,6 @@ pub struct CommitDiffResponse {
     pub files: Vec<ChangeSetFile>,
 }
 
-/// The role of a timeline entry — derived from the `Activity` variant
-/// (or a turn marker). This is the chat-row's "who/what" axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineRole {
@@ -531,35 +490,24 @@ pub struct TimelineActivityItem {
     pub seq: u64,
 }
 
-/// One ordered chat row, owned by the daemon. Built by folding
-/// `events.jsonl` once in raw line-`seq` order — log order *is* real
-/// chronological order because the log is append-only. The client never
-/// re-sorts, never synthesizes timestamps, never matches by body text:
-/// `seq` is the timeline's primary key and ordering.
-///
-/// See `plans/chat-overhaul.md` §3.1. `seq` stability is load-bearing —
-/// it is the raw 1-based JSONL line index (`events::read_all_indexed`).
-/// Any future log compaction/rewrite would break entry identity.
+/// Ordered chat entry; `seq` is the 1-based line order in `events.jsonl` so rewriting logs would break ids.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TimelineEntry {
-    /// raw JSONL line seq, or the preceding event position for a share or notice.
+    /// 1-based JSONL line seq (or preceding event position for a share/notice).
     pub seq: u64,
-    /// stable id: native `message_id` if present, else `evt-{seq:06}`.
+    /// Native `message_id` if present, else `evt-{seq:06}`.
     pub id: String,
-    /// the event's real `ts_ms` — NEVER synthesized.
     pub ts_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     pub role: TimelineRole,
     pub kind: TimelineKind,
-    /// markdown body for message/question entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sender: Option<crate::events::ActionActor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    // --- tool/file/question specifics ---
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,7 +528,7 @@ pub struct TimelineEntry {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<crate::activity::QuestionOption>>,
-    /// for `TurnMarker` entries: the turn trigger or end status as a string.
+    /// Turn trigger or end status for `TurnMarker` entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -607,10 +555,7 @@ pub struct ActivityGroupSummaryCounts {
     pub failed: usize,
 }
 
-/// The atomic ordered timeline snapshot the daemon serves
-/// (`GET /api/sessions/{id}/timeline`). `next_seq` = highest folded raw
-/// seq; the client passes it to the WS subscribe so live deltas resume
-/// exactly where the snapshot ended — no gap, no overlap.
+/// Ordered timeline snapshot with `next_seq` for seamless WS delta resumption.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Timeline {
     pub entries: Vec<TimelineEntry>,
@@ -619,13 +564,7 @@ pub struct Timeline {
     pub aux_cursor: Option<String>,
 }
 
-/// Fold `(raw_event_seq, Event)` rows into one ordered chat timeline.
-///
-/// Ordering is by raw `seq` (= log order = chronological order); no
-/// timestamp sort. Only rows with `seq > since_seq` are emitted, so this
-/// doubles as the snapshot fold (`since_seq = 0`) and a delta fold.
-/// `next_seq` is the max raw line seq seen (via `last_seq` at the call
-/// site) so it advances even over rows this build doesn't surface.
+/// folds indexed events in raw `seq` order, emitting entries with `seq > since_seq`
 pub fn build_timeline(rows: &[(u64, Event)], since_seq: u64) -> Vec<TimelineEntry> {
     let mut user_seen = crate::events::UserMessageDedup::default();
     build_timeline_with_dedup(rows, since_seq, &mut user_seen)
@@ -637,8 +576,7 @@ pub(crate) fn build_timeline_with_dedup(
     user_seen: &mut crate::events::UserMessageDedup,
 ) -> Vec<TimelineEntry> {
     let mut out = Vec::new();
-    // delivered mail is echoed by the harness under the mail's id before the
-    // daemon records its send, and only that send names who sent it.
+    // harnesses echo delivered mail before the daemon writes Event::Send with the sender
     let mut mail_senders = HashMap::new();
     let mut echoes = HashMap::new();
     for (seq, event) in rows {
@@ -674,11 +612,7 @@ pub(crate) fn build_timeline_with_dedup(
         }
         Some(entry)
     };
-    // read-time heal for logs written before the write-time dedup landed
-    // (and for any cross-process residue): the same prompt captured by two
-    // sources within the window renders once. Skipped (`seq <= since_seq`)
-    // rows still feed the window so a delta fold sees the same state a
-    // snapshot fold would.
+    // feed skipped `seq <= since_seq` rows through user_seen so deltas match snapshot dedupe state
     for (seq, event) in rows {
         let seq = *seq;
         let user_message = match event {
@@ -701,7 +635,6 @@ pub(crate) fn build_timeline_with_dedup(
         if let Some((ts_ms, text, message_id)) = user_message
             && !user_seen.admit_message(ts_ms, text, message_id)
         {
-            // an echo an earlier fold already wrote learns its sender here
             if seq > since_seq
                 && let Some(id) = message_id
                 && mail_senders.contains_key(id)
@@ -724,23 +657,9 @@ pub(crate) fn build_timeline_with_dedup(
     out
 }
 
-/// Globally-unique primary key for a timeline entry in the Zero `message` table.
-///
-/// `build_timeline` ids are only *session*-unique: synthetic markers/activities
-/// get `evt-{seq:06}`, so two different sessions both produce `evt-000005` and
-/// collide on the global `message(id)` PK — an UPSERT then cross-contaminates
-/// rows between sessions. Prefix synthetic ids with the session id (the same
-/// shape turns already use: `{session}:turn:…`). Native harness message ids
-/// (claude `msg_…`, etc.) are already globally unique, so they pass through
-/// unchanged — which also keeps optimistic-send id-convergence (Wave 4) trivial:
-/// the client mints a globally-unique id and the daemon writes it verbatim.
-///
-/// The GUI's Zero read path must mirror this convention when it correlates a
-/// streaming WS partial with its finished Zero row.
+/// scopes synthetic `evt-{seq:06}` ids by session while passing global native message ids through verbatim
 pub fn scoped_message_id(session_id: &str, entry_id: &str) -> String {
-    // synthetic ids are exactly `evt-` + the zero-padded seq (`evt-{seq:06}`);
-    // match that shape precisely so a native harness id that merely starts with
-    // `evt-` is never scoped by accident.
+    // match exact `evt-` + 6 digits so native ids starting with `evt-` pass through
     let is_synthetic = entry_id
         .strip_prefix("evt-")
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
@@ -751,9 +670,6 @@ pub fn scoped_message_id(session_id: &str, entry_id: &str) -> String {
     }
 }
 
-/// Project one event into a timeline entry, or `None` if it has no
-/// chat-row representation (e.g. `SessionStart`, raw `State`, unaddressed
-/// `Send` / `Command` / `Answer` control actions, `Summary`, `SessionEnd`).
 fn timeline_entry_for(seq: u64, event: &Event) -> Option<TimelineEntry> {
     let evt_id = format!("evt-{seq:06}");
     match event {
@@ -804,10 +720,7 @@ fn timeline_entry_for(seq: u64, event: &Event) -> Option<TimelineEntry> {
             activity,
             ..
         } => timeline_entry_for_activity(seq, *ts_ms, turn_id.clone(), activity),
-        // A client-identified send is written at the instant its bytes reach
-        // the PTY. Project that durable fact immediately instead of waiting for
-        // a harness echo that can be coalesced, renamed, or absent. Feeding this
-        // row through UserMessageDedup above also suppresses that later echo.
+        // project durable client sends immediately instead of waiting for lossy harness echoes
         Event::Send {
             ts_ms,
             text,
@@ -838,8 +751,6 @@ fn timeline_entry_for(seq: u64, event: &Event) -> Option<TimelineEntry> {
     }
 }
 
-/// the daemon sends its own notices as the machine's service principal or as
-/// the `team-machine` mailbox; either way the chat shows them from the daemon.
 fn mail_sender(actor: &crate::events::ActionActor) -> crate::events::ActionActor {
     use crate::authorization::ActorKind;
     use crate::events::ActionActor;
@@ -879,7 +790,7 @@ fn format_agent_mail(mut entry: TimelineEntry) -> TimelineEntry {
         return entry;
     };
     match &mut entry.sender {
-        // the daemon relays mail between machines; the envelope names the agent
+        // relayed mail arrives from system actors; envelope carries original agent sender
         None | Some(ActionActor::System { .. }) => {
             entry.sender = Some(ActionActor::Principal {
                 actor_kind: ActorKind::AgentSession,
@@ -904,8 +815,6 @@ fn format_agent_mail(mut entry: TimelineEntry) -> TimelineEntry {
     entry
 }
 
-/// Serialize a `#[serde(rename_all = "snake_case")]` C-like enum to its
-/// wire string (e.g. `TurnTrigger::UserPrompt` → `"user_prompt"`).
 fn snake_case_str<T: Serialize>(value: &T) -> Option<String> {
     serde_json::to_value(value)
         .ok()?
@@ -913,7 +822,6 @@ fn snake_case_str<T: Serialize>(value: &T) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A blank entry with only `seq`/`ts_ms` populated, for struct-update spread.
 pub(crate) fn empty_entry(seq: u64, ts_ms: u64) -> TimelineEntry {
     TimelineEntry {
         seq,
@@ -964,7 +872,6 @@ fn timeline_entry_for_activity(
         Activity::UserMessage {
             text, message_id, ..
         } => Some(format_agent_mail(TimelineEntry {
-            // a native message_id makes the entry id stable across reloads.
             id: message_id.clone().unwrap_or(base.id.clone()),
             role: TimelineRole::User,
             kind: TimelineKind::Message,
@@ -1036,35 +943,18 @@ fn timeline_entry_for_activity(
             kind: TimelineKind::SessionDiff,
             ..base
         }),
-        // no timeline row: the refusal is routing evidence, and the harness
-        // already shows the user its own error banner.
+        // harness already shows its own error banner
         Activity::AccountQuotaRefusal { .. } => None,
     }
 }
 
-/// Fold the event log into ordered turns. Turns appear in the order their
-/// `TurnStart` (or first referencing row) was seen; an orphan bucket
-/// (`turn_id: None`) collects activity that referenced no turn.
-/// Keep only the newest `last` turns. Owners trim before a history crosses
-/// the wire: a long session's full list is megabytes, and a reply watcher
-/// reads only its tail.
 pub fn keep_last(turns: &mut Vec<Turn>, last: Option<usize>) {
     if let Some(last) = last {
         turns.drain(..turns.len().saturating_sub(last));
     }
 }
 
-/// Which turns `/api/sessions/{id}/turns` returns. `last` keeps the newest N.
-/// `limit` instead selects a window of turns counted from the oldest, starting
-/// at `offset`; the index of an earlier turn never moves when the session
-/// appends, so a reader can walk pages while the log grows. A window wins over
-/// `last`. `user_messages_only` drops every activity except user messages and
-/// keeps the (now empty) turns so the window count still reads as turns.
-/// `since_ms` retains matching activity after selecting the turn window and
-/// drops turns without matching activity.
-///
-/// Unset fields are omitted when forwarded: the cloud sidecar refuses unknown
-/// capability args, so a plain `last` read must not carry the window keys.
+/// window parameters for `/api/sessions/{id}/turns` (`limit` overrides `last`; unset fields omitted for sidecar parity)
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TurnsWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1115,11 +1005,7 @@ fn build_turns_from_iter<'a>(
     user_seen: &mut crate::events::UserMessageDedup,
 ) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
-    // index into `turns` by turn id; `None` key is the orphan bucket.
     let mut index: HashMap<Option<String>, usize> = HashMap::new();
-    // read-time heal: collapse the same prompt captured by two sources
-    // within the dedup window (logs written before the write-time dedup).
-    // ensure a turn slot exists for `key`, creating an empty one if not.
     fn slot(
         turns: &mut Vec<Turn>,
         index: &mut HashMap<Option<String>, usize>,
@@ -1198,10 +1084,7 @@ fn build_turns_from_iter<'a>(
     turns
 }
 
-/// Collect every per-tool file change in the session, in order. These are
-/// the precise mutations M2 attributes commits from — cumulative
-/// `SessionDiff` rows are intentionally excluded (they double-count the
-/// same edits at lower precision).
+/// per-tool file mutations; excludes cumulative `SessionDiff` snapshots
 pub fn collect_changes(events: &[Event]) -> Vec<Change> {
     let mut out = Vec::new();
     for event in events {
@@ -1241,11 +1124,7 @@ pub fn collect_changes(events: &[Event]) -> Vec<Change> {
     out
 }
 
-/// Build a session-scope `ChangeSet` from `(raw_event_seq, Event)` rows.
-///
-/// `raw_event_seq` is the 1-based JSONL line number (`events::read_all_indexed`)
-/// so each `source_activity_id` (`evt-NNNNNN`) joins back to
-/// `/source?kind=activity&from_seq=NNNNNN` and to checkpoint/fork `event_seq`.
+/// builds a `ChangeSet` matching `source_activity_id` (`evt-NNNNNN`) to 1-based JSONL line seqs
 pub fn build_session_change_set(
     session_id: &str,
     rows: &[(u64, Event)],
@@ -1501,8 +1380,7 @@ fn load_selected_file_patch(
     let base = match target_base {
         Some(base) => base.to_string(),
         None if crate::git::head(repo).is_some() => "HEAD".to_string(),
-        // compare working tree against empty tree in unborn repos so unstaged edits
-        // after `git add` are included instead of only the cached index version.
+        // diff working tree against empty tree in unborn repos so unstaged edits show up
         None => empty_tree_oid(repo)?,
     };
     let mut args = vec!["diff", "-M", &base];
@@ -1781,7 +1659,7 @@ pub(crate) fn build_commit_diff_from(
 }
 
 fn parse_commit_diff_files(diff: &str) -> Result<Vec<ChangeSetFile>> {
-    // git emits raw records, numstat records and patch sections in the same order.
+    // raw, numstat, and patch sections arrive in identical order
     let (records, patch) = diff
         .trim_start_matches('\n')
         .split_once("\0\0")
@@ -1823,7 +1701,7 @@ fn parse_commit_diff_files(diff: &str) -> Result<Vec<ChangeSetFile>> {
         }
         anyhow::ensure!(stat_path == path, "commit file records disagree");
 
-        // a type change is rendered as a deletion followed by an addition.
+        // type changes emit deletion then addition patches
         let patch_end = patch_ends
             .nth(usize::from(status == b'T'))
             .context("missing patch for commit file")?;
@@ -1928,10 +1806,7 @@ fn confidence_rank(confidence: Confidence) -> u8 {
     }
 }
 
-/// How long a checkout's live status list is reused before it is recomputed.
-/// The session-git activity read has its own 10s stale-while-revalidate layer;
-/// this one exists so several sessions working in the SAME checkout share one
-/// `git status` instead of running one each.
+/// checkout status cache TTL so sessions sharing one worktree reuse a single `git status`
 const LIVE_STATUS_TTL: Duration = Duration::from_secs(10);
 
 type LiveDiffSlot = Arc<Mutex<Option<(Instant, Arc<CachedDiffSnapshot>)>>>;
@@ -1946,8 +1821,6 @@ fn live_target_slots() -> &'static Mutex<HashMap<(PathBuf, String), LiveDiffSlot
     SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Above this many cached checkouts, expired and unlocked entries are dropped
-/// so a daemon that has seen many transient worktrees does not grow forever.
 const LIVE_STATUS_SLOTS_MAX: usize = 64;
 
 fn prune_live_diff_slots<K>(slots: &mut HashMap<K, LiveDiffSlot>) {
@@ -1958,7 +1831,7 @@ fn prune_live_diff_slots<K>(slots: &mut HashMap<K, LiveDiffSlot>) {
         Ok(cached) => cached
             .as_ref()
             .is_some_and(|(at, _)| at.elapsed() < LIVE_STATUS_TTL),
-        // a slot another request is computing under stays put
+        // keep slots locked by an active compute
         Err(_) => true,
     });
 }
@@ -2012,24 +1885,14 @@ fn live_target_snapshot(
     Ok(snapshot)
 }
 
-/// Live `git status` file list, keyed by checkout path (not by session) so N
-/// sessions in one checkout run ONE status between them. The per-checkout lock
-/// is held across the compute, so a concurrent burst on a cold checkout still
-/// runs a single `git status`; the rest wait and reuse it. One status call plus
-/// one numstat call per repo — with `patches` false (the session-git activity
-/// endpoint) no per-file `git diff` runs, so a dirty checkout with many files
-/// costs two git calls instead of one per file. Untracked files are listed
-/// individually (`--untracked-files=all`): a caller counting "changed files"
-/// must not see a brand-new directory collapse to one entry.
+/// cached per-checkout `git status --untracked-files=all` + numstat; avoids per-file diffs
 pub(crate) fn live_status_files(repo: &Path) -> Result<Arc<Vec<ChangeSetFile>>> {
     Ok(Arc::clone(&live_status_snapshot(repo)?.files))
 }
 
 const SCOPED_STATUS_PATH_LIMIT: usize = 64;
 
-/// pathspec-scoped live status for shared checkouts: avoids a multi-second
-/// full-repo `git status --untracked-files=all` scan when only a session's
-/// touched paths can qualify.
+/// pathspec-scoped live status to skip full-repo untracked scans on shared checkouts
 pub(crate) fn live_status_files_for_paths(
     repo: &Path,
     paths: &BTreeSet<String>,
@@ -2137,8 +2000,6 @@ fn status_files_for_paths(repo: &Path, paths: &BTreeSet<String>) -> Result<Vec<C
     Ok(sort_and_count_untracked(repo, files))
 }
 
-/// Drop every cached checkout status. Tests mutate a checkout and re-read
-/// inside the TTL; production never needs this (the cache is the point).
 #[cfg(test)]
 pub(crate) fn clear_live_status_cache() {
     live_status_slots()
@@ -2390,10 +2251,7 @@ fn ensure_git_repo(repo: &Path) -> Result<()> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    // t-mv9nldpn-1yqd0: reads through here (changeset `status`/`diff`
-    // included) must never take index.lock: a plain status rewrites
-    // the index, failing a concurrent rebase's picks. the flag
-    // precedes the subcommand; the env covers git children.
+    // skip optional index locks so read-only status/diff never break concurrent rebases
     let out = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
@@ -2549,8 +2407,6 @@ mod tests {
         }
     }
 
-    /// Pair events with their 1-based position, mirroring the raw JSONL line
-    /// seq `events::read_all_indexed` yields for an unbroken event log.
     fn indexed(events: Vec<Event>) -> Vec<(u64, Event)> {
         events
             .into_iter()
@@ -2589,50 +2445,40 @@ mod tests {
 
     #[test]
     fn timeline_preserves_event_order_and_client_send_authority() {
-        // Phase 0 gate (`plans/chat-overhaul.md` §3.4): fold a fixture event
-        // log and assert entries are in `seq` order with real `ts_ms`, stable
-        // ids, and the snapshot covers every chat-shaped row.
         {
             let events = vec![
-                turn_start("turn-1", 100),                                      // line 1
-                user_msg(Some("turn-1"), "do the thing", Some("msg-abc"), 101), // line 2
-                assistant_msg(Some("turn-1"), "on it", 102),                    // line 3
-                tool_activity(Some("turn-1"), 103),                             // line 4
-                file_change(Some("turn-1"), "src/lib.rs", 104),                 // line 5
-                turn_end("turn-1", 105),                                        // line 6
+                turn_start("turn-1", 100),
+                user_msg(Some("turn-1"), "do the thing", Some("msg-abc"), 101),
+                assistant_msg(Some("turn-1"), "on it", 102),
+                tool_activity(Some("turn-1"), 103),
+                file_change(Some("turn-1"), "src/lib.rs", 104),
+                turn_end("turn-1", 105),
             ];
             let rows = indexed(events);
             let entries = build_timeline(&rows, 0);
 
-            // every chat-shaped row is present, in raw seq order.
             let seqs: Vec<u64> = entries.iter().map(|e| e.seq).collect();
             assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
-            // strictly increasing seq == ordered, no reorder.
             assert!(seqs.windows(2).all(|w| w[0] < w[1]));
 
-            // real ts_ms, never synthesized.
             assert_eq!(
                 entries.iter().map(|e| e.ts_ms).collect::<Vec<_>>(),
                 vec![100, 101, 102, 103, 104, 105]
             );
 
-            // turn markers.
             assert_eq!(entries[0].kind, TimelineKind::TurnMarker);
             assert_eq!(entries[0].marker.as_deref(), Some("user_prompt"));
             assert_eq!(entries[5].kind, TimelineKind::TurnMarker);
             assert_eq!(entries[5].marker.as_deref(), Some("completed"));
 
-            // user message: native message_id becomes the stable id.
             assert_eq!(entries[1].role, TimelineRole::User);
             assert_eq!(entries[1].id, "msg-abc");
             assert_eq!(entries[1].text.as_deref(), Some("do the thing"));
 
-            // assistant message keeps evt-{seq} id + model.
             assert_eq!(entries[2].role, TimelineRole::Assistant);
             assert_eq!(entries[2].id, "evt-000003");
             assert_eq!(entries[2].model.as_deref(), Some("claude"));
 
-            // tool + file rows carry their specifics.
             assert_eq!(entries[3].kind, TimelineKind::ToolCall);
             assert_eq!(entries[3].tool.as_deref(), Some("Bash"));
             assert_eq!(entries[3].status.as_deref(), Some("running"));
@@ -2659,18 +2505,14 @@ mod tests {
                     message_id: Some("local:session:101:2".into()),
                     actor: None,
                 },
-                // exact harness echo with a different native id.
                 user_msg(None, "first prompt", Some("native-message-1"), 102),
-                // a TUI may coalesce both sends into one native prompt. The
-                // injection expectation assigns it the latest local id.
+                // TUI may coalesce both sends; binds latest local id
                 user_msg(
                     None,
                     "first prompt\nsecond prompt",
                     Some("local:session:101:2"),
                     103,
                 ),
-                // wrapper and CLI control sends without a client row remain
-                // control-plane events rather than chat messages.
                 Event::Send {
                     ts_ms: 104,
                     text: "unaddressed control send".into(),
@@ -2937,7 +2779,6 @@ mod tests {
         );
         assert!(worktree_change_set("test", repo, true, Some("../scratch.txt")).is_err());
 
-        // untracked binary files are marked binary with no synthetic/base85 text patch.
         std::fs::write(repo.join("bin.dat"), b"\x7fELF\x00\x01\x02\x03").unwrap();
         clear_live_status_cache();
         let bin = worktree_change_set("test", repo, true, Some("bin.dat")).unwrap();
@@ -2945,7 +2786,6 @@ mod tests {
         assert_eq!(bin.files[0].status, ChangeStatus::Binary);
         assert!(bin.files[0].patch.is_none());
 
-        // unborn repo: staged file later edited in working tree includes both edits.
         let unborn_dir = tempfile::tempdir().expect("unborn tempdir");
         let unborn_repo = unborn_dir.path();
         let run_unborn = |args: &[&str]| {
@@ -2973,7 +2813,6 @@ mod tests {
         assert!(unborn_patch.contains("+staged"));
         assert!(unborn_patch.contains("+working"));
 
-        // branch diff against target includes committed branch edits alongside working-tree edits.
         let branch_dir = tempfile::tempdir().expect("branch tempdir");
         let branch_repo = branch_dir.path();
         let run_branch = |args: &[&str]| {

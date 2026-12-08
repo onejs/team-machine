@@ -1,13 +1,6 @@
 use super::*;
 
-/// Scan every `*.md` task file in `dir`. When `project` is `Some`, every task
-/// is tagged with it — the **directory is authoritative** for scope (a file
-/// inside project A's task lane belongs to A no matter what its frontmatter
-/// cached), which keeps the Zero `task.project` → `project` id-map
-/// consistent regardless of who wrote the file. Unreadable / malformed files
-/// are skipped, never fatal — one bad hand-edit can't blank the whole list.
-/// `INDEX.md`/`TASKS.md` (the generated human glance file) is ignored. Modeled
-/// on `local_servers::scan` / `sites::read_all`.
+/// scan every `*.md` task file in `dir`. a `project` tags every task: the directory is authoritative for scope, whatever the frontmatter cached. malformed files are skipped, never fatal; `INDEX.md`/`TASKS.md` are ignored.
 pub fn scan(dir: &Path, project: Option<&str>) -> Vec<TaskRecord> {
     let mut out = scan_files(dir);
     for record in &mut out {
@@ -19,10 +12,7 @@ pub fn scan(dir: &Path, project: Option<&str>) -> Vec<TaskRecord> {
     out
 }
 
-/// the frontmatter fields a [`TaskFilter`] reads, for counting matches
-/// without parsing a full record. `id` and `title` stay required the way
-/// [`parse`] requires them, so a file a full scan skips for a missing
-/// identity stays skipped here too.
+/// the frontmatter fields a [`TaskFilter`] reads; `id` and `title` stay required as in [`parse`] so the same files are skipped.
 #[derive(Deserialize, Clone)]
 pub(super) struct FilterFields {
     pub(super) id: String,
@@ -43,13 +33,7 @@ pub(super) struct FilterFields {
     pub(super) parent_id: Option<String>,
 }
 
-/// how many tasks in `dir`'s cache `filter` keeps, for the empty-list hint
-/// that names matching lanes. a full [`scan`] parses every record, inserts
-/// each into the parsed-task cache, and sorts; this keeps only the filter
-/// fields of each file version and shards wide lanes across threads, so an
-/// 18k-file lane costs a fraction of a full parse. files skipped for missing
-/// fences, identity, or filter fields match [`scan`]; a file corrupt outside
-/// the filter fields may count here while a full scan skips it.
+/// how many tasks in `dir`'s cache `filter` keeps, parsing only filter fields and sharding wide lanes across threads (a full [`scan`] parses and sorts everything). a file corrupt outside the filter fields may count here while a full scan skips it.
 pub(crate) fn count_matching(dir: &Path, filter: &TaskFilter) -> usize {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -73,8 +57,7 @@ pub(crate) fn count_matching(dir: &Path, filter: &TaskFilter) -> usize {
     if paths.is_empty() {
         return 0;
     }
-    // one worker per few hundred files, capped: tiny lanes stay single
-    // threaded while wide lanes stop serializing behind one yaml parser.
+    // one worker per few hundred files so wide lanes stop serializing behind one yaml parser.
     let workers = paths.len().div_ceil(500).clamp(1, 8);
     let chunk = paths.len().div_ceil(workers);
     std::thread::scope(|scope| {
@@ -108,9 +91,7 @@ pub(crate) fn count_matching(dir: &Path, filter: &TaskFilter) -> usize {
     })
 }
 
-/// a task file's [`FilterFields`], parsed once per file version: every empty
-/// listing counts every other lane, and those files rarely change between
-/// listings.
+/// parsed once per file version: every empty listing counts every other lane, and those files rarely change.
 pub(super) fn filter_fields(path: &Path) -> Option<FilterFields> {
     type Cache = Mutex<std::collections::HashMap<PathBuf, ((u64, u128), Option<FilterFields>)>>;
     static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Default::default);
@@ -159,8 +140,7 @@ pub(crate) fn scan_complete_matching(
     Ok(out)
 }
 
-/// Read tasks from `dir` using the lane's SQLite read index when available
-/// (cloud or local git lane), falling back to a full file scan otherwise.
+/// read via the lane's sqlite read index when available, else a full file scan.
 pub(crate) fn scan_dir_indexed(
     dir: &Path,
     project: Option<&str>,
@@ -205,9 +185,7 @@ pub(crate) fn scan_dir_indexed(
     scan_complete_matching(dir, project, filter)
 }
 
-/// Read the task subtree under `root` (and the full set of terminal task ids
-/// in the lane for dependency checks) using the SQLite read index when
-/// available, avoiding deserializing unrelated closed records.
+/// the task subtree under `root` plus the lane's terminal task ids for dependency checks, via the read index so unrelated closed records are not deserialized.
 pub(crate) fn scan_subtree_indexed(
     dir: &Path,
     root: &str,
@@ -330,7 +308,6 @@ pub(crate) fn scan_complete_shared(
     )
 }
 
-/// Resolve a project lane's configured remote without mutating `.git/config`.
 pub(super) fn read_only_task_remote(git_dir: &Path) -> Option<String> {
     let probe = GitTaskLane {
         scope: TaskLaneScope::Project,
@@ -377,15 +354,7 @@ pub(super) fn scan_cloud_durable(
     Ok(records)
 }
 
-/// Every task the durable sources behind `root` hold, reading and writing
-/// nothing.
-///
-/// [`scan`] reads the cache directory under the Git common dir, which is
-/// derived: a fresh clone, a wiped `.git/team-machine/tasks`, or a checkout that
-/// has never run a task command has none of it while `refs/team-machine/tasks/*`
-/// holds every new task. This reads the lane's configured authority (`Zero` or
-/// cloud cache when the lane is task-store backed, canonical Git refs + cache
-/// when Git-backed, or plain files otherwise) without mutating durable state.
+/// every task the durable sources behind `root` hold, writing nothing. [`scan`] reads the derived cache, which a fresh clone or wiped `.git/team-machine/tasks` lacks while `refs/team-machine/tasks/*` holds every task; this reads the lane's configured authority instead.
 pub fn scan_durable(root: &Path, project: Option<&str>) -> Result<Vec<TaskRecord>> {
     let git_dir = git_common_dir_complete(root)?;
     let dir = lane_cache_dir_for_git_dir(&git_dir);
@@ -398,8 +367,6 @@ pub fn scan_durable(root: &Path, project: Option<&str>) -> Result<Vec<TaskRecord
     scan_durable_only(&git_dir, project, None)
 }
 
-/// Every task the configured global lane (or machine-local global task dir)
-/// holds, reading and writing nothing.
 pub(crate) fn scan_durable_global() -> Result<Vec<TaskRecord>> {
     let Some((dir, lane)) = configured_global_lane()? else {
         return scan_complete(&paths::global_tasks_dir()?, None);
@@ -410,8 +377,6 @@ pub(crate) fn scan_durable_global() -> Result<Vec<TaskRecord>> {
     scan_durable_with_scope(lane.scope, &lane.git_dir, None, None, None, None)
 }
 
-/// [`scan_durable`] for the tasks `filter` keeps, through the lane's read
-/// index.
 pub(crate) fn scan_durable_matching(
     root: &Path,
     project: Option<&str>,
@@ -441,7 +406,6 @@ pub(crate) fn scan_durable_matching(
     Ok(records)
 }
 
-/// [`scan_durable`] for the named tasks only.
 pub(crate) fn scan_durable_ids(
     root: &Path,
     project: Option<&str>,
@@ -463,11 +427,7 @@ pub(crate) fn scan_durable_ids(
     }
 }
 
-/// Fold copies of one task held by different lanes into one record per id, the
-/// way a lane folds its own cache and refs. Two lanes can hold the same task
-/// (a peer launch materializes the spawner's copy in the worker's project, and
-/// each lane then takes its own writes); a lane's copy alone can trail the
-/// release or unassignment the other recorded.
+/// fold copies of one task held by different lanes into one record per id: a peer launch materializes the spawner's copy in the worker's project, so one lane's copy can trail the other's release or unassignment.
 pub(crate) fn merge_copies(copies: impl IntoIterator<Item = TaskRecord>) -> Vec<TaskRecord> {
     let mut records = BTreeMap::new();
     for copy in copies {
@@ -493,17 +453,12 @@ pub(super) fn scan_durable_for_owner(
     scan_durable_with(git_dir, project, only, owner, None)
 }
 
-/// A strict complete read of one task cache directory, kept so a fallback
-/// merge does not list the directory again. It holds every cached task that
-/// mentions the owner; any other task's cache copy is read by path when a ref
-/// makes it a candidate.
+/// a strict complete read of one task cache directory, kept so a fallback merge does not list it again; other tasks' cache copies are read by path when a ref makes them candidates.
 pub(crate) struct CacheSnapshot {
     pub(super) owner: String,
     pub(super) mentioned: Vec<Arc<TaskRecord>>,
 }
 
-/// Whether `record` names `owner` as assignee, current claimant or a decoded
-/// historical claimant.
 pub(super) fn mentions_owner(record: &TaskRecord, owner: &str) -> bool {
     record.claimed_by.as_deref() == Some(owner)
         || record.assignees.iter().any(|id| id == owner)
@@ -514,11 +469,7 @@ pub(super) fn mentions_owner(record: &TaskRecord, owner: &str) -> bool {
             .any(|state| state.holder.as_deref() == Some(owner))
 }
 
-/// [`scan_durable_for_owner`]; with a `snapshot`, the cache copies come from it
-/// instead of a second directory listing. The snapshot predates the ref reads
-/// below, the same order as the listing it replaces: a task write publishes its
-/// cache file before its ref, so a write the snapshot missed was still in flight
-/// when the census began.
+/// with a `snapshot`, cache copies come from it instead of a second listing. it predates the ref reads below: a write publishes its cache file before its ref, so a write the snapshot missed was in flight when the census began.
 pub(super) fn scan_durable_with(
     git_dir: &Path,
     project: Option<&str>,
@@ -544,10 +495,7 @@ pub(super) fn scan_durable_with_scope(
     owner: Option<&str>,
     snapshot: Option<CacheSnapshot>,
 ) -> Result<Vec<TaskRecord>> {
-    // `remote: None` deliberately: resolving the configured task remote
-    // writes `remote.<name>.fetch` and `team-machine.tasksRemote` back into git
-    // config. already-fetched tracking refs are observations we can read
-    // without running reconciliation or changing that configuration.
+    // `remote: None` on purpose: resolving the configured remote writes `remote.<name>.fetch` and `team-machine.tasksRemote` into git config, while already-fetched tracking refs can be read without changing it.
     let lane = GitTaskLane {
         scope,
         git_dir: git_dir.to_path_buf(),
@@ -565,8 +513,7 @@ pub(super) fn scan_durable_with_scope(
         }
         None => scan_files_listed_shared(&cache_dir, true, only, &Cell::new(false), &|_| true)?,
     };
-    // this lane's refs hold the claims it last accepted; the cache fold must
-    // not re-pick another lineage's owner over them.
+    // this lane's refs hold the claims it last accepted; the cache fold must not re-pick another lineage's owner over them.
     let read_refs = |prefix: &str| {
         let gaps = Cell::new(false);
         let refs = listed_task_refs(&lane, prefix, true, only, &gaps)?;
@@ -607,10 +554,7 @@ pub(super) fn scan_durable_with_scope(
     for prefix in prefixes {
         remote.extend(read_refs(&prefix)?);
     }
-    // A merge can revive a historical claim, or combine an assignment with
-    // another copy's status. Keep every copy of any task that mentions the
-    // owner, including in claim history, then fold those copies normally.
-    // All inputs were read strictly before filtering, including unowned tasks.
+    // a merge can revive a historical claim or combine an assignment with another copy's status, so keep every copy of any task mentioning the owner (claim history included), then fold normally.
     let candidates = owner.map(|owner| {
         cache
             .iter()
@@ -620,8 +564,7 @@ pub(super) fn scan_durable_with_scope(
             .collect::<BTreeSet<_>>()
     });
     if from_snapshot {
-        // a ref copy can name the owner where its cache copy does not, and
-        // the merge needs both: read those cache files by path.
+        // a ref copy can name the owner where its cache copy does not; read those cache files by path.
         let held: BTreeSet<String> = cache.iter().map(|record| record.id.clone()).collect();
         for id in candidates.iter().flatten().filter(|id| !held.contains(*id)) {
             cache.extend(read_cached_task(&cache_dir, id)?.map(Arc::new));
@@ -660,30 +603,19 @@ pub(super) fn scan_durable_with_scope(
     Ok(out)
 }
 
-// ===========================================================================
-// filtered lane reads through the lane's read index
-// ===========================================================================
-
-/// Which tasks a read keeps. One definition for the listing and the finish
-/// guard, applied to merged records and to the index's summaries alike.
+/// which tasks a read keeps; one definition for the listing and the finish guard.
 #[derive(Clone)]
 pub(crate) struct TaskFilter {
     /// only this status; `include_terminal` is moot when set.
     pub status: Option<TaskStatus>,
-    /// done and canceled tasks are hidden unless asked for.
     pub include_terminal: bool,
-    /// equivalent names to match, such as a run id and its durable slug.
     pub assignees: Vec<String>,
     /// also read open, unclaimed tasks linked to this session for release checks.
     pub released_by: Option<String>,
-    /// every one of these labels.
     pub labels: Vec<String>,
-    /// only direct children of any of these tasks, when set.
     pub parent_ids: Vec<String>,
-    /// whether each kept task must carry its body. A read without bodies may
-    /// answer unchanged tasks from the lane read index instead of merging them.
+    /// whether each kept task must carry its body; without bodies, unchanged tasks answer from the read index.
     pub bodies: bool,
-    /// only these task ids, read by id instead of listing the lane.
     pub ids: Option<Arc<BTreeSet<String>>>,
 }
 
@@ -763,27 +695,14 @@ impl TaskFilter {
 }
 
 pub(super) struct IndexEntry {
-    /// hash of every input the task's merge consumed when `record` was taken.
     pub(super) inputs: u64,
-    /// the merged record without its body and the other fields its
-    /// serialization skips; `None` for a task whose inputs held no readable
-    /// record.
+    /// the merged record without its body and other serialization-skipped fields; `None` when the inputs held no readable record.
     pub(super) record: Option<TaskRecord>,
 }
 
-/// A lane's merged tasks, recorded with the inputs each record came from.
-/// A full lane read costs a read and a parse of every cache file and ref blob,
-/// and a one-shot command cannot keep a warm parse cache. A record is only
-/// trusted while its task's inputs hash the same, and the hashes are taken
-/// from the live lane on every read (one stat per cache file, one ref listing
-/// per ref prefix, one tree listing per archive), so a ref another machine
-/// published and this one fetched, a cache write, or an archive move shows up
-/// as a changed hash and the task is merged again. The store is derived and
-/// any reader may rewrite it; a lost update only costs the next reader work.
-/// A changed task rewrites only its own rows.
+/// a lane's merged tasks with the input hash of each record. a full lane read parses every cache file and ref blob and a one-shot command has no warm cache, so a record is trusted only while its live input hashes (cache stat, ref listing, archive tree) are unchanged. the store is derived; a lost update only costs the next reader work.
 pub(super) const LANE_READ_INDEX_VERSION: &str = "6";
 
-/// how many stale tasks one merge covers before the index is saved.
 pub(super) const INDEX_MERGE_CHUNK: usize = 250;
 
 pub(super) const READ_INDEX_LOOKUP_SCHEMA: &str = "
@@ -828,7 +747,6 @@ pub(super) fn load_lane_read_index(
     let mut connection =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     lane_read_phase(LaneReadPhase::CheckingIndexStamp);
-    // the stamp and both record tables must come from the same snapshot.
     let mut transaction = connection.transaction()?;
     let stored = read_lane_index_stamp(&transaction)?;
     if stored != stamp {
@@ -941,8 +859,7 @@ pub(super) fn open_lane_index_writer(path: &Path) -> rusqlite::Result<rusqlite::
     lane_read_phase(LaneReadPhase::OpeningIndexWriter);
     let connection = rusqlite::Connection::open(path)?;
     lane_read_phase(LaneReadPhase::SettingIndexJournalMode);
-    // cache updates are optional. another writer can save its own snapshot
-    // while this reader answers from the live lane.
+    // cache updates are optional; another writer may save its own snapshot meanwhile.
     connection.busy_timeout(Duration::ZERO)?;
     let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if mode != "wal" {
@@ -962,7 +879,6 @@ pub(super) fn upgrade_lane_read_index(
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if read_lane_index_stamp(&transaction)? == previous {
         lane_read_phase(LaneReadPhase::SavingIndex);
-        // backfill the lookup without remerging every unchanged git blob.
         transaction.execute_batch(&format!(
             "DROP TABLE IF EXISTS holder;
              {READ_INDEX_LOOKUP_SCHEMA}
@@ -984,7 +900,6 @@ pub(super) fn upgrade_lane_read_index(
     transaction.commit()
 }
 
-/// write the rows for `changed` and drop the rows for `removed`.
 pub(super) fn save_lane_read_index<'a>(
     connection: Option<&mut rusqlite::Connection>,
     stamp: &str,
@@ -1083,14 +998,10 @@ pub(super) fn save_lane_read_index<'a>(
     let _ = write(connection);
 }
 
-/// per task id, a hash of everything a merged read of the lane consumes for
-/// it: its cache file's live identity, every local and remote-tracking ref
-/// with its object id, and its entry in every task archive.
 pub(super) fn lane_input_hashes(dir: &Path, lane: &GitTaskLane) -> Result<BTreeMap<String, u64>> {
     use std::hash::{Hash, Hasher};
     let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // the stamped listing restats nothing while the directory is quiet and
-    // unchanged; cache files land by rename, which moves the directory stamp.
+    // the stamped listing restats nothing while the directory is quiet; cache files land by rename, which moves the stamp.
     match md_listing_stamped(dir) {
         Ok(listing) => {
             for (name, file) in listing.files.iter() {
@@ -1148,14 +1059,7 @@ pub(super) fn lane_input_hashes(dir: &Path, lane: &GitTaskLane) -> Result<BTreeM
         .collect())
 }
 
-/// The merged tasks of a lane that `filter` keeps. `read` merges the lane's
-/// inputs for the given tasks (all when `None`) and says whether it had to
-/// skip an input it could not read. Tasks whose input hash differs from the
-/// index are merged and recorded; the recorded records then name the tasks
-/// that can match. A read that needs no bodies answers from them; one that
-/// needs bodies merges only the matches again. Cost follows what is asked for
-/// and what changed, not the size of the lane. Any trouble with the index
-/// falls back to merging the whole lane.
+/// merges the lane's inputs for the given tasks and records them in the index by input hash; a read without bodies answers from the index, one with bodies merges only matches. any index trouble falls back to merging the whole lane.
 pub(super) struct EntryMeta {
     pub(super) inputs: u64,
     pub(super) status: Option<String>,
@@ -1427,7 +1331,6 @@ pub(super) fn indexed_read(
             .filter(|task| filter.keep(task))
             .collect());
     }
-    // with bodies, every task is merged anyway, so the index adds nothing.
     if filter.bodies && filter.keeps_everything() {
         return whole();
     }
@@ -1457,16 +1360,13 @@ pub(super) fn indexed_read(
         open_lane_index_writer(&path).ok()
     };
     let mut out = Vec::new();
-    // a cold or long-stale lane merges in chunks and records each one, so a
-    // bounded caller that abandons the read (finish waits 20s per lane) still
-    // leaves the merged chunks behind and its next attempt resumes from them.
+    // a cold lane merges in chunks and records each, so a bounded caller that abandons the read still leaves chunks for the next attempt.
     let stale_ids: Vec<&String> = stale.iter().collect();
     for chunk in stale_ids.chunks(INDEX_MERGE_CHUNK) {
         lane_read_phase(LaneReadPhase::MergingStaleTasks);
         let ids: BTreeSet<String> = chunk.iter().map(|id| (*id).clone()).collect();
         let (records, gap) = read(Some(&ids))?;
         if gap {
-            // a skipped input would read as "no such task" in the index.
             return whole();
         }
         let mut fresh: BTreeMap<_, _> = records
@@ -1505,7 +1405,6 @@ pub(super) fn indexed_read(
         .into_values()
         .filter_map(|entry| entry.record.filter(|record| filter.keep(record)));
     if !filter.bodies {
-        // an unchanged task merges to the record the index already holds.
         out.extend(unchanged);
         return Ok(out);
     }
@@ -1520,7 +1419,3 @@ pub(super) fn indexed_read(
     }
     Ok(out)
 }
-
-// ===========================================================================
-// mutations — create / apply patch / claim / link (used by CLI + REST)
-// ===========================================================================

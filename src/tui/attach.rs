@@ -32,37 +32,25 @@ use crate::terminal_engine::TerminalEngine;
 const TMUX_PREFIX: u8 = 0x02; // Ctrl+B
 const TMUX_DETACH_TIMEOUT: Duration = Duration::from_millis(900);
 const FUNCTION_KEY_TIMEOUT: Duration = Duration::from_millis(100);
-/// How long an idle terminal reader waits before rechecking shutdown and the
-/// pending Ctrl+B prefix. Keystrokes wake it immediately, so this never sits
-/// in front of one.
+/// keystrokes wake the reader immediately, so this never sits in front of one.
 const IDLE_INPUT_WAIT: Duration = Duration::from_millis(100);
 const DAEMON_RECONNECT_DELAY: Duration = Duration::from_millis(250);
-/// A quiet attach paints the next change immediately. A burst of output
-/// collapses into one paint per frame so a flood does not re-snapshot the grid
-/// on every byte. The wrapper's own screen clients keep their slower cadence.
+/// a burst of output collapses into one paint per frame; a quiet attach paints immediately.
 const ATTACH_PAINT_COALESCE: Duration = Duration::from_millis(8);
-/// Bound on one terminal handshake. Healthy bridges answer in tens of
-/// milliseconds and loaded ones in a few seconds; past this the bridge is
-/// wedged and the attach must fail (or fall back) instead of hanging past
-/// all user input.
+/// healthy bridges answer in milliseconds, loaded ones in seconds; past this the bridge is wedged.
 const TERMINAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Patient connect timeout for the single retry on fast-first
-/// federation/daemon paths. The initial 800ms attempt fails under load
-/// while the route itself is healthy.
+/// the initial 800ms attempt fails under load while the route itself is healthy.
 const DAEMON_RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const FALLBACK_COLS: u16 = 132;
 const FALLBACK_ROWS: u16 = 40;
-/// Rows of this attach's viewport moved per wheel notch.
 const LOCAL_SCROLL_ROWS_PER_WHEEL: isize = 3;
 const ATTACH_MOUSE_RESET: &[u8] = b"\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l";
-/// let the terminal convert wheel movement on attach's alternate screen into
-/// legacy cursor sequences. mouse reporting stays off, so ordinary drag is
-/// native text selection and the pointer remains a text cursor.
+/// let the terminal convert wheel movement on the alternate screen into legacy cursor sequences;
+/// mouse reporting stays off so drag is native text selection.
 const ATTACH_ALTERNATE_SCROLL: &[u8] = b"\x1b[?1007h";
-/// force Ghostty's AppKit view back to an I-beam. A transient pointer update
-/// can leave the view showing an arrow while the terminal model already says
-/// `text`; sending `text` alone is then deduplicated before it reaches AppKit.
+/// a transient pointer update can leave Ghostty's AppKit view showing an arrow while the terminal
+/// model says `text`; sending `text` alone is deduplicated before reaching AppKit.
 const ATTACH_MOUSE_SHAPE_RESET: &[u8] = b"\x1b]22;default\x1b\\\x1b]22;text\x1b\\";
 
 enum AttachInput {
@@ -147,10 +135,9 @@ struct AttachScreen<W: Write> {
     title_pushed: bool,
 }
 
-// set kitty's disambiguate and report-event flags on the outer terminal.
-// besides preserving shift+enter, the event annotation distinguishes a real
-// arrow key from the legacy cursor sequence synthesized by alternate-scroll.
-// setting is idempotent across viewport repaints, unlike pushing onto the stack.
+// besides preserving shift+enter, the event annotation distinguishes a real arrow key from the
+// legacy sequence synthesized by alternate-scroll; setting is idempotent across repaints, unlike
+// pushing.
 const KITTY_KEYBOARD_SET: &[u8] = b"\x1b[=3u";
 
 impl<W: Write> AttachScreen<W> {
@@ -186,18 +173,11 @@ fn write_working_directory_marker(writer: &mut impl Write, cwd: &Path) -> io::Re
     writer.write_all(b"\x07")
 }
 
-/// paint one already-rendered viewport without resetting or switching the
-/// outer terminal's screen buffer. attach owns its alternate screen for the
-/// whole connection. a full terminal rehydration begins with RIS and may
-/// return a real terminal to its primary buffer, where every wheel repaint
-/// becomes another page in the caller's scrollback — so baselines install
-/// into the view's engine and only snapshots reach the outer terminal.
-///
-/// wrapped in synchronized output (DECSET 2026): each paint is a full repaint,
-/// and the screen formatter clears synchronized output, so replace every
-/// nested release with a new hold and release only after the authoritative
-/// cursor is set. terminals that do not implement the private mode ignore the
-/// sequences.
+/// attach owns its alternate screen for the whole connection: a full terminal rehydration begins
+/// with RIS and may return a real terminal to its primary buffer, turning every wheel repaint into
+/// scrollback, so baselines install into the view's engine and only snapshots reach the outer
+/// terminal. wrapped in synchronized output (DECSET 2026), replacing every nested release with a
+/// new hold; terminals without the mode ignore it.
 fn install_terminal_snapshot(stdout: &mut impl Write, snapshot: &[u8]) -> io::Result<()> {
     const SYNC_ON: &[u8] = b"\x1b[?2026h";
     const SYNC_OFF: &[u8] = b"\x1b[?2026l";
@@ -213,11 +193,9 @@ fn install_terminal_snapshot(stdout: &mut impl Write, snapshot: &[u8]) -> io::Re
         remaining = &remaining[release + SYNC_OFF.len()..];
     }
     stdout.write_all(remaining)?;
-    // the outer terminal belongs to the attached human, not the child tui.
-    // any mouse-reporting mode makes ghostty give clicks to the application,
-    // clears native selection, and changes the text cursor to a pointer. clear
-    // every reporting mode after the replayed frame, then use alternate-scroll
-    // to receive the wheel without claiming the mouse.
+    // the outer terminal belongs to the attached human: any mouse-reporting mode makes ghostty give
+    // clicks to the application and clear native selection, so clear every mode and use
+    // alternate-scroll for the wheel.
     stdout.write_all(ATTACH_MOUSE_RESET)?;
     stdout.write_all(ATTACH_ALTERNATE_SCROLL)?;
     stdout.write_all(ATTACH_MOUSE_SHAPE_RESET)?;
@@ -231,10 +209,8 @@ fn install_terminal_snapshot(stdout: &mut impl Write, snapshot: &[u8]) -> io::Re
 
 impl<W: Write> Drop for AttachScreen<W> {
     fn drop(&mut self) {
-        // raw PTY replay can enable the worker's input protocols on the outer
-        // terminal. disable the known harness modes before returning to the
-        // parent shell, restore its text cursor, then leave attach's alternate
-        // screen.
+        // raw PTY replay can enable the worker's input protocols on the outer terminal; disable
+        // them before returning to the parent shell.
         let _ = self.writer.write_all(crate::pty::TERMINAL_MODE_RESET);
         let _ = self.writer.write_all(ATTACH_MOUSE_SHAPE_RESET);
         let _ = self.writer.write_all(b"\x1b[0m\x1b[?2026l\x1b[?1049l");
@@ -253,8 +229,6 @@ fn scrollback_budget() -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Put a rebuilt engine back where the user had scrolled. The new engine
-/// starts at the tail; `offset` is rows above that tail.
 fn pin_scrollback(engine: &mut TerminalEngine, offset: usize) -> usize {
     let available = engine
         .scrollback_state()
@@ -274,11 +248,9 @@ fn current_viewport() -> (u16, u16) {
         .unwrap_or((FALLBACK_COLS, FALLBACK_ROWS))
 }
 
-/// The client-local terminal model behind every `tm attach`, local and remote.
-/// It owns the outer alternate screen, rebuilds the wrapper's retained
-/// scrollback from backfill chunks, feeds live output through a Ghostty engine,
-/// and paints snapshot repaints — so the wheel and page keys scroll retained
-/// history on every attach route instead of reaching the child.
+/// the client-local terminal model behind every `tm attach`: it owns the alternate screen, rebuilds
+/// scrollback from backfill chunks and paints snapshot repaints, so the wheel scrolls retained
+/// history on every route.
 struct AttachView<W: Write> {
     screen: AttachScreen<W>,
     session_id: String,
@@ -287,23 +259,16 @@ struct AttachView<W: Write> {
     status: Option<(String, Instant)>,
     initial_state: Option<(u16, u16, Vec<u8>)>,
     history: Vec<(u64, u64, Vec<u8>)>,
-    /// Child bytes since the baseline. A splice rebuilds the engine from
-    /// history plus these bytes, so live output during the backfill is not
-    /// dropped and is not applied twice.
+    /// a splice rebuilds the engine from history plus these bytes, so live output during backfill
+    /// is neither dropped nor applied twice.
     live_since_baseline: Vec<u8>,
     pending_output: Vec<u8>,
     pending_scroll: isize,
     pending_resize: Option<(u16, u16)>,
-    /// Viewport the user is actually showing. The baseline size stays in
-    /// `initial_state`; a splice starts there and then resizes to this.
     viewport: Option<(u16, u16)>,
     engine: Option<TerminalEngine>,
-    /// Kept so a byte that arrives before the baseline still has somewhere
-    /// to be painted. The real engine exists as soon as the baseline does.
     preview: Option<TerminalEngine>,
     scroll_offset: usize,
-    /// Set once history has been spliced for good. Further chunks are
-    /// ignored and live bytes stay only in the engine.
     history_closed: bool,
     dirty: bool,
     last_render: Instant,
@@ -334,10 +299,8 @@ impl<W: Write> AttachView<W> {
     }
 
     fn install_initial(&mut self, cols: u16, rows: u16, ansi: Vec<u8>) -> io::Result<()> {
-        // The wheel has to work the moment the screen paints. History is
-        // spliced in front of this baseline later; waiting for it left the
-        // viewport unable to scroll for the whole backfill, which on a deep
-        // session never finished before the user gave up.
+        // the wheel must work the moment the screen paints; waiting for history left the viewport
+        // unable to scroll for the whole backfill.
         let mut engine =
             TerminalEngine::new(rows, cols, scrollback_budget()).map_err(io::Error::other)?;
         engine.feed(&ansi);
@@ -376,17 +339,14 @@ impl<W: Write> AttachView<W> {
             return;
         }
         self.history.push((start_row, end_row, ansi));
-        // The first chunk is the newest page. Splice it now so a wheel during
-        // the rest of the backfill moves through recent rows. The closing
-        // frame rebuilds once more with everything older above that page.
+        // the first chunk is the newest page: splice it now so a wheel during the backfill moves
+        // through recent rows.
         if self.history.len() == 1 {
             let _ = self.rebuild_history(false);
         }
     }
 
-    /// Drop the current model so a reconnect handshake rebuilds from a fresh
-    /// baseline. The alternate-screen guard stays in place: the outer terminal
-    /// keeps showing the last painted frame until the new baseline lands.
+    /// the outer terminal keeps showing the last painted frame until the new baseline lands.
     fn reset_for_handshake(&mut self) {
         self.initial_state = None;
         self.history.clear();
@@ -412,9 +372,8 @@ impl<W: Write> AttachView<W> {
         if self.initial_state.is_none() {
             bail!("terminal history ended before its initial state");
         }
-        // An empty end is the live socket's "no history" terminator, or a
-        // session that retained nothing. The engine already showing the
-        // baseline stays; destroying it is what made the wheel die.
+        // an empty end is the live socket's "no history" terminator; destroying the baseline engine
+        // made the wheel die.
         if self.history.is_empty() && self.engine.is_some() {
             self.close_history();
             self.dirty = true;
@@ -424,9 +383,6 @@ impl<W: Write> AttachView<W> {
         self.rebuild_history(true)
     }
 
-    /// Rebuild the engine with retained rows in front of the baseline.
-    /// `final_pass` drops the chunk buffer. A failed splice leaves the
-    /// engine the user is already scrolling.
     fn rebuild_history(&mut self, final_pass: bool) -> Result<()> {
         let Some((cols, rows, state)) = self.initial_state.clone() else {
             bail!("terminal history ended before its initial state");
@@ -452,10 +408,8 @@ impl<W: Write> AttachView<W> {
             engine.feed(ansi);
         }
 
-        // selection formatting writes the newest viewport-sized tail onto the
-        // active grid. move those rows into history before installing the
-        // authoritative screen, otherwise the last page of retained output is
-        // overwritten by the baseline and disappears from scrollback.
+        // selection formatting writes the newest tail onto the active grid; move those rows into
+        // history first or the baseline overwrites them.
         for _ in 0..rows.saturating_add(1) {
             if engine
                 .scrollback_state()
@@ -617,28 +571,12 @@ impl<W: Write> AttachView<W> {
     }
 }
 
-/// Attach to a session running on this machine, straight against the
-/// wrapper's authoritative terminal stream.
-///
-/// The daemon is not in this path. It used to be — attach spoke `/ws/attach`,
-/// which made the daemon open this exact control stream on our behalf and
-/// relay every frame back as base64 inside JSON, and every keystroke forward
-/// the same way. That relay cost ~130ms before the first painted screen and
-/// ~10ms per keystroke, all of it in a hop to a process on the same machine
-/// that adds nothing a local client needs: the wrapper hands over a complete
-/// O(screen) baseline in ~0.2ms.
-///
-/// Blocks until the user detaches with Ctrl+B then d or F12, or the session
-/// ends. Ctrl+C is passed through.
-/// Phase timings for one attach, in milliseconds since the process started,
-/// logged once when the first screen paints.
-///
-/// Every field is cumulative rather than a duration, so the log line reads as a
-/// timeline and a gap between two adjacent numbers names the phase that spent
-/// the time. This exists because attach slowness has only ever reproduced on
-/// the user's own terminal: probes run from another session have repeatedly
-/// reported single-digit milliseconds for an attach the user watched stall for
-/// ten seconds, so the timing has to be recorded inside the real attach.
+/// attach straight against the wrapper's authoritative terminal stream, not through the daemon: the
+/// old `/ws/attach` relay cost ~130ms before the first screen and ~10ms per keystroke for a hop on
+/// the same machine. blocks until Ctrl+B then d or F12, or the session ends; Ctrl+C passes through.
+/// phase timings for one attach, cumulative milliseconds since process start, logged when the first
+/// screen paints. attach slowness only reproduces on the user's own terminal, so timing is recorded
+/// inside the real attach.
 #[derive(Clone, Copy, Default)]
 pub struct AttachPhases {
     pub resolve_ms: u128,
@@ -700,25 +638,15 @@ fn attach_local(
 ) -> Result<()> {
     let mut viewport = current_viewport();
     phases.viewport_ms = started.elapsed().as_millis();
-    // Adopt this terminal's size before the wrapper renders the baseline, so
-    // the first screen we install is already laid out at the size we will
-    // display it at and the session never reflows on arrival.
-    //
-    // one resize, never a bounce: the wrapper no-ops a same-size resize
-    // (no SIGWINCH), so reattaching at the PTY's current size is repaint-free.
-    // a cols-1 bounce used to force a redraw here, but it also forced two
-    // full child repaints on every attach (measured ~2x1150 transcript lines
-    // on an idle codex session) which streamed in as visible history replay.
+    // adopt this terminal's size before the wrapper renders the baseline so the session never
+    // reflows on arrival. one resize, never a bounce: a same-size resize is a no-op (no SIGWINCH),
+    // while a cols-1 bounce forced two full child repaints on every attach.
     control::term_resize(socket_path, viewport.0, viewport.1)
         .context("register the attach viewport with the session wrapper")?;
     phases.resize_ms = started.elapsed().as_millis();
-    // paint the O(screen) baseline immediately, then build a client-local
-    // Ghostty model from the wrapper's bounded history and exact live bytes.
-    // the model gives this alternate-screen attachment its own scrollable
-    // viewport while coalescing noisy inline repaint streams to visible frames.
-    // Two sockets so a scrollback dump cannot sit in front of live bytes.
-    // The live socket is the screen. The history socket is only the
-    // retained rows, and it is closed once those rows have been sent.
+    // paint the O(screen) baseline immediately, then build a client-local Ghostty model from
+    // bounded history and exact live bytes. two sockets so a scrollback dump cannot sit in front of
+    // live bytes: the history socket closes once its rows are sent.
     let live = control::open_term_attach(socket_path, false, control::TermLiveMode::Raw)
         .context("open the session wrapper's live terminal stream")?;
     let history = control::open_term_attach(socket_path, true, control::TermLiveMode::Raw)
@@ -732,10 +660,8 @@ fn attach_local(
         .ok()
         .and_then(|stream| stream.try_clone().ok());
 
-    // own an alternate buffer for the whole attach so replaying the worker's
-    // original terminal stream never modifies the caller's shell scrollback.
-    // dropping the guard restores the exact pre-attach screen on every exit,
-    // so the output thread owns it and every exit path joins that thread.
+    // own an alternate buffer for the whole attach so replaying the worker's stream never touches
+    // the caller's scrollback; the output thread owns the guard and every exit path joins it.
     let title = crate::pty::terminal_session_title(session_id);
     let screen = AttachScreen::enter(open_tty_for_output()?, &title)?;
     phases.screen_ms = started.elapsed().as_millis();
@@ -825,8 +751,6 @@ fn attach_local(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        // The wrapper stream IS the liveness signal: it closes when the
-        // session ends, so nothing here has to poll the session record.
         if stream_ended.load(Ordering::Relaxed) {
             log_attach_event(
                 session_id,
@@ -858,10 +782,8 @@ fn attach_local(
     output_thread.join().ok();
     done.store(true, Ordering::Relaxed);
     input_thread.join().ok();
-    // leave the PTY at this viewport's size. reverting to the launch size
-    // SIGWINCHed the child into a repaint nobody watches, and guaranteed the
-    // next attach resized again into a second repaint. a same-terminal
-    // reattach now lands on its own size and paints with zero child output.
+    // leave the PTY at this viewport's size: reverting to the launch size SIGWINCHed the child into
+    // a repaint nobody watches and forced a second one on the next attach.
     Ok(())
 }
 
@@ -911,8 +833,6 @@ fn merge_attach_sockets(
                 .ok();
         }
         Err(_) => {
-            // The live socket still paints and scrolls. One end frame lets
-            // the view stop recording bytes for a splice that will not come.
             let (lock, cv) = &*state;
             let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
             guard
@@ -982,9 +902,8 @@ fn read_attach_lane(
                     frame,
                     TermAttachFrame::Scrollback { .. } | TermAttachFrame::ScrollbackEnd
                 );
-                // The live socket's empty end would close history before any
-                // retained row arrived. The history socket's live bytes would
-                // paint twice. Each lane keeps only its own frames.
+                // the live socket's empty end would close history early and the history socket's
+                // live bytes would paint twice, so each lane keeps only its own frames.
                 if live == history_frame {
                     continue;
                 }
@@ -1032,9 +951,7 @@ fn read_attach_lane(
     cv.notify_one();
 }
 
-/// maintain the local terminal model and paint its visible viewport until the
-/// wrapper stream ends. owns the alternate-screen guard so leaving this
-/// function always restores the caller's shell screen.
+/// owns the alternate-screen guard so leaving always restores the caller's shell screen.
 fn pump_wrapper_stream<W: Write>(
     session_id: &str,
     events: std::sync::mpsc::Receiver<LocalAttachEvent>,
@@ -1138,9 +1055,8 @@ pub fn attach_remote<F>(
 where
     F: FnMut() -> Result<String>,
 {
-    // The remote path pays for daemon lookup and capability minting before it
-    // opens a socket, so its phases are logged at handoff rather than at first
-    // paint: by here the expensive work is already done and attributable.
+    // the remote path pays for daemon lookup and capability minting before opening a socket, so
+    // phases are logged at handoff.
     log_attach_event(
         session_id,
         "remote_start",
@@ -1205,8 +1121,7 @@ pub enum OwnerDial {
     Unavailable,
 }
 
-/// Complete the websocket upgrade and drop it. No screen, no attach frame.
-/// A failed probe must not flash the alternate screen.
+/// a failed probe must not flash the alternate screen.
 pub fn probe_owner_terminal(
     websocket_url: &str,
     machine_id: &str,
@@ -1270,8 +1185,6 @@ fn owner_probe_unauthorized(error: &tokio_tungstenite::tungstenite::Error) -> bo
     }
 }
 
-/// Attach through the paired coordinator's `/federation/terminal`, which relays
-/// the terminal lens to whichever peer owns the session.
 pub fn attach_federated_coordinator(
     session_id: &str,
     websocket_url: &str,
@@ -1295,13 +1208,9 @@ pub fn attach_federated_coordinator(
     )
 }
 
-/// Attach through this machine's own daemon.
-///
-/// A coordinator has no `network.json` and so no paired coordinator to relay
-/// through, but it is the machine holding a live socket to every participant.
-/// Its daemon routes a terminal op for a remote session over that socket
-/// (`route_remote_term_op`), which is the same relay a participant reaches via
-/// `/federation/terminal` — one hop shorter.
+/// a coordinator has no `network.json` to relay through but holds a live socket to every
+/// participant; its daemon routes a terminal op over that socket (`route_remote_term_op`), one hop
+/// shorter than `/federation/terminal`.
 pub fn attach_daemon_terminal(
     session_id: &str,
     websocket_url: &str,
@@ -1392,9 +1301,7 @@ struct AttachConnection<'a> {
     actor_credentials: Option<&'a (String, String)>,
     federation_credentials: Option<&'a FederationCredentials<'a>>,
     connect_timeout: Option<Duration>,
-    /// Longer connect timeout for exactly one retry when the initial
-    /// attempt fails before ready. `None` keeps fail-fast callers failing
-    /// fast; the cloud path retries forever and needs none of this.
+    /// `None` keeps fail-fast callers failing fast; the cloud path retries forever.
     connect_retry_timeout: Option<Duration>,
     handshake_timeout: Duration,
     retry_initial_failure: bool,
@@ -1432,9 +1339,6 @@ where
         reconnect_after_ready,
     } = connection;
     let mut connect_timeout = initial_connect_timeout;
-    // Fast-first federation/daemon paths fail their 800ms attempt under load
-    // while the route itself is healthy; one patient retry at the longer
-    // timeout lands those attaches instead of dropping to the cloud bridge.
     let mut initial_retry_used = false;
     let terminal_title = crate::pty::terminal_session_title(session_id);
     let mut resize_tick = tokio::time::interval_at(
@@ -1454,11 +1358,8 @@ where
     liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut connect_failure_logged = false;
     let mut input_stream_id = format!("term:{}", crate::federation::random_hex(12));
-    // The id the daemon answers with. `session_id` is whatever the user typed
-    // (often a slug), and every ack and reset carries the canonical id, so
-    // matching them against the typed reference never succeeded: pending input
-    // was never acknowledged, and each reconnect replayed everything typed
-    // since attach into a daemon that had just restarted and forgotten it.
+    // the id the daemon answers with: acks and resets carry the canonical id, so matching them
+    // against a typed slug never succeeded and every reconnect replayed all typed input.
     let mut wire_session_id = session_id.to_string();
     let mut input_replay = AttachInputReplay {
         next_seq: 1,
@@ -1520,8 +1421,8 @@ where
                 );
             }
         }
-        // Nagle holds a one-byte keystroke until the previous packet is
-        // acknowledged. On a LAN that wait is the typing lag.
+        // Nagle holds a one-byte keystroke until the previous packet is acknowledged: on a LAN that
+        // wait is the typing lag.
         let connection = if let Some(timeout) = connect_timeout {
             tokio::time::timeout(timeout, connect_async_with_config(request, None, true))
                 .await
@@ -1630,13 +1531,9 @@ where
             continue;
         }
 
-        // Input is deliberately held until the wrapper's O(screen) state is
-        // installed and its ready marker arrives. WebSocket ordering then
-        // guarantees that every subsequent output byte belongs after that
-        // baseline, and an invalid sequence simply restarts this cheap phase.
-        // The previous attempt's model is dropped first: a reconnect rebuilds
-        // from a fresh baseline, and the outer terminal keeps showing the
-        // last painted frame until the new one lands.
+        // input is held until the wrapper's O(screen) state is installed and its ready marker
+        // arrives, so every later output byte belongs after that baseline. the previous attempt's
+        // model is dropped first.
         let mut state_seen = false;
         view.reset_for_handshake();
         let mut handshake_rejection = None;
@@ -1645,10 +1542,7 @@ where
             tokio::time::Instant::now() + handshake_timeout.max(Duration::from_millis(1));
         let mut handshake_timed_out = false;
         let handshake_complete = loop {
-            // The handshake waits on the bridge, but never deaf: input stays
-            // live (detach quits, keystrokes queue for replay after ready),
-            // shutdown is honored, and a silent bridge times out instead of
-            // hanging the attach past any user input.
+            // never deaf: input stays live, shutdown is honored, and a silent bridge times out.
             let message = tokio::select! {
                 biased;
                 Some(input) = input_rx.recv() => {
@@ -1747,12 +1641,9 @@ where
                             let bytes = base64::engine::general_purpose::STANDARD
                                 .decode(bytes_b64)
                                 .context("decode authoritative terminal state")?;
-                            // a static snapshot is the complete response when
-                            // the wrapper has ended between bridge attempts.
-                            // only the requested session may end this attach.
-                            // snapshots are already-rendered repaints without
-                            // the live baseline's RIS prefix, so they install
-                            // without a reset.
+                            // a static snapshot is the complete response when the wrapper ended
+                            // between bridge attempts; only the requested session may end this
+                            // attach, and it installs without a reset.
                             if kind == "term.snapshot" {
                                 install_terminal_snapshot(view.screen.writer(), &bytes)?;
                                 crate::pty::write_terminal_title(
@@ -1800,18 +1691,10 @@ where
                         }
                         Some("ping") => {}
                         Some("term.snapshot") => {
-                            // A snapshot for another session, or a duplicate
-                            // of one already consumed: the bridge serves
-                            // static snapshots for ended sessions alongside
-                            // live handshakes, so a stray one is ignored
-                            // rather than restarting this handshake.
+                            // a snapshot for another session or a duplicate is ignored rather than
+                            // restarting the handshake.
                         }
                         other => {
-                            // Name the frame and the ordering. "out of order"
-                            // alone cannot distinguish term.ready before
-                            // term.state, a second term.state, or ordinary
-                            // output arriving mid-handshake, and those want
-                            // different fixes.
                             log_attach_event(
                                 session_id,
                                 "reconnect",
@@ -2218,9 +2101,8 @@ where
                         return true;
                     }
                     AttachInput::Bytes(bytes) if !bytes.is_empty() => {
-                        // The wheel stays a viewport scroll across the gap:
-                        // queueing it would replay a scroll as child input
-                        // once the new handshake lands.
+                        // the wheel stays a viewport scroll across the gap; queueing it would
+                        // replay a scroll as child input.
                         let child = match decode_remote_input(
                             view,
                             remote_page_rows(*viewport),
@@ -2411,23 +2293,17 @@ pub(crate) fn log_attach_event(session_id: &str, kind: &str, detail: &str) {
         "kind": kind,
         "detail": detail,
     });
-    // One write per line. The attach output thread and the input loop both log,
-    // and `writeln!` reaches the file in several small writes, so O_APPEND only
-    // keeps lines intact when the whole line is a single write. Interleaved
-    // bytes from two threads produced unparseable entries.
+    // one write per line: the output thread and input loop both log, and `writeln!` is several
+    // writes, which interleaved into unparseable entries.
     let _ = file.write_all(format!("{entry}\n").as_bytes());
 }
 
 #[cfg(test)]
 pub(crate) fn log_attach_event(_session_id: &str, _kind: &str, _detail: &str) {}
 
-/// route alternate-scroll wheel sequences and page keys to this attach's own
-/// viewport, and let everything else through to the child untouched. attach
-/// owns an alternate screen, so the outer terminal has no scrollback to move.
-/// mouse reporting cannot be used because ghostty assigns the whole mouse to
-/// the application whenever any reporting mode is active, which removes normal
-/// drag selection. decset 1007 instead converts the wheel to legacy cursor
-/// sequences while kitty event annotations keep physical arrow keys distinct.
+/// attach owns an alternate screen, so the outer terminal has no scrollback to move. mouse
+/// reporting would give ghostty the whole mouse and remove drag selection; decset 1007 converts the
+/// wheel to cursor sequences while kitty event annotations keep physical arrows distinct.
 fn local_attach_inputs(bytes: &[u8]) -> Vec<LocalAttachInput> {
     const PAGE_UP: &[u8] = b"\x1b[5~";
     const PAGE_DOWN: &[u8] = b"\x1b[6~";
@@ -2479,17 +2355,11 @@ fn local_attach_inputs(bytes: &[u8]) -> Vec<LocalAttachInput> {
     inputs
 }
 
-/// Rows one page key moves the remote viewport: the visible page minus the
-/// overlap row, so consecutive pages share one context row.
 fn remote_page_rows(viewport: (u16, u16)) -> isize {
     isize::try_from(viewport.1.saturating_sub(1)).unwrap_or(1)
 }
 
-/// Split one remote input batch into viewport scrolls and child-bound bytes.
-/// Wheel and page keys scroll the view immediately — the view holds them
-/// until its history model exists — and only real keystrokes come back for
-/// the caller to queue or forward. A scroll paint failure means the outer
-/// terminal is gone, so the caller ends the attach.
+/// a scroll paint failure means the outer terminal is gone, so the caller ends the attach.
 fn decode_remote_input<W: Write>(
     view: &mut AttachView<W>,
     page_rows: isize,
@@ -2508,10 +2378,8 @@ fn decode_remote_input<W: Write>(
     Ok(child)
 }
 
-/// Read the outer terminal and hand each keystroke batch to `send`. The sink
-/// is a closure so the local attach (a std channel it drains synchronously)
-/// and the federated attach (a tokio channel inside a select) share one
-/// reader, one detach detector, and one kitty-key translation.
+/// the sink is a closure so the local and federated attach share one reader, one detach detector
+/// and one kitty-key translation.
 fn spawn_input_thread<S>(done: Arc<AtomicBool>, send: S) -> thread::JoinHandle<()>
 where
     S: Fn(AttachInput) -> bool + Send + 'static,
@@ -2554,14 +2422,8 @@ where
                     {
                         break;
                     }
-                    // Wait on the tty itself rather than sleeping between
-                    // polls. A fixed sleep put its full interval in front of
-                    // every keystroke — the dominant term in typing latency
-                    // once the daemon relay was gone. The timeout only bounds
-                    // how long an idle reader waits before rechecking `done`
-                    // and the pending Ctrl+B prefix, both of which tolerate it.
-                    // A hung-up terminal ends the attach; it can never produce
-                    // the byte this loop is waiting for.
+                    // wait on the tty itself: a fixed sleep put its full interval in front of every
+                    // keystroke. a hung-up terminal ends the attach.
                     if !wait_for_tty_input(&tty_input, IDLE_INPUT_WAIT) {
                         break;
                     }
@@ -2573,22 +2435,12 @@ where
     })
 }
 
-/// rewrite kitty-keyboard `CSI u` key events back into the legacy bytes the
-/// agent expects. the outer terminal only emits these because attach set the
-/// disambiguate and report-event flags (see `KITTY_KEYBOARD_SET`); the agents
-/// themselves run in legacy mode, so the annotations must not reach them.
-///
-/// The one behavior we actually want is shift+enter -> `\n` (newline insert,
-/// verified against live claude and codex composers) while plain enter stays
-/// `\r` (submit). Everything else is decoded back to its legacy byte so ctrl+c,
-/// the `ctrl+b` detach prefix, alt-combos, tab, esc, and backspace keep working
-/// even on terminals that route those through `CSI u`.
-///
-/// functional keys carry an event annotation such as `CSI 1;1:1 A`. remove the
-/// annotation while retaining an explicit modifier field on cursor keys. that
-/// keeps physical arrows distinct from alternate-scroll's `CSI A/B` wheel
-/// sequences. a key sequence split across two reads is not reassembled, but
-/// interactive keystrokes arrive atomically in practice.
+/// rewrite kitty `CSI u` key events into legacy bytes: the outer terminal emits them only because
+/// attach set the kitty flags (see `KITTY_KEYBOARD_SET`), while agents run in legacy mode.
+/// shift+enter becomes `\n` (newline insert) while plain enter stays `\r`. functional keys carry an
+/// event annotation such as `CSI 1;1:1 A`; remove it but keep an explicit modifier field so
+/// physical arrows stay distinct from alternate-scroll's `CSI A/B`. a sequence split across reads
+/// is not reassembled.
 fn translate_kitty_keys(chunk: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(chunk.len());
     let mut i = 0;
@@ -2613,9 +2465,7 @@ fn translate_kitty_keys(chunk: &[u8]) -> Vec<u8> {
     out
 }
 
-/// return the length of one kitty functional-key sequence carrying an event
-/// type. the final byte stays in the traditional cursor/function-key family;
-/// the `:<event>` field is what distinguishes it from alternate-scroll output.
+/// the `:<event>` field distinguishes it from alternate-scroll output.
 fn kitty_functional_event_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 6 || bytes[0] != 0x1b || bytes[1] != b'[' {
         return None;
@@ -2677,10 +2527,6 @@ fn decode_kitty_functional_event(seq: &[u8], out: &mut Vec<u8>) {
     out.push(seq[seq.len() - 1]);
 }
 
-/// If `bytes` starts with a complete `CSI <params> u` sequence (params limited
-/// to digits, `;`, `:`), return its length including the final `u`. Any other
-/// final byte (or an overlong/unterminated run) returns `None` so the sequence
-/// passes through untouched.
 fn csi_u_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 3 || bytes[0] != 0x1b || bytes[1] != b'[' {
         return None;
@@ -2696,16 +2542,12 @@ fn csi_u_len(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Decode one `CSI u` sequence (`\x1b[ <codepoint>[:..][;<mods>[:<event>]] u`)
-/// into legacy bytes appended to `out`.
 fn decode_csi_u(seq: &[u8], out: &mut Vec<u8>) {
-    // strip the `\x1b[` prefix and trailing `u`.
     let params = &seq[2..seq.len() - 1];
     let mut fields = params.split(|&b| b == b';');
     let key_field = fields.next().unwrap_or(&[]);
     let mod_field = fields.next();
 
-    // a field may carry `:`-separated sub-values; the first is the one we want.
     let first_num = |field: &[u8]| -> Option<u32> {
         let head = field.split(|&b| b == b':').next().unwrap_or(&[]);
         std::str::from_utf8(head).ok()?.parse().ok()
@@ -2713,7 +2555,6 @@ fn decode_csi_u(seq: &[u8], out: &mut Vec<u8>) {
     let Some(codepoint) = first_num(key_field) else {
         return;
     };
-    // kitty encodes modifiers as 1 + bitmask; drop release/repeat events.
     let mods = mod_field.and_then(first_num).unwrap_or(1).saturating_sub(1);
     let event = mod_field
         .and_then(|f| f.split(|&b| b == b':').nth(1))
@@ -2847,22 +2688,13 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-/// Block until the terminal has a byte to read or the timeout expires.
-///
-/// Returns `false` once the terminal is gone, which ends the attach.
-///
-/// the hangup case is why this reports anything at all. A closed terminal is
-/// readable with zero bytes available, while a live keypress is readable with
-/// at least one byte. Checking both conditions ends a dead reader without
-/// confusing a timeout with a hangup.
-///
-/// use `select`, not `poll`: Darwin reports `POLLNVAL` for a valid descriptor
-/// opened through `/dev/tty`, which made every local attach exit immediately.
+/// returns `false` once the terminal is gone. a closed terminal is readable with zero bytes
+/// available, a live keypress with at least one. use `select`, not `poll`: Darwin reports
+/// `POLLNVAL` for a descriptor opened through `/dev/tty`.
 #[cfg(unix)]
 fn wait_for_tty_input(tty: &fs::File, timeout: Duration) -> bool {
     let fd = tty.as_raw_fd();
     let mut read_fds: libc::fd_set = unsafe { std::mem::zeroed() };
-    // safety: `fd` belongs to the live file borrowed for this call.
     unsafe {
         libc::FD_SET(fd, &mut read_fds);
     }
@@ -2870,8 +2702,6 @@ fn wait_for_tty_input(tty: &fs::File, timeout: Duration) -> bool {
         tv_sec: timeout.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
         tv_usec: timeout.subsec_micros() as libc::suseconds_t,
     };
-    // safety: `read_fds` contains only the live descriptor above, and select
-    // mutates both stack values only for the duration of this call.
     let rc = unsafe {
         libc::select(
             fd + 1,
@@ -2892,7 +2722,6 @@ fn wait_for_tty_input(tty: &fs::File, timeout: Duration) -> bool {
     }
 
     let mut available: libc::c_int = 0;
-    // safety: `available` is writable for the duration of the ioctl.
     let ioctl_rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) };
     ioctl_rc == 0 && available > 0
 }
@@ -2903,10 +2732,8 @@ fn wait_for_tty_input(_tty: &fs::File, timeout: Duration) -> bool {
     true
 }
 
-/// Open `/dev/tty` write-only for the attached screen. Attach already refuses
-/// to run without an interactive terminal, so this is the same device as
-/// stdout — but it is an owned handle with no line buffering, which lets the
-/// output thread own the screen guard and write whole PTY frames in one call.
+/// an owned handle with no line buffering lets the output thread own the screen guard and write
+/// whole PTY frames in one call.
 fn open_tty_for_output() -> Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
@@ -2914,8 +2741,6 @@ fn open_tty_for_output() -> Result<fs::File> {
         .context("open the controlling terminal for attach output")
 }
 
-/// Open `/dev/tty` read-only and put it in non-blocking mode. Returns
-/// `None` when no controlling tty is available.
 #[cfg(unix)]
 fn open_tty_for_input() -> Option<fs::File> {
     let file = fs::OpenOptions::new().read(true).open("/dev/tty").ok()?;
@@ -2942,9 +2767,6 @@ mod tests {
         AttachConnection, AttachInput, AttachScreen, AttachView, attach_loop, contains_bytes,
     };
 
-    /// A remote attach view with `seed` already on its grid, ready for
-    /// `term.output` frames. Returns the writer (for paint assertions) and
-    /// the view.
     fn view_with_seed(
         rows: u16,
         cols: u16,
@@ -2962,8 +2784,6 @@ mod tests {
         (writer, view)
     }
 
-    /// Feed raw child bytes as one `term.output` frame, as the bridge would
-    /// deliver them.
     fn feed_output_frame(view: &mut AttachView<SharedWriter>, chunk: &[u8]) {
         use base64::Engine;
 
@@ -3004,10 +2824,8 @@ mod tests {
     #[test]
     fn terminal_render_preserves_decoded_text_and_filters_child_mouse_modes() {
         {
-            // The child enables mouse reporting (split across frames, as live
-            // output chunks split anywhere). The engine consumes the modes and
-            // snapshots never carry them, so the outer terminal keeps native
-            // selection: no enable may appear, and every frame ends mouse-free.
+            // the engine consumes the child's mouse-reporting modes and snapshots never carry them,
+            // so the outer terminal keeps native selection.
             let (writer, mut view) = view_with_seed(4, 24, b"before");
             for chunk in [
                 b"\x1b".as_slice(),
@@ -3043,9 +2861,6 @@ mod tests {
         }
 
         {
-            // Box drawing character '─' is \xe2\x94\x80 (3 bytes).
-            // Split chunk 1: prefix + first 2 bytes of '─'
-            // Split chunk 2: 3rd byte of '─' + rest
             let (writer, mut view) = view_with_seed(24, 80, b"");
             feed_output_frame(&mut view, b"box-start: \xe2\x94");
             feed_output_frame(&mut view, b"\x80 \xe2\x94\x80\xe2\x94\x80 box-end");
@@ -3067,9 +2882,7 @@ mod tests {
 
     #[tokio::test]
     async fn acknowledged_input_is_not_replayed_when_attached_by_slug() {
-        // attach by slug; the daemon answers with the canonical id. Input the
-        // daemon acknowledged must not be replayed on reconnect, or a daemon
-        // restart re-types everything the user sent since attach.
+        // input the daemon acknowledged must not be replayed on reconnect.
         let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_url = format!("ws://{}", first_listener.local_addr().unwrap());
         let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3105,7 +2918,6 @@ mod tests {
             ))
             .await
             .unwrap();
-            // let the ack land before the connection drops, as a restart would.
             tokio::time::sleep(Duration::from_millis(100)).await;
             input
         });

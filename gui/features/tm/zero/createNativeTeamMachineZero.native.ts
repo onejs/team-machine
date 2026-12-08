@@ -1,4 +1,6 @@
 import { One } from 'one'
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import { createMutators, createPermissions } from 'limesync/data'
 import {
   createNativeZero,
@@ -14,12 +16,18 @@ import { rewriteDirectDaemonPullBody } from './daemonQueryTransform'
 import { manageNativeZeroConnection } from './nativeZeroConnection'
 import './core'
 
+// limesync's fallback pull interval is 5 minutes and orez-wake does not enforce
+// a pong deadline, so a half-open wake socket can stay silently stale until a
+// foreground safety-net pull probes the route.
+const WAKE_SILENCE_PULL_MS = 45_000
+
 export async function createNativeTeamMachineZero(options: {
   server: string
   storageKey: string
   storeEpoch: number
   auth?: string
   cloud?: CloudZeroConnection
+  deferSync?: boolean
   onError: (error: unknown) => void
   onReplicaReset: () => void
 }) {
@@ -90,8 +98,22 @@ export async function createNativeTeamMachineZero(options: {
   const transport: typeof orez = {
     ...orez,
     subscribeWake(identity, request) {
-      const unsubscribe = orez.subscribeWake(identity, gateLiveWake(request))
+      const gated = gateLiveWake(request)
+      let silenceTimer: ReturnType<typeof setTimeout> | undefined
+      const armSilenceWatchdog = () => {
+        clearTimeout(silenceTimer)
+        silenceTimer = setTimeout(() => {
+          armSilenceWatchdog()
+          gated()
+        }, WAKE_SILENCE_PULL_MS)
+      }
+      armSilenceWatchdog()
+      const unsubscribe = orez.subscribeWake(identity, () => {
+        armSilenceWatchdog()
+        gated()
+      })
       return () => {
+        clearTimeout(silenceTimer)
         forgetLiveWake(request)
         unsubscribe()
       }
@@ -103,14 +125,14 @@ export async function createNativeTeamMachineZero(options: {
   const storeIdentity = options.storeEpoch
     ? JSON.stringify([baseIdentity, options.storeEpoch])
     : baseIdentity
+  const digest = bytesToHex(sha256(utf8ToBytes(storeIdentity)))
   const adapter = await createNativeZero({
-    name:
-      'team-machine-' +
-      (await One.Crypto.digestString('SHA-256', storeIdentity)),
+    name: 'team-machine-' + digest,
     schema: teamMachineZeroSchema,
     mutators: mutators as unknown as Parameters<typeof createNativeZero>[0]['mutators'],
     onError: options.onError,
     transport,
+    requestTimeoutMs: 15_000,
     userID: 'team-machine',
     auth,
     active: false,
@@ -119,10 +141,18 @@ export async function createNativeTeamMachineZero(options: {
     },
   })
   const recovery = manageNativeZeroConnection(adapter)
-  const setForeground = (state: ReturnType<typeof One.AppState.current>) =>
+  let syncEnabled = !options.deferSync
+  const setForeground = (state: ReturnType<typeof One.AppState.current>) => {
+    if (!syncEnabled) return
     recovery.setForeground(state === 'active' || (One.platform === 'macos' && state === 'inactive'))
+  }
   const unsubscribe = One.AppState.subscribe(setForeground)
   setForeground(One.AppState.current())
+  const enableSync = () => {
+    if (syncEnabled) return
+    syncEnabled = true
+    setForeground(One.AppState.current())
+  }
   const dispose = () => {
     unsubscribe()
     recovery.stop()
@@ -137,5 +167,5 @@ export async function createNativeTeamMachineZero(options: {
     dispose()
     return remove()
   }
-  return Object.assign(adapter, { reconnect: recovery.reconnect })
+  return Object.assign(adapter, { reconnect: recovery.reconnect, enableSync })
 }

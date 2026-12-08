@@ -30,10 +30,7 @@ use crate::terminal_query::TerminalQueryResponder;
 use crate::transcript::Transcript;
 use crate::{control, mailbox, paths, scope, session};
 
-/// turn the pty's output post-processing off and clear ONLCR, so the
-/// transcript records exact command bytes even if the child re-enables
-/// post-processing later. input processing, echo, signals, and job control
-/// stay exactly as the child expects from a terminal.
+/// zero output post-processing and clear ONLCR so the transcript records exact command bytes even if the child re-enables it; input processing, echo, signals and job control stay as the child expects from a terminal.
 fn disable_pty_output_postprocessing(master: &dyn MasterPty) -> Result<()> {
     let fd = master
         .as_raw_fd()
@@ -45,8 +42,7 @@ fn disable_pty_output_postprocessing(master: &dyn MasterPty) -> Result<()> {
     }
     termios.c_oflag &= !(libc::OPOST as libc::tcflag_t);
     termios.c_oflag &= !(libc::ONLCR as libc::tcflag_t);
-    // safety: `fd` is the live pty master and `termios` derives from its
-    // own termios read just above.
+    // safety: `fd` is the live pty master and `termios` comes from its own read above.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
         bail!("cannot set pty termios: {}", io::Error::last_os_error());
     }
@@ -58,31 +54,26 @@ pub fn run(
     handshake: bool,
     mut laps: crate::commands::spawn::Laps,
 ) -> Result<i32> {
-    // config IO bounds and progress belong to initialization, not the agent's
-    // lifetime. early returns restore the calling thread's previous scope too.
+    // config io bounds and progress belong to initialization, not the agent's lifetime; early returns restore the calling thread's scope.
     let startup_progress = crate::diag::startup_progress_scope();
     if crate::bootstrap_namespace::is_dead() {
         bail!(
             "cannot launch a session from a destroyed macOS login bootstrap namespace; launch through a daemon in a current login context"
         );
     }
-    // before anything is spawned, so the agent and every tool it runs inherit
-    // it. a config that fails to load fails the launch further down.
+    // before anything spawns, so the agent and every tool it runs inherit it; a config that fails to load fails the launch below.
     if let Ok(cfg) = config::Config::load()
         && cfg.session.agent_nice > 0
     {
         // SAFETY: setpriority on the calling process has no memory effects.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, cfg.session.agent_nice) };
     }
-    // a spawn that was already in flight when its workflow run ended must
-    // never come up as an orphan: refuse before creating any record.
+    // a spawn in flight when its workflow run ended must not become an orphan: refuse before creating any record.
     if let Some(run_id) = crate::commands::workflow::stopped_run_id_from_env() {
         eprintln!("workflow run {run_id} was stopped; refusing to boot past it");
         return Ok(0);
     }
-    // account for this detached wrapper on the launch receipt before any
-    // record or child exists, or refuse once the caller was told a retry is
-    // safe.
+    // account for this detached wrapper on the launch receipt before any record or child exists, or refuse once the caller was told a retry is safe.
     crate::launch_attempt::register_request_wrapper(request.launch_token.as_deref())?;
     if let Some(token) = request.launch_token.as_deref() {
         crate::execution_receipt::accepted(token)?;
@@ -95,11 +86,9 @@ pub fn run(
         crate::names::validate_explicit_slug(&normalized)
             .with_context(|| format!("invalid `--slug {raw_slug}`"))?;
     }
-    // the command the user *typed* — this is what the session record
-    // shows, even when a native transport rewrites the launched argv.
+    // the command the user typed, shown in the record even when a native transport rewrites argv.
     let child_command = request.command.clone();
-    // the session that spawned us, if any — recorded so ending the parent
-    // cascades down to this child (see the cascade at the end of `run`).
+    // the spawning session, recorded so ending the parent cascades to this child.
     let parent_id = request.parent_id.clone();
     let child_cwd = request
         .cwd
@@ -115,9 +104,7 @@ pub fn run(
     let mut account_launch = resolved_run_account_environment();
     let mut home_already_prepared =
         std::env::var_os(crate::commands::spawn::HARNESS_HOME_PREPARED_ENV).is_some();
-    // Direct agy _session launches that bypassed spawn.rs need prepareHome
-    // BEFORE prepare_agy_headless_settings so the profile HOME is mirrored and
-    // applied before headless settings are written.
+    // direct agy `_session` launches that bypassed spawn.rs need prepareHome before headless settings are written, so the profile HOME is mirrored first.
     if !home_already_prepared && harness == Harness::Agy {
         let mut agy_env = account_launch.env.clone();
         for (key, value) in std::env::vars() {
@@ -171,12 +158,7 @@ pub fn run(
         )?;
     }
 
-    // codex gates a freshly-seen working dir behind an interactive
-    // "trust this folder?" prompt — a SEPARATE gate from approvals/sandbox
-    // that `--yolo` does not skip. detached (no human at the keyboard) it
-    // auto-answers "No, quit" and codex exits before doing any work. pre-trust
-    // the cwd in ~/.codex/config.toml so the launch skips the prompt. best
-    // effort: a failure only reintroduces the prompt, it never corrupts config.
+    // codex gates a new working dir behind an interactive "trust this folder?" prompt that `--yolo` does not skip; detached it auto-answers "No, quit" and exits. pre-trust the cwd in ~/.codex/config.toml; best effort, a failure only brings the prompt back.
     if harness == Harness::Codex
         && let Err(err) = crate::codex_trust::ensure_trusted_with_home(
             &child_cwd,
@@ -194,23 +176,10 @@ pub fn run(
     }
     laps.lap("account_and_policy");
 
-    // Reserve the session id up front. The native activity transports bind
-    // session-keyed capture paths/sockets and sometimes rewrite the launched
-    // argv before the child spawns, so they need the id and events log ahead
-    // of `create_record_full`.
-    //
-    // Resume continuity: when this launch is a harness-native resume (e.g.
-    // `claude --resume <uuid>`), reuse the *Team Machine* id of the session that
-    // owned that conversation instead of minting a new one. The event log, pty
-    // log, rolling summary and commit attribution are all keyed by
-    // `(scope, id)` and open in append mode, so reusing the id continues the
-    // session in place — one timeline, not a fresh stub. `resume` passes the id
-    // explicitly; a raw run resolves it from the native id in the argv.
+    // reserve the session id up front: native activity transports bind session-keyed capture paths and may rewrite argv before spawn, so they need the id and events log ahead of `create_record_full`.
+    // when this launch is a harness-native resume (`claude --resume <uuid>`), reuse the Team Machine id of the session that owned that conversation: the event log, pty log, summary and commit attribution are keyed by `(scope, id)` and append, so reuse continues one timeline. `resume` passes the id explicitly; a raw run resolves it from the native id in argv.
     crate::note!("phase session_id");
-    // judge the recovery staleness before anything loads the record:
-    // `load_record` below finalizes unreachable records as a side effect
-    // (recovery claims are process-local, so this wrapper cannot see them),
-    // and judging that finalized copy would refuse every legitimate resume.
+    // judge recovery staleness before anything loads the record: `load_record` finalizes unreachable records as a side effect (recovery claims are process-local), and judging that copy would refuse every legitimate resume.
     if let Some(explicit) = request.adopt_session_id.as_deref() {
         refuse_stale_recovery_adoption(explicit)?;
     }
@@ -255,9 +224,7 @@ pub fn run(
             )?,
         )?;
     }
-    // id assignment takes two blocking cross-process locks (machine identity,
-    // session sequence), and the liveness check below can wait on a stop, so
-    // each announces itself like the config steps: a stall names its step.
+    // id assignment takes two blocking cross-process locks and the liveness check can wait on a stop, so each announces itself: a stall names its step.
     crate::note!("phase session_id_assign");
     let session_id = match (request.session_id.clone(), adopt_id.clone()) {
         (Some(id), _) => {
@@ -265,18 +232,13 @@ pub fn run(
             id
         }
         (None, Some(id)) => id,
-        // each note follows a completed allocation step (machine load, each
-        // lock, sequence read, each durable-write step), so a stall's last
-        // line plus that order names the operation that did not finish.
-        // bare `session_id_assign ...` lines, not `phase ...`: phases keep
-        // meaning "current step", these mean "completed step".
+        // each note follows a completed allocation step, so a stall's last line names the operation that did not finish. bare `session_id_assign ...` lines, not `phase ...`: phases mean current step, these mean completed step.
         (None, None) => session::new_session_id_with_progress(&|stage| {
             crate::note!("session_id_assign {stage}")
         })?,
     };
     laps.identify(&session_id);
-    // the prompt guard writes marker files after allocation; its own phase
-    // keeps a slow disk from reading as a stuck allocation lock.
+    // the prompt guard writes marker files after allocation; its own phase keeps a slow disk from reading as a stuck allocation lock.
     crate::note!("phase session_id_prompt_guard");
     let _startup_prompt_guard =
         session::StartupPromptGuard::configure(&session_id, request.startup_prompt_pending)?;
@@ -303,10 +265,7 @@ pub fn run(
             Err(error) => return Err(error).context("check prior control socket"),
         }
     }
-    // each config step announces itself as it starts, so a loaded machine
-    // stretching this block past the spawn silence budget shows genuine
-    // progress instead of one silent window, and a hang names the step it
-    // stopped in. every note follows a completed operation, never a timer.
+    // each config step announces itself as it starts, so a loaded machine stretching this block shows progress and a hang names its step; every note follows a completed operation, never a timer.
     crate::note!("phase config_events");
     let events_path = crate::paths::events_path(&scope_name, &session_id)?;
     let events = EventLog::create(events_path.clone())?;
@@ -376,11 +335,7 @@ pub fn run(
         crate::process_env::PROCESS_MACHINE_ENV.to_string(),
         std::ffi::OsString::from(machine_id),
     ));
-    // every agent's git runs through the shared-checkout guard. this env list
-    // reaches both the PTY child and Codex's app-server, which runs the shells.
-    // the shims go first for every child, agents included, so tool shells
-    // resolve the cwd's pinned toolchain; the raw base stays around so the
-    // harness binary itself still resolves to what it always was (below).
+    // every agent's git runs through the shared-checkout guard; this env list reaches the PTY child and codex's app-server. shims go first so tool shells resolve the cwd's pinned toolchain; the raw base stays so the harness binary resolves as before.
     let raw_base_path = account_launch
         .env
         .get("PATH")
@@ -399,26 +354,19 @@ pub fn run(
         StateMachine::new(harness, events.clone())
     });
 
-    // Shared witness for the codex model-downgrade safety net: the state machine
-    // stamps it when it detects a downgrade PROMPT (safety-buffering / rate-limit
-    // dialog), and the codex transport reads it to tell an INVOLUNTARY model tier
-    // drop (slipped past prevention) from a deliberate `/model` switch.
+    // shared witness for codex's model-downgrade net: the state machine stamps it on a downgrade prompt, and the codex transport reads it to tell an involuntary tier drop from a deliberate `/model` switch.
     let downgrade_witness = Arc::new(AtomicU64::new(0));
     if harness == Harness::Codex {
         state_machine.set_downgrade_witness(Arc::clone(&downgrade_witness));
     }
 
-    // Wire the native transport (codex / claude only). It runs alongside
-    // the PTY — never instead of it — and feeds typed `activity.*` rows
-    // into the same events.jsonl. `launch_command` is the (possibly
-    // rewritten) argv actually handed to the PTY.
+    // wire the native transport (codex / claude only) alongside the PTY, feeding typed `activity.*` rows into the same events.jsonl; `launch_command` is the possibly rewritten argv given to the PTY.
     let activity_sink =
         ActivitySink::with_state_machine(events.clone(), Arc::clone(&state_machine))
             .with_session_id(session_id.clone())
             .with_cwd(child_cwd.clone());
     let mut native_transport = NativeTransport::none();
-    // headless = no human at the keyboard. Drives the session-record flag; the
-    // current default permission policy is intentionally the same either way.
+    // headless = no human at the keyboard; drives the session-record flag.
     let headless = !io::stdin().is_terminal();
     crate::note!("phase hook_bridge");
     laps.lap("config_and_authorization");
@@ -453,9 +401,7 @@ pub fn run(
             crate::harness_contract::verify_prepared(harness, &contract_env, contract)?;
         }
     }
-    // keys the native transport rewrote (opencode merges its capture plugin
-    // into the launch's OPENCODE_CONFIG_CONTENT): the transport holds the
-    // merged value, so the raw launch value must not clobber it below.
+    // keys the native transport rewrote (opencode merges its capture plugin into OPENCODE_CONFIG_CONTENT): the transport holds the merged value, so the raw launch value must not clobber it.
     let transport_env_keys: Vec<String> = launch.env.iter().map(|(key, _)| key.clone()).collect();
     events.set_native_user_message_capture(native_transport.captures_user_messages());
 
@@ -463,8 +409,7 @@ pub fn run(
     append_account_env(&mut launch.env, &transport_env_keys, &account_launch.env);
     validate_claude_provider_env(harness)?;
 
-    // Strip internal marker set by spawn.rs when it already ran prepareHome for
-    // this launch so the harness process never sees it and we do not run twice.
+    // strip the marker spawn.rs sets when it already ran prepareHome, so the harness never sees it and we do not run twice.
     launch.env.retain(|(key, _)| {
         if key == crate::commands::spawn::HARNESS_HOME_PREPARED_ENV {
             home_already_prepared = true;
@@ -474,8 +419,7 @@ pub fn run(
         }
     });
 
-    // Direct wrapper / tm _session Claude launches that bypassed spawn.rs still
-    // need workspace trust and headless startup gates seeded before the PTY opens.
+    // direct wrapper / `_session` Claude launches that bypassed spawn.rs still need workspace trust and headless startup gates seeded before the PTY opens.
     if !home_already_prepared && harness == Harness::Claude {
         let config_dir = launch
             .env
@@ -508,14 +452,10 @@ pub fn run(
         }
     }
 
-    // Materialize the project bundle into this harness's own conventions —
-    // AGENTS.md → CLAUDE.md import, skills → .claude/skills (roles.md §8).
-    // Non-destructive; removed on exit. A no-op when there's no `.team-machine/`.
+    // materialize the project bundle into this harness's conventions (AGENTS.md -> CLAUDE.md import, skills -> .claude/skills, roles.md §8); non-destructive, removed on exit, no-op without `.team-machine/`.
     let bundle = crate::bundle::Materialization::apply(harness, &child_cwd);
 
-    // open the child PTY at the local terminal size, or a roomy headless
-    // default when this worker has no controlling TTY (daemon-spawned). the
-    // winsize negotiator takes over once a remote lens viewport attaches.
+    // open the child PTY at the local terminal size, or a roomy default when headless; the winsize negotiator takes over once a remote viewport attaches.
     let size = local_pty_size().unwrap_or(PtySize {
         rows: HEADLESS_DEFAULT_ROWS,
         cols: HEADLESS_DEFAULT_COLS,
@@ -531,24 +471,17 @@ pub fn run(
     let pair = pty_system
         .openpty(size)
         .context("failed to open child pty")?;
-    // waited inline commands capture output bytes verbatim: with output
-    // post-processing on, ONLCR duplicates carriage returns under
-    // concurrent load, and no reader can tell the duplicates from genuine
-    // CR LF pairs (t-mv8o8s6w-21ut0). termios is shared across both ends,
-    // so the master fd sets it before the child exists.
+    // waited inline commands capture output bytes verbatim: with post-processing on, ONLCR duplicates carriage returns under load and no reader can tell them from real CR LF pairs. termios is shared across both ends, so the master sets it before the child exists.
     if std::env::var_os("TM_PTY_RAW_OUTPUT").is_some()
         && let Err(error) = disable_pty_output_postprocessing(&*pair.master)
     {
-        // the record reads the same env: stay honest about cooked capture.
-        // safety: the wrapper is single-threaded until the proxy threads
-        // spawn below, so no concurrent env access can race this.
+        // the record reads the same env, so it stays honest about cooked capture.
+        // safety: the wrapper is single-threaded until the proxy threads spawn below, so no env access races this.
         unsafe { std::env::remove_var("TM_PTY_RAW_OUTPUT") };
         crate::tm_eprintln!("warning: could not disable pty output processing: {error:#}");
     }
 
-    // the runner's cpu ceiling: taskpolicy sets the QoS clamp and execs the
-    // harness in place, so the pid stays the harness's and every process it
-    // starts inherits the clamp.
+    // the runner's cpu ceiling: taskpolicy sets the QoS clamp and execs the harness in place, so the pid stays the harness's and its children inherit the clamp.
     let mut argv = launch.argv;
     argv = resolve_agent_argv0(harness, argv, raw_base_path.as_deref(), &child_cwd);
     if cfg!(target_os = "macos")
@@ -568,25 +501,19 @@ pub fn run(
     command.env_remove(crate::reboot_recovery::REBOOT_ADOPTION_ENV);
     command.env_remove("TM_EXEC_SPLIT_ACTIVE");
     command.env_remove(crate::child_startup::SPLIT_OUTPUT_ENV);
-    // a detached `tm _session` wrapper may opt out of its launcher's lifetime,
-    // but the agent it owns always belongs to this newly-created session.
+    // a detached wrapper may opt out of its launcher's lifetime, but its agent always belongs to this new session.
     command.env_remove(crate::process_env::PROCESS_LIFETIME_ENV);
     command.env_remove(crate::authorization::LAUNCH_ACTOR_KIND_ENV);
-    // the hidden marker describes this session only (its record already read
-    // it). an agent a hidden `tm exec` job starts with `tm run` is a normal
-    // visible session unless its own caller marks it.
+    // the hidden marker describes this session only; an agent a hidden `tm exec` job starts with `tm run` is a normal visible session unless its caller marks it.
     command.env_remove(crate::session::ROSTER_HIDDEN_ENV);
     command.env_remove(crate::commands::spawn::HARNESS_HOME_PREPARED_ENV);
     // an outer agy session's shell hook belongs to it; this launch sets its own.
     command.env_remove(crate::activity::AGY_SHELL_HOOK_ENV);
-    // Detached launches can inherit TERM=dumb from a REST/CLI caller even
-    // though every agent runs inside a real PTY. Interactive harnesses refuse
-    // to start in that environment, so describe the PTY consistently.
+    // detached launches can inherit TERM=dumb from a REST/CLI caller, but interactive harnesses refuse it inside a real PTY, so describe the PTY consistently.
     if headless {
         command.env("TERM", "xterm-256color");
     }
-    // portable-pty defaults to $HOME when cwd is unset; always pin to the
-    // resolved child cwd so the worker inherits the launching shell's dir.
+    // portable-pty defaults to $HOME when cwd is unset: pin the resolved child cwd.
     command.cwd(&child_cwd);
     for (key, value) in launch.env {
         command.env(&key, value);
@@ -597,14 +524,9 @@ pub fn run(
     for (key, value) in authorization_env {
         command.env(key, value);
     }
-    // A session launched from inside Claude is a new process tree. Parent
-    // Claude identity would make a later `claude` started in this PTY look
-    // nested, which disables transcript persistence. Apply this last so an
-    // environment resolver cannot accidentally restore the parent identity.
+    // a session launched from inside Claude is a new process tree: parent Claude identity would make a later `claude` in this PTY look nested and disable transcript persistence. applied last so no resolver restores it.
     crate::process_env::scrub_claude_parent_identity(&mut command);
-    // the wrapper's own roster hiding must not reach the wrapped command,
-    // or an ordinary `tm run` inside a `tm exec` shell launches hidden too.
-    // last like the scrub above, after every overlay.
+    // the wrapper's own roster hiding must not reach the wrapped command, or a `tm run` inside a `tm exec` shell launches hidden too; last, after every overlay.
     crate::process_env::scrub_wrapper_roster_hidden(&mut command);
     command.env_remove("TM_EXECUTION_ID");
     command.env_remove("TM_EXECUTION_OUTPUT_DIRECTORY");
@@ -636,16 +558,12 @@ pub fn run(
             .take_writer()
             .context("failed to take pty writer")?,
     ));
-    // dup'd master fd for lossless shell-prompt injection: the control
-    // listener holds the slave non-canonical across that write through it.
-    // termios is shared across both ends of the pty, so the master side
-    // governs what the slave's line discipline delivers.
+    // dup'd master fd for lossless shell-prompt injection: the control listener holds the slave non-canonical across that write, and termios is shared across the pty so the master governs the slave's line discipline.
     let pty_master_fd: Option<Arc<OwnedFd>> = master
         .lock()
         .expect("pty master lock poisoned")
         .as_raw_fd()
-        // safety: the master owns its fd for the wrapper's whole run, so
-        // borrowing it for the dup cannot race a close.
+        // safety: the master owns its fd for the wrapper's whole run, so borrowing it for the dup cannot race a close.
         .and_then(|fd| unsafe { BorrowedFd::borrow_raw(fd).try_clone_to_owned().ok() })
         .map(Arc::new);
     crate::note!("phase record_writes");
@@ -695,23 +613,16 @@ pub fn run(
     } else {
         false
     };
-    // record creation, the global name claim and the per-record mutation can
-    // each wait on storage or another writer. report completed work between
-    // them so their combined duration is not mistaken for one silent stall.
+    // record creation, the name claim and the per-record mutation can each wait on storage or another writer: report between them so the total is not read as one silent stall.
     crate::note!("phase record_published");
-    // the spawning parent waits for the record, so its writes and the config
-    // and git reads under them stay bounded and visible until it is published.
+    // the spawning parent waits for the record, so its writes and the reads under them stay bounded and visible until it is published.
     drop(startup_progress);
-    // teardown writes the stop marker before sweeping live records, so a wrapper
-    // that published its record after the sweep must see the marker here (the
-    // earlier boot check can predate it). ending the child now closes the race.
+    // teardown writes the stop marker before sweeping live records, so a wrapper that published after the sweep must see it here (the earlier boot check can predate it); ending the child now closes the race.
     if let Some(run_id) = crate::commands::workflow::stopped_run_id_from_env() {
         end_process_group(child_pid);
         bail!("workflow run {run_id} was stopped during launch");
     }
-    // drop the archived snapshot only after the live record exists and has
-    // copied the previous title/slug. deleting first made resume mint a new
-    // identity from the next prompt or summary slug.
+    // drop the archived snapshot only after the live record exists and has copied the previous title/slug; deleting first made resume mint a new identity.
     if adopt_id.is_some()
         && let Ok(path) = crate::paths::archived_record_path(&scope_name, &session_id)
     {
@@ -722,12 +633,7 @@ pub fn run(
     let stream_logs = split_output
         .then(|| crate::transcript::create_command_streams(&record.pty_log_path))
         .transpose()?;
-    // Anchor this attempt before the output proxy starts: bytes at or after
-    // this logical offset are the only ones startup-failure classification may
-    // read. A reused log keeps the previous attempt's bytes (see
-    // `read_attempt_pty_tail_stripped`); the durable record carries the anchor
-    // so the spawning parent classifies this attempt too, not an old tail.
-    // Captured before the handshake below, so no caller can observe offset 0.
+    // anchor this attempt before the output proxy starts: only bytes at or after this logical offset feed startup-failure classification, since a reused log keeps the previous attempt's bytes (see `read_attempt_pty_tail_stripped`). the durable record carries the anchor so the spawning parent classifies this attempt; captured before the handshake so no caller observes offset 0.
     let attempt_start = crate::transcript::logical_bounds(&record.pty_log_path)
         .map(|(_, head)| head)
         .unwrap_or(0);
@@ -738,8 +644,7 @@ pub fn run(
         })
         .with_context(|| format!("persist pty attempt start offset for `{}`", record.id))?;
     }
-    // pin `--slug` before SessionStart so federation announces the adopted
-    // handle instead of an empty identity that later prompts can rename.
+    // pin `--slug` before SessionStart so federation announces the adopted handle instead of an empty identity.
     if let Some(raw_slug) = request.slug.as_deref()
         && let Some(normalized) = crate::title::slugify_explicit(raw_slug)
     {
@@ -769,8 +674,7 @@ pub fn run(
         })
         .with_context(|| format!("persist finish-notice mute for `{}`", record.id))?;
     }
-    // stamp the caller's launch token before the first announce so a lost
-    // spawn reply can be resolved against this record from the mirror.
+    // stamp the caller's launch token before the first announce so a lost spawn reply can be resolved against this record from the mirror.
     if let Some(token) = request
         .launch_token
         .as_ref()
@@ -808,9 +712,7 @@ pub fn run(
     crate::events::record_spawn(&record, &launch_actor, harness.as_str());
     crate::note!("phase record_artifact_sync");
     let artifact_sync_guard = crate::artifacts::start_debounced_sync(record.clone())?;
-    // terminal-lens winsize negotiation. the pty has exactly one winsize:
-    // the active attached viewport owns it while attached; otherwise it
-    // follows the launch terminal when there is one.
+    // terminal-lens winsize negotiation: the pty has one winsize, owned by the active attached viewport, else the launch terminal.
     let negotiator = Arc::new(WinsizeNegotiator::new(
         Arc::clone(&master),
         Arc::clone(&wrapper_terminal),
@@ -871,8 +773,7 @@ pub fn run(
         );
     }
     drop(laps);
-    // a successful spawn reply must name a published actor, transcript and
-    // control socket. phase notes keep slow setup visible before this handshake.
+    // a successful spawn reply must name a published actor, transcript and control socket; phase notes keep slow setup visible before this handshake.
     crate::diag::session_ready(&session_id, &scope_name, handshake);
     crate::note!("phase ready");
     let launch_account = record
@@ -883,23 +784,14 @@ pub fn run(
 
     install_resize_forwarder(Arc::clone(&negotiator))?;
 
-    // The activity decoder runs alongside the PTY — never instead of it.
-    // It consumes the same decoded byte stream the state machine sees and
-    // emits typed `activity.*` rows into events.jsonl (`remote.md` §5).
-    // For native-API harnesses (codex, claude) the PTY-side decoder is a
-    // no-op; activity comes from their native adapter.
+    // the activity decoder runs alongside the PTY, consuming the same decoded stream as the state machine and emitting typed `activity.*` rows into events.jsonl (`remote.md` §5). for native-API harnesses (codex, claude) the PTY-side decoder is a no-op.
     let activity_decoder = ActivityDecoder::new(
         harness,
         ActivitySink::with_state_machine(events.clone(), Arc::clone(&state_machine)),
     );
 
     let raw_mode = RawMode::enter_if_terminal()?;
-    // Headless only: an attached human terminal answers capability probes
-    // itself, and a second answer would land in the child as typed input.
-    // Replies bypass human_input.observe() for the same reason — they are
-    // machine traffic, not a draft. The responder additionally stays silent
-    // while a raw client is attached (see has_raw_client): launch-time
-    // gating alone does not cover a viewer that attaches later.
+    // headless only: an attached human terminal answers capability probes itself, and a second answer would land in the child as typed input. replies bypass human_input.observe() as machine traffic, and the responder stays silent while a raw client is attached (see has_raw_client): launch-time gating misses a later viewer.
     let query_writer = (!raw_mode.enabled).then(|| Arc::clone(&writer));
     let output = spawn_output_proxy(
         ChildOutput {
@@ -922,8 +814,7 @@ pub fn run(
             Arc::clone(&human_input),
         );
     }
-    // A terminal HUP/EOF enters the recoverable close window; explicit TERM
-    // remains an immediate shutdown and can never resurrect a stopped worker.
+    // a terminal HUP/EOF enters the recoverable close window; explicit TERM shuts down immediately and never resurrects a stopped worker.
     let session_cleanup_complete = Arc::new(AtomicBool::new(false));
     let wrapper_sigterm = Arc::new(Mutex::new(None));
     install_shutdown_handlers(
@@ -933,15 +824,7 @@ pub fn run(
         Arc::clone(&session_cleanup_complete),
         Arc::clone(&wrapper_sigterm),
     )?;
-    // Backstop the above: if the child dies (or is reaped by us) but main's
-    // `child.wait()` stays wedged, force-exit so the wrapper does not linger
-    // as an orphaned process holding the PTY + log fds open. `child_reaped`
-    // lets main tell the watchdog the instant `child.wait()` returns: past
-    // that point the child's pid is freed and the host recycles it, so polling
-    // pid_is_live(child_pid) flickers "alive" and would perpetually reset the
-    // death timer — the real-world leak where wrappers wedged in finalize
-    // never force-exit. Once reaped, the watchdog trusts the flag, not the
-    // recyclable pid.
+    // backstop: if the child dies but main's `child.wait()` stays wedged, force-exit so the wrapper does not linger holding the PTY and log fds. `child_reaped` tells the watchdog the instant `wait()` returns: past that the child's pid is recycled and polling pid_is_live would keep resetting the death timer (wrappers wedged in finalize never exited), so once reaped the watchdog trusts the flag.
     let child_reaped = Arc::new(AtomicBool::new(false));
     install_wedge_watchdog(child_pid, Arc::clone(&child_reaped), record.id.clone());
     spawn_state_ticker(
@@ -955,10 +838,7 @@ pub fn run(
         native_transport.codex_delivery(),
     );
 
-    // hold the leader unreaped until its session peers are signalled. a
-    // background watch gets its own process group and, once the leader exits,
-    // launchd adopts it, so the group kill below never names it. its session
-    // id is still the leader pid while that pid is unreaped.
+    // hold the leader unreaped until its session peers are signalled: a background watch gets its own process group and is adopted by launchd once the leader exits, so the group kill never names it, but its session id stays the leader pid while unreaped.
     #[cfg(unix)]
     let status = wait_child_reaping_session_peers(&mut *child, |exit_code| {
         if !harness.has_conversation_turns()
@@ -969,10 +849,7 @@ pub fn run(
     })?;
     #[cfg(not(unix))]
     let status = child.wait().context("failed while waiting for child")?;
-    // The child is reaped; only finalize (output drain, event flush, artifact
-    // sync, native-transport teardown) remains. Tell the watchdog so it stops
-    // trusting the now-recyclable child pid and force-exits if any teardown
-    // step wedges.
+    // the child is reaped; only finalize (output drain, event flush, artifact sync, transport teardown) remains: tell the watchdog to stop trusting the recyclable pid and force-exit if a teardown step wedges.
     child_reaped.store(true, Ordering::Relaxed);
     let exit_code: i32 = status.exit_code().try_into().unwrap_or(1);
     let signal = status.signal().map(|s| s.to_string());
@@ -984,15 +861,10 @@ pub fn run(
         );
     }
 
-    // a member of the command's process group that drops TM_SESSION (a
-    // deploy script's canary) and outlasts the pty hangup is invisible to the
-    // env sweep below, so end the group the way `tm window run` ends a
-    // finished command's. the reaped leader's pid stays reserved while any
-    // member keeps it as a group id, so this signals only that group.
+    // a command's process-group member that drops TM_SESSION (a deploy script's canary) and outlasts the pty hangup is invisible to the env sweep below, so end the group as `tm window run` does; the reaped leader's pid stays reserved while any member holds it as a group id.
     #[cfg(unix)]
     end_process_group(child_pid);
-    // then reap processes that left the group (a job control shell's jobs)
-    // whose current environment proves that this session still owns them.
+    // then reap processes that left the group (a job control shell's jobs) whose environment proves this session owns them.
     shutdown_session_processes(&record.id);
 
     match output.join() {
@@ -1000,12 +872,7 @@ pub fn run(
         Err(_) => anyhow::bail!("output proxy thread panicked"),
     }
 
-    // Publish the reaped code before any exit signal (mark_exited, SessionEnd,
-    // finalize). Completion then always carries its code, even if the wrapper
-    // dies mid-teardown: the repair path converges on this receipt instead of
-    // a codeless exit. Best-effort — finalize below stays authoritative.
-    // After the join above the log is final, so a code-carrying reader still
-    // drains every byte before returning the verdict.
+    // publish the reaped code before any exit signal (mark_exited, SessionEnd, finalize) so completion always carries its code even if the wrapper dies mid-teardown; the repair path converges on this receipt. the log is final after the join, so a code-carrying reader drains every byte first. best effort: finalize stays authoritative.
     if let Err(error) = crate::session::publish_exit_code(&record.id, exit_code) {
         crate::note!("could not publish exit code for {}: {error:#}", record.id);
     }
@@ -1014,13 +881,7 @@ pub fn run(
         execution.finish(exit_code, signal.clone())?;
     }
 
-    // The output proxy has joined, so the pty log is fully flushed (the
-    // transcript writes straight to the file, no buffering). Name a fast/silent
-    // death — a codex startup gate (self-update / trust / login) or any exit
-    // within seconds — so a coordinator sees WHY a worker vanished instead of a
-    // Headless only: an interactive user watched their own session, so this never adds terminal
-    // noise to a deliberate quick quit. Emit-only: it never changes exit_code or
-    // control flow.
+    // the output proxy has joined, so the pty log is flushed. name a fast or silent death (a codex startup gate: self-update, trust, login; or any exit within seconds) so a coordinator sees why a worker vanished. headless only: an interactive user watched their own session. emit-only: never changes exit_code or control flow.
     let exit_reason = if record.headless && harness.has_conversation_turns() {
         classify_silent_exit(
             harness,
@@ -1034,8 +895,7 @@ pub fn run(
         None
     };
     if let Some(reason) = &exit_reason {
-        // plain eprintln (not `note!`) so it always surfaces in the worker's
-        // run.log — the log the spawning coordinator actually reads.
+        // plain eprintln (not `note!`) so it always surfaces in run.log, which the spawning coordinator reads.
         crate::tm_eprintln!("worker {} exited early: {reason}", record.id);
         session_guard.record.exit_reason = Some(reason.clone());
         session_guard.record.startup_failed = true;
@@ -1066,9 +926,7 @@ pub fn run(
                 serde_json::json!({ "exit_code": exit_code }),
             ),
         };
-        // a SIGTERM delivered to this wrapper, as the kernel reported it at
-        // delivery. separate from the agent's own exit status above: the agent
-        // may have exited independently or from another signal.
+        // a SIGTERM delivered to this wrapper, as the kernel reported it; separate from the agent's own exit status, which may have come independently.
         let mut actor = crate::events::ActionActor::external("process_exit", signal.clone());
         if let Some(sigterm) = wrapper_sigterm.lock().ok().and_then(|slot| slot.clone()) {
             host_shutdown = record.harness.has_conversation_turns()
@@ -1098,8 +956,7 @@ pub fn run(
         );
     }
 
-    // retire the native endpoint before publishing exit. a respawn can reuse
-    // this id as soon as the record is finalized.
+    // retire the native endpoint before publishing exit: a respawn can reuse this id once the record is finalized.
     native_transport.shutdown();
     state_machine.mark_exited(exit_code);
     let _ = events.write(&Event::SessionEnd {
@@ -1110,23 +967,14 @@ pub fn run(
     drop(raw_mode);
     drop(artifact_sync_guard);
 
-    // retire the target record as soon as its agent exits. descendant cleanup
-    // can take seconds, but the exact session is already stopped and callers
-    // should not wait for unrelated wrapper teardown before seeing that result.
-    // keep the result and finish every cleanup step even if finalization fails.
+    // retire the target record as soon as its agent exits: descendant cleanup takes seconds and callers should not wait on it. keep the result and finish every cleanup step even if finalization fails.
     let finalize_result = session_guard.finalize(exit_code);
 
-    // a same-id resume may replace this launch the moment the record
-    // finalizes, or while the multi-second resource scan and descendant
-    // cascade below are in flight. re-check before each id-attributed
-    // teardown step so a replacement keeps its simulators, browsers, tmp
-    // dirs, descendants, materialized bundle and worktree attachment; the
-    // replacement's own exit cleans up what it adopted.
+    // a same-id resume may replace this launch the moment the record finalizes or during the scans below: re-check before each id-attributed teardown step so the replacement keeps its simulators, browsers, tmp dirs, descendants, bundle and worktree attachment.
     let cleanup = if session_replaced_by_relaunch(&record) {
         Default::default()
     } else {
-        // resource scans can take seconds. publish the drained command's exit
-        // before reclaiming its simulators, browsers and temporary directories.
+        // resource scans take seconds: publish the drained command's exit before reclaiming its resources.
         crate::session_resources::cleanup_session_resources(
             &record,
             &crate::session_resources::live_session_ids(),
@@ -1144,11 +992,7 @@ pub fn run(
     }
     session_cleanup_complete.store(true, Ordering::Release);
 
-    // cascade: this session is ending (agent exited, terminal closed, or the
-    // wrapper was signalled), so end every sub-agent it spawned. Without this a
-    // parent's `tm _session` children outlive it as orphans. Explicit stop
-    // also cascades before signalling the parent. host shutdown leaves
-    // descendants and the tree intact for the next boot's recovery.
+    // this session is ending (agent exited, terminal closed, wrapper signalled), so end every sub-agent it spawned, or a parent's children outlive it as orphans. explicit stop also cascades before signalling the parent; host shutdown leaves descendants intact for the next boot's recovery.
     if !host_shutdown && !session_replaced_by_relaunch(&record) {
         let parent_actor = crate::events::ActionActor::agent_session(&record.id);
         let reaped = crate::commands::control_verbs::stop_descendants_with_cause(
@@ -1166,29 +1010,20 @@ pub fn run(
         }
     }
 
-    // Remove anything the bundle materialization created (roles.md §8) and
-    // release a managed worktree this session owned. When replaced (including
-    // during the scans above), the new launch re-materialized these same
-    // bundle paths and re-attached `record.id` to the managed worktree, where
-    // `release_on_exit` would otherwise strip `record.id` from
-    // `attached_sessions` and stamp `session_ended_at_ms`.
+    // remove what bundle materialization created (roles.md §8) and release a managed worktree this session owned. when replaced, the new launch re-materialized those paths and re-attached `record.id`, which `release_on_exit` would otherwise strip.
     if !host_shutdown && !session_replaced_by_relaunch(&record) {
         bundle.cleanup();
         cleanup_managed_worktree(&record);
     }
     finalize_result?;
 
-    // Closing bookend to the startup badge — only ever a human at an
-    // interactive TTY (mirrors `print_session_banner`'s gating).
+    // closing bookend to the startup badge, only for a human at an interactive TTY (as `print_session_banner`).
     crate::diag::print_session_exit_banner(&record.id);
 
     Ok(exit_code)
 }
 
-/// Configure Antigravity's documented first-launch choices before a headless
-/// worker starts. The TUI otherwise opens a color-scheme picker, so the worker
-/// never reaches the composer where `tm run --prompt` can deliver its brief.
-/// Existing initialized profiles are left byte-for-byte unchanged.
+/// configures Antigravity's first-launch choices before a headless worker starts: the TUI otherwise opens a color-scheme picker and never reaches the composer where `tm run --prompt` delivers its brief. initialized profiles stay byte-for-byte unchanged.
 fn prepare_agy_headless_settings(home_override: Option<&Path>) -> Result<()> {
     let home = home_override
         .map(Path::to_path_buf)
@@ -1255,17 +1090,8 @@ fn prepare_agy_headless_settings(home_override: Option<&Path>) -> Result<()> {
     })
 }
 
-/// Release a managed worktree this session ran in, and remove leftover
-/// reviewer sandbox settings. Best-effort.
-///
-/// Reviewer isolation is a managed worktree like any other, so this is the ONE
-/// release path. A second force-remove here would override the release rules
-/// (a dirty tree is snapshotted and kept) and strand the managed record.
-/// Pin an agent harness's own binary before it launches under the shimmed
-/// PATH: resolve the bare argv[0] against the pre-shim base, so the agent runs
-/// the binary its PATH always named while its tool shells see the cwd's pinned
-/// toolchain first. Raw commands (`tm exec`, `tm run -- <cmd>`) resolve through
-/// the shims like everything else they spawn, so they keep a bare argv[0].
+/// releases a managed worktree this session ran in and removes leftover reviewer sandbox settings; best effort. reviewer isolation is a managed worktree, so this is the one release path: a second force-remove would override the release rules (a dirty tree is snapshotted and kept).
+/// pins an agent harness's own binary before it launches under the shimmed PATH: resolves bare argv[0] against the pre-shim base so the agent runs the binary its PATH always named while its tool shells see the pinned toolchain. raw commands (`tm exec`, `tm run -- <cmd>`) resolve through the shims, keeping a bare argv[0].
 fn resolve_agent_argv0(
     harness: Harness,
     mut argv: Vec<std::ffi::OsString>,
@@ -1280,10 +1106,7 @@ fn resolve_agent_argv0(
     argv
 }
 
-/// Whether a same-id replacement already owns `record`'s id: the live record
-/// carries a different launch receipt. Reads without repairing, so a fresh
-/// replacement that has not bound its socket yet is never archived as a side
-/// effect of asking.
+/// whether a same-id replacement already owns `record`'s id (the live record carries a different launch receipt); reads without repairing, so a fresh replacement that has not bound its socket is never archived by asking.
 fn session_replaced_by_relaunch(record: &crate::session::SessionRecord) -> bool {
     let Some(receipt) = record.launch_receipt.as_ref() else {
         return false;
@@ -1318,7 +1141,6 @@ fn cleanup_review_settings() {
     }
 }
 
-/// Detect an immediate auth failure or startup refusal banner from the PTY tail.
 pub(crate) fn detect_auth_or_startup_failure(
     harness: Harness,
     text: &str,
@@ -1344,10 +1166,7 @@ pub(crate) fn detect_auth_or_startup_failure(
             "please log out and sign in again",
             "please run /login",
             "not logged in",
-            // agy's splash always says "You are currently not signed in"
-            // while it loads the stored token, so that line is no signal
-            // (r45763 on primary-64 was signed in). a missing token is refused
-            // before launch by the agy harness sign-in check; a dead one ends here.
+            // agy's splash always says "You are currently not signed in" while it loads the stored token, so that line is no signal; a missing token is refused before launch by the sign-in check and a dead one ends here.
             "no authentication methods available",
             "sign in to",
             "api error: 401",
@@ -1355,17 +1174,7 @@ pub(crate) fn detect_auth_or_startup_failure(
             "authentication failed",
             "unauthorized",
         ];
-        // first-run onboarding opens a picker instead of the composer, and the
-        // prompt's Enter answers it: agy's "Choose your color scheme", claude
-        // 2.1.281's "Choose the text style that looks best with your terminal"
-        // then "Select login method", where Enter opened a browser sign-in
-        // (alpha-24 oss, a5697). claude draws these with cursor moves in place
-        // of spaces, so these leads are matched with whitespace removed. the
-        // leads themselves are per-harness adapter data: agy draws "Select
-        // login method" transiently inside its sign-in spinner and never needs
-        // it answered.
-        // resumed tool history is new pty output too. only a message lead,
-        // after its status decoration, identifies a current auth banner.
+        // first-run onboarding opens a picker instead of the composer and the prompt's Enter answers it (agy's "Choose your color scheme", claude's "Choose the text style..." then "Select login method", where Enter opened a browser sign-in). claude draws these with cursor moves in place of spaces, so leads match with whitespace removed; leads are per-harness adapter data (agy draws "Select login method" in its sign-in spinner and never needs it answered). resumed tool history is new pty output too: only a message lead after its status decoration identifies a current auth banner.
         let auth_message = lower
             .strip_prefix("error:")
             .map(str::trim_start)
@@ -1385,10 +1194,7 @@ pub(crate) fn detect_auth_or_startup_failure(
     None
 }
 
-/// What tm typed into a session (prompts, sends), split into the sentences
-/// [`strip_typed`] cuts out of the screen. A brief that says "not logged in"
-/// echoes on screen when it is pasted; read as the harness talking, it stopped
-/// a healthy worker the moment its first turn began.
+/// what tm typed into a session, split into the sentences [`strip_typed`] cuts from the screen: a brief saying "not logged in" echoes when pasted and, read as the harness talking, would stop a healthy worker.
 pub(crate) fn typed_segments(events_path: &std::path::Path) -> Vec<Vec<char>> {
     typed_segments_from_events(&crate::events::read_all(events_path).unwrap_or_default())
 }
@@ -1413,11 +1219,8 @@ pub(crate) fn typed_segments_from_events(events: &[crate::events::Event]) -> Vec
     segments
 }
 
-/// `text` without the stretches that echo typed text. The harness rewraps a
-/// pasted prompt across lines, so the match ignores whitespace and case; what
-/// remains is what the harness printed itself.
-/// The longest typed sentence, the sentence typed beside it, and whether that
-/// neighbor comes after it. `None` for a single sentence.
+/// `text` without the stretches that echo typed text; the harness rewraps a pasted prompt, so matching ignores whitespace and case.
+/// the longest typed sentence, the sentence typed beside it, and whether that neighbor follows. `None` for a single sentence.
 fn longest_with_neighbor(typed: &[Vec<char>]) -> Option<(&Vec<char>, &Vec<char>, bool)> {
     let (at, longest) = typed.iter().enumerate().max_by_key(|(_, s)| s.len())?;
     match (
@@ -1430,7 +1233,6 @@ fn longest_with_neighbor(typed: &[Vec<char>]) -> Option<(&Vec<char>, &Vec<char>,
     }
 }
 
-/// Non-overlapping matches of `segment` in `visible`.
 fn occurrences(visible: &[(usize, char)], segment: &[char]) -> usize {
     let (mut at, mut found) = (0, 0);
     while at + segment.len() <= visible.len() {
@@ -1458,20 +1260,13 @@ fn strip_typed(text: &str, typed: &[Vec<char>]) -> String {
         .map(|(at, c)| (at, c.to_ascii_lowercase()))
         .collect();
     let mut cut = vec![false; visible.len()];
-    // each typed segment echoes once per time it was typed per copy of the
-    // prompt the harness draws, so only that many matches are cut, earliest
-    // first. the rest is the harness talking: a brief quoting "Not logged in,
-    // please run /login" must not hide the real banner.
+    // each typed segment echoes once per copy of the prompt the harness draws, so only that many matches are cut, earliest first; the rest is the harness talking (a brief quoting "Not logged in, please run /login" must not hide the real banner).
     let mut times_typed: std::collections::HashMap<&[char], usize> =
         std::collections::HashMap::new();
     for segment in typed {
         *times_typed.entry(segment.as_slice()).or_default() += 1;
     }
-    // muse draws a submitted prompt twice (s034, s036 on stowe-64: the second
-    // copy's "sign in to prod" failed a thinking session's auth gate). a copy
-    // of the prompt is its longest sentence directly joined to the sentence
-    // typed next to it; a lone banner has no such neighbor, so a brief that is
-    // only a quoted banner still counts one copy.
+    // muse draws a submitted prompt twice; a copy is the longest sentence joined to the sentence typed next to it, while a lone banner has no neighbor, so a brief that is only a quoted banner counts one copy.
     let copies = longest_with_neighbor(typed)
         .map(|(longest, neighbor, after)| {
             let (first, second) = if after {
@@ -1479,7 +1274,6 @@ fn strip_typed(text: &str, typed: &[Vec<char>]) -> String {
             } else {
                 (neighbor, longest)
             };
-            // typed_segments split the prompt at a newline or . ! ?
             let found: usize = [None, Some('.'), Some('!'), Some('?')]
                 .into_iter()
                 .map(|separator| {
@@ -1526,14 +1320,8 @@ fn strip_typed(text: &str, typed: &[Vec<char>]) -> String {
         .collect()
 }
 
-/// Whether this attempt's PTY tail shows the harness already running a turn.
-/// Attempt-scoped like the auth/startup scan. Currently only agy reports one:
-/// it renders `Generating...` the moment a submitted prompt starts, seconds
-/// before the first session-log step row exists on a cold start.
-/// Whether the harness drew its turn-started marker in pty output written at
-/// or after `since` (a logical pty offset). A submission passes the head it
-/// captured before writing, so an earlier turn's marker still on screen never
-/// confirms a paste that parked.
+/// whether this attempt's PTY tail shows a turn running; attempt-scoped like the auth scan. only agy reports one: `Generating...` appears the moment a submitted prompt starts, before the first session-log step row on a cold start.
+/// whether the harness drew its turn-started marker at or after `since` (a logical pty offset); a submission passes the head captured before writing, so an earlier turn's marker never confirms a paste that parked.
 pub(crate) fn attempt_shows_turn_started(record: &session::SessionRecord, since: u64) -> bool {
     let tail = read_attempt_pty_tail_stripped(
         &record.pty_log_path,
@@ -1543,26 +1331,17 @@ pub(crate) fn attempt_shows_turn_started(record: &session::SessionRecord, since:
     record.harness.shows_turn_started(&tail)
 }
 
-/// How much of a dying PTY line the silent-exit reason keeps. One screen
-/// line of a full-screen TUI can hold kilobytes of banner art, so the reason
-/// keeps the line's end, where the prompt or error lands, instead of the art.
+/// how much of a dying PTY line the silent-exit reason keeps: a TUI line can hold kilobytes of banner art, so the reason keeps the end, where the prompt or error lands.
 const EXIT_SNIPPET_MAX_CHARS: usize = 500;
 
-/// The logical head of a session's pty log, for [`attempt_shows_turn_started`].
+/// the logical head of a session's pty log, for [`attempt_shows_turn_started`].
 pub(crate) fn pty_log_head(record: &session::SessionRecord) -> u64 {
     crate::transcript::logical_bounds(&record.pty_log_path)
         .map(|(_, head)| head)
         .unwrap_or(0)
 }
 
-/// Name why a worker died fast or without doing work, from the tail of its pty
-/// log. A detached codex worker that hits an interactive startup gate — the
-/// one-time self-update prompt, the workspace-trust prompt, or a login prompt —
-/// exits with code 0 and an empty run log, which otherwise reads as "the machine
-/// is broken" (real incident 2026-07-08: a codex self-update gate silently killed
-/// a worker and sent an RCA down three wrong theories). Emit-only: this
-/// classifies, it never changes the exit path. `None` for a normal exit (ran
-/// longer than a minute, or a fast exit with no recognizable gate signature).
+/// names why a worker died fast or without doing work, from the tail of its pty log. a detached codex worker hitting an interactive startup gate (self-update, workspace-trust or login prompt) exits 0 with an empty run log, which reads as "the machine is broken". emit-only: never changes the exit path. `None` for a normal exit (over a minute, or a fast exit with no recognizable gate signature).
 pub(crate) fn classify_silent_exit(
     harness: Harness,
     pty_log: &std::path::Path,
@@ -1613,11 +1392,8 @@ pub(crate) fn classify_silent_exit(
             ));
         }
     }
-    // Generic: only classify unexpected fast exits if the process failed (non-zero exit code).
-    // An agent that completes its work in under 60s and exits 0 is a healthy success.
-    // A full-screen TUI's last painted line is usually banner art (codex
-    // braille, box drawing), not a diagnosis, so prefer the last line with
-    // actual text; p128579 archived two kilobytes of braille as its reason.
+    // classify only unexpected fast exits that failed (non-zero): an agent finishing in under 60s with exit 0 is a healthy success.
+    // a full-screen TUI's last painted line is usually banner art (codex braille, box drawing), so prefer the last line with actual text.
     if exit_code != 0 && ran_ms < 60_000 {
         let snippet = tail
             .lines()
@@ -1664,16 +1440,8 @@ pub(crate) fn classify_silent_exit(
     None
 }
 
-/// Read up to the last `max_bytes` of the pty bytes written *by the current
-/// attempt* (everything from `attempt_start` on), drop NULs, and strip ANSI so
-/// marker matching in [`classify_silent_exit`] sees plain text. Best-effort: an
-/// unreadable/absent log yields an empty string (no diagnostic, never an error).
-///
-/// The anchor matters whenever a session id is relaunched onto its old log
-/// (the coordinator restarts in place; adoption resumes one). Reading the plain
-/// tail then sees the previous attempt's dying words — a `Not logged in` screen
-/// from hours ago — and every fresh attempt is classified as this attempt's
-/// failure before it has painted a single byte.
+/// reads up to the last `max_bytes` of the pty bytes written by the current attempt (from `attempt_start`), drops NULs and strips ANSI so marker matching in [`classify_silent_exit`] sees plain text; an unreadable log yields an empty string.
+/// the anchor matters when a session id is relaunched onto its old log: the plain tail would show the previous attempt's dying words (a `Not logged in` screen from hours ago) and classify every fresh attempt as failed before it painted a byte.
 pub(crate) fn read_attempt_pty_tail_stripped(
     path: &std::path::Path,
     attempt_start: u64,
@@ -1714,26 +1482,20 @@ fn resolved_run_account_environment() -> DirectRunAccountLaunch {
     }
 }
 
-/// The live native activity transport for a session, if the harness has
-/// one. `tm _session` keeps this alive for the session's duration and
-/// tears it down on exit. pi / shell / other harnesses use the PTY
-/// parser and carry [`NativeTransport::None`].
+/// the live native activity transport for a session, if the harness has one: kept alive by `tm _session` for the session and torn down on exit. pi / shell / other harnesses use the PTY parser and carry [`NativeTransport::None`].
 enum NativeTransport {
     None,
-    /// codex — app-server relay for live deltas plus the session JSONL tailer
-    /// for durable activity (`codex_transport.rs`).
+    /// codex: app-server relay for live deltas plus the session JSONL tailer (`codex_transport.rs`).
     Codex {
         relay: CodexAppServer,
         log: CodexSessionLogTransport,
     },
-    /// claude — the hook bridge + a temp `--settings` file to clean up
-    /// (`claude_transport.rs`).
+    /// claude: hook bridge plus a temp `--settings` file to clean up (`claude_transport.rs`).
     Claude {
         bridge: Box<HookBridge>,
         session_id: String,
     },
-    /// isolated claude api worker whose safe mode disables hooks. Its pinned
-    /// transcript is the native activity source.
+    /// isolated claude api worker whose safe mode disables hooks; its pinned transcript is the native activity source.
     ClaudeTranscript(ClaudeTranscriptTransport),
     /// opencode — injected local plugin + capture JSONL tailer.
     OpenCode(OpenCodeTransport),
@@ -1834,29 +1596,15 @@ impl NativeLaunch {
     }
 }
 
-/// Wire the native activity transport for `harness` and return the argv
-/// to actually launch.
+/// wires the native activity transport for `harness` and returns the argv to launch.
+/// - codex: routes the unchanged TUI through the app-server relay for live deltas and tails the session JSONL.
+/// - claude: starts the hook bridge and injects `--settings <json>` as a top-level option, merged with the user's hooks.
+/// - opencode: writes a temp local plugin, merges it into the launch's `OPENCODE_CONFIG_CONTENT` (model preserved) and tails its JSONL capture; the merged value replaces the raw one at spawn.
+/// - grok: tails `updates.jsonl` for interactive TUI wrappers and drops a project-local policy guard hook; configured ACP sessions never reach here.
+/// - agy: tails the conversation sqlite for interactive TUI wrappers and drops a workspace mail plugin registering the held-mail hook; print mode is not launched here.
+/// - pi / shell / other: no native transport; the PTY parser handles activity and the command is unchanged.
 ///
-/// - **codex**: route the unchanged TUI through the app-server relay for live
-///   assistant deltas and tail the Codex session JSONL for durable activity.
-/// - **claude**: start the hook bridge and inject `--settings <json>` as
-///   a top-level option so the Team Machine hook shim is registered (merged
-///   with the user's hooks).
-/// - **opencode**: write a temp local plugin, merge it into the launch's
-///   `OPENCODE_CONFIG_CONTENT` (model preserved, plugin added), and tail its
-///   JSONL capture. The merged value replaces the raw launch value at spawn.
-/// - **grok**: tail Grok's on-disk `updates.jsonl` for interactive TUI
-///   wrappers, and drop a project-local policy guard hook (the TUI runs
-///   its own tools). Configured ACP sessions never reach this function.
-/// - **agy**: tail the conversation sqlite for interactive TUI wrappers and
-///   drop a workspace mail plugin registering the held-mail hook.
-///   Print mode is a different runtime and is not launched here.
-/// - **pi / shell / other**: no native transport — the PTY parser
-///   handles activity. Returns the command unchanged.
-///
-/// A native transport that fails to start is a hard error — Team Machine
-/// must not silently fall back to a degraded lens (`r3-api-spike.md`:
-/// one source per harness, no runtime fallback).
+/// a transport that fails to start is a hard error, with no degraded fallback lens (`r3-api-spike.md`).
 #[allow(clippy::too_many_arguments)]
 fn setup_native_transport(
     harness: Harness,
@@ -1875,9 +1623,7 @@ fn setup_native_transport(
     use std::ffi::OsString;
     match harness {
         Harness::Codex => {
-            // Team Machine policy runs pre-exec as codex's own synchronous
-            // PreToolUse hook (roles.md §4). Injected before the interactive /
-            // non-interactive split so `codex exec` is gated too.
+            // policy runs pre-exec as codex's own synchronous PreToolUse hook (roles.md §4); injected before the interactive / non-interactive split so `codex exec` is gated too.
             let exe = crate::paths::running_binary()
                 .context("failed to resolve the Team Machine binary for the codex policy hook")?;
             if !command_supports_codex_remote(command) {
@@ -1920,9 +1666,7 @@ fn setup_native_transport(
             )
             .context("failed to start the codex app-server relay")?;
             let native_session_id = relay.native_session_id();
-            // a resumed thread's rollout already holds its history; tailing it
-            // from the start restamps every old row as new activity, which the
-            // first-prompt confirmation then mistakes for the prompt's turn.
+            // a resumed thread's rollout already holds its history: tailing from the start would restamp old rows as new activity and fool the first-prompt confirmation.
             let watcher = if let Some((native_session_id, metadata)) = resumed_thread {
                 CodexSessionLogTransport::start_resume(
                     session_id,
@@ -1946,10 +1690,7 @@ fn setup_native_transport(
                 )
                 .context("failed to start the codex session-log watcher")?
             };
-            // `codex --remote` is only the TUI client. The app-server above is
-            // the process that executes tools, so only that backend receives
-            // the policy hook. Giving the hook to the TUI as well makes Codex
-            // stop on a hook-trust dialog before it connects to the backend.
+            // `codex --remote` is only the TUI client; the app-server above executes tools, so only it receives the policy hook (giving it to the TUI stops codex on a hook-trust dialog).
             let mut argv = command.to_vec();
             argv.push(OsString::from("--remote"));
             argv.push(OsString::from(relay.remote_url()));
@@ -2022,10 +1763,7 @@ fn setup_native_transport(
                 GrokSessionLogTransport::start(session_id, child_cwd, provider_env, command, sink)
                     .context("failed to start the grok session-log watcher")?;
             crate::note!("grok activity via updates.jsonl");
-            // the TUI runs tools itself, so it gets the policy guard as a
-            // project-local hook (roles.md §4) — the same trade the pi
-            // guard makes: a guard that can't install is a warning, and an
-            // untrusted folder skips project hooks silently, fail-open.
+            // the TUI runs tools itself, so it gets the policy guard as a project-local hook (roles.md §4), as pi does: a guard that can't install is a warning, and an untrusted folder skips project hooks silently (fail-open).
             let tui_guard = match crate::activity::GrokTuiGuard::install(session_id, child_cwd) {
                 Ok(guard) => {
                     crate::note!("grok policy guard installed");
@@ -2043,11 +1781,7 @@ fn setup_native_transport(
             Ok(NativeLaunch::argv(command.to_vec()))
         }
         Harness::Pi => {
-            // pi has no activity transport (the PTY parser handles its
-            // lens), but it is block-capable — drop the policy guard
-            // extension (roles.md §4). A guard that can't install is a
-            // warning, not fatal: the hook path is fail-open and pi's lens
-            // is unaffected.
+            // pi has no activity transport (the PTY parser handles its lens) but is block-capable: drop the policy guard extension (roles.md §4); a guard that can't install is a warning, not fatal (fail-open).
             match crate::activity::PiGuard::install(child_cwd) {
                 Ok(guard) => {
                     crate::note!("pi policy guard installed");
@@ -2069,9 +1803,7 @@ fn setup_native_transport(
             }
             crate::activity::install_agy_session_hooks(child_cwd)
                 .context("failed to install the agy conversation hook")?;
-            // the shell hook rides a second workspace plugin whose firings read
-            // the hook path agy's children inherit. a session bound to an
-            // execution target must not quietly run its shell here instead.
+            // the shell hook rides a second workspace plugin whose firings read the hook path agy's children inherit; a session bound to an execution target must not quietly run its shell here.
             let mut launch = NativeLaunch::argv(command.to_vec());
             if let Some(hook) = shell_hook {
                 launch
@@ -2087,10 +1819,7 @@ fn setup_native_transport(
         }
         Harness::Muse => {
             let mut launch = NativeLaunch::argv(command.to_vec());
-            // one-shot commands (`exec`) are probe runs Team Machine never
-            // tails, so only interactive sessions get the mail hook and its
-            // bridge; the rest keep the policy hook alone and never claim
-            // held mail.
+            // one-shot commands (`exec`) are probe runs never tailed, so only interactive sessions get the mail hook and bridge; the rest keep the policy hook alone and never claim held mail.
             let mailable = crate::activity::command_supports_muse_session_log(command);
             if crate::activity::command_supports_muse_policy_hook(command) {
                 let exe = crate::paths::running_binary().context(
@@ -2165,18 +1894,14 @@ fn setup_native_transport(
     }
 }
 
-/// Resolve the final launch. Configured runners already encode every product
-/// choice. This layer only keeps the shell-wrapper recursion guard and the
-/// headless Codex protocol guard.
+/// resolves the final launch: configured runners already encode every product choice, so this layer only keeps the shell-wrapper recursion guard and the headless Codex protocol guard.
 fn finalize_launch(harness: Harness, launch: NativeLaunch, headless: bool) -> NativeLaunch {
     finalize_launch_inner(harness, launch, headless, |key| {
         std::env::var_os(key).is_some()
     })
 }
 
-/// Pure core of [`finalize_launch`] (env read hoisted out so it's unit-testable):
-/// apply the resolved command override, if one is in effect, then protocol-only
-/// arguments that do not select model, effort, approval, or sandbox policy.
+/// pure core of [`finalize_launch`] (env read hoisted for unit tests): applies the resolved command override, then protocol-only arguments that do not select model, effort, approval or sandbox policy.
 fn finalize_launch_inner(
     harness: Harness,
     launch: NativeLaunch,
@@ -2184,25 +1909,15 @@ fn finalize_launch_inner(
     ambient_has: impl Fn(&str) -> bool,
 ) -> NativeLaunch {
     let mut launch = apply_headless_protocol_options(harness, launch, headless);
-    // Pass the sentinel to every child whose own argv can resolve a harness
-    // name through the setup-shell PATH shim: the override runs an interactive
-    // shell that re-adds the shim dir, and an agent launch is itself a bare
-    // harness name, so `codex resume <id>` re-entered `tm _session` and the
-    // second PTY layer appended a second `--remote`, which codex rejects.
-    //
-    // A shell session is deliberately excluded. Its child IS the user's shell,
-    // and an agent started inside it must still be wrapped into its own tracked
-    // session; stamping the sentinel there would make that agent invisible to
-    // the bus.
+    // pass the sentinel to every child whose argv can resolve a harness name through the setup-shell PATH shim: the override runs an interactive shell that re-adds the shim dir, so `codex resume <id>` re-entered `tm _session` and the second PTY layer appended a second `--remote`, which codex rejects.
+    // a shell session is excluded: its child is the user's shell, and an agent started inside it must still be wrapped into its own tracked session.
     if !matches!(harness, Harness::Shell | Harness::Other) {
         launch.env.push((
             crate::headless_cli::NO_WRAP_ENV.to_string(),
             std::ffi::OsString::from("1"),
         ));
     }
-    // Agent-spawned sessions must never open an interactive editor on the user's desktop.
-    // Setting GIT_EDITOR=true and GIT_MERGE_AUTOEDIT=no fails safe when a commit message
-    // was not provided via -m instead of popping the user's default GUI editor.
+    // agent-spawned sessions must never open an interactive editor on the user's desktop: GIT_EDITOR=true and GIT_MERGE_AUTOEDIT=no fail safe when no -m message was given.
     if !matches!(harness, Harness::Shell) {
         if !launch.env.iter().any(|(k, _)| k == "GIT_EDITOR") {
             launch
@@ -2216,10 +1931,7 @@ fn finalize_launch_inner(
             ));
         }
     }
-    // nobody is at a headless session or an agent's tool shell to page through
-    // output: a headless `git diff` sat an hour at less's `:` prompt. a human's
-    // interactive shell keeps its pager, and an explicit value always wins,
-    // including a runner's env, which reaches this wrapper as its own env.
+    // nobody pages through output in a headless session or an agent's tool shell (a headless `git diff` sat an hour at less's `:` prompt); a human's interactive shell keeps its pager and an explicit value always wins, including a runner's env.
     if headless || !matches!(harness, Harness::Shell) {
         for key in ["GIT_PAGER", "PAGER"] {
             if !launch.env.iter().any(|(k, _)| k == key) && !ambient_has(key) {
@@ -2229,13 +1941,7 @@ fn finalize_launch_inner(
             }
         }
     }
-    // Every Muse run Team Machine starts must use the file credential backend:
-    // the macOS keychain holds one Meta credential per user, so the default
-    // backend migrates a profile's token into that shared item and silently
-    // makes every profile the same account (see `accounts::muse_profile_env`).
-    // Account-routed launches carry the pin from their account env; this closes
-    // the bare `_session --harness muse` path, which had no account and ran the
-    // real binary on whatever backend the caller had.
+    // every Muse run must use the file credential backend: the macOS keychain holds one Meta credential per user, so the default backend migrates a profile's token into that shared item and makes every profile the same account (see `accounts::muse_profile_env`). account-routed launches carry the pin; this closes the bare `_session --harness muse` path.
     if harness == Harness::Muse {
         launch
             .env
@@ -2273,11 +1979,7 @@ fn apply_headless_protocol_options(
     NativeLaunch { argv, env }
 }
 
-/// Append launch-plan env to the child env, except keys the native transport
-/// already rewrote: those hold a merged value (opencode's config with the
-/// capture plugin added) that the raw launch value must not clobber. Only
-/// transport keys are skipped — finalize defaults like `GIT_EDITOR` still
-/// lose to an explicit launch value.
+/// appends launch-plan env to the child env, except keys the native transport rewrote (opencode's config with the capture plugin) which the raw launch value must not clobber; finalize defaults like `GIT_EDITOR` still lose to an explicit launch value.
 fn append_account_env(
     launch_env: &mut Vec<(String, std::ffi::OsString)>,
     transport_keys: &[String],
@@ -2309,18 +2011,11 @@ fn validate_claude_provider_env(harness: Harness) -> Result<()> {
         return Ok(());
     }
 
-    // Non-Anthropic provider env reached us without the explicit marker. This is
-    // a leak from a stale parent (commonly an old in-memory daemon whose `spawn`
-    // path predates `apply_spawn_provider_env`). Scrub here so claude launches
-    // cleanly on its OAuth account instead of refusing the spawn outright —
-    // refusing the spawn cascades into the coordinator failing to dispatch any
-    // claude work until it's restarted, and we hit exactly that.
+    // non-Anthropic provider env reached us without the explicit marker, a leak from a stale parent (an old daemon whose `spawn` predates `apply_spawn_provider_env`): scrub it so claude launches on its OAuth account rather than refusing the spawn, which would stall every claude dispatch.
     crate::tm_eprintln!(
         "warning: scrubbing leaked non-Anthropic provider env from claude launch (ANTHROPIC_BASE_URL={base_url}); set EXPLICIT_PROVIDER_ENV_MARKER on the spawn to keep it"
     );
-    // SAFETY: `tm _session` mutates env serially before the PTY child execs;
-    // tests serialize the same call via `machine::ENV_LOCK`. We only remove a
-    // fixed set of provider keys, and the child inherits env from this process.
+    // SAFETY: `tm _session` mutates env serially before the PTY child execs; tests serialize via `machine::ENV_LOCK`; only a fixed set of provider keys is removed.
     unsafe {
         for key in session::PROVIDER_ENV_KEYS {
             std::env::remove_var(key);
@@ -2430,45 +2125,14 @@ fn codex_option_kind(arg: &str) -> Option<CodexOptionKind> {
     }
 }
 
-/// How long codex waits for one `_policy-check` verdict. The probe is a short
-/// local process (measured ~8.5 ms), so this only bounds a pathological stall;
-/// codex treats a timeout as a failed hook and lets the tool run, matching the
-/// fail-open contract every other Team Machine hook surface has.
+/// how long codex waits for one `_policy-check` verdict: the probe is a short local process (~8.5 ms), so this only bounds a pathological stall; codex treats a timeout as a failed hook and runs the tool, the fail-open contract of every hook surface.
 const CODEX_POLICY_HOOK_TIMEOUT_SECS: i64 = tm_policy::hooks::PROVIDER_WATCHDOG_SECS as i64;
 
-/// Inject Team Machine's policy gate into a codex argv as global options, ahead
-/// of any subcommand, so the interactive TUI (through the app-server relay) and
-/// `codex exec` are gated by the same rules.
-///
-/// Codex will not run a hook that arrived through session flags until its
-/// normalized hash is trusted. Register the exact hash beside Team Machine's
-/// hook in the same session config. This trusts only the injected policy hook
-/// and avoids both the startup review prompt and the blanket
-/// `--dangerously-bypass-hook-trust` flag. The blanket flag stopped suppressing
-/// the review prompt for remote app-server launches in codex 0.148.
-///
-/// Every wrapped codex session gets it, with a human at the keyboard or not
-/// (owner instruction, 2026-08-18). The gate is on the model's tool calls, never
-/// on what the human types in their own shell, and the rules it enforces are the
-/// destructive ones: `git reset`, `git stash`, `git clean -f`, `git checkout .`,
-/// `rm -rf`, force-push, `pkill -f`. The three workers that ran a banned `git
-/// stash` had that ban in their loaded context and ran it anyway, which is the
-/// argument for enforcing rather than instructing.
-///
-/// These are codex CLI options, so an argv that is not the codex CLI (a custom
-/// a configured wrapper, a test double) is left alone for the same
-/// reason `command_supports_codex_remote` and the headless update-check option
-/// check the argv rather than the declared harness.
-///
-/// **The registration has to land in the config scope the process that runs the
-/// tools will read, and codex has two.** A subcommand's `-c` REPLACES the
-/// root's rather than merging: measured on codex 0.147, `codex -c HOOK exec -c
-/// model_reasoning_effort=low <prompt>` runs the guarded command with the hook
-/// never firing, while moving only the `-c HOOK` after `exec` blocks it. So a
-/// relay launch registers globally, which is the position
-/// `codex_app_server_config` forwards into the backend app-server that actually
-/// executes its tools, and a subcommand launch registers after the subcommand,
-/// where codex executes them itself.
+/// injects the policy gate into a codex argv as global options ahead of any subcommand, so the interactive TUI (through the app-server relay) and `codex exec` follow the same rules.
+/// codex will not run a hook from session flags until its normalized hash is trusted: register the exact hash beside the hook in the same session config, which trusts only the injected hook and avoids the review prompt and the blanket `--dangerously-bypass-hook-trust` (which stopped suppressing the prompt for remote app-server launches in codex 0.148).
+/// every wrapped codex session gets it, human or not. the gate is on the model's tool calls, never on what a human types in their own shell, and enforces the destructive rules (`git reset`, `git stash`, `git clean -f`, `git checkout .`, `rm -rf`, force-push, `pkill -f`): instruction alone was ignored by workers that had the ban in context.
+/// these are codex CLI options, so a non-codex argv (a configured wrapper, a test double) is left alone, as `command_supports_codex_remote` checks the argv rather than the declared harness.
+/// the registration must land in the config scope of the process that runs the tools, and codex has two: a subcommand's `-c` replaces the root's rather than merging (codex 0.147: `codex -c HOOK exec -c model_reasoning_effort=low <prompt>` never fires the hook). a relay launch registers globally, which `codex_app_server_config` forwards into the backend app-server executing tools; a subcommand launch registers after the subcommand.
 fn codex_argv_with_policy_hook(
     command: &[std::ffi::OsString],
     exe: &std::path::Path,
@@ -2491,15 +2155,10 @@ fn codex_argv_with_policy_hook(
     argv
 }
 
-/// codex subcommands that run a model agent locally, so their tool calls are
-/// worth gating and their own `-c` scope is the one that counts. Every other
-/// subcommand (`login`, `mcp`, `doctor`, `completion`, …) runs no model tools,
-/// and several reject these options outright, so injecting there would break
-/// the launch for nothing.
+/// codex subcommands that run a model agent locally: their tool calls are worth gating and their own `-c` scope counts. other subcommands (`login`, `mcp`, `doctor`, `completion`, ...) run no model tools and several reject these options.
 const CODEX_AGENT_SUBCOMMANDS: &[&str] = &["exec", "e", "review"];
 
-/// Where to register the policy hook in a codex argv, or `None` when this
-/// launch runs no model tools and needs no gate.
+/// where to register the policy hook in a codex argv, or `None` when the launch runs no model tools.
 fn codex_policy_hook_index(command: &[std::ffi::OsString]) -> Option<usize> {
     match codex_launch(command) {
         CodexLaunch::Interactive => Some(1),
@@ -2509,8 +2168,7 @@ fn codex_policy_hook_index(command: &[std::ffi::OsString]) -> Option<usize> {
                 .contains(&name.as_ref())
                 .then_some(index + 1)
         }
-        // never silently: an argv this walk cannot classify is exactly the
-        // shape that would go ungated without anyone noticing.
+        // never silently: an argv this walk cannot classify is the shape that would go ungated unnoticed.
         CodexLaunch::Unparsed => {
             crate::note!("codex policy hook skipped: could not classify the launch argv");
             None
@@ -2518,10 +2176,7 @@ fn codex_policy_hook_index(command: &[std::ffi::OsString]) -> Option<usize> {
     }
 }
 
-/// The `-c` value registering the policy hook. Deliberately carries no
-/// `matcher`, so every tool codex routes through the hook path reaches the
-/// policy and the rules decide what they apply to — the same matcher-less shape
-/// the claude settings shim registers.
+/// the `-c` value registering the policy hook; carries no `matcher`, so every tool codex routes through the hook path reaches the policy, as in the claude settings shim.
 fn codex_policy_hook_config(exe: &std::path::Path, shell_hook: Option<&std::path::Path>) -> String {
     let policy = format!(
         "{} _policy-check --codex-hook",
@@ -2534,9 +2189,7 @@ fn codex_policy_hook_config(exe: &std::path::Path, shell_hook: Option<&std::path
     let mut groups = Vec::new();
     let mut state = toml::Table::new();
     for (index, command) in commands.enumerate() {
-        // Codex hashes the normalized TOML hook identity after converting it to
-        // canonical JSON. Optional fields disappear during TOML serialization;
-        // `async = false` remains as the normalized default.
+        // codex hashes the normalized TOML hook identity after converting it to canonical JSON: optional fields disappear in TOML serialization and `async = false` remains as the default.
         let identity = serde_json::json!({
             "event_name": "pre_tool_use",
             "hooks": [{
@@ -2575,12 +2228,7 @@ fn codex_policy_hook_config(exe: &std::path::Path, shell_hook: Option<&std::path
     format!("hooks={}", toml::Value::Table(hooks))
 }
 
-/// Keep the backend app-server on the same config layer as its remote TUI.
-///
-/// `codex --remote` is only a client. Team Machine starts the app-server itself, so
-/// process-level config flags otherwise affect the TUI but never the process
-/// that builds tool sandboxes. Forward only flags accepted by `codex
-/// app-server`; thread-level choices such as model and cwd travel over RPC.
+/// keeps the backend app-server on the same config layer as its remote TUI: `codex --remote` is only a client and Team Machine starts the app-server itself, so process-level config flags would otherwise miss the process that builds tool sandboxes. forwards only flags `codex app-server` accepts; model and cwd travel over RPC.
 fn codex_app_server_config(
     command: &[std::ffi::OsString],
     policy_exe: &std::path::Path,
@@ -2661,15 +2309,7 @@ fn codex_app_server_config(
     (forwarded, permission_profile)
 }
 
-/// Codex refuses permission overrides on a `resume` or `fork` that runs
-/// through `--remote` ("Permission overrides are not supported when resuming a
-/// remote task"), whether they arrive as flags or as session `-c` config, so
-/// the TUI argv carries neither. A remote TUI leaves the thread/resume frame's
-/// permission fields empty and the app-server fills them from its own config,
-/// so the flags move to the backend argv as the equivalent `-c` config, which
-/// [`codex_app_server_config`] forwards. Without it the resumed tools run
-/// sandboxed: the daemon socket stays unreachable and every actor check
-/// reports a revoked grant. Returns the TUI argv and the backend argv.
+/// codex refuses permission overrides on a `resume` or `fork` run through `--remote`, as flags or session `-c` config, so the TUI argv carries neither; the remote TUI leaves the resume frame's permission fields empty and the app-server fills them from its own config. the flags move to the backend argv as `-c` config, which [`codex_app_server_config`] forwards; without it resumed tools run sandboxed, the daemon socket is unreachable and every actor check reports a revoked grant. returns the TUI argv and the backend argv.
 fn codex_resume_permission_flags_as_config(
     command: &[std::ffi::OsString],
 ) -> (Vec<std::ffi::OsString>, Vec<std::ffi::OsString>) {
@@ -2685,9 +2325,7 @@ fn codex_resume_permission_flags_as_config(
     let mut argv = Vec::with_capacity(command.len());
     let mut config = Vec::new();
     let mut set = |key: &str, value: &str| {
-        // a valueless flag means the original argv was already malformed
-        // (codex itself would reject it), so emit nothing rather than an
-        // invalid override that breaks the resume.
+        // a valueless flag means the original argv was malformed (codex would reject it): emit nothing rather than an invalid override.
         if !value.trim().is_empty() {
             config.push(std::ffi::OsString::from("-c"));
             config.push(std::ffi::OsString::from(format!("{key}=\"{value}\"")));
@@ -2754,12 +2392,9 @@ fn codex_resume_permission_flags_as_config(
 
 /// What kind of codex launch an argv describes.
 enum CodexLaunch {
-    /// The interactive TUI, with or without a prompt positional. `resume` and
-    /// `fork` land here too: they accept `--remote`, so they run through the
-    /// app-server relay like a bare launch.
+    /// the interactive TUI, with or without a prompt positional; `resume` and `fork` accept `--remote` and run through the relay like a bare launch.
     Interactive,
-    /// A subcommand at this argv index. Rejects `--remote`, so codex runs the
-    /// tools itself instead of through Team Machine's relay.
+    /// a subcommand at this argv index; it rejects `--remote`, so codex runs tools itself instead of through the relay.
     Subcommand(usize),
     /// `--help`, `--version`, or an argv this walk cannot classify.
     Unparsed,
@@ -2811,9 +2446,7 @@ fn codex_first_positional(command: &[std::ffi::OsString]) -> Result<Option<usize
     Ok(None)
 }
 
-/// Classify a codex argv. One walk answers both questions Team Machine asks of
-/// it: whether the launch takes `--remote`, and where the launch's own config
-/// overrides live.
+/// classifies a codex argv in one walk: whether the launch takes `--remote`, and where its config overrides live.
 fn codex_launch(command: &[std::ffi::OsString]) -> CodexLaunch {
     let index = match codex_first_positional(command) {
         Err(()) => return CodexLaunch::Unparsed,
@@ -2821,9 +2454,7 @@ fn codex_launch(command: &[std::ffi::OsString]) -> CodexLaunch {
         Ok(Some(index)) => index,
     };
     let arg = command[index].to_string_lossy();
-    // Keep this synchronized with Codex's root clap Subcommand enum,
-    // including hidden aliases that reject --remote. Unknown positionals
-    // are prompts because `codex [OPTIONS] [PROMPT]` is the primary TUI.
+    // keep in sync with codex's root clap Subcommand enum, including hidden aliases that reject --remote; unknown positionals are prompts because `codex [OPTIONS] [PROMPT]` is the primary TUI.
     if matches!(
         arg.as_ref(),
         "exec"
@@ -2862,9 +2493,7 @@ fn codex_launch(command: &[std::ffi::OsString]) -> CodexLaunch {
     }
 }
 
-/// codex exposes `--remote` only for its interactive TUI, including
-/// `resume`/`fork`. Non-interactive subcommands reject it, so they launch on
-/// their own CLI path without the app-server relay.
+/// codex exposes `--remote` only for its interactive TUI (including `resume`/`fork`); non-interactive subcommands reject it and launch on their own CLI path without the relay.
 fn command_supports_codex_remote(command: &[std::ffi::OsString]) -> bool {
     Harness::detect(command) == Harness::Codex
         && matches!(codex_launch(command), CodexLaunch::Interactive)
@@ -2931,13 +2560,7 @@ fn pi_command_has_session_control(command: &[std::ffi::OsString]) -> bool {
     })
 }
 
-/// Refuse an automatic reboot-recovery adoption that went stale between
-/// dispatch and record creation: the lane finished, exited, or was
-/// desired-stopped while its resume was in flight, so adopting would
-/// recreate a running record and clear the finish. Only recovery launches
-/// carry the marker env; explicit manual resumes pass through untouched with
-/// their existing semantics. Reads the live record raw, before any archiving
-/// load can finalize it, and runs before any record is written.
+/// refuses an automatic reboot-recovery adoption that went stale between dispatch and record creation (the lane finished, exited or was desired-stopped), since adopting would recreate a running record and clear the finish. only recovery launches carry the marker env; manual resumes pass through. reads the live record raw, before any archiving load can finalize it, and runs before any record is written.
 fn refuse_stale_recovery_adoption(session_id: &str) -> Result<()> {
     if std::env::var_os(crate::startup_recovery::RECOVERY_AUTO_RESUME_ENV).is_none() {
         return Ok(());
@@ -2947,11 +2570,7 @@ fn refuse_stale_recovery_adoption(session_id: &str) -> Result<()> {
     crate::startup_recovery::refuse_stale_auto_adoption(&record)
 }
 
-/// Resolve the Team Machine session id to *adopt* (continue) for this launch, or
-/// `None` to mint a fresh one. An explicit id (passed by `resume`) wins and
-/// replaces the derived scope with the record's scope; otherwise, if the command
-/// is a harness-native resume, map the native id it names back to the Team Machine session that owns that conversation. One
-/// mechanism, two id-sources — there is no separate "fresh vs continue" fork.
+/// resolves the Team Machine session id to adopt (continue), or `None` to mint a fresh one. an explicit id from `resume` wins and replaces the derived scope with the record's scope; otherwise a harness-native resume maps the native id it names back to the session that owns that conversation.
 fn resolve_adopt_id(
     explicit: Option<&str>,
     harness: Harness,
@@ -2983,9 +2602,7 @@ fn resolve_adopt_id(
         {
             bail!("session {id} adoption requires an explicit native resume id");
         }
-        // an explicit resume continues the recorded timeline even when moving
-        // its checkout changed the scope derived from cwd. keep every record
-        // and artifact write in that timeline's original scope.
+        // an explicit resume continues the recorded timeline even when moving its checkout changed the scope derived from cwd: keep every record and artifact write in the original scope.
         *scope = record.scope;
         return Ok(Some(id.to_string()));
     }
@@ -2995,11 +2612,7 @@ fn resolve_adopt_id(
     let Some(prior) = find_exited_by_native_id(scope, &native) else {
         return Ok(None);
     };
-    // a finished lane stays finished. an implicit harness-native resume (a
-    // shell re-running `codex resume <native>`) rewrote the record with
-    // `finished_at_ms: None`, which re-armed the idle nudge and re-fired
-    // finish in a loop. refuse instead of reviving; explicit `tm session resume <id>`
-    // remains the deliberate revive path.
+    // a finished lane stays finished: an implicit harness-native resume (a shell re-running `codex resume <native>`) rewrote the record with `finished_at_ms: None`, re-arming the idle nudge and re-firing finish in a loop. refuse instead; explicit `tm session resume <id>` remains the deliberate revive path.
     if prior.finished_at_ms.is_some() {
         bail!(
             "session {} already finished; a harness-native resume will not revive it — use `tm session resume {}` to deliberately resume it, or start fresh",
@@ -3010,18 +2623,12 @@ fn resolve_adopt_id(
     Ok(Some(prior.id))
 }
 
-/// The harness-native session id a resume command names, if any. Only the
-/// explicit-id forms map to a specific session; "resume the most recent"
-/// shorthands (`claude --continue`, `codex resume --last`) carry no id and
-/// return `None` — we can't know which session they'll land on.
+/// the harness-native session id a resume command names, if any: only explicit-id forms map to a session; "resume the most recent" shorthands (`claude --continue`, `codex resume --last`) carry no id and return `None`.
 fn extract_native_resume_id(harness: Harness, command: &[std::ffi::OsString]) -> Option<String> {
     harness.native_resume_id(command)
 }
 
-/// The most-recent exited session in `scope` whose harness-native id matches
-/// `native`, or `None`. Lets a launch that resumes a harness conversation
-/// directly continue the right Team Machine timeline. The caller refuses
-/// finished matches instead of adopting them (see `resolve_adopt_id`).
+/// the most recent exited session in `scope` whose harness-native id matches `native`, so a launch resuming a harness conversation continues the right timeline; the caller refuses finished matches (see `resolve_adopt_id`).
 fn find_exited_by_native_id(scope: &str, native: &str) -> Option<session::SessionRecord> {
     let filter = session::ScopeFilter {
         scope: Some(scope),
@@ -3030,9 +2637,7 @@ fn find_exited_by_native_id(scope: &str, native: &str) -> Option<session::Sessio
     };
     let mut records = session::list_records(filter).ok()?;
     records.sort_by_key(|record| std::cmp::Reverse(record.last_state_change_ms));
-    // a run with a committed successor is retired: its native thread now
-    // belongs to the agent's later runs, so resuming it starts a new run
-    // rather than reviving the superseded one beside its successor.
+    // a run with a committed successor is retired: its native thread belongs to later runs, so resuming starts a new run instead of reviving the superseded one.
     records.into_iter().find(|record| {
         !session::is_record_live(record)
             && record.successor_id.is_none()
@@ -3045,16 +2650,8 @@ const SESSION_TERM_GRACE_SECS: u64 = 10;
 const SESSION_KILL_SETTLE_SECS: u64 = 1;
 const SESSION_OWNERSHIP_DISCOVERY_GRACE: Duration = Duration::from_millis(250);
 
-/// Worst-case wall clock for the whole graceful teardown ladder
-/// (`shutdown_session_processes` / `shutdown_unix_target`: HUP grace, TERM
-/// grace, kill settle) plus the finalize grace a wrapper spends afterwards.
-///
-/// Anything that waits on a teardown *through the daemon* has to allow for
-/// this, and it must be derived from the graces rather than picked by hand —
-/// a caller with its own shorter constant asserts a bound the engine does not
-/// have, which is how a remote `tm stop` came to expire its ack deadline every
-/// single time (its owner's local stop measures ~11.5s) and report a timeout
-/// for a stop that was working.
+/// worst-case wall clock for the whole graceful teardown ladder (`shutdown_session_processes` / `shutdown_unix_target`: HUP grace, TERM grace, kill settle) plus the finalize grace a wrapper spends afterwards.
+/// anything waiting on a teardown through the daemon must allow for this, derived from the graces rather than picked by hand: a caller with a shorter constant made a remote `tm stop` expire its ack deadline every time (a local stop measures ~11.5s) and report a timeout for a working stop.
 pub(crate) const SESSION_TEARDOWN_WORST_CASE: Duration = Duration::from_secs(
     SESSION_HUP_GRACE_SECS
         + SESSION_TERM_GRACE_SECS
@@ -3063,18 +2660,10 @@ pub(crate) const SESSION_TEARDOWN_WORST_CASE: Duration = Duration::from_secs(
         + 5,
 );
 
-/// worst case for a remote guardian to finish cleanup after SIGTERM: the sum
-/// of its finite phase allowances in `remote-process-guardian.ts`
-/// (docs/execution-policy.md): discovery, CONT and TERM 3s each, the 15s TERM
-/// grace plus its final census 3s, KILL 3s, reap 8s, containers 60s under one
-/// deadline, restoration 3s and receipt 3s. change them together.
+/// worst case for a remote guardian to finish cleanup after SIGTERM: the sum of its finite phase allowances in `remote-process-guardian.ts` (docs/execution-policy.md): discovery, CONT and TERM 3s each, the 15s TERM grace plus its final census 3s, KILL 3s, reap 8s, containers 60s under one deadline, restoration 3s and receipt 3s. change them together.
 const GUARDIAN_CLEANUP_BUDGET: Duration = Duration::from_secs(3 * 3 + 15 + 3 + 3 + 8 + 60 + 3 + 3);
 
-/// how long the peers of an exited session leader get after SIGTERM before
-/// SIGKILL. a remote guardian is one, and a kill before its receipt leaves
-/// containers and the run's accounting unfinished, so the grace is the
-/// guardian's own bound plus a margin, never a number picked by hand. peers
-/// that exit sooner end the wait early.
+/// how long the peers of an exited session leader get after SIGTERM before SIGKILL. a remote guardian is one, and a kill before its receipt leaves containers and the run's accounting unfinished, so it is the guardian's bound plus a margin; peers that exit sooner end the wait early.
 pub(crate) const SESSION_PEER_GRACE: Duration =
     Duration::from_secs(GUARDIAN_CLEANUP_BUDGET.as_secs() + 10);
 
@@ -3144,10 +2733,7 @@ pub(crate) struct ProcLink {
     pub uid: u32,
 }
 
-/// every visible process's parent, group and owner, read from the kernel.
-/// `ps` reads each process's arguments and can block for minutes behind one
-/// wedged process; this census reads only BSD process records, so a stalled
-/// process cannot hold up a cancellation or session teardown.
+/// every visible process's parent, group and owner, read from the kernel: `ps` reads each process's arguments and can block for minutes behind one wedged process, while this census reads only BSD process records.
 #[cfg(target_os = "macos")]
 fn process_links() -> Result<Vec<ProcLink>> {
     Ok(
@@ -3195,10 +2781,7 @@ fn process_links() -> Result<Vec<ProcLink>> {
     bail!("process census is unsupported on this platform")
 }
 
-/// the members of the tree rooted at `root` in one census snapshot: `root`
-/// itself and everything descending from it through parent links. pure over
-/// the snapshot so the ownership edge is unit-testable without spawning. a
-/// root missing from the snapshot (already dead and reaped) owns nothing.
+/// the members of the tree rooted at `root` in one census snapshot: `root` and everything descending from it through parent links; pure over the snapshot so the ownership edge is unit-testable. a root missing from the snapshot owns nothing.
 #[cfg(unix)]
 pub(crate) fn owned_tree_members(root: u32, rows: &[ProcLink]) -> Vec<ProcLink> {
     let by_pid: HashMap<u32, &ProcLink> = rows.iter().map(|row| (row.pid, row)).collect();
@@ -3242,14 +2825,7 @@ pub(crate) struct WindowProc {
     pub start_ms: u64,
 }
 
-/// processes a window command owns in one census snapshot.
-///
-/// a row is owned when it shares the root's uid and either descends from the
-/// root through parent links, or its session id is a descendant that leads
-/// that session and its working directory is that leader's or the root's.
-/// the directory check is what makes session membership evidence: the root's
-/// own login session is not a session it leads. a root missing from the
-/// snapshot owns nothing.
+/// processes a window command owns in one census snapshot: a row is owned when it shares the root's uid and either descends from the root through parent links, or its session id is a descendant that leads that session and whose working directory is that leader's or the root's (the root's own login session is not a session it leads). a root missing from the snapshot owns nothing.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn anchored_window_members(root: u32, rows: &[WindowProc]) -> Vec<(u32, u64)> {
     if root <= 1 {
@@ -3312,13 +2888,7 @@ fn window_tree(root: u32, rows: &[WindowProc]) -> HashSet<u32> {
     seen
 }
 
-/// the window command's current descendants, anchored on `known_start_ms`.
-///
-/// session and directory reads happen only for a descendant that leads its
-/// own session and for processes in that session. a changed root authorizes
-/// no result. the caller keeps identities from earlier samples: a double-fork
-/// exits the session leader before timeout, and the grandchild's parent is
-/// then pid 1, so this snapshot alone no longer contains the link.
+/// the window command's current descendants, anchored on `known_start_ms`. session and directory reads happen only for a descendant that leads its own session and for processes in that session; a changed root authorizes no result. the caller keeps identities from earlier samples: a double-fork exits the session leader before timeout and the grandchild's parent is then pid 1, so one snapshot no longer contains the link.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn anchored_window_processes(root: u32, known_start_ms: u64) -> Option<Vec<(u32, u64)>> {
     if root <= 1 || crate::windows::process_started_ms(root) != Some(known_start_ms) {
@@ -3338,7 +2908,6 @@ pub(crate) fn anchored_window_processes(root: u32, known_start_ms: u64) -> Optio
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn annotate_window_rows(root: u32, rows: &mut [WindowProc]) {
-    // window_proc_rows already read every row's session id.
     let tree = window_tree(root, rows);
     let leaders: HashSet<u32> = rows
         .iter()
@@ -3435,9 +3004,7 @@ fn window_proc_rows() -> Vec<WindowProc> {
 #[cfg(target_os = "linux")]
 fn window_proc_rows() -> Vec<WindowProc> {
     use std::os::unix::fs::MetadataExt;
-    // a held window runs this census every 400ms over every process on the
-    // host, so each pid costs one stat read: ppid, session and start time all
-    // come from it (start in clock ticks, as process_started_ms reads it).
+    // a held window runs this census every 400ms over every process on the host, so each pid costs one stat read for ppid, session and start time (start in clock ticks, as process_started_ms reads it).
     // safety: plain uid query on this process.
     let own_uid = unsafe { libc::getuid() };
     crate::process_env::all_pids()
@@ -3468,10 +3035,7 @@ fn window_proc_rows() -> Vec<WindowProc> {
     Vec::new()
 }
 
-/// watches a window command for forks and remembers each child's kernel start
-/// time. a double-fork exits the intermediate before the next census, and the
-/// grandchild's parent is then pid 1, so the timeout walk has nothing to
-/// follow unless the fork itself was recorded.
+/// watches a window command for forks and remembers each child's kernel start time: a double-fork exits the intermediate before the next census and the grandchild's parent is then pid 1, so the timeout walk has nothing to follow unless the fork was recorded.
 pub(crate) struct ForkWatch {
     stop_write: Option<i32>,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -3494,9 +3058,7 @@ impl ForkWatch {
             .is_some_and(|thread| !thread.is_finished())
     }
 
-    /// one last child listing, then the caller can signal the remembered set.
-    /// the join is bounded: a directory read stuck on a wedged mount must not
-    /// keep the timeout from signaling identities already recorded.
+    /// one last child listing, then the caller can signal the remembered set. the join is bounded: a directory read stuck on a wedged mount must not keep the timeout from signaling recorded identities.
     pub(crate) fn stop(&mut self) {
         if let Some(flag) = &self.stop_flag {
             flag.store(true, Ordering::Release);
@@ -3550,15 +3112,11 @@ pub(crate) fn cloexec_pipe() -> Option<(i32, i32)> {
     Some((fds[0], fds[1]))
 }
 
-/// fd the hold shell reads before it execs the real command. the shell line
-/// below names this same number.
+/// fd the hold shell reads before it execs the real command; the shell line below names this number.
 #[cfg(target_os = "macos")]
 pub(crate) const FORK_WATCH_HOLD_FD: libc::c_int = 253;
 
-/// move the hold pipe's read end onto [`FORK_WATCH_HOLD_FD`] and keep it
-/// across exec. async-signal-safe and does not block: `Command::spawn` waits
-/// until exec, so a `pre_exec` that reads this pipe never lets spawn return,
-/// and the parent never closes the write end.
+/// move the hold pipe's read end onto [`FORK_WATCH_HOLD_FD`] and keep it across exec. async-signal-safe and non-blocking: `Command::spawn` waits until exec, so a `pre_exec` that read the pipe would never let spawn return.
 #[cfg(target_os = "macos")]
 pub(crate) fn adopt_fork_watch_hold(reader: i32, writer: i32) -> io::Result<()> {
     unsafe {
@@ -3580,11 +3138,7 @@ pub(crate) fn adopt_fork_watch_hold(reader: i32, writer: i32) -> io::Result<()> 
     Ok(())
 }
 
-/// `/bin/sh` execs first and blocks on [`FORK_WATCH_HOLD_FD`]. closing the
-/// returned write end lets the shell exec `program`. the pid stays the same,
-/// so a fork watch armed on the shell sees the command's forks. the pipe's
-/// read end stays open in the parent until the caller closes it; only the
-/// write end keeps the shell waiting.
+/// `/bin/sh` execs first and blocks on [`FORK_WATCH_HOLD_FD`]; closing the returned write end lets the shell exec `program` with the same pid, so a fork watch armed on the shell sees the command's forks. the read end stays open in the parent until the caller closes it.
 #[cfg(target_os = "macos")]
 pub(crate) fn command_with_fork_watch_hold<S: AsRef<std::ffi::OsStr>>(
     program: &std::ffi::OsStr,
@@ -3649,8 +3203,7 @@ fn child_pids(pid: u32) -> Vec<u32> {
             return Vec::new();
         }
         let count = count as usize;
-        // a short buffer reports how many pids exist. the filled prefix is
-        // still the children that fit; stop growing past 4096.
+        // a short buffer reports how many pids exist; the filled prefix is still the children that fit, so stop growing past 4096.
         if count > buf.len() {
             if cap >= 4096 {
                 return buf
@@ -3709,10 +3262,7 @@ fn leader_sid_still_names(pid: u32, start: u64) -> bool {
     }
 }
 
-/// children of remembered processes, plus processes in a descendant session
-/// whose working directory is that leader's or the root's. parent and session
-/// links are the evidence; the directory keeps a reused session id from
-/// adopting an unrelated process.
+/// children of remembered processes, plus processes in a descendant session whose working directory is that leader's or the root's: parent and session links are the evidence, and the directory keeps a reused session id from adopting an unrelated process.
 #[cfg(target_os = "macos")]
 fn record_forked_descendants(
     root: u32,
@@ -3733,27 +3283,20 @@ fn record_forked_descendants(
             .flatten()
             .map(|info| crate::windows::bsdinfo_started_ms(&info));
         if start == 0 {
-            // a pid-only leader from an unreaped child: still evidence while
-            // the pid names no live process, void once the pid is reused.
+            // a pid-only leader from an unreaped child: evidence while the pid names no live process, void once reused.
             if current.is_none() {
                 leaders.push(pid);
             }
             continue;
         }
         if current != Some(start) {
-            // a recorded descendant that exited keeps its session as
-            // evidence: its reparented members still name this pid as their
-            // session, and the sweep below skips the pid if it was reused.
-            // without this an intermediate reaped between listings drops its
-            // grandchild from the timeout set.
+            // a recorded descendant that exited keeps its session as evidence: reparented members still name this pid as their session (the sweep skips the pid if reused), and without it an intermediate reaped between listings drops its grandchild from the timeout set.
             if current.is_none() {
                 leaders.push(pid);
             }
             continue;
         }
-        // a descendant can call setsid after the fork that first recorded it.
-        // the session it then leads is evidence for children that have already
-        // been reparented, as long as this pid still has the captured start.
+        // a descendant can call setsid after the fork that first recorded it; the session it then leads is evidence for already-reparented children while this pid still has the captured start.
         if process_sid(pid) == Some(pid) {
             leaders.push(pid);
         }
@@ -3767,11 +3310,7 @@ fn record_forked_descendants(
                 continue;
             }
             let Some(&child_start) = child_starts.get(&child) else {
-                // an unreaped zombie child: still ours by the parent link, but
-                // with no start record to read. remember the pid so the
-                // session sweep below can still find the grandchildren it left
-                // behind once they reparent. a zero start never authorizes a
-                // signal; the sweep skips the pid if it is ever reused.
+                // an unreaped zombie child is still ours by parent link but has no start record: remember the pid so the session sweep can find the grandchildren it left once they reparent. a zero start never authorizes a signal.
                 if !known.iter().any(|(known_pid, _)| *known_pid == child) {
                     known.push((child, 0));
                 }
@@ -3790,9 +3329,7 @@ fn record_forked_descendants(
             }
         }
     }
-    // publish the parent-link identities before the session sweep. the sweep
-    // reads every working directory in that session, and a stuck vnode must
-    // not hide the children already listed.
+    // publish parent-link identities before the session sweep: the sweep reads every working directory in that session, and a stuck vnode must not hide children already listed.
     {
         let mut map = anchored.lock().unwrap_or_else(|err| err.into_inner());
         for &(pid, start) in known.iter() {
@@ -3857,9 +3394,7 @@ fn record_forked_descendants(
     }
 }
 
-/// block in `kevent` until `root` forks or exits. `anchored` collects every
-/// child whose start time was read while the parent link or the descendant
-/// session still identified it.
+/// blocks in `kevent` until `root` forks or exits; `anchored` collects every child whose start time was read while the parent link or descendant session still identified it.
 #[cfg(target_os = "macos")]
 pub(crate) fn arm_fork_watch(root: u32, anchored: Arc<Mutex<HashMap<u32, u64>>>) -> ForkWatch {
     if root <= 1 {
@@ -3883,9 +3418,7 @@ pub(crate) fn arm_fork_watch(root: u32, anchored: Arc<Mutex<HashMap<u32, u64>>>)
     let spawned = thread::Builder::new()
         .name("window-fork-watch".into())
         .spawn(move || {
-            // the watch lists children when a fork wakes it; a late wakeup
-            // finds the intermediate already reaped and loses the reparented
-            // grandchild. run interactive so the fork notice preempts promptly.
+            // the watch lists children when a fork wakes it; a late wakeup finds the intermediate already reaped and loses the grandchild, so run interactive so the fork notice preempts promptly.
             // safety: qos change on this thread only; the result is advisory.
             unsafe {
                 libc::pthread_set_qos_class_self_np(
@@ -3995,9 +3528,7 @@ pub(crate) fn arm_fork_watch(root: u32, anchored: Arc<Mutex<HashMap<u32, u64>>>)
                 } else {
                     root
                 };
-                // list, arm the new pids, then list again. a fork in the gap
-                // between proc_listchildpids and EV_ADD is still a child on
-                // the second pass; a fork after EV_ADD arrives as NOTE_FORK.
+                // list, arm the new pids, then list again: a fork between proc_listchildpids and EV_ADD is a child on the second pass, and one after EV_ADD arrives as NOTE_FORK.
                 for _ in 0..8 {
                     let before = known.len();
                     record_forked_descendants(root, event_pid, &mut known, &thread_anchored);
@@ -4084,12 +3615,7 @@ pub(crate) fn arm_fork_watch(_root: u32, _anchored: Arc<Mutex<HashMap<u32, u64>>
     ForkWatch::inactive()
 }
 
-/// end the captured descendants of a waited command, TERM then KILL after
-/// `PROCESS_GROUP_GRACE`. group membership does not prove ownership: a child
-/// can join a foreign group, so every signal names one process whose kernel
-/// start identity still matches. captured descendants remain owned after
-/// reparenting. an unknown or changed root authorizes no census or signals.
-/// only the macos ssh owner ends a shell this way.
+/// ends the captured descendants of a waited command, TERM then KILL after `PROCESS_GROUP_GRACE`. group membership does not prove ownership (a child can join a foreign group), so every signal names one process whose kernel start identity still matches; captured descendants stay owned after reparenting, and an unknown or changed root authorizes nothing. only the macos ssh owner ends a shell this way.
 #[cfg(target_os = "macos")]
 pub(crate) fn end_process_tree(root_pid: u32, known_start_ms: Option<u64>) {
     let Some(known) = known_start_ms else {
@@ -4110,15 +3636,10 @@ pub(crate) fn end_wait_process_tree(root_pid: u32, known_start_ms: Option<u64>) 
     }
 }
 
-/// a wait child leads its own session, so every member of that session
-/// descends from the waited command, including a `tm window` command that took
-/// its own process group for admission. a deadline ends all of them: the child
-/// itself is unreaped and pins its group even as a zombie. an independent window
-/// is a separate session and stays untouched.
+/// a wait child leads its own session, so every member descends from the waited command, including a `tm window` command that took its own process group for admission; a deadline ends all of them (the unreaped child pins its group even as a zombie). an independent window is a separate session and stays untouched.
 #[cfg(unix)]
 pub(crate) fn end_wait_process_group(pgid: u32) {
-    // a waited tm exec must finish stopping its remote session before its
-    // caller is killed, including the full budget for an unavailable route.
+    // a waited tm exec must finish stopping its remote session before its caller is killed, including the full budget for an unavailable route.
     let term_grace = crate::commands::spawn::EXEC_CLEANUP_TIMEOUT + Duration::from_secs(5);
     let session_groups = || -> Vec<u32> {
         let mut groups = vec![pgid];
@@ -4163,9 +3684,7 @@ pub(crate) fn end_wait_process_group(pgid: u32) {
     }
 }
 
-/// identities whose ownership an independent admitted window has taken.
-/// a detached session is required, so reparented members stay in that owner's
-/// session, never the observer's. neither environment nor group name qualifies.
+/// identities whose ownership an independent admitted window has taken: a detached session is required so reparented members stay in that owner's session, never the observer's; neither environment nor group name qualifies.
 #[cfg(unix)]
 fn independent_window_members(root_pid: u32) -> Result<HashSet<(u32, u64)>> {
     let grants = crate::windows::independent_grants()?;
@@ -4196,8 +3715,7 @@ fn independent_window_members(root_pid: u32) -> Result<HashSet<(u32, u64)>> {
             .into_iter()
             .map(|row| row.pid)
             .collect();
-        // an ancestor's grant cannot excuse this owner's own command from
-        // its deadline. only a separate producer can take work from it.
+        // an ancestor's grant cannot excuse this owner's own command from its deadline; only a separate producer can take work from it.
         if tree.contains(&root_pid) {
             continue;
         }
@@ -4233,9 +3751,7 @@ pub(crate) fn transferred_window_pids(root_pid: u32) -> Result<Vec<u32>> {
     Ok(pids)
 }
 
-/// a finishing observer window may have recorded a subsequently transferred
-/// child in its fork watch. only another live admitted owner can take it; this
-/// window's own grant never exempts its command from its deadline or cleanup.
+/// a finishing observer window may have recorded a child that was later transferred to another owner in its fork watch; only another live admitted owner can take it, and this window's own grant never exempts its command from its deadline or cleanup.
 #[cfg(unix)]
 pub(crate) fn end_window_descendants(
     owner_pid: u32,
@@ -4273,10 +3789,7 @@ pub(crate) fn end_session_peers(root_pid: u32, known_start_ms: u64) -> bool {
     if end_owned_processes(root_pid, known_start_ms, true, true) {
         return true;
     }
-    // macOS drops the BSD record of a zombie (`proc_pidinfo` returns ESRCH)
-    // while `kill(0)` still sees the pid, so the anchored census above cannot
-    // re-read the start time captured while the leader was alive. the pid
-    // cannot be reused until this process reaps it.
+    // macOS drops the BSD record of a zombie (`proc_pidinfo` returns ESRCH) while `kill(0)` still sees the pid, so the anchored census cannot re-read the start time captured while the leader lived; the pid cannot be reused until this process reaps it.
     if !crate::session::pid_is_defunct(root_pid) {
         return false;
     }
@@ -4478,9 +3991,7 @@ fn end_processes_with_grace(
     }
 }
 
-/// the captured identities still running. an exited pid has no record for
-/// good, so one census retries every miss together: a pause per pid held a
-/// window's release about 10 s after a job that forked a few hundred processes.
+/// the captured identities still running; an exited pid has no record for good, so one census retries every miss together (a pause per pid held a window's release ~10 s after a job forked a few hundred processes).
 #[cfg(target_os = "macos")]
 fn still_owned(starts: &[(u32, u64)]) -> Vec<(u32, u64)> {
     let live: HashMap<u32, u64> =
@@ -4606,9 +4117,7 @@ fn shutdown_unix_target_with_term_grace(
         if !is_live() {
             return true;
         }
-        // a stopped process (a load-governor pause) holds TERM and HUP pending
-        // and would sit out every grace until KILL; continue it so its own
-        // teardown, such as a guardian's cleanup receipt, runs first.
+        // a stopped process (a load-governor pause) holds TERM and HUP pending and would sit out every grace until KILL: continue it so its own teardown, such as a guardian's cleanup receipt, runs first.
         unsafe {
             libc::kill(target, sig);
             libc::kill(target, libc::SIGCONT);
@@ -4635,13 +4144,8 @@ pub(crate) fn shutdown_process_if(pid: u32, is_owned: impl FnMut() -> bool) {
     let _ = shutdown_unix_target(target, is_owned);
 }
 
-/// terminate the live PTY leader only while it is still provably this session's
-/// (see `process_env::process_is_session_leader`). once wait returns, exact
-/// session-process cleanup handles every descendant.
-///
-/// `proven_wrapper` is the `tm _session` process that owns the session, when
-/// the caller can vouch for it: `Some(std::process::id())` from inside the
-/// wrapper itself, `process_env::proven_session_wrapper(record)` from outside.
+/// terminates the live PTY leader only while it is still provably this session's (see `process_env::process_is_session_leader`); once wait returns, exact session-process cleanup handles every descendant.
+/// `proven_wrapper` is the `tm _session` process that owns the session when the caller can vouch for it: `Some(std::process::id())` from inside the wrapper, `process_env::proven_session_wrapper(record)` from outside.
 #[cfg(unix)]
 pub(crate) fn shutdown_live_session_leader(
     session_id: &str,
@@ -4688,9 +4192,7 @@ pub(crate) fn shutdown_session_processes(session_id: &str) -> bool {
                 .filter(|pid| *pid != own_pid)
                 .collect::<Vec<_>>();
             if owned.is_empty() {
-                // a freshly spawned process can be live before the OS exposes its
-                // exact environment. only an initial empty scan gets this bounded
-                // retry; once ownership has been observed, empty means done.
+                // a freshly spawned process can be live before the OS exposes its exact environment: only an initial empty scan gets this bounded retry; once ownership has been observed, empty means done.
                 if !discovered_owned_process && std::time::Instant::now() < discovery_deadline {
                     thread::sleep(Duration::from_millis(10));
                     continue;
@@ -4736,10 +4238,7 @@ pub(crate) fn shutdown_session_processes(_session_id: &str) -> bool {
     false
 }
 
-/// Default grid for a headless worker (spawned by an agent/daemon, no
-/// controlling TTY) when no remote viewport is attached either. Picked to be
-/// roomy enough that a full-screen TUI renders well unattended; the moment a
-/// terminal-lens viewport attaches, the negotiator grows/shrinks the PTY to it.
+/// default grid for a headless worker (no controlling TTY, no remote viewport), roomy enough for a full-screen TUI unattended; a terminal-lens viewport that attaches resizes the PTY to it.
 const HEADLESS_DEFAULT_COLS: u16 = 120;
 const HEADLESS_DEFAULT_ROWS: u16 = 40;
 pub(crate) const LOCAL_SESSION_STATUS_KEY: &[u8] = b"\x1b[23~";
@@ -4748,9 +4247,7 @@ pub(crate) const LOCAL_TERMINAL_TITLE_POLL: Duration = Duration::from_millis(750
 const TITLE_STACK_PUSH: &[u8] = b"\x1b[22;2t";
 const TITLE_STACK_POP: &[u8] = b"\x1b[23;2t";
 
-/// the local terminal's size, or `None` when there is no controlling tty
-/// (a worker spawned by the daemon). This is only the fallback while no
-/// attached viewport is active.
+/// the local terminal's size, or `None` without a controlling tty (a daemon-spawned worker); only the fallback while no attached viewport is active.
 fn local_pty_size() -> Option<PtySize> {
     if !io::stdout().is_terminal() {
         return None;
@@ -4870,9 +4367,7 @@ pub(crate) fn write_status_overlay(
 ) -> io::Result<()> {
     stdout.write_all(b"\x1b[?25l\x1b[?6l\x1b[1;1H\x1b[2K\x1b[0m")?;
     stdout.write_all(banner.as_bytes())?;
-    // Do not use DECSC/DECRC here: applications own the terminal's one saved
-    // cursor slot. The authoritative model restores cursor position and shape,
-    // origin mode, visibility, and active SGR without touching that slot.
+    // no DECSC/DECRC: applications own the terminal's one saved cursor slot. the authoritative model restores cursor position and shape, origin mode, visibility and active SGR without touching it.
     stdout.write_all(active_state)
 }
 
@@ -4960,11 +4455,7 @@ fn spawn_output_proxy(
                     {
                         return Err(io::Error::other("command stream capture failed"));
                     }
-                    // Capture and parse before touching local stdout. Once a
-                    // terminal window closes, stdout fails permanently but the
-                    // worker may intentionally remain alive for its recovery
-                    // window; keep draining the PTY so it cannot block on a
-                    // full output buffer and its history/state stay current.
+                    // capture and parse before touching local stdout: once a terminal window closes, stdout fails permanently but the worker may stay alive for its recovery window, so keep draining the PTY so it never blocks on a full buffer and its history stays current.
                     let pty_offset = transcript.write(chunk);
                     if let Some(id) = first_byte_session.take() {
                         crate::note!("first PTY byte session={id} at_ms={}", now_ms());
@@ -4997,8 +4488,7 @@ fn spawn_output_proxy(
             }
         }
 
-        // Flush any buffered tail activity (trailing tool-call close /
-        // assistant message) before the proxy thread exits.
+        // flush buffered tail activity (trailing tool-call close / assistant message) before the proxy thread exits.
         activity_decoder.finish();
         Ok(())
     }))
@@ -5007,17 +4497,10 @@ fn spawn_output_proxy(
 pub(crate) const TERMINAL_ATTACH_QUEUE_FRAMES: usize = 256;
 const TERMINAL_SCROLLBACK_CHUNK_ROWS: usize = 64;
 const TERMINAL_ATTACH_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Fastest a screen-mode client is re-rendered. It bounds both the render cost
-/// (one `rehydrate` under the terminal lock) and the bytes on the wire: however
-/// many times the child repaints inside one interval, the client is shown one
-/// screen, and none at all when that screen did not change.
+/// fastest a screen-mode client is re-rendered; bounds render cost (one `rehydrate` under the terminal lock) and wire bytes: however often the child repaints within an interval the client sees one screen, and none when it did not change.
 pub(crate) const TERMINAL_SCREEN_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The session wrapper's terminal model. Feeding and registration share one
-/// lock so an attaching client receives a state frame and ready marker before
-/// the first raw byte after that state. Live output uses bounded, non-blocking
-/// queues: socket I/O never holds this lock, and a slow client is disconnected
-/// so it can restart the cheap handshake.
+/// the session wrapper's terminal model: feeding and registration share one lock so an attaching client gets a state frame and ready marker before the first raw byte after that state. live output uses bounded non-blocking queues: socket i/o never holds the lock and a slow client is disconnected to restart the cheap handshake.
 pub(crate) struct WrapperTerminal {
     state: Mutex<WrapperTerminalState>,
 }
@@ -5030,10 +4513,7 @@ struct WrapperTerminalState {
     pty_offset: u64,
 }
 
-/// One attached client's live delivery. A raw client is fed exact PTY bytes
-/// through its bounded queue; a screen client is only marked dirty here, and
-/// its own writer thread renders at [`TERMINAL_SCREEN_FRAME_INTERVAL`] so the
-/// PTY reader never pays for a screen render while holding the terminal lock.
+/// one attached client's live delivery: a raw client is fed exact PTY bytes through its bounded queue; a screen client is only marked dirty here and its writer thread renders at [`TERMINAL_SCREEN_FRAME_INTERVAL`], so the PTY reader never pays for a screen render under the terminal lock.
 struct AttachClient {
     frames: SyncSender<control::TermAttachFrame>,
     live: control::TermLiveMode,
@@ -5064,11 +4544,7 @@ impl WrapperTerminal {
             .len()
     }
 
-    /// True while a raw attached client exists. A raw client is a real
-    /// terminal emulator holding the wrapper's state, so it answers the
-    /// child's capability queries itself; the headless query responder must
-    /// stay silent then, or its second answer lands in the child as typed
-    /// input. Screen clients render server-side and answer nothing.
+    /// true while a raw attached client exists: a real terminal emulator holding the wrapper's state answers the child's capability queries itself, so the headless responder must stay silent or its second answer lands in the child as typed input. screen clients render server-side and answer nothing.
     pub(crate) fn has_raw_client(&self) -> bool {
         self.state
             .lock()
@@ -5078,8 +4554,7 @@ impl WrapperTerminal {
             .any(|client| client.live == control::TermLiveMode::Raw)
     }
 
-    /// The live 1-based cursor position for CPR answers, or `None` when the
-    /// render state cannot be read (the caller falls back to the origin).
+    /// the live 1-based cursor position for CPR answers, or `None` when the render state cannot be read (callers fall back to the origin).
     pub(crate) fn cursor_position(&self) -> Option<(u16, u16)> {
         let mut state = self
             .state
@@ -5132,8 +4607,7 @@ impl WrapperTerminal {
         }
         state.layout_epoch = state.layout_epoch.wrapping_add(1);
         state.clients.retain(|_, client| {
-            // A screen client is also dirtied: the next render carries the new
-            // geometry, so it never paints one frame at the old layout.
+            // a screen client is also dirtied: the next render carries the new geometry, so it never paints a frame at the old layout.
             client.dirty.store(true, Ordering::Relaxed);
             match client
                 .frames
@@ -5145,17 +4619,9 @@ impl WrapperTerminal {
         });
     }
 
-    /// Hand one client the O(screen) baseline and then the live PTY tee.
-    ///
-    /// `history` is the client's own statement about whether it renders the
-    /// retained scrollback. A client that does not (the daemon's REST
-    /// snapshot) gets no backfill at all: formatting the whole retention
-    /// costs a pass per 64-row chunk under the same lock `feed` takes, so on
-    /// a session sitting at the 8 MiB retention cap it stalled the live tee
-    /// and shipped megabytes the client immediately discarded.
-    ///
-    /// `live` is how everything after the baseline reaches the client. See
-    /// [`control::TermLiveMode`] for why `tm attach` cannot take raw bytes.
+    /// hands one client the O(screen) baseline and then the live PTY tee.
+    /// `history` is the client's statement of whether it renders retained scrollback: a client that does not (the daemon's REST snapshot) gets no backfill, since formatting the retention costs a pass per 64-row chunk under the lock `feed` takes and stalled the live tee at the 8 MiB cap.
+    /// `live` is how everything after the baseline reaches the client; see [`control::TermLiveMode`] for why `tm attach` cannot take raw bytes.
     pub(crate) fn start_attach(
         terminal: &Arc<Self>,
         stream: std::os::unix::net::UnixStream,
@@ -5165,9 +4631,7 @@ impl WrapperTerminal {
         let (sender, receiver) = sync_channel(TERMINAL_ATTACH_QUEUE_FRAMES);
         let dirty = Arc::new(AtomicBool::new(false));
         let (client_id, backfill) = {
-            // Holding the same lock as `feed` pauses only this client's tail.
-            // State and ready enter its queue before registration, so there is
-            // no byte gap and no raw frame can overtake the baseline.
+            // holding the same lock as `feed` pauses only this client's tail; state and ready enter its queue before registration, so there is no byte gap and no raw frame overtakes the baseline.
             let mut state = terminal
                 .state
                 .lock()
@@ -5261,14 +4725,10 @@ impl WrapperTerminal {
         stream.set_write_timeout(Some(TERMINAL_ATTACH_WRITE_TIMEOUT))?;
         control::write_term_attach_prelude(&mut stream)?;
         let mut backfill_finished = false;
-        // The last screen this client was shown, so an unchanged render is not
-        // sent again. Seeded from the baseline as it is relayed below. Without
-        // it a child that repaints the same screen forever would turn a small
-        // delta stream into a full screen every interval.
+        // the last screen this client was shown, so an unchanged render is not resent; seeded from the baseline as relayed below, otherwise a child repainting the same screen forever would turn a small delta stream into a full screen every interval.
         let mut shown: Option<(u16, u16, Vec<u8>)> = None;
         loop {
-            // Raw PTY output always wins over background history. The initial
-            // state and ready frames are already at the head of this queue.
+            // raw PTY output always wins over background history; the initial state and ready frames are already at the head of this queue.
             loop {
                 match receiver.try_recv() {
                     Ok(frame) => {
@@ -5286,16 +4746,11 @@ impl WrapperTerminal {
             }
 
             if !backfill_finished {
-                // `None` is a client that told us it does not render history.
-                // It still gets the terminating frame, so every client runs the
-                // same "baseline, then history, then live" state machine.
+                // `None` is a client that does not render history; it still gets the terminating frame so every client runs the same baseline, history, live state machine.
                 if let Some(backfill) = backfill.as_mut()
                     && backfill.next_generation > backfill.oldest_generation
                 {
-                    // The terminal is locked only while one small retained
-                    // chunk is resolved and formatted. History can become
-                    // stale without invalidating the already-ready live tee,
-                    // so abandon only the optional backfill in that case.
+                    // the terminal is locked only while one small retained chunk is resolved and formatted; history can go stale without invalidating the ready live tee, so abandon only the optional backfill then.
                     let end_generation = backfill.next_generation;
                     let start_generation = end_generation
                         .saturating_sub(TERMINAL_SCROLLBACK_CHUNK_ROWS as u64)
@@ -5387,11 +4842,7 @@ impl WrapperTerminal {
             }
 
             if live == control::TermLiveMode::Screen {
-                // Wake on a control frame or on the frame interval, whichever
-                // comes first, then render at most one screen per interval.
-                // Rendering happens here rather than in `feed` so the PTY
-                // reader never waits on a screen render, and coalescing means a
-                // burst of repaints costs one render, not one per chunk.
+                // wake on a control frame or the frame interval, then render at most one screen per interval; rendering here rather than in `feed` keeps the PTY reader off the render path and coalesces a burst of repaints into one render.
                 match receiver.recv_timeout(TERMINAL_SCREEN_FRAME_INTERVAL) {
                     Ok(frame) => control::write_term_attach_frame(&mut stream, &frame)?,
                     Err(RecvTimeoutError::Timeout) => {}
@@ -5409,14 +4860,11 @@ impl WrapperTerminal {
                             .map(|rehydrate| (rehydrate, state.pty_offset))
                     };
                     let Some((rehydrate, pty_offset)) = rendered else {
-                        // A screen we cannot render is not a reason to drop a
-                        // live client; the next interval tries again.
+                        // a screen we cannot render is not a reason to drop a live client; the next interval tries again.
                         dirty.store(true, Ordering::Relaxed);
                         continue;
                     };
-                    // Equality is the screen itself. `pty_offset` advances with
-                    // every byte the child writes, so including it would defeat
-                    // the whole point for a child that repaints unchanged.
+                    // equality is the screen itself: `pty_offset` advances with every byte the child writes, so including it would defeat the point for a child that repaints unchanged.
                     let next = (rehydrate.cols, rehydrate.rows, rehydrate.ansi);
                     if shown.as_ref() == Some(&next) {
                         continue;
@@ -5482,9 +4930,7 @@ impl LaunchAccountHealthDetector {
             return;
         }
         let decoded = String::from_utf8_lossy(chunk);
-        // the stripper holds its state across reads: pty reads split anywhere,
-        // and stripping each chunk fresh reads an escape orphaned by the split
-        // as text, leaking fragments like `[31m` into the recorded reason.
+        // the stripper holds its state across reads: pty reads split anywhere, and stripping each chunk fresh reads an orphaned escape as text, leaking fragments like `[31m` into the recorded reason.
         let stripped = self.stripper.push(&decoded);
         self.recent_text.push_str(&stripped);
         if self.recent_text.len() > 4096 {
@@ -5545,15 +4991,9 @@ pub(crate) fn classify_launch_account_health(
             || lower.starts_with("you are being rate limited")
             || lower.starts_with("too many requests")
             || lower.starts_with("api error: 429")
-            // codex's terminal line after its n/5 reconnect attempts; the turn
-            // never fails, so this screen text is the only signal the account
-            // is refusing work
+            // codex's terminal line after its n/5 reconnect attempts; the turn never fails, so this screen text is the only signal the account is refusing work.
             || (lower.starts_with("exceeded retry limit") && lower.contains("429"))
-            // codex's live reconnect widget writes cursor-addressed fragments
-            // with no newlines, so the stripped stream holds no clean line at
-            // any line start (s86120: "exceeded rety limit, last tatus:429to
-            // many requests"). match the widget's stable core instead; the
-            // interrupt hint keeps prose about 429s from marking the account.
+            // the reconnect widget writes cursor-addressed fragments with no newlines, so the stripped stream has no clean line at any line start ("exceeded rety limit, last tatus:429to many requests"): match its stable core; the interrupt hint keeps prose about 429s from marking the account.
             || (lower.contains("reconnecting")
                 && lower.contains("429")
                 && lower.contains("esc to interrupt"))
@@ -5574,10 +5014,7 @@ fn round_up_to_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Copy the local terminal's input into the child PTY. Ctrl-C is an ordinary
-/// byte on this path and remains a child SIGINT. EOF/EIO means the launching
-/// terminal disappeared, so it enters the recoverable close window instead of
-/// being conflated with an intentional interrupt or stop.
+/// copies the local terminal's input into the child PTY: Ctrl-C is an ordinary byte here and stays a child SIGINT. EOF/EIO means the launching terminal disappeared and enters the recoverable close window, not an intentional interrupt or stop.
 fn spawn_input_proxy(
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     terminal_close: TerminalCloseGrace,
@@ -5589,21 +5026,14 @@ fn spawn_input_proxy(
 
         loop {
             match stdin.read(&mut buffer) {
-                // EOF on a TTY stdin = the terminal went away. Enter grace.
                 Ok(0) => {
                     terminal_close.detach("stdin_eof");
                     break;
                 }
                 Ok(count) => {
-                    // Observe under the same writer lock as the write, like the
-                    // `TermInput` path does: the send hold-check and the
-                    // submit clearing are both under this lock, so a keystroke
-                    // either wins the hold or is tracked after the submit —
-                    // never observed-then-wiped by a concurrent submit.
+                    // observe under the same writer lock as the write, like the `TermInput` path: the send hold-check and the submit clearing are both under it, so a keystroke wins the hold or is tracked after the submit, never observed-then-wiped.
                     let mut writer = writer.lock().expect("pty writer lock poisoned");
-                    // A write failure means the child PTY is already closed
-                    // (child exiting) — `child.wait()` will return on its own,
-                    // so just stop forwarding; don't re-signal.
+                    // a write failure means the child PTY is already closed; `child.wait()` returns on its own, so stop forwarding without re-signalling.
                     if writer.write_all(&buffer[..count]).is_err() {
                         break;
                     }
@@ -5616,8 +5046,7 @@ fn spawn_input_proxy(
                     if error.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
-                    // EIO etc. on stdin is the same hangup as EOF on this
-                    // platform's pty teardown.
+                    // EIO etc. on stdin is the same hangup as EOF on this platform's pty teardown.
                     terminal_close.detach("stdin_error");
                     break;
                 }
@@ -5628,14 +5057,10 @@ fn spawn_input_proxy(
 
 type CpuBoundarySample = (u64, HashMap<(u32, u64), u64>);
 
-/// Tracks how long a headless agent has been continuously idle and decides when
-/// to reap it. Pulled out of the ticker loop so the continuous-idle reset logic
-/// and the grace threshold are unit-testable without a real PTY. The mailbox
-/// check is supplied lazily so it only runs once the grace has elapsed.
+/// tracks how long a headless agent has been continuously idle and decides when to reap it; separate from the ticker loop so the reset logic and grace threshold are unit-testable without a PTY. the mailbox check is lazy so it runs only once the grace has elapsed.
 struct IdleReaper {
     reap_after_ms: u64,
-    /// start of the current idle stretch; `None` whenever the agent is doing
-    /// anything other than waiting idle at an empty prompt.
+    /// start of the current idle stretch; `None` whenever the agent is doing anything but idling at an empty prompt.
     idle_since_ms: Option<u64>,
     descendant_cpu_baseline: Option<CpuBoundarySample>,
     descendant_cpu_due_sample: Option<CpuBoundarySample>,
@@ -5651,10 +5076,7 @@ impl IdleReaper {
         }
     }
 
-    /// `true` => reap the worker now. Disabled (`reap_after_ms == 0`) never
-    /// reaps. Anything other than idle-and-not-awaiting resets the clock.
-    /// `mail_allows_reap` should be false only while unread mail is still
-    /// inside its grace window.
+    /// `true` means reap now; disabled (`reap_after_ms == 0`) never reaps and anything but idle-and-not-awaiting resets the clock. `mail_allows_reap` is false only while unread mail is inside its grace window.
     fn tick(
         &mut self,
         state: state::State,
@@ -5665,9 +5087,7 @@ impl IdleReaper {
         if self.reap_after_ms == 0 {
             return false;
         }
-        // `errored` is a parked turn, same as idle for the purpose of reaping an
-        // unattended worker: nothing is running, and only a human or a new turn
-        // would change that, and unattended workers have no human.
+        // `errored` is a parked turn, as idle for reaping an unattended worker: nothing runs and no human is there to change that.
         if matches!(state, state::State::Idle | state::State::Errored) && !awaiting_answer {
             let since = *self.idle_since_ms.get_or_insert(now_ms);
             now_ms.saturating_sub(since) >= self.reap_after_ms && mail_allows_reap()
@@ -5683,10 +5103,7 @@ impl IdleReaper {
         self.descendant_cpu_due_sample = None;
     }
 
-    /// The wrapper cannot see the daemon's process hygiene snapshot. Sample
-    /// at the idle boundary and when reap becomes due; a working descendant
-    /// restarts the idle window, while an idle helper consumes too little CPU
-    /// to keep the session forever.
+    /// the wrapper cannot see the daemon's process hygiene snapshot: sample at the idle boundary and when reap becomes due; a working descendant restarts the idle window, while an idle helper uses too little CPU to keep the session forever.
     fn tick_with_descendant_cpu(
         &mut self,
         state: state::State,
@@ -5730,8 +5147,7 @@ impl IdleReaper {
             return false;
         }
         if let Some((sampled_at, previous)) = &self.descendant_cpu_due_sample {
-            // A job could have started near the end of a long idle window.
-            // Five seconds of fresh CPU history catches it without a poller.
+            // a job could have started near the end of a long idle window; five seconds of fresh CPU history catches it without a poller.
             if crate::process_hygiene::descendants_worked_between(
                 previous,
                 &current,
@@ -5761,10 +5177,7 @@ fn spawn_state_ticker(
     codex_delivery: Option<crate::activity::CodexDeliveryControl>,
 ) {
     // `mail_nudge` is true for agent harnesses, including interactive ones.
-    // A foreground agent still needs durable coordination delivered after its
-    // human input clears; plain shells remain human-owned and never auto-submit
-    // mail. Idle reaping remains independently limited to eligible headless
-    // records below.
+    // a foreground agent still needs durable coordination delivered after its human input clears; plain shells stay human-owned and never auto-submit mail. idle reaping stays limited to eligible headless records below.
     let idle_reap_ms = if crate::idle_sessions::eligible(&record) {
         0
     } else if session::is_idle_headless_auto_reap_eligible(&record) {
@@ -5791,10 +5204,7 @@ fn spawn_state_ticker(
         // the wedge whose refusal is already on the account, by detection time and reset.
         let mut recorded_wedge: Option<(u64, Option<u64>)> = None;
         let mut reaper = IdleReaper::new(idle_reap_ms);
-        // the directory holding this session's socket and live record. once it
-        // is gone nothing can list, message, or stop the session, so it ends
-        // itself; test homes deleted under a running session leaked them for
-        // days otherwise.
+        // the directory holding this session's socket and live record: once gone nothing can list, message or stop the session, so it ends itself (test homes deleted under a running session leaked them for days).
         let sessions_dir = record.socket_path.parent().map(Path::to_path_buf);
         let mut bootstrap_reported = false;
         crate::bootstrap_namespace::drop_previous_notices(&record.scope, &record.id);
@@ -5809,9 +5219,7 @@ fn spawn_state_ticker(
             if !bootstrap_reported && crate::bootstrap_namespace::is_dead() {
                 let message = crate::bootstrap_namespace::recovery_message(&record.id);
                 crate::tm_eprintln!("warning: {message}");
-                // use the existing durable system-mail path: the ordinary
-                // idle nudge respects turns and human drafts, and the daemon
-                // projects delivery without another health authority.
+                // use the durable system-mail path: the idle nudge respects turns and human drafts and the daemon projects delivery without another health authority.
                 let notice_key = format!("bootstrap-dead:{}:{}", record.id, record.started_at_ms);
                 match mailbox::deliver(
                     &record.scope,
@@ -5842,9 +5250,7 @@ fn spawn_state_ticker(
                 break;
             }
 
-            // Clean up any queued mid-turn sends whose matching user-message has
-            // now appeared in events (the harness auto-submitted the queued text
-            // when the turn ended).
+            // clean up queued mid-turn sends whose user-message has appeared in events (the harness auto-submitted the text when the turn ended).
             let mut submitted_attachments = Vec::new();
             state_machine.retain_queued_sends(|pending| {
                 let submitted_at = crate::events::user_message_timestamp_after_offset(
@@ -5876,8 +5282,7 @@ fn spawn_state_ticker(
                 );
             }
 
-            // If the composer holds unsubmitted human input, cancel any queued sends:
-            // pressing Enter would submit the human's draft or conflict with it.
+            // a human draft in the composer cancels queued sends: Enter would submit or conflict with the draft.
             if crate::control::composer_holds_unsubmitted_human_input(&human_input)
                 && state_machine.has_queued_sends()
             {
@@ -5893,9 +5298,7 @@ fn spawn_state_ticker(
                 );
             }
 
-            // If a queued send's turn has ended and the session reached a stable
-            // Idle state without the user-message appearing, the harness dropped the
-            // submit Enter while mid-turn. Press Enter again and confirm-and-retry.
+            // a queued send's turn ended and the session is stably Idle without the user-message appearing: the harness dropped the submit Enter mid-turn, so press Enter again and confirm-and-retry.
             let retry_queued_send = state_machine.has_queued_sends()
                 && matches!(snapshot.state, state::State::Idle)
                 && !snapshot.awaiting_answer
@@ -6035,10 +5438,7 @@ fn spawn_state_ticker(
 
             if let Some(wedge) = snapshot.provider_limit_wedge.as_ref() {
                 let now = now_ms();
-                // put the limit on the account, whatever the harness: until
-                // it is there, "the account has no limit" reads as recovered
-                // and the session is told its limit reset the moment it
-                // wedged, and launches keep routing to the spent account.
+                // put the limit on the account whatever the harness: until it is there, "no limit" reads as recovered, the session is told its limit reset the moment it wedged, and launches keep routing to the spent account.
                 if recorded_wedge != Some((wedge.detected_at_ms, wedge.reset_at_ms))
                     && (wedge.provider_event
                         || (record.harness != Harness::Claude
@@ -6121,9 +5521,7 @@ fn spawn_state_ticker(
                         wedge.reset_at_ms = Some(reset_at);
                     }
                     let now = crate::events::now_ms();
-                    // the parent notice is the daemon sweep's job now (one
-                    // path for every harness, including this one); this thread
-                    // keeps only the owner's informational alert.
+                    // the parent notice is the daemon sweep's job (one path for every harness); this thread keeps only the owner's informational alert.
                     let (title, message) =
                         crate::commands::finish::format_provider_limit_alert(&wedge, &record, now);
                     let mut request = crate::commands::alert::AlertRequest {
@@ -6143,18 +5541,8 @@ fn spawn_state_ticker(
                 });
             }
 
-            // Auto-decline a codex model-downgrade prompt (the rate-limit
-            // "switch to a mini model" nudge or the "additional safety checks /
-            // retry with a faster model" prompt). Left alone, these default to
-            // the downgrade, so a stray Enter — or codex itself — silently drops
-            // the session onto a cheaper model mid-work. Injecting the "keep the
-            // capable model" option resolves the dialog on the safe side and
-            // clears the stall, instead of just holding it up. The generic send/
-            // nudge suppression (awaiting_answer) still guards the race window.
-            //
-            // `take_downgrade_decline` returns the dialog at most once per
-            // appearance and only while a live render currently shows it, so we
-            // never inject keystrokes into a composer the dialog already left.
+            // auto-decline a codex model-downgrade prompt (rate-limit "switch to a mini model" or "additional safety checks / retry with a faster model"): left alone these default to the downgrade, so a stray Enter or codex itself drops the session onto a cheaper model mid-work. injecting the "keep the capable model" option resolves the dialog safely; the generic send/nudge suppression (awaiting_answer) still guards the race window.
+            // `take_downgrade_decline` returns the dialog at most once per appearance and only while a live render shows it, so keystrokes never reach a composer the dialog already left.
             if let Some(downgrade) = state_machine.take_downgrade_decline() {
                 match crate::commands::input::parse_keys(&downgrade.decline_key_tokens()) {
                     Ok(bytes) => {
@@ -6199,15 +5587,7 @@ fn spawn_state_ticker(
                 }
             }
 
-            // (The codex model-downgrade safety net now lives in the codex
-            // transport, which reads the authoritative turn_context.model — see
-            // activity/codex_transport.rs — instead of the rendered footer.)
-
-            // Idle-headless-agent reaper. The continuous-idle stretch is
-            // tracked from cheap state flags only; the mailbox read is lazy
-            // (passed as a closure) so it runs only once past the grace. Fresh
-            // mail delays reaping long enough for the nudge below to wake the
-            // agent; stale unread mail is not a permanent pin.
+            // idle-headless-agent reaper: the continuous-idle stretch is tracked from cheap state flags and the mailbox read is lazy, so it runs only past the grace; fresh mail delays reaping long enough for the nudge below to wake the agent, stale unread mail is not a permanent pin.
             let now = now_ms();
             if reaper.tick_with_descendant_cpu(
                 snapshot.state,
@@ -6226,10 +5606,7 @@ fn spawn_state_ticker(
                 &record.id,
                 record.pid,
             ) {
-                // A session whose first prompt has not started a turn is still
-                // starting, never idle: reaping here murders the startup the
-                // spawn path is still delivering. Fail closed toward
-                // keeping the session when the gate is unreadable.
+                // a session whose first prompt has not started a turn is still starting, never idle: reaping here kills a startup the spawn path is still delivering. fail closed toward keeping the session when the gate is unreadable.
                 let gate_armed = session::startup_prompt_pending(&record.id).unwrap_or(true);
                 let age_ms = now.saturating_sub(record.started_at_ms);
                 if session::startup_reap_exempt(gate_armed, age_ms) {
@@ -6262,9 +5639,7 @@ fn spawn_state_ticker(
                 break;
             }
 
-            // idle-gated mail nudge: due durable mail reaches the harness at
-            // its idle edge or parked prompt, through the same submission path
-            // manager sends use.
+            // idle-gated mail nudge: due durable mail reaches the harness at its idle edge or parked prompt through the same submission path manager sends use.
             if let Some(mail) = mail.as_mut() {
                 mail.deliver_due(&snapshot);
             }
@@ -6272,16 +5647,12 @@ fn spawn_state_ticker(
     });
 }
 
-/// owns the single pty winsize and reconciles the two inputs that drive it:
-/// the local launch terminal (SIGWINCH) and the active attached viewport
-/// (`term.resize` over the control socket). an attached viewport drives the
-/// pty directly; the local terminal is only the fallback after detach.
+/// owns the single pty winsize and reconciles its two inputs: the local launch terminal (SIGWINCH) and the active attached viewport (`term.resize` over the control socket); an attached viewport drives the pty and the local terminal is the fallback after detach.
 struct WinsizeNegotiator {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     terminal: Arc<WrapperTerminal>,
     apply_lock: Mutex<()>,
-    /// packed `(cols << 16) | rows`. `remote == 0` means no remote attached,
-    /// so the pty tracks the local terminal alone.
+    /// packed `(cols << 16) | rows`; `remote == 0` means no remote attached, so the pty tracks the local terminal alone.
     local: AtomicU32,
     remote: AtomicU32,
 }
@@ -6330,7 +5701,6 @@ impl WinsizeNegotiator {
         self.apply();
     }
 
-    /// apply the current winsize to the pty.
     fn apply(&self) {
         let _apply = self
             .apply_lock
@@ -6339,8 +5709,7 @@ impl WinsizeNegotiator {
         let local = self.local.load(Ordering::SeqCst);
         let remote = self.remote.load(Ordering::SeqCst);
         let (cols, rows) = effective_winsize(local, remote);
-        // Update the model and attached clients before the child can observe
-        // the new PTY geometry and produce bytes laid out at that size.
+        // update the model and attached clients before the child can observe the new geometry and write bytes laid out at that size.
         self.terminal.resize(rows, cols);
         let _ = self
             .master
@@ -6438,9 +5807,7 @@ impl TerminalCloseGrace {
         }
     }
 
-    /// Record the terminal-close stop through the one canonical receipt
-    /// writer, so these receipts land in the events log and the scope action
-    /// log exactly like every other stop path.
+    /// records the terminal-close stop through the canonical receipt writer, so it lands in the events log and scope action log like every other stop path.
     fn record_terminal_close_stop(&self, grace_ms: u64, reason: String) {
         let _ = crate::events::record_action(
             &self.session_id,
@@ -6568,20 +5935,9 @@ impl TerminalCloseGrace {
     }
 }
 
-/// SIGHUP is the terminal-close signal and enters the configured recovery
-/// window. SIGTERM is an explicit outside stop and remains immediate. Keeping
-/// these paths separate is what prevents Ctrl-C/stop from becoming unwanted
-/// resurrection.
-///
-/// After SIGTERM-driven teardown, give the normal exit path a short grace and
-/// then force-exit. The trap absorbs SIGTERM, so without this a user's
-/// `kill <wrapper>` silently does nothing and wrappers accumulate.
-///
-/// The sender pid and uid the kernel reports with the wrapper's SIGTERM land in
-/// `wrapper_sigterm` for the exit receipt. Only those siginfo fields are kept:
-/// looking the pid up afterwards could name a recycled process. It is evidence
-/// about the wrapper's signal, not a cause of the agent's exit and never a
-/// recovery authorization.
+/// SIGHUP is the terminal-close signal and enters the configured recovery window; SIGTERM is an explicit outside stop and stays immediate, which keeps Ctrl-C/stop from becoming unwanted resurrection.
+/// after SIGTERM-driven teardown, give the normal exit path a short grace and then force-exit: the trap absorbs SIGTERM, so without this `kill <wrapper>` silently does nothing and wrappers accumulate.
+/// the sender pid and uid the kernel reports with the SIGTERM land in `wrapper_sigterm` for the exit receipt; only those siginfo fields are kept, since a later pid lookup could name a recycled process. it is evidence about the wrapper's signal, never a cause of the agent's exit or a recovery authorization.
 #[cfg(unix)]
 fn install_shutdown_handlers(
     session_id: String,
@@ -6594,9 +5950,7 @@ fn install_shutdown_handlers(
     use signal_hook::iterator::SignalsInfo;
     use signal_hook::iterator::exfiltrator::WithOrigin;
 
-    // time the normal finalize path has after owned-process cleanup completes.
-    // cleanup itself has a separate bound derived from its signal graces, so
-    // the force-exit thread can never cut it short.
+    // time the normal finalize path has after owned-process cleanup; cleanup has its own bound derived from its signal graces, so the force-exit thread can never cut it short.
     const POST_SIGNAL_GRACE: Duration = Duration::from_secs(5);
     const CLEANUP_WAIT: Duration = SESSION_TEARDOWN_WORST_CASE;
 
@@ -6628,8 +5982,7 @@ fn install_shutdown_handlers(
                         None,
                     );
                 }
-                // A headless worker has no launching terminal to recover. Its
-                // HUP is administrative/intentional and remains terminal.
+                // a headless worker has no launching terminal to recover: its HUP is administrative and terminal.
                 shutdown_live_session_leader(
                     &hangup_session_id,
                     child_pid,
@@ -6663,9 +6016,7 @@ fn install_shutdown_handlers(
                 "wrapper still alive after cleanup and {}s finalize grace — force-exiting",
                 POST_SIGNAL_GRACE.as_secs()
             );
-            // This force-exit bypasses `drop(raw_mode)`, so restore the terminal
-            // here too — otherwise the returned shell is left in the agent's
-            // raw/CSI-u/mouse modes and echoes garbage.
+            // this force-exit bypasses `drop(raw_mode)`: restore the terminal here too, or the returned shell keeps the agent's raw/CSI-u/mouse modes and echoes garbage.
             restore_terminal_modes();
             std::process::exit(143);
         }
@@ -6685,18 +6036,11 @@ fn install_shutdown_handlers(
     Ok(())
 }
 
-/// Backstop for the wrapper outliving its agent without anyone signalling us.
-/// Force-exits after a generous grace once the child is dead. Two ways the
-/// child counts as dead:
-///   - `child_reaped` is set — main's `child.wait()` returned, so the child is
-///     definitively gone and only finalize remains. This is authoritative: the
-///     reaped pid is freed and the host recycles it, so a pid probe is noise.
-///   - pre-reap, `pid_is_live` probes dead/zombie — covers the wait()-never-
-///     returns path (closed-lid / `waitpid` sitting on a zombie it should have
-///     reaped). There the pid is still pinned, so the probe is trustworthy.
+/// backstop for the wrapper outliving its agent without a signal: force-exits after a generous grace once the child is dead, which means either:
+/// - `child_reaped` is set (main's `child.wait()` returned): authoritative, since the freed pid is recycled and a pid probe is noise.
+/// - pre-reap, `pid_is_live` probes dead/zombie, covering a `wait()` that never returns (closed lid, `waitpid` on a zombie it should have reaped); the pid is still pinned so the probe is trustworthy.
 ///
-/// The pre-reap grace includes session-peer cleanup while the leader is
-/// still pinned. Finalization gets a fresh grace after the reap.
+/// the pre-reap grace includes session-peer cleanup while the leader is pinned; finalization gets a fresh grace after the reap.
 #[cfg(unix)]
 fn install_wedge_watchdog(child_pid: u32, child_reaped: Arc<AtomicBool>, session_id: String) {
     use std::time::Instant;
@@ -6729,18 +6073,11 @@ fn install_wedge_watchdog(child_pid: u32, child_reaped: Arc<AtomicBool>, session
                      within {}s — force-exiting wrapper",
                     grace.as_secs()
                 );
-                // Bypasses `drop(raw_mode)`; restore the terminal so the shell
-                // isn't left wedged in the agent's raw/CSI-u/mouse modes.
+                // bypasses `drop(raw_mode)`: restore the terminal so the shell isn't left in the agent's raw/CSI-u/mouse modes.
                 restore_terminal_modes();
                 std::process::exit(143);
             }
-            // a wrapper whose session is gone exits on its own instead of
-            // lingering reparented to pid 1: the record was archived out from
-            // under it (stop/reaper raced a stuck teardown) and nothing will
-            // ever finalize it. only while the child is unreaped: finalize
-            // archives the record itself, which must never read as orphaned.
-            // the shared monitor throttles probes and requires consecutive
-            // misses, same as the embedded runners.
+            // a wrapper whose session is gone exits instead of lingering reparented to pid 1: the record was archived from under it (stop/reaper raced a stuck teardown) and nothing will finalize it. only while the child is unreaped, since finalize archives the record itself. the shared monitor throttles probes and requires consecutive misses, as in the embedded runners.
             if !reaped && orphan_monitor.poll(&session_id) {
                 let _ = crate::tm_writeln!(
                     io::stderr().lock(),
@@ -6757,20 +6094,13 @@ fn install_wedge_watchdog(child_pid: u32, child_reaped: Arc<AtomicBool>, session
 #[cfg(not(unix))]
 fn install_wedge_watchdog(_child_pid: u32, _child_reaped: Arc<AtomicBool>, _session_id: String) {}
 
-/// The child is alive *for watchdog purposes* only if main hasn't reaped it AND
-/// the pid still probes live. After reap the freed pid is recyclable, so its
-/// liveness probe is meaningless noise — the reaped flag wins. Pulled out so
-/// the recycle-immunity is unit-testable without a real child.
+/// the child is alive for watchdog purposes only if main hasn't reaped it and the pid still probes live: after reap the freed pid is recyclable, so the reaped flag wins. separate so recycle-immunity is unit-testable.
 #[cfg(unix)]
 fn child_alive_for_watchdog(child_reaped: bool, pid_probe_live: bool) -> bool {
     !child_reaped && pid_probe_live
 }
 
-/// Pure decision rule for the wedge watchdog: child-died-too-long-ago → exit.
-/// Pulled out so the threshold + reset behavior is unit-testable without a
-/// real child or sleeps. Resets the timer whenever the child looks alive
-/// again (transient liveness check glitch, or — for tests — a recovered
-/// child).
+/// pure rule for the wedge watchdog: child dead too long ago means exit; separate so the threshold and reset are unit-testable without a real child or sleeps. resets the timer whenever the child looks alive again.
 #[cfg(unix)]
 fn should_force_exit_on_wedge(
     child_alive: bool,
@@ -6817,24 +6147,15 @@ impl RawMode {
     }
 }
 
-/// Restore the controlling terminal to a sane state when a session exits. A TUI
-/// (claude/codex) turns on ANSI input modes — the kitty / CSI-u keyboard
-/// protocol, bracketed paste, mouse reporting — and a CLEAN agent exit emits the
-/// matching resets itself. The app-close / detach / SIGTERM / wedge-force-exit
-/// paths do NOT, which left the returned shell echoing `;1:3u` garbage on every
-/// keypress. So emit those resets ourselves, then leave raw (cooked) mode.
-///
-/// Runs ONLY at session exit, so it never strips a mode a live session still
-/// needs. Idempotent (disabling an already-off mode is a no-op) and a no-op when
-/// stdout is not a terminal (headless workers write to /dev/null).
+/// restores the controlling terminal to a sane state at session exit. a TUI (claude/codex) enables ANSI input modes (kitty / CSI-u keyboard, bracketed paste, mouse reporting) and a clean exit resets them, but app-close / detach / SIGTERM / wedge force-exit do not, leaving the returned shell echoing `;1:3u` on every keypress; so emit the resets, then leave raw mode.
+/// runs only at session exit so it never strips a mode a live session needs; idempotent, and a no-op when stdout is not a terminal (headless workers write to /dev/null).
 pub(crate) const TERMINAL_MODE_RESET: &[u8] =
     b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2031l\x1b[?25h";
 
 fn restore_terminal_modes() {
     use std::io::Write;
     if std::io::stdout().is_terminal() {
-        // disable the keyboard, paste, focus, mouse, and graphics input modes
-        // enabled by the supported harnesses, then show the cursor.
+        // disable the keyboard, paste, focus, mouse and graphics input modes enabled by the supported harnesses, then show the cursor.
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(TERMINAL_MODE_RESET);
         let _ = out.flush();
@@ -6850,13 +6171,7 @@ impl Drop for RawMode {
     }
 }
 
-/// launchd starts the daemon, and so every session, with a soft limit of 256
-/// open files. the daemon reaches that when a burst of scheduled commands
-/// fires at once, and a long agent session reaches it from watchers and tool
-/// subprocesses. every tm process raises the soft limit at startup, so the
-/// daemon, its children and each agent inherit the room.
-/// 10240 is macOS's OPEN_MAX, the most any process there may ask for; the hard
-/// limit caps it wherever that is lower.
+/// launchd starts the daemon, and so every session, with a soft limit of 256 open files, which a burst of scheduled commands or a long agent session's watchers reach; every tm process raises it at startup so the daemon, its children and each agent inherit the room. 10240 is macOS's OPEN_MAX; the hard limit caps it where lower.
 pub(crate) fn raise_open_file_limit() {
     const TARGET: libc::rlim_t = 10240;
     let mut limit = libc::rlimit {
@@ -7054,9 +6369,7 @@ mod tests {
                     project_id: None,
                 }))
             }
-            // pty reads split anywhere, including mid-escape. stripping each chunk
-            // with a fresh state reads the orphaned tail as text, and the fragment
-            // lands in the recorded reason `tm account status` prints.
+            // pty reads split anywhere, including mid-escape: stripping each chunk with a fresh state reads the orphaned tail as text and the fragment lands in the recorded reason `tm account status` prints.
             let mut split_at_esc = detector();
             split_at_esc.handle_chunk(b"plain \x1b");
             split_at_esc.handle_chunk(b"[31mred text\n");
@@ -7080,8 +6393,7 @@ mod tests {
                 );
             }
             {
-                // s034/s036 on stowe-64: muse drew the brief twice, and the second
-                // copy's "sign in to prod" failed a session that was already Thinking.
+                // muse drew the brief twice, and the second copy's "sign in to prod" failed a session that was already Thinking.
                 let events = tempfile::NamedTempFile::new().expect("events");
                 let prompt = "P1 compositor crash. Reported by the mobile lead, RAN 4 times on main: \
                           Repro: fresh sim, sign in to prod with scripts/ops/login-prod-mobile.ts, open the deeplink. \
@@ -7103,8 +6415,7 @@ mod tests {
                 assert!(detect_auth_or_startup_failure(Harness::Muse, &refused, &typed).is_some());
             }
             {
-                // c2802 on compute-64: the brief it was given described signed-out boxes,
-                // and the pasted echo read as the harness refusing to sign in.
+                // the brief described signed-out boxes, and the pasted echo read as the harness refusing to sign in.
                 let events = tempfile::NamedTempFile::new().expect("events");
                 let prompt = "As of 07:40, compute-64 had no Claude login, Codex personal signed out, \
                           agy not logged in, and Muse paused. Make each box run.";
@@ -7141,16 +6452,14 @@ mod tests {
                 );
             }
             {
-                // a5697 on alpha-24: an account that never signed in, spaces drawn as
-                // cursor moves.
+                // an account that never signed in, spaces drawn as cursor moves.
                 let theme = "Let'sgetstarted.\nChoosethetextstylethatlooksbestwithyourterminal\n❯2.Darkmode✔\n";
                 assert!(detect_auth_or_startup_failure(Harness::Claude, theme, &[]).is_some());
                 let login = "Claude Code can be used with your Claude subscription.Select login method:❯1. Claude account\n";
                 assert!(detect_auth_or_startup_failure(Harness::Claude, login, &[]).is_some());
             }
             {
-                // r45763 on primary-64: a signed-in agy's splash, caught before and after
-                // its spinner, then it reached the composer.
+                // a signed-in agy's splash, caught before and after its spinner, then it reached the composer.
                 let splash =
                     "▄▀▀▄\n Welcome to the Antigravity CLI. You are currently not signed in.\n";
                 assert!(detect_auth_or_startup_failure(Harness::Agy, splash, &[]).is_none());
@@ -7166,9 +6475,7 @@ mod tests {
                 assert!(detected.unwrap().contains("Choose your color scheme"));
             }
             {
-                // r46044 on primary-64: a signed-in agy draws "Select login method"
-                // transiently inside its sign-in spinner, then reaches the composer
-                // with no input sent. the same screen is a stuck gate for claude.
+                // a signed-in agy draws "Select login method" transiently inside its sign-in spinner, then reaches the composer with no input sent; the same screen is a stuck gate for claude.
                 let text = "Welcome to the Antigravity CLI. You are currently not signed in.\n⣾  Signing in...\r ⣷ \r Select login method\n> 1. Google OAuth\n2. Use a Google Cloud project\n";
                 assert!(detect_auth_or_startup_failure(Harness::Agy, text, &[]).is_none());
                 assert!(detect_auth_or_startup_failure(Harness::Claude, text, &[]).is_some());
@@ -7215,8 +6522,7 @@ mod tests {
                 .expect("write detached descendant pid");
             return;
         }
-        // live until the spawning test process is gone; a fixed lifetime let a
-        // slow process scan on a loaded runner outlast the fixture.
+        // live until the spawning test process is gone: a fixed lifetime let a slow process scan on a loaded runner outlast the fixture.
         let parent = std::os::unix::process::parent_id();
         while std::os::unix::process::parent_id() == parent {
             std::thread::sleep(Duration::from_millis(200));
@@ -7455,13 +6761,7 @@ mod tests {
             );
         }
 
-        // Placement is a contract with codex, not a preference, and it was
-        // measured rather than reasoned about: on codex 0.147 a subcommand's `-c`
-        // REPLACES the root's, so `codex -c HOOK exec -c effort=low <prompt>` ran
-        // the guarded command with the hook never firing. These assert the rule
-        // that measurement produced. The proof that the rule actually gates a
-        // command is a live control, recorded in `docs/codex-policy-hook.md`; an
-        // argv-order test on its own is what let the ungated `exec` ship.
+        // placement is a contract with codex, measured rather than reasoned: on codex 0.147 a subcommand's `-c` replaces the root's, so `codex -c HOOK exec -c effort=low <prompt>` ran the guarded command with the hook never firing. these assert that rule; the proof it gates a command is a live control in `docs/codex-policy-hook.md`, since an argv-order test alone let the ungated `exec` ship.
         {
             let exe = std::path::Path::new("/opt/tm/bin/tm");
             let hook = codex_policy_hook_config(exe, None);
@@ -7492,8 +6792,7 @@ mod tests {
                 "the app-server is the process that runs a relay launch's tools"
             );
 
-            // the exact shape that shipped ungated: `exec` carrying its own `-c`.
-            // The hook and its exact trust state must land after `exec`.
+            // the shape that shipped ungated: `exec` carrying its own `-c`; the hook and its exact trust state must land after `exec`.
             let exec = codex_argv_with_policy_hook(
                 &argv(&[
                     "codex",
@@ -7607,10 +6906,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wedge_watchdog_fires_after_reap_despite_pid_recycling() {
-        // the leak RCA, distilled: after `child.wait()` reaps the agent, its
-        // freed pid is recycled and keeps probing "live". The pre-fix watchdog
-        // fed that probe straight in, so the timer reset every tick and never
-        // fired. With the reaped flag authoritative, the timer arms and fires.
+        // after `child.wait()` reaps the agent its freed pid is recycled and keeps probing "live"; fed straight in, the timer reset every tick and never fired. with the reaped flag authoritative the timer arms and fires.
         use std::time::Instant;
         let grace = Duration::from_secs(60);
         let mut died_at: Option<Instant> = None;

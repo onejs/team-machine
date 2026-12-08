@@ -1,6 +1,4 @@
-//! In-process host for the vendored fx headless ACP core.
-//!
-//! The Zig core owns the agent loop and ACP session state. Rust owns provider
+//! in-process host for the vendored fx headless ACP core. rust owns provider
 //! transport and credentials; no provider secret is stored in the core.
 
 use std::path::Path;
@@ -145,7 +143,6 @@ impl FxCore {
         if self.input_closed {
             return Ok(());
         }
-        // SAFETY: the handle is live and exclusively borrowed.
         let result = unsafe { fx_core_close_input(self.handle.as_ptr()) };
         if result != 0 {
             bail!("fx core close failed with code {result}");
@@ -155,7 +152,6 @@ impl FxCore {
     }
 
     pub(crate) fn drain_output(&mut self) -> Result<Vec<u8>> {
-        // SAFETY: the handle is live and exclusively borrowed.
         let available = unsafe { fx_core_output_available(self.handle.as_ptr()) };
         if available < 0 {
             bail!("fx core output query failed with code {available}");
@@ -177,7 +173,6 @@ impl FxCore {
 
     pub(crate) fn take_fetch_request(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut body_len = 0;
-        // SAFETY: the handle is live and body_len is writable.
         let available = unsafe { fx_core_fetch_available(self.handle.as_ptr(), &mut body_len) };
         if available < 0 {
             bail!("fx core fetch query failed with code {available}");
@@ -207,7 +202,6 @@ impl FxCore {
     }
 
     pub(crate) fn fetch_active(&mut self, fetch_handle: i32) -> Result<bool> {
-        // SAFETY: the handle is live and exclusively borrowed.
         check_fetch_operation("active", unsafe {
             fx_core_fetch_active(self.handle.as_ptr(), fetch_handle)
         })
@@ -219,7 +213,6 @@ impl FxCore {
         status: u16,
         retry_after_seconds: Option<i32>,
     ) -> Result<bool> {
-        // SAFETY: the handle is live and exclusively borrowed.
         let result = unsafe {
             fx_core_start_fetch_response(
                 self.handle.as_ptr(),
@@ -261,13 +254,11 @@ impl FxCore {
     }
 
     pub(crate) fn fail_fetch(&mut self, fetch_handle: i32) -> Result<bool> {
-        // SAFETY: the handle is live and exclusively borrowed.
         let result = unsafe { fx_core_fail_fetch(self.handle.as_ptr(), fetch_handle) };
         check_fetch_operation("fail", result)
     }
 
     pub(crate) fn exited(&mut self) -> Result<bool> {
-        // SAFETY: the handle is live and exclusively borrowed.
         match unsafe { fx_core_exited(self.handle.as_ptr()) } {
             0 => Ok(false),
             1 => Ok(true),
@@ -276,7 +267,6 @@ impl FxCore {
     }
 
     pub(crate) fn exit_code(&mut self) -> Result<i32> {
-        // SAFETY: the handle is live and exclusively borrowed.
         let code = unsafe { fx_core_exit_code(self.handle.as_ptr()) };
         if code < 0 {
             bail!("fx core exit-code query failed with code {code}");

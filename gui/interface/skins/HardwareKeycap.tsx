@@ -191,7 +191,8 @@ export function HardwareKeycap({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          pointerEvents: 'none',
+          // a div key frames a control of its own, which has to keep its touches
+          pointerEvents: as === 'div' ? undefined : 'none',
           position: 'relative',
           zIndex: 1,
         }}

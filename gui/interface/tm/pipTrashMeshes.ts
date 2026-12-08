@@ -1,5 +1,5 @@
-// Procedural 3D meshes for the PiP open-weave metal wastebasket and crumpled paper wad.
-// Pure geometry builders returning one/game Geometry buffers (9 floats/vertex: pos, normal, linear RGB).
+// Procedural 3D meshes for the PiP open-weave metal wastebasket and single-mesh
+// deformable 3D UI card -> crumpled paper wad geometry.
 
 import type { Geometry } from 'one/game'
 
@@ -15,26 +15,36 @@ type MeshBuilder = {
   vertices: number[]
   indices: number[]
   uv?: number[]
+  custom?: number[]
 }
 
-function createBuilder(withUv = false): MeshBuilder {
-  return withUv ? { vertices: [], indices: [], uv: [] } : { vertices: [], indices: [] }
+function createBuilder(withUv = false, withCustom = false): MeshBuilder {
+  return {
+    vertices: [],
+    indices: [],
+    ...(withUv ? { uv: [] } : null),
+    ...(withCustom ? { custom: [] } : null),
+  }
 }
 
-function pushVertex(b: MeshBuilder, p: Vec3, n: Vec3, c: Vec3, uv?: readonly [number, number]): number {
+function pushVertex(
+  b: MeshBuilder,
+  p: Vec3,
+  n: Vec3,
+  c: Vec3,
+  uv?: readonly [number, number],
+  custom?: readonly [number, number, number, number],
+): number {
   const index = b.vertices.length / 9
   b.vertices.push(p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2])
   if (b.uv && uv) b.uv.push(uv[0], uv[1])
+  if (b.custom && custom) b.custom.push(custom[0], custom[1], custom[2], custom[3])
   return index
 }
 
 function normalize(v: Vec3): Vec3 {
   const l = Math.hypot(v[0], v[1], v[2]) || 1
   return [v[0] / l, v[1] / l, v[2] / l]
-}
-
-function sub(a: Vec3, b: Vec3): Vec3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 function cross(a: Vec3, b: Vec3): Vec3 {
@@ -53,8 +63,8 @@ function lerp3(a: Vec3, b: Vec3, t: number): Vec3 {
   return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
 }
 
-function finishBuilder(b: MeshBuilder): Geometry {
-  let radius = 0
+function finishBuilder(b: MeshBuilder, minRadius = 0): Geometry {
+  let radius = minRadius
   for (let i = 0; i < b.vertices.length; i += 9) {
     radius = Math.max(radius, Math.hypot(b.vertices[i]!, b.vertices[i + 1]!, b.vertices[i + 2]!))
   }
@@ -63,6 +73,7 @@ function finishBuilder(b: MeshBuilder): Geometry {
     indices: new Uint32Array(b.indices),
     radius,
     ...(b.uv ? { uv: new Float32Array(b.uv) } : null),
+    ...(b.custom ? { custom: new Float32Array(b.custom) } : null),
   }
 }
 
@@ -97,7 +108,6 @@ function addTorus(
       const nx = cTh * cPhi
       const ny = sTh
       const nz = cTh * sPhi
-      // subtle inner-lip shading so the rolled rim reads with crisp metallic depth
       const innerMix = Math.max(0, -cTh * 0.55 - sTh * 0.25)
       pushVertex(b, [x, y, z], normalize([nx, ny, nz]), lerp3(colorOuter, colorInner, innerMix))
     }
@@ -109,7 +119,6 @@ function addTorus(
       const aNext = base + (i + 1) * stride + j
       const b0 = a + 1
       const bNext = aNext + 1
-      // outward CCW winding around the torus tube
       b.indices.push(a, b0, bNext, a, bNext, aNext)
     }
   }
@@ -191,10 +200,8 @@ export function buildWastebasketSolidMesh(dark: boolean): Geometry {
 
   const radial = 40
 
-  // 1. Rolled top lip torus
   addTorus(b, CAN_UNIT_HEIGHT - 0.01, CAN_UNIT_TOP_R, CAN_UNIT_RIM_TUBE_R, radial, 14, rimOuter, rimInner)
 
-  // 2. Upper brushed-metal collar (outer + inner lining for physical wall thickness)
   const collarBotY = 0.855
   const collarTopY = CAN_UNIT_HEIGHT - 0.015
   const wallThick = 0.022
@@ -220,7 +227,6 @@ export function buildWastebasketSolidMesh(dark: boolean): Geometry {
     innerWallTop,
     true,
   )
-  // bottom underside lip of upper collar
   addFrustumBand(
     b,
     collarBotY,
@@ -233,12 +239,10 @@ export function buildWastebasketSolidMesh(dark: boolean): Geometry {
     true,
   )
 
-  // 3. Two slim horizontal stiffening hoops around the open wire mesh
   for (const hoopY of [0.36, 0.61]) {
     addTorus(b, hoopY, canRadiusAt(hoopY) - 0.002, 0.010, 36, 8, collarOuter, innerWallTop)
   }
 
-  // 4. Weighted solid tapered base skirt + chamfered foot + recessed interior floor
   const baseTopY = 0.115
   const footY = 0.015
   addFrustumBand(
@@ -252,7 +256,6 @@ export function buildWastebasketSolidMesh(dark: boolean): Geometry {
     baseOuter,
     false,
   )
-  // bottom chamfer bevel
   addFrustumBand(
     b,
     0,
@@ -264,7 +267,6 @@ export function buildWastebasketSolidMesh(dark: boolean): Geometry {
     collarDark,
     false,
   )
-  // inner base wall down to floor
   addFrustumBand(
     b,
     CAN_UNIT_FLOOR_Y,
@@ -276,9 +278,7 @@ export function buildWastebasketSolidMesh(dark: boolean): Geometry {
     innerWallTop,
     true,
   )
-  // upper rim of base skirt
   addTorus(b, baseTopY, canRadiusAt(baseTopY) - 0.006, 0.012, 36, 8, collarOuter, innerWallTop)
-  // interior floor + underside cap
   addDisc(b, CAN_UNIT_FLOOR_Y, canRadiusAt(CAN_UNIT_FLOOR_Y) - wallThick + 0.004, radial, floorCenter, floorEdge, true)
   addDisc(b, 0, CAN_UNIT_BOT_R - 0.016, radial, floorEdge, floorEdge, false)
 
@@ -297,7 +297,6 @@ function addHelicalWire(
   colorOuter: Vec3,
   colorInner: Vec3,
 ) {
-  // 4-sided diamond-section metallic wire along the tapered frustum
   const base = b.vertices.length / 9
   for (let s = 0; s <= steps; s++) {
     const t = s / steps
@@ -308,7 +307,6 @@ function addHelicalWire(
     const sPhi = Math.sin(phi)
     const center: Vec3 = [r * cPhi, y, r * sPhi]
     const radialOut = normalize([cPhi, (CAN_UNIT_BOT_R - CAN_UNIT_TOP_R) / CAN_UNIT_HEIGHT, sPhi])
-    // tangent along helix
     const dr = CAN_UNIT_TOP_R - CAN_UNIT_BOT_R
     const dy = yEnd - yStart
     const dPhi = twistRad
@@ -369,122 +367,162 @@ export function buildWastebasketLatticeMesh(dark: boolean): Geometry {
   return finishBuilder(b)
 }
 
+export type CrumpleCardMeshOptions = {
+  cardW: number
+  cardH: number
+  cornerRadius: number
+  ballRadius: number
+  seed: number
+  cols?: number
+  rows?: number
+}
+
 /**
- * Unit-radius flat-shaded 3D crumpled paper wad (2x subdivided icosahedron = 320 crisp facets).
- * Non-orthogonal seeded crease planes deform the surface into sharp origami paper folds with
- * baked crease-valley AO and subtle card-content paper variation.
+ * Single continuous 3D deformable mesh for the live UI card -> crumpled paper wad.
+ * - `vertices`: exact rounded-rect flat card coordinates in world meters at crumple=0
+ * - `uv`: distortion-free 0..1 coordinates matching the captured UI card texture
+ * - `custom`: [wadX, wadY, wadZ, origamiRidge] in world meters for GPU vertex morphing
+ * Alternating diagonal triangles ensure isotropic sharp origami facets in every fold direction.
  */
-export function buildCrumpledBallMesh(seed: number, dark: boolean): Geometry {
-  // base icosahedron
-  const t = (1 + Math.sqrt(5)) / 2
-  const rawVerts: Vec3[] = (
-    [
-      [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
-      [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
-      [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
-    ] as readonly Vec3[]
-  ).map(normalize)
+export function buildCrumpleCardMesh({
+  cardW,
+  cardH,
+  cornerRadius,
+  ballRadius,
+  seed,
+  cols = 28,
+  rows = 40,
+}: CrumpleCardMeshOptions): Geometry {
+  const halfW = Math.max(0.01, cardW * 0.5)
+  const halfH = Math.max(0.01, cardH * 0.5)
+  const rCorner = Math.max(0, Math.min(cornerRadius, halfW * 0.45, halfH * 0.45))
+  const innerX = halfW - rCorner
+  const innerY = halfH - rCorner
 
-  let faces: [number, number, number][] = [
-    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-    [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-    [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
-  ]
-
-  const verts = [...rawVerts]
-  const midpointCache = new Map<string, number>()
-  const midpoint = (a: number, b: number): number => {
-    const key = a < b ? `${a}:${b}` : `${b}:${a}`
-    const hit = midpointCache.get(key)
-    if (hit !== undefined) return hit
-    const va = verts[a]!
-    const vb = verts[b]!
-    const idx = verts.length
-    verts.push(normalize([(va[0] + vb[0]) * 0.5, (va[1] + vb[1]) * 0.5, (va[2] + vb[2]) * 0.5]))
-    midpointCache.set(key, idx)
-    return idx
-  }
-
-  // 2 subdivisions -> 320 sharp faceted triangles
-  for (let subIter = 0; subIter < 2; subIter++) {
-    const next: [number, number, number][] = []
-    for (const [a, b, c] of faces) {
-      const ab = midpoint(a, b)
-      const bc = midpoint(b, c)
-      const ca = midpoint(c, a)
-      next.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca])
-    }
-    faces = next
-  }
-
-  // seeded deterministic crease planes
   let rng = (Math.floor(Math.abs(seed) * 9973) + 1337) >>> 0
   const rand = () => {
     rng = (rng * 1664525 + 1013904223) >>> 0
     return rng / 4294967296
   }
 
+  // 6 non-orthogonal 3D origami crease planes for crisp hand-crushed paper geometry
   const planes: { axis: Vec3; freq: number; phase: number; weight: number }[] = [
-    { axis: normalize([0.62, 0.55, 0.56]), freq: 1.25, phase: rand() * 6.28, weight: 0.24 },
-    { axis: normalize([-0.71, 0.48, 0.51]), freq: 1.45, phase: rand() * 6.28, weight: 0.21 },
-    { axis: normalize([0.33, -0.82, 0.47]), freq: 1.65, phase: rand() * 6.28, weight: 0.18 },
-    { axis: normalize([-0.44, -0.39, 0.81]), freq: 2.05, phase: rand() * 6.28, weight: 0.15 },
-    { axis: normalize([0.84, -0.27, -0.47]), freq: 2.35, phase: rand() * 6.28, weight: 0.12 },
-    { axis: normalize([-0.22, 0.78, -0.58]), freq: 2.75, phase: rand() * 6.28, weight: 0.10 },
+    { axis: normalize([0.62, 0.55, 0.56]), freq: 1.25, phase: rand() * 6.283, weight: 0.24 },
+    { axis: normalize([-0.71, 0.48, 0.51]), freq: 1.48, phase: rand() * 6.283, weight: 0.21 },
+    { axis: normalize([0.33, -0.82, 0.47]), freq: 1.72, phase: rand() * 6.283, weight: 0.18 },
+    { axis: normalize([-0.44, -0.39, 0.81]), freq: 2.08, phase: rand() * 6.283, weight: 0.15 },
+    { axis: normalize([0.84, -0.27, -0.47]), freq: 2.38, phase: rand() * 6.283, weight: 0.12 },
+    { axis: normalize([-0.22, 0.78, -0.58]), freq: 2.82, phase: rand() * 6.283, weight: 0.10 },
   ]
 
-  // pinch two deep thumb indents for organic hand-crushed asymmetry
-  const indentA = normalize([rand() - 0.5, rand() - 0.5, rand() - 0.5])
-  const indentB = normalize([rand() - 0.5, rand() - 0.5, rand() - 0.5])
+  // 3 sheet-space diagonal crease lines so real 3D origami folds buckle right across the card during drag
+  const sheetFolds = [
+    { ax: 0.78, ay: 0.62, freq: 1.65, phase: rand() * 6.283, weight: 0.44 },
+    { ax: -0.64, ay: 0.77, freq: 2.15, phase: rand() * 6.283, weight: 0.34 },
+    { ax: 0.31, ay: -0.95, freq: 2.75, phase: rand() * 6.283, weight: 0.22 },
+  ]
 
-  const displaced: Vec3[] = []
-  const heights: number[] = []
-  for (const v of verts) {
-    let h = 0
-    for (const pl of planes) {
-      const u = (v[0] * pl.axis[0] + v[1] * pl.axis[1] + v[2] * pl.axis[2]) * pl.freq + pl.phase
-      const f = u - Math.floor(u)
-      // sharp origami ridge profile
-      const tri = 1 - Math.abs(f * 2 - 1)
-      h += tri * pl.weight
+  // two deep thumb indents for organic hand-crushed asymmetry
+  const indentA = normalize([rand() - 0.5, rand() - 0.5, 0.35 + rand() * 0.65])
+  const indentB = normalize([rand() - 0.5, rand() - 0.5, -0.35 - rand() * 0.65])
+  const swirlSign = rand() > 0.5 ? 1 : -1
+  const swirlPhase = rand() * 6.283
+
+  const b = createBuilder(true, true)
+  const flatN: Vec3 = [0, 0, 1]
+  const white: Vec3 = [1, 1, 1]
+
+  for (let row = 0; row <= rows; row++) {
+    const sy = 1 - (row / rows) * 2
+    for (let col = 0; col <= cols; col++) {
+      const sx = (col / cols) * 2 - 1
+      let x = sx * halfW
+      let y = sy * halfH
+
+      // project outer corner grid cells onto the exact rounded-rect boundary so hardware MSAA
+      // anti-aliases the card's rounded corners cleanly with alpha:'opaque' (zero alpha-test jaggies)
+      const ax = Math.abs(x)
+      const ay = Math.abs(y)
+      if (rCorner > 1e-5 && ax > innerX && ay > innerY) {
+        const dx = ax - innerX
+        const dy = ay - innerY
+        const dSq = Math.max(dx, dy)
+        const dRad = Math.hypot(dx, dy)
+        if (dRad > 1e-6) {
+          const s = dSq / dRad
+          x = Math.sign(x) * (innerX + dx * s)
+          y = Math.sign(y) * (innerY + dy * s)
+        }
+      }
+
+      const u = Math.max(0, Math.min(1, x / cardW + 0.5))
+      const v = Math.max(0, Math.min(1, 0.5 - y / cardH))
+
+      // normalized card coordinates (-1..1) for azimuthal sphere wrapping into the 3D crumpled wad
+      const nx = x / halfW
+      const ny = y / halfH
+      const rCirc = Math.hypot(nx, ny)
+      const rSq = Math.max(Math.abs(nx), Math.abs(ny))
+      const rho = Math.min(1.06, rCirc * 0.70 + rSq * 0.30)
+      const phi0 = Math.atan2(ny, nx)
+      const phi =
+        phi0 +
+        swirlSign * (0.44 * Math.sin(phi0 * 2.0 + swirlPhase) * rho + 0.24 * rho * rho)
+      // wrap center -> front (+Z), mid-card -> equator, edges/corners -> tucked on back (-Z)
+      const theta = Math.min(Math.PI * 0.935, rho * Math.PI * 0.90)
+      const sinTh = Math.sin(theta)
+      const dir: Vec3 = [sinTh * Math.cos(phi), sinTh * Math.sin(phi), Math.cos(theta)]
+
+      let h3d = 0
+      for (const pl of planes) {
+        const proj = (dir[0] * pl.axis[0] + dir[1] * pl.axis[1] + dir[2] * pl.axis[2]) * pl.freq + pl.phase
+        const frac = proj - Math.floor(proj)
+        const tri = 1 - Math.abs(frac * 2 - 1)
+        h3d += tri * pl.weight
+      }
+
+      let hSheet = 0
+      for (const sf of sheetFolds) {
+        const proj = (nx * sf.ax + ny * sf.ay) * sf.freq + sf.phase
+        const frac = proj - Math.floor(proj)
+        const tri = 1 - Math.abs(frac * 2 - 1)
+        hSheet += tri * sf.weight
+      }
+
+      const dA = Math.max(0, dir[0] * indentA[0] + dir[1] * indentA[1] + dir[2] * indentA[2] - 0.44)
+      const dB = Math.max(0, dir[0] * indentB[0] + dir[1] * indentB[1] + dir[2] * indentB[2] - 0.48)
+      const pinch = (dA * dA + dB * dB) * 0.58
+
+      const radScale = Math.max(0.56, Math.min(1.18, 0.70 + h3d * 0.48 - pinch))
+      const wadX = dir[0] * ballRadius * radScale * 1.07
+      const wadY = dir[1] * ballRadius * radScale * 0.94
+      const wadZ = dir[2] * ballRadius * radScale * 1.02
+
+      // signed ridge (-1 = deep crease valley, +1 = sharp raised origami ridge)
+      const combinedH = h3d * 0.58 + hSheet * 0.42
+      const ridge = Math.max(-1, Math.min(1, (combinedH - 0.48) * 2.5 - pinch * 1.8))
+
+      pushVertex(b, [x, y, 0], flatN, white, [u, v], [wadX, wadY, wadZ, ridge])
     }
-    const dA = Math.max(0, v[0] * indentA[0] + v[1] * indentA[1] + v[2] * indentA[2] - 0.45)
-    const dB = Math.max(0, v[0] * indentB[0] + v[1] * indentB[1] + v[2] * indentB[2] - 0.50)
-    const pinch = (dA * dA + dB * dB) * 0.55
-    const r = Math.max(0.58, 0.72 + h * 0.44 - pinch)
-    // slight non-spherical squash so the silhouette is unmistakably wadded paper
-    displaced.push([v[0] * r * 1.07, v[1] * r * 0.93, v[2] * r * 1.02])
-    heights.push(Math.max(0, Math.min(1, (r - 0.64) / 0.48)))
   }
 
-  const b = createBuilder()
-  // crisp high-contrast origami facets: deep crease valleys vs bright folded ridges
-  const valleyColor: Vec3 = dark ? [0.07, 0.08, 0.11] : [0.34, 0.36, 0.40]
-  const ridgeColor: Vec3 = dark ? [0.46, 0.50, 0.58] : [0.92, 0.91, 0.89]
-  const inkTint: Vec3 = dark ? [0.15, 0.24, 0.38] : [0.56, 0.64, 0.76]
-
-  for (let fi = 0; fi < faces.length; fi++) {
-    const [ia, ib, ic] = faces[fi]!
-    const pa = displaced[ia]!
-    const pb = displaced[ib]!
-    const pc = displaced[ic]!
-    const n = cross(sub(pb, pa), sub(pc, pa))
-    const avgH = (heights[ia]! + heights[ib]! + heights[ic]!) / 3
-    // deterministic subtle "printed card content" variation across paper facets
-    const facetHash = Math.sin((fi + 1) * 12.9898 + seed * 78.233) * 43758.5453
-    const fRand = facetHash - Math.floor(facetHash)
-    let col = lerp3(valleyColor, ridgeColor, Math.pow(avgH, 0.85))
-    if (fRand > 0.76) {
-      col = lerp3(col, inkTint, 0.38)
+  const stride = cols + 1
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const tl = row * stride + col
+      const tr = tl + 1
+      const bl = tl + stride
+      const br = bl + 1
+      // alternating checkerboard diagonals for isotropic origami diamond facets, CCW facing +Z
+      if (((row + col) & 1) === 0) {
+        b.indices.push(tl, bl, br, tl, br, tr)
+      } else {
+        b.indices.push(tl, bl, tr, tr, bl, br)
+      }
     }
-    const i0 = pushVertex(b, pa, n, col)
-    pushVertex(b, pb, n, col)
-    pushVertex(b, pc, n, col)
-    b.indices.push(i0, i0 + 1, i0 + 2)
   }
 
-  return finishBuilder(b)
+  return finishBuilder(b, Math.hypot(halfW, halfH) * 1.25)
 }
 
 /**
@@ -519,7 +557,6 @@ export function buildContactShadowTextureData(dark: boolean): {
     for (let x = 0; x < size; x++) {
       const nx = (x / (size - 1)) * 2 - 1
       const r2 = nx * nx + ny * ny
-      // sharper core directly under the base + soft outer penumbra
       const core = Math.exp(-r2 * 4.8) * 0.68
       const halo = Math.exp(-r2 * 1.9) * 0.32
       const edgeFade = Math.max(0, 1 - Math.max(0, (Math.sqrt(r2) - 0.72) / 0.28))

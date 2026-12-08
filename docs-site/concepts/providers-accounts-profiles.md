@@ -1,10 +1,8 @@
 ---
 title: Providers, accounts and runners
-description: Pool multiple subscriptions across Claude Code, Codex, OpenCode, Pi, Antigravity, Grok Build, Muse Code and fx with automatic 5-hour, weekly and seat-based routing.
+description: Use several subscriptions across Claude Code, Codex, OpenCode, Pi, Antigravity, Grok Build, Muse Code and fx. Automatic launches are routed by 5-hour quota, weekly quota and seats.
 order: 2
 ---
-
-Three separate ideas decide what runs: the program, the login it uses, and how you launch it.
 
 - **Provider:** the coding CLI installed on the machine: Claude Code, Codex, OpenCode, Pi, Antigravity (`agy`, Gemini), Grok Build, Muse Code, or the built-in `fx` harness. Team Machine runs the provider's own CLI.
 - **Account:** one isolated login for a provider, with its own credential directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`). Two accounts of the same provider never mix sessions or overwrite each other's tokens.
@@ -35,7 +33,7 @@ A pause applies fleet-wide across paired machines unless you pass `--local`.
 
 ## How launches pick an account
 
-When an automatic launch (a task slot, workflow, the daemon or a sub-agent) has no `--account`, the `account` rule scores every signed-in, unpaused account for that provider. The shipped rule weighs live 5-hour quota, weekly headroom and active seats, so bursts spread out.
+When an automatic launch (a task slot, script, schedule, the daemon or a sub-agent) has no `--account`, the `account` rule scores every signed-in, unpaused account for that provider. The shipped rule weighs live 5-hour quota, weekly headroom and active seats, so bursts spread out.
 
 An automatic launch that names `--account <name>` is refused if that account is paused, signed out or out of quota. It does not fall back to another login.
 

@@ -602,7 +602,7 @@ export function Option({
         }}
       >
         <div {...optionTitleRow}>
-          <span {...optionTitle} style={{ fontWeight: selected ? '600' : '500' }}>
+          <span {...optionTitle} style={{ fontWeight: '500' }}>
             {displayLabel}
           </span>
           {picker && selected ? <Check size={15} color={systemColor.systemBlue} strokeWidth={2.5} /> : null}
@@ -640,7 +640,7 @@ export function Option({
       ) : null}
       <div {...optionBody}>
         <div {...optionTitleRow}>
-          <span {...optionTitle} style={{ fontWeight: selected ? '600' : '400' }}>
+          <span {...optionTitle}>
             {displayLabel}
           </span>
           {badge ? <span {...optionBadgeText}>{badge}</span> : null}

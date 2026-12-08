@@ -490,8 +490,15 @@ export const teHardwareSkin = defineSkin({
 
     // ── Settings panel: bead-blasted plate with recessed seams ──────────────
     'settings.section': { style: { borderRadius: 14, ...PLASTIC_CARD } },
-    // a tab page's tiles are the same raised plastic as the settings sections
-    'tile.card': { style: PLASTIC_CARD },
+    // a tab page's tiles use a crisp matte plastic face without blurred drop shadows so
+    // scrolling grids stay flat and avoid per-tile shadow passes at 120Hz
+    'tile.card': {
+      style: {
+        backgroundColor: PLASTIC_CARD.backgroundColor,
+        borderWidth: 1,
+        borderColor: { default: 'rgba(0,0,0,0.13)', dark: 'rgba(255,255,255,0.09)' },
+      },
+    },
     // floating PiP cards & Feed mini-PiP modules: sculpted matte ABS casing with soft sheen
     'hardware.card': {
       style: {
@@ -508,10 +515,6 @@ export const teHardwareSkin = defineSkin({
       style: {
         borderBottomWidth: 0.5,
         borderBottomColor: { default: 'rgba(0,0,0,0.12)', dark: 'rgba(255,255,255,0.08)' },
-        boxShadow: {
-          default: '0 1px 0 rgba(255,255,255,0.65)',
-          dark: '0 1px 0 rgba(0,0,0,0.55)',
-        },
       },
     },
     'hardware.group.title': {

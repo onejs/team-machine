@@ -1,12 +1,5 @@
-//! Provider thread cursors: the native conversations one logical agent left
-//! behind on other harnesses or accounts as it was respawned across models.
-//!
-//! Each run records its own native id; a respawn hands the successor the
-//! predecessor's map plus the predecessor's own thread. When a later fresh
-//! respawn lands back on a harness and account that already hold a thread on
-//! this machine, the replacement resumes that thread and is sent only the
-//! turns the runs after it produced, keeping its prompt cache and file-read
-//! memory instead of starting cold from the brief.
+//! native conversations one logical agent left on other harnesses or accounts across respawns.
+//! a fresh respawn onto a harness and account that already hold a thread resumes it and is sent only the turns after its cursor, keeping prompt cache and file-read memory.
 
 use std::collections::BTreeMap;
 
@@ -19,15 +12,11 @@ use crate::session::{self, SessionRecord};
 
 /// Successor chains are short; this only bounds a corrupt one.
 const MAX_HOPS: usize = 64;
-/// The delta keeps the newest turns that fit; the whole history stays in
-/// `tm show turns` for each run.
 const DELTA_MAX_CHARS: usize = 16_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ProviderThread {
     pub native_session_id: String,
-    /// The run whose turns the thread holds through its end; every run after
-    /// it in the succession chain is the delta a resume must be sent.
     pub synced_through_run: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
@@ -44,8 +33,6 @@ fn record_key(record: &SessionRecord) -> String {
     )
 }
 
-/// The successor's map: the predecessor's inherited threads, then its own,
-/// which supersedes an older run's entry for the same harness and account.
 pub(crate) fn carried(predecessor: &SessionRecord) -> BTreeMap<String, ProviderThread> {
     let mut threads = predecessor.provider_threads.clone();
     let native = predecessor
@@ -65,10 +52,7 @@ pub(crate) fn carried(predecessor: &SessionRecord) -> BTreeMap<String, ProviderT
     threads
 }
 
-/// A thread a fresh replacement on `harness`/`account` in `cwd` can resume:
-/// one left by an earlier run on this machine, other than the predecessor's
-/// own (a fresh respawn on the same harness and account asked to start
-/// clean), whose native files are still present for that cwd.
+/// a thread a fresh replacement on `harness`/`account` in `cwd` can resume: left by an earlier run on this machine, not the predecessor's own, with native files still present.
 pub(crate) fn resumable(
     predecessor: &SessionRecord,
     harness: Harness,
@@ -97,8 +81,6 @@ pub(crate) fn resumable(
     Some(thread.clone())
 }
 
-/// The turns every run after `thread`'s cursor produced, through the
-/// predecessor being replaced, as the resumed thread's first prompt.
 pub(crate) fn delta_prompt(thread: &ProviderThread, predecessor: &SessionRecord) -> Result<String> {
     let mut runs = Vec::new();
     let mut current = session::load_record_readonly(&thread.synced_through_run)
@@ -217,9 +199,7 @@ mod tests {
         }
     }
 
-    /// codex -> claude -> codex: the claude run inherits the codex thread,
-    /// the return resumes it with only the claude turns, and the newer codex
-    /// run then supersedes the original cursor.
+    /// codex -> claude -> codex: the return resumes the codex thread with only the claude turns.
     #[test]
     fn a_switch_back_carries_the_thread_and_only_the_turns_since() {
         let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();

@@ -1,10 +1,26 @@
+import { One } from 'one'
 import { defineDesktop } from 'one/desktop'
+import { ProcessInfo } from 'one/macos/Foundation'
+import { configureMacLaunchStorage, readLastMacChatId } from '~/features/tm/macLaunchState'
+import { fixtureRowsEnabled } from '~/features/tm/zeroClientHelpers'
 import { desktopCommands } from '~/interface/tm/desktopCommands'
+
+configureMacLaunchStorage(One.Storage)
+
+const initialMainRoute = (() => {
+  const envRoute = ProcessInfo.processInfo.environment.TM_INITIAL_ROUTE
+  if (typeof envRoute === 'string' && envRoute.startsWith('/')) return envRoute
+  if (!fixtureRowsEnabled()) {
+    const lastChat = readLastMacChatId()
+    if (lastChat) return `/session/${encodeURIComponent(lastChat)}`
+  }
+  return '/'
+})()
 
 export default defineDesktop({
   windows: {
     main: {
-      route: '/',
+      route: initialMainRoute,
       size: [960, 720],
       minSize: [360, 320],
       titleBar: 'unifiedCompact',

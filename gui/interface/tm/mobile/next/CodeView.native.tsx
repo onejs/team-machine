@@ -1,5 +1,5 @@
 import { PlaceholderLines } from '~/interface/Loader'
-import { type Href, One, type SFSymbolName, Stack, style, systemColor, useHeaderHeight, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
+import { type Href, One, type ScrollEvent, type SFSymbolName, Stack, style, systemColor, useHeaderHeight, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
 import { onTabReselect } from '../tabReselect'
 import { inferLanguageFromPath } from 'one/code'
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
@@ -9,6 +9,7 @@ import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { column, fill, lines, row, scrollY, singleLine } from '~/interface/layout'
 import { useSession } from '~/features/session/useSession'
+import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext'
 import { TeamMachineClient, type ApiChangeSet, type ApiWorktreeGitOverview } from '~/features/tm/api'
 import { cloudConnectionMode, fetchActiveCloudWorktreeJSON } from '~/features/tm/cloud/cloudConnectionRuntime'
@@ -500,6 +501,10 @@ const CodeViewContent = memo(function CodeViewContent({
     [inDrawer, insets.bottom, insets.top],
   )
   const listRef = useRef<VirtualListHandle>(null)
+  const trackZeroScroll = useZeroScrollActivity(active)
+  const onListScroll = useCallback((event: ScrollEvent) => {
+    trackZeroScroll(event.phase)
+  }, [trackZeroScroll])
   useEffect(() => {
     if (inDrawer) return
     return onTabReselect('code', () => {
@@ -521,6 +526,7 @@ const CodeViewContent = memo(function CodeViewContent({
       itemKey={codeHistoryKey}
       onSelectItem={selectItem}
       renderItem={renderCodeItem}
+      onScroll={active ? onListScroll : undefined}
       estimatedRowHeight={62}
       // inside the chat drawer the view already sits below the dock bar, so it must not add the window's top safe area.
       contentInset={listContentInset}

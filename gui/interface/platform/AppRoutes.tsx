@@ -4,6 +4,7 @@ import * as UI from 'one/ui'
 import { memo, startTransition, useEffect, useState, type ReactNode } from 'react'
 import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
 import { RETRO_HEADER_OPTIONS } from '~/interface/tm/RetroTimelineChrome'
+import { RETRO_SETTINGS_GROUND } from '~/interface/skins/skinTokens'
 import { useRetroNavigationAppearance } from '~/interface/tm/useRetroUIKit'
 import { FeedProvider } from '~/features/tm/feed/useFeed'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
@@ -28,9 +29,8 @@ import { initialTaskBoardQueries } from '~/features/tasks/useTasks'
 import { machineAccounts, machineDashboards, machineTaskSlots } from '~/features/tm/data/machine/queries'
 import { projectGitOverviews } from '~/features/tm/data/project/queries'
 import { preloadLiveQueryView, useZeroLiveRuntime } from '~/features/tm/zeroClient'
-import { IS_ANDROID, IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
-import { MacShellLifecycle } from './MacShellLifecycle'
-import { SessionMetaHintHost } from '~/interface/tm/SessionMetaHint'
+import { DesktopAppRoutes } from './DesktopAppRoutes'
+import { IS_ANDROID, IS_MOBILE } from '~/features/tm/platform'
 
 const iosTabQueries = [
   [machineAccounts],
@@ -42,41 +42,6 @@ const iosTabQueries = [
 
 export function AppRoutes() {
   return IS_MOBILE ? <MobileAppRoutes /> : <DesktopAppRoutes />
-}
-
-const DESKTOP_SESSION_PATH = /^\/(?:session|window\/chat|window\/terminal)\/([^/]+)(?:\/|$)/
-
-function desktopSessionIdFromPath(pathname: string): string | undefined {
-  const match = DESKTOP_SESSION_PATH.exec(pathname)
-  if (!match) return undefined
-  try {
-    return decodeURIComponent(match[1]!)
-  } catch {
-    return match[1]
-  }
-}
-
-function DesktopAppRoutes() {
-  const pathname = usePathname()
-  const segments = useSegments()
-  const selectedId = desktopSessionIdFromPath(pathname)
-  const pending = usePendingSessionLaunch(selectedId)
-  const stack = <RootRouteStack />
-  return (
-    <TeamMachineProvider selectedSessionId={pending?.sessionId ?? selectedId}>
-      <MacShellLifecycle />
-      <FeedProvider>
-        <FloatingPipProvider>
-          {IS_MACOS ? (
-            <UI.SafeArea.View edges={segments.includes('(tabs)') || pathname.startsWith('/settings') ? [] : ['top']} style={{ flex: 1 }}>
-              {stack}
-            </UI.SafeArea.View>
-          ) : stack}
-          <SessionMetaHintHost />
-        </FloatingPipProvider>
-      </FeedProvider>
-    </TeamMachineProvider>
-  )
 }
 
 function MobileAppRoutes() {
@@ -173,6 +138,16 @@ function RootRouteStack() {
     hidesBottomBarWhenPushed: true,
     contentStyle: { paddingLeft: sides.left, paddingRight: sides.right, backgroundColor: chatGround },
   }
+  const settingsStackGround =
+    One.platform === 'ios'
+      ? retro
+        ? RETRO_SETTINGS_GROUND[scheme]
+        : skinGround ?? (scheme === 'dark' ? '#000000' : '#F2F2F7')
+      : chatGround
+  const settingsOptions = {
+    ...PUSHED_UTILITY,
+    contentStyle: { paddingLeft: sides.left, paddingRight: sides.right, backgroundColor: settingsStackGround },
+  }
   return (
     <Stack
       initialRouteName="(tabs)"
@@ -189,8 +164,8 @@ function RootRouteStack() {
           inactive: 'keep',
         } : undefined}
       />
-      <Stack.Screen name="settings" options={IS_MOBILE ? PUSHED_UTILITY : { title: 'Team Machine Settings' }} />
-      <Stack.Screen name="help" options={IS_MOBILE ? PUSHED_UTILITY : { title: 'Team Machine Help' }} />
+      <Stack.Screen name="settings" options={IS_MOBILE ? settingsOptions : { title: 'Team Machine Settings' }} />
+      <Stack.Screen name="help" options={IS_MOBILE ? settingsOptions : { title: 'Team Machine Help' }} />
       {IS_MOBILE && [
         <Stack.Screen key="session" name="session/[id]" options={retro && One.platform === 'ios' ? {
           ...chatOptions,
@@ -232,8 +207,8 @@ function RootRouteStack() {
             headerBackTitle: 'Inbox',
           }}
         />,
-        ...['about', 'appearance', 'chats', 'cloud', 'connection', 'custom-dictionary', 'diagnostics', 'passwords', 'support', 'telegram', 'voice'].map((name) => (
-          <Stack.Screen key={name} name={`settings/${name}`} options={PUSHED_UTILITY} />
+        ...['about', 'appearance', 'automations', 'chats', 'cloud', 'connection', 'custom-dictionary', 'diagnostics', 'models', 'passwords', 'storage', 'support', 'telegram', 'voice'].map((name) => (
+          <Stack.Screen key={name} name={`settings/${name}`} options={settingsOptions} />
         )),
       ]}
     </Stack>

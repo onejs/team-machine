@@ -1,17 +1,9 @@
 use super::*;
 
-// --- WS handler ------------------------------------------------------------
-
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum ClientOp {
-    /// Subscribe to a single session's stream. The fresh subscription
-    /// **replays** the durable `events.jsonl` rows with raw line seq
-    /// `> since_seq` as the same typed `activity.*` frames it streams live,
-    /// then continues live — closing the snapshot→live seam with no gap,
-    /// no overlap (`plans/chat-overhaul.md` §3.1). Pass the `/timeline`
-    /// snapshot's `next_seq` here. `since_seq = 0` (default) replays
-    /// everything, matching the historical behavior.
+    /// subscribe to one session's stream. a fresh subscription replays durable `events.jsonl` rows with raw line seq `> since_seq` as the same typed `activity.*` frames it streams live, then continues live with no gap or overlap; pass the `/timeline` snapshot's `next_seq`. `since_seq = 0` replays everything.
     Subscribe {
         session: String,
         #[serde(default)]
@@ -41,37 +33,24 @@ pub(super) enum ClientOp {
     },
     Answer {
         session: String,
-        /// Free-form answer text. Exactly one of `text`, `option_index`, or
-        /// `option_label` must be present.
+        /// free-form answer text. exactly one of `text`, `option_index` or `option_label` must be present.
         text: Option<String>,
-        /// Zero-based index into the current `pending_question.options` array.
         option_index: Option<usize>,
-        /// Exact option label from the current `pending_question.options` array.
         option_label: Option<String>,
         #[serde(default = "default_enter")]
         enter: bool,
     },
-    /// attach a viewport to the wrapper-authoritative terminal stream.
     #[serde(rename = "term.attach")]
     TermAttach {
         session: String,
         viewport: Viewport,
         #[serde(default)]
         history: bool,
-        /// the attaching client is the one being looked at. it becomes the
-        /// active viewer before the PTY is sized, so the first snapshot is
-        /// already at its width instead of another client's.
+        /// the attaching client is the one being looked at: it becomes the active viewer before the PTY is sized, so the first snapshot is at its width.
         #[serde(default)]
         focus: bool,
     },
-    /// Terminal lens — page older raw `pty.log` history. The client requests the
-    /// range ending just before what it already holds
-    /// (`until_offset = its current oldest offset`); the server replies with one
-    /// `term.history.chunk` of up to `max_bytes` (default: the session's
-    /// configured page) that the client prepends to its scrollback. Repeat as
-    /// the user scrolls up until `at_log_start`. A repaint-dominant session
-    /// (codex/pi) pages a synthesized plain-text chat transcript instead of
-    /// raw repaint bytes.
+    /// page older raw `pty.log` history: the client asks for the range ending at `until_offset` (its current oldest offset) and the server replies with one `term.history.chunk` of up to `max_bytes`; repeat until `at_log_start`. a repaint-dominant session (codex/pi) pages a synthesized plain-text transcript instead.
     #[serde(rename = "term.history")]
     TermHistory {
         session: String,
@@ -79,8 +58,7 @@ pub(super) enum ClientOp {
         #[serde(default)]
         max_bytes: u64,
     },
-    /// Terminal lens — raw input routed straight into the session's PTY
-    /// master (merges with local stdin, like `screen -x`).
+    /// raw input routed into the session's PTY master, merging with local stdin like `screen -x`.
     #[serde(rename = "term.input")]
     TermInput {
         session: String,
@@ -88,15 +66,12 @@ pub(super) enum ClientOp {
         input_seq: u64,
         bytes_b64: String,
     },
-    /// Terminal lens — this client's viewport changed. Updates the stored
-    /// viewport and re-applies the active client's size; a background client's
-    /// resize never hijacks the PTY (only the active client's does).
+    /// this client's viewport changed: updates the stored viewport and re-applies the active client's size; a background client's resize never hijacks the PTY.
     #[serde(rename = "term.resize")]
     TermResize {
         session: String,
         viewport: Viewport,
     },
-    /// register a viewport without attaching the terminal stream.
     #[serde(rename = "term.viewport")]
     TermViewport {
         session: String,
@@ -104,16 +79,11 @@ pub(super) enum ClientOp {
         #[serde(default)]
         focus: bool,
     },
-    /// Terminal lens — this client became the focused/foreground viewer.
-    /// Promotes it to the active client so the PTY reflows to its viewport,
-    /// without needing a keystroke. Sent on terminal-pane focus / app
-    /// foreground.
+    /// this client became the focused viewer: promote it to active so the PTY reflows to its viewport without a keystroke.
     #[serde(rename = "term.focus")]
     TermFocus {
         session: String,
     },
-    /// Terminal lens — stop mirroring this session. Renegotiates the PTY size
-    /// (it may grow back toward another client or the local terminal).
     #[serde(rename = "term.detach")]
     TermDetach {
         session: String,
@@ -195,9 +165,6 @@ pub(super) async fn ws_handler(
     Ok(ws.on_upgrade(move |socket| ws_connection(state, actor, socket, WebSocketScope::Full)))
 }
 
-/// Per-connection counter handing out unique ids for the terminal-lens
-/// viewport registry. The id only needs to be unique across live
-/// connections; a process-global atomic is plenty.
 pub(super) fn next_conn_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -321,41 +288,20 @@ async fn send_static_terminal_history(
     }
 }
 
-/// one per session this connection has joined. The fanout task carries
-/// activity and transcript events. Terminal frames come directly from the
-/// wrapper control stream.
 pub(super) struct Subscription {
     pub(super) handle: tokio::task::JoinHandle<()>,
-    /// Whether this subscription forwards activity/transcript events. Terminal
-    /// attachments use the subscription only as the owner of terminal state;
-    /// forwarding unrelated activity can terminate a healthy terminal stream
-    /// when a federated principal is re-resolved on the owning machine.
+    /// whether this subscription forwards activity/transcript events. terminal attachments use it only as owner of terminal state: forwarding unrelated activity can end a healthy terminal stream when a federated principal is re-resolved on the owner.
     pub(super) forward_events: Arc<std::sync::atomic::AtomicBool>,
-    /// Clone used to close a wrapper-authoritative control stream on detach or
-    /// restart, waking its blocking reader immediately.
     pub(super) wrapper_stream: Arc<StdMutex<Option<UnixStream>>>,
     pub(super) wrapper_stream_scope: Arc<AttachScope>,
-    /// Forwarder task draining the non-blocking scrollback spool into `bulk_tx`.
-    /// Aborted on detach/reattach so a suspended send cannot emit stale history.
+    /// forwarder draining the non-blocking scrollback spool into `bulk_tx`; aborted on detach/reattach so a suspended send cannot emit stale history.
     pub(super) wrapper_scrollback_task: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Whether this connection has a registered terminal viewport. This can be
-    /// true before raw term.* forwarding is enabled (`term.viewport`), so cleanup
-    /// can still deregister the size and renegotiate.
+    /// true before raw term.* forwarding is enabled (`term.viewport`), so cleanup can still deregister the size and renegotiate.
     pub(super) term_viewport_registered: Arc<std::sync::atomic::AtomicBool>,
-    /// Whether this connection wants raw transcript chunks. Toggled live
-    /// so a later subscribe can widen an existing terminal-only stream.
     pub(super) with_transcript: Arc<std::sync::atomic::AtomicBool>,
-    /// whether this connection wants only rolling-summary traffic for this session.
     pub(super) summary_only: Arc<std::sync::atomic::AtomicBool>,
-    /// The session's terminal-lens state, for snapshot + size negotiation.
     pub(super) term: Arc<TermState>,
 }
-
-// --- terminal-lens ops, shared by local `/ws` clients and the federated
-// terminal lens (peer-side synthetic clients driven by `FedTermOp`). Every
-// caller passes a `conn_id` minted by `next_conn_id()` — the term viewport
-// registry is keyed by it process-wide, so synthetic and real clients share
-// one id space and can never collide. ---------------------------------------
 
 pub(super) struct TermAttachRequest {
     pub(super) viewport: Viewport,
@@ -365,9 +311,7 @@ pub(super) struct TermAttachRequest {
 
 static NEXT_ATTACH_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Unique per-Subscription identity paired with its monotonic attach counter so
-/// recreating a Subscription after unsubscribe/reattach can never reuse an old
-/// `(scope_id, generation)` readiness token on the same WebSocket mux.
+/// unique per Subscription, paired with a monotonic attach counter, so a recreated Subscription never reuses an old `(scope_id, generation)` readiness token on the same mux.
 pub(super) struct AttachScope {
     pub(super) id: u64,
     pub(super) generation: std::sync::atomic::AtomicU64,
@@ -412,8 +356,7 @@ impl BulkWsEvent {
     }
 }
 
-/// live frames and scrollback leave on different queues, so a backfill
-/// cannot fill the queue that carries keystrokes.
+/// live frames and scrollback leave on different queues, so a backfill cannot fill the queue that carries keystrokes.
 pub(super) struct TermAttachQueues<'a> {
     pub(super) out: &'a tokio::sync::mpsc::Sender<Arc<WsEvent>>,
     pub(super) bulk: &'a tokio::sync::mpsc::Sender<BulkWsEvent>,
@@ -438,9 +381,7 @@ pub(super) fn stop_wrapper_terminal_stream(sub: &Subscription) {
     }
 }
 
-// cap in-flight spooled scrollback per attach to 2x the wrapper's 8 MiB
-// retention limit so a wedged client cannot grow memory unboundedly while
-// keeping the single live reader free of bulk_tx backpressure.
+// cap in-flight spooled scrollback at 2x the wrapper's 8 MiB retention so a wedged client cannot grow memory unboundedly, keeping the live reader free of bulk_tx backpressure.
 const MAX_SPOOLED_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn pump_wrapper_terminal_stream(
@@ -605,10 +546,7 @@ async fn start_wrapper_terminal_stream(
         .expect("wrapper_socket_path lock poisoned")
         .clone()
         .context("terminal wrapper socket is unavailable")?;
-    // raw: bind screen, retained scrollback, and live cutoff to one atomic
-    // attach snapshot so concurrent output cannot duplicate rows, and decouple
-    // bulk_tx forwarding via a non-blocking spool so a full bulk lane never
-    // stalls live Output frames behind history chunks.
+    // bind screen, retained scrollback and live cutoff to one atomic snapshot so concurrent output cannot duplicate rows, and spool non-blockingly so a full bulk lane never stalls live Output behind history.
     let stream = tokio::task::spawn_blocking(move || {
         crate::control::open_term_attach(&socket, history, crate::control::TermLiveMode::Raw)
     })
@@ -693,7 +631,6 @@ pub(super) async fn term_attach_client(
     sub.term_viewport_registered
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let term = Arc::clone(&sub.term);
-    // Register this client's viewport, then renegotiate.
     term.viewports
         .lock()
         .expect("viewports lock poisoned")
@@ -702,9 +639,7 @@ pub(super) async fn term_attach_client(
     if focus {
         let _ = term.note_active(conn_id);
     }
-    // A local `tm attach` sizes the PTY behind our back, so the cache cannot
-    // be trusted for a fresh viewer: re-apply unconditionally. Redundant
-    // same-size resizes are free at the wrapper (no SIGWINCH).
+    // a local `tm attach` sizes the PTY behind our back, so the cache cannot be trusted for a fresh viewer; same-size resizes are free at the wrapper.
     term.invalidate_pty_size();
     renegotiate_term(&term, session).await;
     term.set_renderer_client(conn_id, false);
@@ -768,8 +703,6 @@ pub(super) async fn term_history_client(
             }))
             .await;
     } else {
-        // nothing older (until_offset at/below log start, or read
-        // failed) — empty range, tell the client to stop paging.
         let _ = out_tx
             .send(Arc::new(WsEvent::TermHistoryChunk {
                 seq: 0,
@@ -833,8 +766,6 @@ pub(super) async fn term_viewport_client(
     };
     let sub = subs.get(session).expect("just ensured");
     stop_wrapper_terminal_stream(sub);
-    // the registered size stays live, and `term.attach` can start the wrapper
-    // stream on this same connection without a detach/reconnect resize.
     sub.term_viewport_registered
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let term = Arc::clone(&sub.term);
@@ -847,7 +778,6 @@ pub(super) async fn term_viewport_client(
     if focus {
         let _ = term.note_active(conn_id);
     }
-    // Fresh registration: the cache cannot be trusted (see term_attach_client).
     term.invalidate_pty_size();
     renegotiate_term(&term, session).await;
 }
@@ -857,9 +787,6 @@ pub(super) async fn term_focus_client(
     conn_id: u64,
     subs: &HashMap<String, Subscription>,
 ) {
-    // this client came to the foreground — promote it to the
-    // active viewer so the PTY reflows to its viewport without
-    // waiting for a keystroke.
     if let Some(sub) = subs.get(session)
         && sub
             .term_viewport_registered
@@ -867,8 +794,6 @@ pub(super) async fn term_focus_client(
     {
         let term = Arc::clone(&sub.term);
         if term.note_active(conn_id) {
-            // A newly active client drives the size; re-apply even if the
-            // cache claims it already matches (see term_attach_client).
             term.invalidate_pty_size();
             renegotiate_term(&term, session).await;
         }
@@ -970,10 +895,7 @@ pub(super) async fn term_input_client(
         Some(term) => Some(term.input_order.lock().await),
         None => None,
     };
-    // a keystroke is an interaction: promote this client to the
-    // active viewer so the PTY tracks whoever is actually typing.
-    // change-gated, so typing into the already-active client is a
-    // no-op (no renegotiation on the hot path).
+    // a keystroke promotes this client to active viewer so the PTY tracks whoever types; change-gated, so typing into the already-active client does nothing on the hot path.
     if let Some(term) = term.as_ref()
         && term.note_active(conn_id)
     {
@@ -997,8 +919,7 @@ pub(super) async fn term_input_client(
         return;
     }
     if let Some(term) = term.as_ref() {
-        // Commit human-input state only after the PTY write succeeds, while the
-        // same ordering lane still excludes safe-send.
+        // commit human-input state only after the PTY write succeeds, while the same ordering lane still excludes safe-send.
         term.human_input.observe(&decoded_input);
     }
     drop(_input_guard);
@@ -1048,8 +969,7 @@ fn terminal_input_stream(
     Ok(stream)
 }
 
-/// Owner and authorization captured at attach. Later keystrokes reuse it
-/// instead of resolving the session and scanning the peer map again.
+/// owner and authorization captured at attach, so keystrokes skip resolving the session and scanning the peer map.
 struct RemoteTermBinding {
     client_id: String,
     machine_id: String,
@@ -1077,9 +997,7 @@ fn term_op_checks(op: &federation::FedTermOp) -> (bool, bool) {
 }
 
 enum BoundTermDelivery {
-    /// Handled, including an authorization denial. The caller must not resolve.
     Done,
-    /// The cached peer is gone. The caller resolves and sends once.
     FallThrough,
 }
 
@@ -1132,9 +1050,7 @@ async fn send_term_ctl(
     if !interactive {
         return peer.outbound.send(frame).await.is_ok();
     }
-    // Keystrokes use the control lane. A full control queue falls back to
-    // bulk, and only a saturated peer blocks, so one snapshot flush cannot
-    // stall typing and one stuck writer cannot drop the character.
+    // keystrokes use the control lane; a full control queue falls back to bulk and only a saturated peer blocks, so a snapshot flush cannot stall typing and a stuck writer cannot drop the character.
     match peer.control.try_send(frame) {
         Ok(()) => true,
         Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
@@ -1150,8 +1066,6 @@ async fn send_term_ctl(
     }
 }
 
-/// Deliver one op on the binding captured at attach. A miss or a dead peer
-/// falls through; a denial does not.
 async fn deliver_bound_term_op(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -1196,11 +1110,7 @@ async fn deliver_bound_term_op(
     }
 }
 
-/// Forward one terminal op for a remote session to its owning peer over
-/// federation. Allocates this connection's per-session client id on first
-/// use and registers `out_tx` in `state.remote_term_clients` so `TermStream`
-/// frames route straight back to this ws client. Notifies the client and
-/// returns false when the peer is unreachable.
+/// allocates this connection's per-session client id on first use and registers `out_tx` in `state.remote_term_clients` so `TermStream` frames route back to this client; notifies the client and returns false when the peer is unreachable.
 async fn route_remote_term_op(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -1242,9 +1152,7 @@ async fn route_remote_term_op(
         .await
         .entry(client_id.clone())
         .or_insert_with(|| out_tx.clone());
-    // A (re)attached client is live: forget any detach nudge sent while it
-    // was gone, so a later drown re-nudges immediately instead of inheriting
-    // the dead client's suppression window.
+    // a (re)attached client is live: forget any detach nudge sent while it was gone so a later drown re-nudges immediately.
     state
         .term_detach_sent
         .lock()
@@ -1275,8 +1183,6 @@ async fn route_remote_term_op(
     true
 }
 
-/// Best-effort federated terminal detach: unregister the client sender and
-/// tell the owning peer to drop its synthetic client (viewport + stream).
 async fn detach_remote_term(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -1306,25 +1212,13 @@ async fn detach_remote_term(
         .await;
 }
 
-/// What happened when we pushed one event at a client's outbound queue.
 pub(super) enum ClientPush {
     Sent,
-    /// The queue was full: this event is gone, the client is still here.
     Dropped,
     Closed,
 }
 
-/// Push one event to a client's outbound queue: when the queue is full, drop the
-/// *event* and tell the client to refetch — never drop the client.
-///
-/// This is the policy the broadcast `Lagged` branch has always applied to the
-/// same underlying condition (a client that has fallen behind). Killing the
-/// connection instead turned one slow moment — a phone on bad wifi, a laptop
-/// waking up — into a disconnect, and the client would reconnect only to fall
-/// behind again. Same condition, two opposite answers; this is the surviving one.
-///
-/// A genuinely dead socket is still reclaimed: the writer task errors on send and
-/// closes the channel, which surfaces here as `Closed`.
+/// push one event to a client's outbound queue: when full, drop the event and tell the client to refetch, never drop the client (a phone on bad wifi would otherwise disconnect and fall behind again). a dead socket is still reclaimed: the writer errors and closes the channel, surfacing as `Closed`.
 pub(super) fn push_to_client(
     out_tx: &tokio::sync::mpsc::Sender<Arc<WsEvent>>,
     event: Arc<WsEvent>,
@@ -1333,8 +1227,6 @@ pub(super) fn push_to_client(
 ) -> ClientPush {
     match out_tx.try_send(event) {
         Ok(()) => {
-            // There is room again — account for the gap once, then reset. The
-            // count survives a failed notice so it is reported, not lost.
             if *pending_drops > 0 && out_tx.try_send(notice(*pending_drops)).is_ok() {
                 *pending_drops = 0;
             }
@@ -1348,8 +1240,6 @@ pub(super) fn push_to_client(
     }
 }
 
-/// one second is shorter than any human-visible permission change and long
-/// enough that a broadcast burst loads the record once for every socket.
 async fn session_event_resource(state: &AppState, id: &str) -> crate::authorization::Resource {
     const TTL: Duration = Duration::from_secs(1);
     if let Ok(cache) = state.event_resources.lock()
@@ -1447,11 +1337,7 @@ pub(super) async fn project_global_event_for_actor(
                 },
             }))
         }
-        // A send outcome is scoped to the session it was addressed to, for the
-        // same reason the rejected-send frame below is: the wildcard arm would
-        // gate a client's own send result on permission to read EVERY session,
-        // so the client that wrote the message would be the one told nothing
-        // about it.
+        // a send outcome is scoped to the session it was addressed to: the wildcard arm would gate a client's own send result on permission to read every session.
         WsEvent::SummaryChunk { session_id, .. }
         | WsEvent::SessionIdentity { session_id, .. }
         | WsEvent::SendDelivery { session_id, .. } => {
@@ -1465,11 +1351,7 @@ pub(super) async fn project_global_event_for_actor(
             .allowed
             .then_some(event)
         }
-        // Scope a failure to the session it belongs to. Falling through to the
-        // wildcard arm below would gate a client's own rejected send on
-        // permission to read EVERY session, so the client that wrote the
-        // message would be the one told nothing about it — the silent loss this
-        // frame exists to end, reintroduced one layer up.
+        // scope a failure to its session for the same reason, or the client that wrote the message would be told nothing about the rejection.
         WsEvent::MutationFailed {
             session_id: Some(session_id),
             ..
@@ -1543,8 +1425,6 @@ async fn authorize_terminal_attachment(
     session_id: &str,
     out_tx: &tokio::sync::mpsc::Sender<Arc<WsEvent>>,
 ) -> bool {
-    // both grants are evaluated at one instant so an actor cannot expire
-    // between the read and control checks.
     let now_ms = crate::session::now_ms();
     if !ws_actor_allows_at(
         state,
@@ -1570,10 +1450,7 @@ async fn authorize_terminal_attachment(
     true
 }
 
-/// Live frames and scrollback share one socket. Scrollback is bulk: it must
-/// not leave before that session's `term.ready` has been written, and it must
-/// not sit in front of every following echo. One live frame, then one ready
-/// bulk frame, when both are waiting. Idle live lets bulk drain.
+/// live frames and scrollback share one socket. scrollback must not leave before its session's `term.ready` is written, and must not sit in front of every echo: one live frame, then one ready bulk frame; idle live lets bulk drain.
 pub(super) struct TerminalLaneMux {
     live_rx: tokio::sync::mpsc::Receiver<Arc<WsEvent>>,
     pub(super) bulk_rx: tokio::sync::mpsc::Receiver<BulkWsEvent>,
@@ -1612,7 +1489,6 @@ impl TerminalLaneMux {
     fn emit_live(&mut self, ev: Arc<WsEvent>) -> Arc<WsEvent> {
         match ev.as_ref() {
             WsEvent::TermState { session_id, .. } => {
-                // a new attach resets readiness until its own TermReady leaves.
                 self.ready.remove(session_id);
             }
             WsEvent::TermReady {
@@ -1698,9 +1574,6 @@ enum LanePoll {
     Bulk(Option<BulkWsEvent>),
 }
 
-/// Scrollback stays off the wire until its own `(scope_id, generation)` ready
-/// frame has been written. Anything else on the bulk lane is already ordered
-/// behind that boundary.
 fn scrollback_frame_ready(item: &BulkWsEvent, ready: &HashMap<String, Option<(u64, u64)>>) -> bool {
     match item.event.as_ref() {
         WsEvent::TermScrollback { session_id, .. }
@@ -1801,7 +1674,6 @@ mod terminal_lane_mux_tests {
 
             let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(32);
             let (bulk_tx, _bulk_rx_undrained) = tokio::sync::mpsc::channel(8);
-            // completely saturate the 8-slot bulk lane and never drain it.
             for _ in 0..8 {
                 bulk_tx.try_send(scroll("s1")).expect("fill bulk");
             }
@@ -1844,8 +1716,6 @@ mod terminal_lane_mux_tests {
                 }
             });
 
-            // wait for State + Ready AND confirm the forwarder is blocked trying to
-            // push the first scrollback frame into the saturated 8/8 bulk lane.
             let mut saw_ready = false;
             while !saw_ready {
                 let ev = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
@@ -1913,8 +1783,6 @@ mod terminal_lane_mux_tests {
                 attach: Some((gen_num, Arc::clone(scope))),
             };
 
-            // seed the same mux with generation 1's State + Ready so ready[s1]=Some((scope.id, 1))
-            // and owe_bulk=true before the replacement attachment arrives.
             let mut mux = TerminalLaneMux::new(live_rx, bulk_rx);
             live_tx.send(state("s1")).await.unwrap();
             live_tx
@@ -1924,7 +1792,6 @@ mod terminal_lane_mux_tests {
             assert_eq!(kind(&mux.next_event().await.unwrap()), "state");
             assert_eq!(kind(&mux.next_event().await.unwrap()), "ready");
 
-            // fill all 8 slots of bulk_tx with generation-1 history + end frames.
             for row in 0..7 {
                 bulk_tx
                     .try_send(make_gen_scroll(gen1, row, &scope))
@@ -1934,7 +1801,6 @@ mod terminal_lane_mux_tests {
                 .try_send(make_gen_end(gen1, &scope))
                 .expect("fill gen1 end");
 
-            // suspend an old generation-1 forwarder trying to send one more stale frame.
             let (stale_tx, mut stale_rx) = tokio::sync::mpsc::unbounded_channel::<BulkWsEvent>();
             stale_tx
                 .send(make_gen_scroll(gen1, 99, &scope))
@@ -1957,12 +1823,10 @@ mod terminal_lane_mux_tests {
                 .expect("stale forwarder suspended on full bulk");
             tokio::task::yield_now().await;
 
-            // replace the attachment on the same socket: abort forwarder and advance scope generation.
             stale_forwarder.abort();
             let _ = stale_forwarder.await;
             let gen2 = scope.next_generation();
 
-            // enqueue generation 2's State, Ready, and bulk history before polling the same mux.
             live_tx.send(state("s1")).await.unwrap();
             live_tx
                 .send(ready_token("s1", Some((scope.id, gen2))))
@@ -2005,7 +1869,6 @@ mod terminal_lane_mux_tests {
             let (live_tx, live_rx) = tokio::sync::mpsc::channel(16);
             let (bulk_tx, bulk_rx) = tokio::sync::mpsc::channel(8);
 
-            // subscription #1 emits State + Ready at generation 1, leaving owe_bulk=true.
             let scope1 = AttachScope::new();
             let gen1 = scope1.next_generation();
             assert_eq!(gen1, 1);
@@ -2018,8 +1881,6 @@ mod terminal_lane_mux_tests {
             assert_eq!(kind(&mux.next_event().await.unwrap()), "state");
             assert_eq!(kind(&mux.next_event().await.unwrap()), "ready");
 
-            // unsubscribe drops subscription #1 and a fresh subscription #2 starts at
-            // generation 1 again (reusing the exact same numeric counter on a fresh allocation).
             scope1.next_generation();
             let scope2 = AttachScope::new();
             let gen2 = scope2.next_generation();
@@ -2066,17 +1927,13 @@ mod terminal_lane_mux_tests {
     }
 }
 
-/// When to re-establish the claim behind a connection: one second before it
-/// expires, or halfway through a lifetime shorter than two seconds.
 fn reauthenticate_delay(actor: &crate::authorization::Actor) -> Duration {
     let ttl_ms = actor.expires_at_ms.saturating_sub(actor.issued_at_ms);
     let at_ms = actor.expires_at_ms.saturating_sub((ttl_ms / 2).min(1_000));
     Duration::from_millis(at_ms.saturating_sub(crate::session::now_ms()))
 }
 
-/// configured service and device principals are resolved again before every
-/// inbound operation and projected event. permission narrowing or principal
-/// deletion therefore takes effect without waiting for the socket to close.
+/// configured service and device principals are resolved again before every inbound operation and projected event, so permission narrowing or deletion takes effect without waiting for the socket to close.
 pub(super) async fn ws_connection(
     state: AppState,
     mut actor: crate::authorization::Actor,
@@ -2085,7 +1942,7 @@ pub(super) async fn ws_connection(
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Arc<WsEvent>>(256);
-    // Eight frames keeps history moving without burying echo behind a backfill.
+    // eight frames keeps history moving without burying echo behind a backfill.
     let (bulk_tx, bulk_rx) = tokio::sync::mpsc::channel::<BulkWsEvent>(8);
     let conn_id = next_conn_id();
     let mut reauthenticate = Box::pin(tokio::time::sleep(reauthenticate_delay(&actor)));
@@ -2135,8 +1992,6 @@ pub(super) async fn ws_connection(
         })
     });
 
-    // Writer task: pulls from out_rx, stamps the machine id onto every
-    // frame (wire envelope, remote.md §3), and serializes to JSON.
     let mut writer = {
         let machine_id = state.machine_id.clone();
         let state_for_metrics = state.clone();
@@ -2175,12 +2030,8 @@ pub(super) async fn ws_connection(
         })
     };
 
-    // Map of session_id -> subscription state for this connection.
     let mut subs: HashMap<String, Subscription> = HashMap::new();
-    // Federated terminal attachments this connection opened on remote
-    // sessions. The binding keeps the client id, owning machine, and
-    // authorization resource captured at attach so a keystroke does not
-    // resolve the session again. Torn down on detach/unsubscribe/disconnect.
+    // federated terminal attachments on remote sessions; the binding keeps the client id, owning machine and authorization resource captured at attach so a keystroke does not resolve the session again.
     let mut remote_terms: HashMap<String, RemoteTermBinding> = HashMap::new();
     let mut shutdown_rx = state.shutdown_rx.clone();
 
@@ -2197,13 +2048,7 @@ pub(super) async fn ws_connection(
                 continue;
             }
             _ = reauthenticate.as_mut() => {
-                // the claim that authenticated this connection is about to
-                // expire. A principal re-resolves from configuration and its
-                // replacement claim moves the deadline forward, so an idle
-                // client is not disconnected on a timer and a revocation lands
-                // here even on a connection that never sends a frame. A session
-                // bearer's claim does not move, so the connection ends with the
-                // credential and the client reconnects with a fresh one.
+                // the claim that authenticated this connection is about to expire. a principal re-resolves from configuration and its replacement moves the deadline, so an idle client is not disconnected on a timer and a revocation lands even on a silent connection; a session bearer's claim does not move, so the connection ends with the credential.
                 match refresh_long_lived_principal_off_thread(&actor).await {
                     Ok(refreshed) if refreshed.expires_at_ms > actor.expires_at_ms => {
                         actor = refreshed;
@@ -2304,8 +2149,6 @@ pub(super) async fn ws_connection(
                 };
                 if let Some(sub) = subs.remove(&session) {
                     stop_wrapper_terminal_stream(&sub);
-                    // Detach any terminal-lens registration before tearing
-                    // the task down so the PTY size renegotiates.
                     if sub
                         .term_viewport_registered
                         .load(std::sync::atomic::Ordering::SeqCst)
@@ -2331,9 +2174,6 @@ pub(super) async fn ws_connection(
                     continue;
                 }
                 if is_remote_session(&state, &session).await {
-                    // Federated terminal lens: forward the attach to the
-                    // owning peer; its frames stream back to this client's
-                    // queue via `TermStream`.
                     route_remote_term_op(
                         &state,
                         &actor,
@@ -2728,8 +2568,6 @@ pub(super) async fn ws_connection(
                     }
                     Ok(crate::delivery::SendDelivery::PendingHumanAttached { .. }) => {}
                     Ok(delivery) => {
-                        // held back (mid-question / offline):
-                        // surface the reason instead of a fake success ack.
                         let _ = out_tx
                             .send(WsEvent::session_notice(
                                 session.as_str(),
@@ -2844,10 +2682,6 @@ pub(super) async fn ws_connection(
         }
     }
 
-    // Client gone: detach any terminal-lens registrations (so the PTY size
-    // renegotiates — promoting a remaining client or, if none, letting
-    // `tm _session` grow back toward the local terminal), then tear down
-    // subscriptions + writer.
     for (session, sub) in subs.drain() {
         stop_wrapper_terminal_stream(&sub);
         if sub
@@ -2858,8 +2692,6 @@ pub(super) async fn ws_connection(
         }
         sub.handle.abort();
     }
-    // And the federated ones: unregister + tell each owning peer to drop its
-    // synthetic client so the remote PTY renegotiates too.
     for (session, binding) in remote_terms.drain() {
         detach_remote_term(&state, &actor, &session, binding).await;
     }
@@ -2884,22 +2716,13 @@ pub(super) async fn remote_session_transport(
     state: &AppState,
     session: &str,
 ) -> Option<RemoteTransport> {
-    // A live local record wins outright: its control socket answers here, so
-    // this machine owns the session's current state. Anything else local — a
-    // corpse, a move remnant, a previous incarnation's archive — yields to the
-    // peer that owns the id, instead of reading as the session's state while
-    // it runs elsewhere.
+    // a live local record wins: its control socket answers here. anything else local (a corpse, move remnant, old archive) yields to the peer that owns the id.
     if live_local_session_exists(session).await {
         return None;
     }
     let direct_available = state.coordinator && peer_for_session(state, session).await.is_ok();
     if direct_available {
-        // The peer's claim has to be identity-proven: the id carries its
-        // machine prefix, or a move marker names that machine. A peer that
-        // merely lists the same unprefixed id does not outrank a record on
-        // this machine — that record is this machine's own session, live or
-        // not, and routing it away would need the cloud sidecar for a session
-        // that never left (`local_sessions_bypass_cloud_and_cannot_be_shadowed`).
+        // the peer's claim must be identity-proven (machine prefix in the id, or a move marker). a peer that merely lists the same unprefixed id does not outrank this machine's own record, and routing it away would need the cloud sidecar for a session that never left.
         if peer_owns_session_identity(state, session).await || !local_session_exists(session).await
         {
             return Some(select_remote_transport(direct_available, false));
@@ -2909,11 +2732,7 @@ pub(super) async fn remote_session_transport(
     if local_session_exists(session).await {
         return None;
     }
-    // a compact id names the machine that owns it. when that peer's link has
-    // dropped (a restart, a busy host) the owner is still the authority: a
-    // read answers its real state through the cloud lane or a retryable
-    // peer-offline error, never the "not found" of a coordinator that holds no
-    // copy. an id with no namespace owner has only the authorization binding.
+    // a compact id names its owner. when that peer's link drops the owner is still the authority: a read answers through the cloud lane or a retryable peer-offline error, never a coordinator's "not found".
     let cloud = crate::commands::cloud_writer::command_transport_available();
     let recorded = state
         .fleet_session_authorization
@@ -2937,9 +2756,6 @@ pub(super) async fn remote_session_transport(
     Some(RemoteTransport::Federation)
 }
 
-/// The paired peer whose session namespace or move marker owns this id, found
-/// from the persisted pairing even while its link is down. Only a coordinator
-/// holds those records.
 pub(super) async fn identity_peer_owner(state: &AppState, session: &str) -> Option<String> {
     if !state.coordinator {
         return None;
@@ -2962,11 +2778,7 @@ pub(super) async fn identity_peer_owner(state: &AppState, session: &str) -> Opti
     .flatten()
 }
 
-/// Whether the id itself says which machine owns it: a compact id carries its
-/// owner's machine prefix, and a moved id names the machine that adopted it.
-/// Both are settled before this machine's own record file is consulted, so a
-/// stale local copy cannot shadow the owner. A legacy id that only a peer's
-/// mirror lists is not identity-proven, so the local record keeps precedence.
+/// whether the id itself says which machine owns it (compact id prefix or move marker), settled before this machine's record file is consulted so a stale local copy cannot shadow the owner. a legacy id only a peer's mirror lists is not identity-proven.
 pub(super) async fn peer_owns_session_identity(state: &AppState, session_id: &str) -> bool {
     if crate::session_move::moved_owner(session_id).is_some() {
         return true;
@@ -3007,9 +2819,6 @@ pub(super) async fn local_session_exists(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether this machine holds the session's live record with a control
-/// socket that answers. Archive copies and corpses do not count: they are
-/// history, never authority over a peer that owns the id now.
 pub(super) async fn live_local_session_exists(session_id: &str) -> bool {
     let session_id = session_id.to_string();
     tokio::task::spawn_blocking(move || {
@@ -3021,11 +2830,7 @@ pub(super) async fn live_local_session_exists(session_id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// May this subscription still deliver this session's content?
-///
-/// Refreshes the actor first, so a revoked grant or a narrowed permission set
-/// lands on the first event after the runtime configuration debounce rather
-/// than at the next inbound frame.
+/// may this subscription still deliver this session's content? refreshes the actor first, so a revoked grant lands on the first event after the config debounce rather than the next inbound frame.
 pub(super) async fn forwarder_still_authorized(
     state: &AppState,
     actor: &mut crate::authorization::Actor,
@@ -3056,10 +2861,6 @@ pub(super) async fn forwarder_still_authorized(
     .await
 }
 
-/// Ensure this connection has a forwarding task for `session`. If one
-/// already exists it is reused (and its `with_transcript` flag widened by
-/// `want_transcript`); a fresh subscription replays history. Returns
-/// `Some(())` on success, `None` if the session has no live fanout.
 #[allow(clippy::too_many_arguments)]
 async fn ensure_subscription(
     state: &AppState,
@@ -3073,8 +2874,6 @@ async fn ensure_subscription(
     out_tx: &tokio::sync::mpsc::Sender<Arc<WsEvent>>,
     subs: &mut HashMap<String, Subscription>,
 ) -> Option<()> {
-    // already subscribed: nothing to rebuild. The wrapper terminal stream is
-    // independent of this activity/transcript fanout.
     if let Some(sub) = subs.get(session) {
         use std::sync::atomic::Ordering::SeqCst;
         let was_forwarding = if forward_events {
@@ -3110,9 +2909,7 @@ async fn ensure_subscription(
         .await;
     }
 
-    // Install only the requested session's fanout. The periodic reconciler
-    // also projects tasks, projects, machines, and agent catalogs, which can take
-    // seconds and must not block a client subscription.
+    // install only the requested session's fanout: the periodic reconciler also projects tasks, projects, machines and agent catalogs, which can take seconds.
     let local = ensure_local_fanout(state, session).await;
     let fanout = {
         let map = state.fanouts.read().await;
@@ -3124,7 +2921,6 @@ async fn ensure_subscription(
         {
             return Some(remote);
         }
-        // an exited chat reads its history from Zero; there is no stream to miss.
         if local == LocalFanout::Exited {
             return None;
         }
@@ -3138,8 +2934,7 @@ async fn ensure_subscription(
         return None;
     };
 
-    // Subscribe BEFORE replaying existing content so frames emitted
-    // between snapshot-read and stream-pipe are not lost.
+    // subscribe before replaying existing content so frames between snapshot-read and stream-pipe are not lost.
     let mut rx = fanout.subscribe();
     let term = Arc::clone(&fanout.term);
     let wrapper_stream = Arc::new(StdMutex::new(None));
@@ -3148,8 +2943,6 @@ async fn ensure_subscription(
     let with_transcript = Arc::new(std::sync::atomic::AtomicBool::new(want_transcript));
     let summary_only = Arc::new(std::sync::atomic::AtomicBool::new(summary_only));
     let forward_events = Arc::new(std::sync::atomic::AtomicBool::new(forward_events));
-    // A plain `subscribe` replays history; `term.attach` does not (the
-    // grid snapshot is the terminal lens's equivalent of replay).
     if let Some(window) = replay {
         let cursor = *fanout
             .event_cursor
@@ -3196,13 +2989,7 @@ async fn ensure_subscription(
                     if !allow {
                         continue;
                     }
-                    // Authorization is re-evaluated per event, the way the
-                    // global forwarder does it. Authorizing once at Subscribe
-                    // leaks: a client that subscribes and then never sends
-                    // another frame is never re-checked, so it keeps receiving
-                    // this session's content past its claim's expiry and past
-                    // a revocation. The main loop cannot cover it, because it
-                    // only refreshes when a frame arrives.
+                    // authorization is re-evaluated per event: authorizing once at Subscribe would keep serving a silent client past its claim's expiry or a revocation, since the main loop only refreshes when a frame arrives.
                     if !forwarder_still_authorized(
                         &forwarder_state,
                         &mut forwarder_actor,
@@ -3213,9 +3000,6 @@ async fn ensure_subscription(
                     {
                         break;
                     }
-                    // Per-client backpressure: a full outbound queue costs this
-                    // client the *event*, never the connection and never the
-                    // session. The broadcast bus keeps running for everyone else.
                     match push_to_client(&out_tx_clone, ev, &mut pending_drops, |dropped| {
                         WsEvent::session_notice(
                             sid.as_str(),
@@ -3259,9 +3043,6 @@ async fn ensure_subscription(
     Some(())
 }
 
-/// Drop a client's viewport from a session's terminal registry and
-/// renegotiate the PTY size. If the departing client was the active one,
-/// clear it so a remaining client gets promoted.
 pub(super) async fn detach_term(
     term: &Arc<TermState>,
     conn_id: u64,
@@ -3283,16 +3064,11 @@ pub(super) async fn detach_term(
     renegotiate_term(term, session).await;
 }
 
-/// Recompute the PTY size from the active client's viewport. If it changed,
-/// push the new winsize down to `tm _session` via the control socket and
-/// broadcast a `term.resize` so *every* attached client reflows together.
 async fn renegotiate_term(term: &Arc<TermState>, session: &str) {
     let Some((cols, rows)) = term.recompute_size() else {
         return;
     };
-    // Tell `tm _session` to adopt the new size. recompute never yields
-    // (0, 0): when the last viewer leaves, the PTY keeps its size and only
-    // the cache is poisoned, so the next viewer re-applies unconditionally.
+    // recompute never yields (0, 0): when the last viewer leaves the PTY keeps its size and only the cache is poisoned, so the next viewer re-applies unconditionally.
     let session_clone = session.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(socket) = session::live_socket_path(&session_clone) {
@@ -3300,10 +3076,6 @@ async fn renegotiate_term(term: &Arc<TermState>, session: &str) {
         }
     })
     .await;
-    // Resize the daemon-side terminal engine + broadcast to all attached
-    // clients. The (0, 0) guard below is now unreachable but kept as a
-    // backstop: no client is attached to hear it, and the grid keeps its
-    // geometry until the next attach.
     if cols != 0 && rows != 0 {
         let mut engine = term_engine_lock(&term.engine);
         if let Some(engine) = engine.as_mut()
@@ -3311,9 +3083,6 @@ async fn renegotiate_term(term: &Arc<TermState>, session: &str) {
         {
             reset_term_engine(engine, rows, cols);
         }
-        // Broadcast via the fanout bus so every attached client's
-        // forwarding task delivers it. receiver_count() == 0 just means
-        // no one is listening yet, which is fine.
         let _ = term.bus.send(Arc::new(WsEvent::TermResize {
             seq: 0,
             session_id: session.to_string(),
@@ -3328,8 +3097,7 @@ struct ReplayWindow {
     summaries: bool,
 }
 
-// the fanout cursor counts newline-terminated raw rows, including blanks.
-// locate a recent missing suffix from that boundary without decoding the prefix.
+// the fanout cursor counts newline-terminated raw rows, including blanks; locate a recent missing suffix from that boundary without decoding the prefix.
 fn open_event_replay(
     path: &std::path::Path,
     cursor: EventFileCursor,
@@ -3476,8 +3244,7 @@ async fn replay_existing(
         }
     }
 
-    // Logical PTY tail (last 64KB) — only if the client opted in. This must use
-    // the shared rotation-aware reader: physical offsets reset at rotation.
+    // the logical PTY tail must use the shared rotation-aware reader: physical offsets reset at rotation.
     if with_transcript && !summary_only {
         match crate::transcript::logical_bounds(&record.pty_log_path) {
             Ok((retained_start, size)) => {
@@ -3509,9 +3276,6 @@ async fn replay_existing(
     }
 }
 
-/// Route a WS `send`/`answer` op: local sessions go through the per-session
-/// control socket; remote (peer-mirrored) sessions on a coordinator route
-/// over `/federation`.
 async fn ws_route_control(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -3548,7 +3312,6 @@ async fn ws_route_control(
                 wake_cold: false,
                 hold: None,
             },
-            // the WS `send`/`answer` ops carry no urgency either.
             _ => FedCommand::Send {
                 text: text.to_string(),
                 enter,
@@ -3598,7 +3361,3 @@ fn inject_to_session(session_id: &str, text: &str, enter: bool, kind: &str) -> R
     }
     Ok(())
 }
-
-// ===========================================================================
-// federation — coordinator + participant (remote.md §7)
-// ===========================================================================

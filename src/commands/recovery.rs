@@ -6,28 +6,45 @@ use anyhow::Result;
 
 use crate::recovery::{self, PrimaryReconcileOutcome};
 
-#[derive(Debug, Clone)]
+#[derive(clap::Args, Debug, Clone)]
 pub struct RecoveryReconcileRequest {
+    #[arg(long, help = "Directory of the repository (defaults to current dir)")]
     pub cwd: Option<PathBuf>,
+    #[arg(long, help = "Existing verified archive ref containing exact variants")]
     pub r#ref: Option<String>,
+    #[arg(long, help = "Reason for reconciliation")]
     pub reason: Option<String>,
+    #[arg(long, help = "Print result as JSON")]
     pub json: bool,
+    #[arg(num_args = 0.., help = "Specific paths to reconcile")]
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(clap::Args, Debug, Clone)]
 pub struct RecoveryPreserveRequest {
+    #[arg(long, help = "Directory of the repository (defaults to current dir)")]
     pub cwd: Option<PathBuf>,
+    #[arg(long, help = "Session id or label")]
     pub session: Option<String>,
+    #[arg(long, help = "Reason for preservation")]
     pub reason: Option<String>,
+    #[arg(long, help = "Print result as JSON")]
     pub json: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(clap::Subcommand, Debug, Clone)]
 pub enum RecoveryRequest {
+    #[command(about = "Archive-first reconciliation of stale primary checkout paths")]
     Reconcile(RecoveryReconcileRequest),
+    #[command(about = "Archive uncommitted primary checkout paths to a recovery ref")]
     Preserve(RecoveryPreserveRequest),
-    Reboot { list: bool, json: bool },
+    #[command(about = "Restore sessions interrupted by the last reboot")]
+    Reboot {
+        #[arg(long, help = "List candidates without restoring them")]
+        list: bool,
+        #[arg(long, help = "Print result as JSON")]
+        json: bool,
+    },
 }
 
 pub fn run(request: RecoveryRequest) -> Result<i32> {

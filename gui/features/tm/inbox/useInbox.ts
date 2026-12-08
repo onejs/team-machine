@@ -20,8 +20,8 @@ const FEED_PAGE = 80
 const FEED_UNREAD_WINDOW = 200
 const FEED_UNREAD = { kinds: FEED_INBOX_KINDS, limit: FEED_UNREAD_WINDOW }
 
-export function useInboxItems() {
-  const [rows, result] = useQuery(allInboxItems)
+export function useInboxItems(enabled = true) {
+  const [rows, result] = useQuery(allInboxItems, undefined, { enabled })
   const stableRows = rows ?? EMPTY_INBOX_ROWS
   const fixtureRows = useFixtureRows()
   return useMemo(
@@ -43,15 +43,15 @@ export function useInboxItem(id: string | undefined) {
   )
 }
 
-export function useFeedInboxItems() {
-  const focus = useFeedFocus()
+export function useFeedInboxItems(enabled = true) {
+  const focus = useFeedFocus(enabled)
   const [pages, setPages] = useState(1)
   const limit = FEED_PAGE * pages
   const recent = useMemo(() => ({ kinds: FEED_INBOX_KINDS, limit }), [limit])
-  const [recentRows, recentResult] = useQuery(recentInboxItemsByKinds, recent)
+  const [recentRows, recentResult] = useQuery(recentInboxItemsByKinds, recent, { enabled })
   // saved, scoped and unread shares can be older than the recent page.
-  const [unreadRows, unreadResult] = useQuery(unreadInboxItems, FEED_UNREAD)
-  const focusEnabled = focus.session_ids.length > 0 || focus.item_ids.length > 0 || focus.include_sessionless
+  const [unreadRows, unreadResult] = useQuery(unreadInboxItems, FEED_UNREAD, { enabled })
+  const focusEnabled = enabled && (focus.session_ids.length > 0 || focus.item_ids.length > 0 || focus.include_sessionless)
   const [focusRows, focusResult] = useQuery(inboxItemsForFeedFocus, focus, { enabled: focusEnabled })
   const fixtureRows = useFixtureRows()
   const stableRows = useMemo(
@@ -74,14 +74,16 @@ export function useFeedInboxItems() {
 
 // older pins only know the share ID. the edge cannot match it inside a sealed
 // inbox payload, so load those shares' sessions until their pins carry row IDs.
-function useFeedFocus() {
+function useFeedFocus(enabled = true) {
   const pins = useFeedPins()
   const held = useHeldFeedSessions()
   const pinnedShareIds = useMemo(
-    () => [...pins].flatMap(([key, pin]) =>
-      key.startsWith('share:') && !pin.inboxIds?.length ? [key.slice('share:'.length)] : [],
-    ).sort(),
-    [pins],
+    () => enabled
+      ? [...pins].flatMap(([key, pin]) =>
+          key.startsWith('share:') && !pin.inboxIds?.length ? [key.slice('share:'.length)] : [],
+        ).sort()
+      : [],
+    [enabled, pins],
   )
   const { rows: pinnedShares } = useSharesByIds(pinnedShareIds)
   return useMemo(() => {

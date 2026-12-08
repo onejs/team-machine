@@ -1,4 +1,4 @@
-import { style, systemColor, useRouter } from 'one'
+import { style, useRouter } from 'one'
 import * as UI from 'one/ui'
 import { memo, useCallback, useMemo, useState } from 'react'
 import { setFeedPinned } from '~/features/tm/feed/pins'
@@ -6,31 +6,18 @@ import { useFeed } from '~/features/tm/feed/useFeed'
 import type { FeedEntry } from '~/features/tm/feed/model'
 import { Bookmark, X } from '~/interface/icons/lucide'
 import { IS_MACOS } from '~/features/tm/platform'
+import { PopoverPanel } from '~/interface/PopoverPanel'
 import { Dialog } from '~/ui/Dialog'
 import { column, fill, lines, row, singleLine, textSize } from '../layout'
 import { feedEntryDisplayTitle } from './feedPip'
 import { hairline, useShadowScheme } from './style'
 import { workspaceFeedFilter } from './workspace/feedState'
 import { sidebarHeaderButton } from './workspace/sidebarBandStyle'
+import { ink } from '~/interface/ink'
 
 const action = style(sidebarHeaderButton, {
   width: 30,
   minWidth: 30,
-})
-
-const popoverPopup = style(column, {
-  boxSizing: 'border-box',
-  width: 340,
-  maxWidth: 'calc(100vw - 24px)',
-  padding: 14,
-  gap: 'var(--c-space-2-5)',
-  borderRadius: IS_MACOS ? 0 : 12,
-  backgroundColor: IS_MACOS ? 'transparent' : 'var(--color2)',
-  borderWidth: IS_MACOS ? 0 : 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color5)',
-  boxShadow: IS_MACOS ? 'none' : '0 10px 30px rgba(0, 0, 0, 0.24)',
-  outlineStyle: 'none',
 })
 
 const header = style(row, {
@@ -38,9 +25,9 @@ const header = style(row, {
   gap: 'var(--c-space-2)',
 })
 
-const titleText = style(textSize[4], fill, { fontWeight: '600', color: IS_MACOS ? systemColor.label : 'var(--color12)' })
-const countText = style(textSize[2], { color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)' })
-const emptyText = style(textSize[2], { color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color9)', paddingBlock: 12 })
+const titleText = style(textSize[4], fill, { fontWeight: '600', color: ink.label })
+const countText = style(textSize[2], { color: ink.secondary })
+const emptyText = style(textSize[2], { color: ink.secondary, paddingBlock: 12 })
 
 const list = style(column, {
   gap: 'var(--c-space-1-5)',
@@ -66,10 +53,10 @@ const itemRow = style(row, {
 const itemText = style(column, fill, { gap: 2, minWidth: 0 })
 const itemTitle = style(textSize[2], singleLine, {
   fontWeight: '600',
-  color: IS_MACOS ? systemColor.label : 'var(--color12)',
+  color: ink.label,
 })
 const itemBody = style(textSize[2], lines[2], {
-  color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)',
+  color: ink.secondary,
 })
 
 const removeButton = style(column, {
@@ -91,7 +78,23 @@ function SavedPopoverBody({
     return <span {...emptyText}>No saved items yet.</span>
   }
   return (
-    <div {...list}>
+    <div
+      {...list}
+      onKeyDown={(event) => {
+        const { key } = event
+        if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return
+        const rows = Array.from(event.currentTarget.querySelectorAll('[data-saved-row]')) as HTMLElement[]
+        if (!rows.length) return
+        event.preventDefault()
+        const active = document.activeElement instanceof HTMLElement ? rows.indexOf(document.activeElement) : -1
+        let next = 0
+        if (key === 'ArrowDown') next = active < 0 ? 0 : (active + 1) % rows.length
+        else if (key === 'ArrowUp') next = active < 0 ? rows.length - 1 : (active - 1 + rows.length) % rows.length
+        else if (key === 'Home') next = 0
+        else if (key === 'End') next = rows.length - 1
+        rows[next]?.focus()
+      }}
+    >
       {entries.map((entry) => {
         const title = feedEntryDisplayTitle(entry)
         return (
@@ -99,10 +102,19 @@ function SavedPopoverBody({
             key={entry.key}
             {...itemRow}
             role="button"
+            tabIndex={0}
+            data-saved-row=""
             data-tm-clickable
             data-testid={`saved-item-${entry.key}`}
             style={{ borderColor: hairline(scheme, 0.08) }}
             onClick={() => onSelect(entry)}
+            onKeyDown={(event) => {
+              if (event.target !== event.currentTarget) return
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                onSelect(entry)
+              }
+            }}
           >
             <div {...itemText}>
               <span {...itemTitle}>{title}</span>
@@ -147,13 +159,13 @@ export function useSavedPopover() {
     popover: open ? (
       anchor ? (
         <UI.Popover.Root open={open} onOpenChange={setOpen} anchor={anchor}>
-          <UI.Popover.Popup {...popoverPopup} side="bottom" align={IS_MACOS ? 'end' : 'start'} sideOffset={6} data-testid="saved-items-popover">
+          <PopoverPanel width={340} gap="var(--c-space-2-5)" data-testid="saved-items-popover">
             <div {...header}>
               <UI.Popover.Title {...titleText}>Saved</UI.Popover.Title>
               {saved.length > 0 ? <span {...countText}>{saved.length}</span> : null}
             </div>
             <SavedPopoverBody entries={saved} onSelect={openEntry} />
-          </UI.Popover.Popup>
+          </PopoverPanel>
         </UI.Popover.Root>
       ) : (
         <Dialog open={open} onOpenChange={setOpen} title="Saved" width={420}>

@@ -347,9 +347,7 @@ const ANCESTOR_PROBE_LIMIT: Duration = Duration::from_secs(30);
 /// held outside the gate (a CI lane slot, a Linux cgroup scope). a probe gets
 /// `TM_ANCESTOR_PID` and exits 0 only after checking ancestry itself. its
 /// isolation strength is unknown, so callers treat it as at most heavy.
-/// a probe answers in milliseconds; one blocked on a stalled volume (stowe-64,
-/// 2026-10-30: 54 min in open() of a script on an external disk) counts as no
-/// ancestor, so the window takes its own grant instead of hanging the job.
+/// a probe answers in milliseconds; one blocked on a stalled volume counts as no ancestor, so the window takes its own grant instead of hanging the job.
 fn external_ancestor() -> Option<String> {
     if let Some((name, _)) = window_settings()
         .ancestor_probes
@@ -1144,12 +1142,7 @@ fn run_in_window_terms(
         // a gate owner that holds the lock past a poll counts as waiting, so
         // --timeout bounds the lock wait as well.
         let gate_wait = time_left().map_or(POLL, |left| POLL.min(left));
-        // sample held heavy jobs at most every sample interval, outside the
-        // gate; the sample is recorded under the gate below, so refused
-        // heavy attempts and polling quiet requests share one idle history.
-        // (replaces waiter-side sampling: a refused-at-once heavy attempt
-        // takes exactly one sample, which can never prove sustained idleness
-        // on its own.)
+        // sample held heavy jobs at most every sample interval, outside the gate; the sample is recorded under the gate below, so refused heavy attempts and polling quiet requests share one idle history (a refused-at-once heavy attempt takes one sample, which can never prove sustained idleness alone).
         let mut job_cpu = std::collections::HashMap::new();
         if configured.idle_heavy_sample_ms > 0
             && measured.now_ms.saturating_sub(last_idle_sample_ms)
@@ -1662,21 +1655,7 @@ fn run_in_window_terms(
     let wait_deadline = wait_progress
         .filter(|progress| progress.reported)
         .and_then(|mut progress| progress.report());
-    // a grant whose declared execution no longer fits its outer `tm wait`
-    // deadline runs under a tighter bound instead of refusing: the cap is
-    // the outer remainder minus teardown, so the outer deadline bounds the
-    // actual command and the inner bound always fires first with its own
-    // receipt, never an outer kill mid-execution with only partial work
-    // preserved. only a remainder that cannot even tear down cleanly
-    // releases the grant without starting. a validated independent launcher
-    // is exempt: it is a detached session leader, so the observer's
-    // deadline kill (owned tree plus same-session peers, sparing admitted
-    // independent members) cannot reach it or its command, and its own
-    // `--max` still bounds it through its wrapper. the inherited deadline
-    // names the observer's budget, never its own. `independent` here already
-    // passed validation above (heavy local, never nested, positive bounds,
-    // session leader), so reaching this point with it set means the
-    // launcher outlives the observer by construction.
+    // a grant whose declared execution no longer fits its outer `tm wait` deadline runs under a tighter bound instead of refusing: the cap is the outer remainder minus teardown, so the inner bound fires first with its own receipt, never an outer kill mid-execution. only a remainder that cannot tear down cleanly releases the grant without starting. a validated independent launcher is exempt: it is a detached session leader the observer's deadline kill cannot reach, its own `--max` bounds it through its wrapper, and the inherited deadline names the observer's budget, never its own.
     if !independent {
         match outer_budget_check(max, wait_deadline) {
             OuterBudget::Fit => {}
@@ -3154,7 +3133,7 @@ fn rank_windows<'a>(
             }
             if need.gpu {
                 match load.gpu_busy_percent {
-                    None => return wait("reports no hardware GPU".into()),
+                    None => return never("reports no hardware GPU".into()),
                     Some(busy) if busy > PLACE_GPU_BUSY_CEILING_PERCENT => {
                         return wait(format!(
                             "GPU {busy:.0}% busy is over the {PLACE_GPU_BUSY_CEILING_PERCENT:.0}% ceiling"

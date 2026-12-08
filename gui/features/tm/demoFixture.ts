@@ -1,5 +1,6 @@
 import { MAX_TIMELINE_ENTRIES } from '../session/timelineModel'
 import { workspacePath } from '../workspace/workspacePath'
+import { MAC_SHOWCASE } from './env'
 import type { ApiChangeSet, ApiCommitDiff, ApiGitReview, ApiSessionGitActivity, ApiShareItem } from './api'
 import {
   ATLAS_SOURCES, ATLAS_TREE, DEMO_CHATS, DEMO_FEED, DEMO_HARNESSES, DEMO_MACHINES, DEMO_PROJECTS, DEMO_QUESTION, DEMO_APPROVAL,
@@ -80,13 +81,14 @@ const DEMO_CHANGED_FILES: ChangedFile[] = [
 ]
 
 function demoGitActivity(now: number): Record<string, ApiSessionGitActivity> {
-  const [seams, eviction] = demoCommits('atlas', now)
+  const [seams, eviction, labels] = demoCommits('atlas', now)
   const [backoff] = demoCommits('relay', now)
   const file = (path: string, patch: string, additions: number, deletions: number, activity: string) => ({
     path, status: 'modified' as const, additions, deletions, patch, source_activity_ids: [activity], confidence: 'exact' as const,
   })
   const cachePatch = eviction.patch!
   const seamsPatch = seams.patch!.slice(seams.patch!.indexOf('@@'))
+  const labelsPatch = labels?.patch ?? '@@ -4,7 +4,9 @@ export function placeLabels(labels: Label[], zoom: number) {\n   const out: Label[] = []\n   for (const label of labels.sort(byPriority)) {\n     const box = labelBox(label, zoom)\n+    if (placed.some((other) => intersects(other, box))) continue\n+    placed.push(box)\n     out.push(label)\n   }'
   return {
     'demo-001': {
       root_session_id: 'demo-001',
@@ -96,6 +98,15 @@ function demoGitActivity(now: number): Record<string, ApiSessionGitActivity> {
         sha: seams.sha, subject: seams.subject, committed_at_ms: seams.atMs, project_id: 'demo-atlas',
         links: [{ session_id: 'demo-001', confidence: 1, reasons: ['exact session attribution'] }],
       }],
+    },
+    'demo-010': {
+      root_session_id: 'demo-010',
+      file_count: 1,
+      sessions: [{ session_id: 'demo-010', depth: 0, project_id: 'demo-atlas', files: [file('src/map/labels.ts', labelsPatch, 6, 1, 'demo-010:3')] }],
+      commits: labels ? [{
+        sha: labels.sha, subject: labels.subject, committed_at_ms: labels.atMs, project_id: 'demo-atlas',
+        links: [{ session_id: 'demo-010', confidence: 1, reasons: ['exact session attribution'] }],
+      }] : [],
     },
     'demo-003': {
       root_session_id: 'demo-003',
@@ -662,8 +673,17 @@ export function buildDemoFixture() {
       MACHINE_ROWS: demoMachineRows(baseTime),
       MACHINE_ACCOUNTS: [{
         machine_id: 'studio',
-        providers: demoAccounts(baseTime),
-        harness_versions: { claude: { installed: true, version: '2.4.1' }, codex: { installed: true, version: '0.98.0' } },
+        providers: demoAccounts(baseTime, MAC_SHOWCASE),
+        harness_versions: {
+          claude: { installed: true, version: '2.4.1' },
+          codex: { installed: true, version: '0.98.0' },
+          ...(MAC_SHOWCASE
+            ? {
+                agy: { installed: true, version: '1.14.0' },
+                grok: { installed: true, version: '0.42.0' },
+              }
+            : {}),
+        },
       }],
       GIT_OVERVIEWS: gitOverviews,
       PROJECTS: projects,
@@ -683,7 +703,84 @@ export function buildDemoFixture() {
   }
 }
 
+const MAC_SHOWCASE_STREAM_TURN = `## Native CoreText & Layout Engine
+
+All twelve seam fixtures now pass across **2× and 3× Liquid Retina** scales. Streaming Markdown appends incrementally through our shared C++ parser and **CoreText** pipeline with *zero WebViews*, keeping frame times flat while code fences, tables, metrics, and live CSS exclusions settle in place.
+
+> Every token, syntax-highlighted fence, borderless table, interactive chart, and moving CSS shape runs natively on the same 60 fps CoreText and Metal frame loop.
+
+\`\`\`typescript
+export function snapTileEdges(tile: number, size: number, dpr: number) {
+  const snap = (px: number) => Math.round(px * dpr) / dpr
+  const left = snap(tile * size)
+  const right = snap((tile + 1) * size)
+  return { left, width: right - left }
+}
+\`\`\`
+
+| Surface | Renderer | Frame p95 | Cold Start |
+| --- | --- | ---: | ---: |
+| macOS Desktop | AppKit + CoreText | 4.8 ms | 274 ms |
+| iOS Native | UIKit + CoreText | 5.1 ms | 310 ms |
+| Web Client | Incremental DOM | 6.2 ms | 88 ms |
+
+<MetricGrid columns={3}>
+  <Metric label="Cold start" value="274 ms" delta="-42%" tone="positive" sparkline="572,498,412,351,274" />
+  <Metric label="Resize edge lag" value="0 pt" delta="60 fps" tone="positive" sparkline="69,36,24,8,0" />
+  <Metric label="Working GPU" value="0.0%" delta="Metal" tone="positive" sparkline="86,51,18,1.5,0" />
+</MetricGrid>
+
+<Chart type="area" title="Frame time vs 8 ms budget" unit="ms" budget={8} height={150}>
+  <Series name="Native CoreText" color="accent" points="5.4,5.1,4.9,5.0,4.8,4.7,4.9,4.8,4.6,4.8" />
+  <Series name="WebView baseline" color="muted" points="14.6,17.2,15.8,19.1,16.4,17.8,16.9,15.4,16.2,15.9" />
+</Chart>
+
+<Diff file="src/map/tiles.ts" language="ts" before="return { left: tile * size, width: size }" after="return { left: snap(tile * size), width: snap(size) }" />
+
+<EditorialShapes />
+`
+
+const MAC_SHOWCASE_STREAM_TURN_2 = `## Keyboard Dock & Scroll Anchor
+
+Pinned the mobile composer directly to the live **UIKit keyboard frame** on every display tick. Fast typing and predictive bar height changes now settle with zero bottom-inset drift.
+
+\`\`\`typescript
+export function composerDockOffset(keyboardTop: number, viewportHeight: number, safeBottom: number) {
+  const overlap = Math.max(0, viewportHeight - keyboardTop)
+  return overlap > 0 ? overlap + 8 : safeBottom + 12
+}
+\`\`\`
+
+<MetricGrid columns={3}>
+  <Metric label="Dock jitter" value="0 pt" delta="-100%" tone="positive" sparkline="18,12,6,2,0" />
+  <Metric label="Frame p99" value="6.4 ms" delta="120 Hz" tone="positive" sparkline="13.2,10.8,8.4,6.9,6.4" />
+  <Metric label="Scroll drift" value="0.0 px" delta="locked" tone="positive" sparkline="42,24,11,3,0" />
+</MetricGrid>
+
+<Diff file="src/editor/keyboardDock.ts" language="ts" before="setInset(keyboardHeight)" after="dockY.set(composerDockOffset(keyboardTop, vh, safeBottom))" />
+`
+
+const MAC_SHOWCASE_STREAM_TURN_3 = `## Offline Tile Cache Coordinator
+
+Both child workers have finished their slices and merged cleanly into the replay harness:
+
+| Worker | Scope | Hit Rate | Memory |
+| --- | --- | ---: | ---: |
+| \`cache-eviction-policy\` | LRU by byte budget | 84% → 93% | 160 MB |
+| \`measure-cache-hit-rate\` | Saved zoom-14 replay | +22 pts | -20 MB |
+
+<Chart type="area" title="Replay tile hit rate across eviction passes" unit="%" height={140}>
+  <Series name="Byte-budget LRU" color="accent" points="71,74,78,82,86,89,91,92,93,93" />
+  <Series name="Previous baseline" color="muted" points="71,71,70,71,72,71,71,70,71,71" />
+</Chart>
+
+Wiring the shared cache instance into \`MapView\` now and verifying cold reconnect latency.
+`
+
 export const DEMO_STREAM_TEXTS = DEMO_CHATS.filter((chat) => chat.status === 'working').map((chat, index) => {
+  if (MAC_SHOWCASE && index === 0) return MAC_SHOWCASE_STREAM_TURN
+  if (MAC_SHOWCASE && index === 1) return MAC_SHOWCASE_STREAM_TURN_2
+  if (MAC_SHOWCASE && index === 2) return MAC_SHOWCASE_STREAM_TURN_3
   const { file, test } = DEMO_PROJECTS[chat.project]
   return demoAnswer(demoChatTitle(chat), file, test, index + 501, 14 + index, index % 3)
 })

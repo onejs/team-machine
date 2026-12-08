@@ -1,13 +1,13 @@
-import { One, style, systemColor } from 'one'
+import { One, style } from 'one'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
 import { memo, useCallback, useContext } from 'react'
 import { ChevronRight } from '~/interface/icons/lucide'
-import { IS_MACOS } from '~/features/tm/platform'
+import { ink } from '~/interface/ink'
 import { GROUP_SEPARATOR_HEIGHT } from './overviewGridNativeConstants'
 import type { OverviewListGroupItem } from './overviewGridNativeTypes'
 import { OverviewSidebarRowsContext } from './OverviewAdminRow'
-import { DESKTOP_ROW_TITLE_INSET } from './overviewRowMetrics'
+import { DESKTOP_ROW_TITLE_INSET, OVERVIEW_TOUCH_ROWS } from './overviewRowMetrics'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 
@@ -20,16 +20,16 @@ const desktopGroupHeader = style(row, {
   paddingLeft: DESKTOP_HEADER_INSET,
   paddingRight: DESKTOP_HEADER_INSET,
   alignSelf: 'stretch',
-  alignItems: IS_MACOS ? 'flex-end' : 'center',
-  paddingBottom: IS_MACOS ? 5 : 0,
+  alignItems: 'flex-end',
+  paddingBottom: 5,
   gap: 'var(--c-space-2)',
 })
 const desktopGroupText = style(textSize.true, {
   fontFamily: 'system-ui',
   fontSize: 11,
-  lineHeight: IS_MACOS ? '13px' : undefined,
+  lineHeight: '13px',
   fontWeight: '600',
-  color: systemColor.secondaryLabel,
+  color: ink.secondary,
 })
 const desktopGroupName = style(desktopGroupText, fill, singleLine)
 const desktopGroupCount = style(desktopGroupText, { fontWeight: '400', fontVariantNumeric: 'tabular-nums' })
@@ -139,12 +139,12 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
     onNewChat(workspaceGroupKey)
   }, [workspaceGroupKey, onNewChat])
   const expandLabel = count ? `Expand ${name}, ${count} hidden` : `Expand ${name}`
-  if (IS_MACOS) {
+  if (!OVERVIEW_TOUCH_ROWS) {
     return (
-      <Skinned skin="retro.timeline.group" {...desktopGroupHeader} data-testid={`overview-group:${id}`}>
+      <Skinned skin={groupSkin} {...desktopGroupHeader} style={skinId === 'retro' ? RETRO_EDGE : undefined} data-testid={`overview-group:${id}`}>
         <UI.Button
           {...desktopGroupName}
-          skin="retro.timeline.group.title"
+          skin={groupTitleSkin}
           onClick={toggleCollapsed}
           nativeButton={false}
           render={<span />}

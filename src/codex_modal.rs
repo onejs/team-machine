@@ -1,122 +1,64 @@
-//! Detect codex TUI selection dialogs from the rendered screen.
-//!
-//! Codex renders some prompts as raw TUI selection dialogs that never appear
-//! on its structured event stream — the rate-limit "switch to <mini>?" nudge,
-//! the workspace-trust prompt, the `/model` picker, credit-limit prompts. The
-//! stream-tail question scan in `state.rs` cannot see them reliably: codex
-//! repaints its whole screen with cursor positioning, so `ansi::strip`
-//! squashes the dialog rows and the tail window slides past the (drawn-once)
-//! dialog while the spinner keeps repainting.
-//!
-//! These dialogs default their selection to an action (the rate-limit one
-//! defaults to "Switch to gpt-x-mini"), so any injected Enter — a tm
-//! send, a mail nudge — silently accepts it. Real incident 2026-07-09: a
-//! send landed while the rate-limit dialog was up and swapped a mini model
-//! into large in-flight work.
-//!
-//! Detection therefore works on the RENDERED screen (the same `render.rs`
-//! vt100 path summaries use), which is stable for as long as the dialog is
-//! actually visible: `state.rs` keeps a bounded ring of raw codex PTY bytes,
-//! and when a cheap per-chunk trigger fires it renders the ring and calls
-//! [`parse_dialog`] to lift any selection dialog off the screen. The resulting
-//! question flows into the normal `awaiting_answer` machinery, which holds
-//! sends, suppresses the mail nudge, and surfaces the options to `answer`.
-//!
-//! The two prompts that swap the capable model for a cheaper one — the
-//! rate-limit "switch to a mini model" nudge and the server-driven "additional
-//! safety checks / retry with a faster model" prompt — are additionally
-//! classified by [`ParsedDialog::downgrade`] and AUTO-DECLINED by the state
-//! ticker (it injects the keystrokes to pick the "keep the capable model"
-//! option), so a session never silently drops tiers.
+//! detect codex TUI selection dialogs from the rendered screen. codex draws some prompts
+//! (rate-limit "switch to <mini>?", workspace trust, `/model`, credit limits) as raw TUI dialogs
+//! that never reach its event stream, and repaints the whole screen with cursor positioning, so the
+//! stream-tail scan cannot see them. these dialogs default their selection to an action, so any
+//! injected Enter (a send, a mail nudge) silently accepts it. detection renders a bounded ring of
+//! raw PTY bytes through the vt100 path (`render.rs`) when a cheap per-chunk trigger fires, then
+//! lifts the dialog with [`parse_dialog`] into the normal `awaiting_answer` machinery. the two
+//! prompts that swap the capable model for a cheaper one are classified by
+//! [`ParsedDialog::downgrade`] and auto-declined by the state ticker.
 
 use crate::activity::QuestionOption;
 use crate::session::PendingQuestion;
 
-/// Raw-byte ring capacity for the screen render. Codex full-screen repaints
-/// are a few KB each; 256 KiB always contains several complete repaints, so
-/// rendering the ring reconstructs the current screen faithfully.
+/// codex full-screen repaints are a few KB each; 256 KiB holds several complete ones.
 pub const RING_CAPACITY: usize = 256 * 1024;
 
-/// How many chunks after a trigger we keep re-rendering the screen while no
-/// dialog has been confirmed yet. A dialog draw can straddle chunk
-/// boundaries; the footer hint arrives last, so a small window is enough.
+/// a dialog draw can straddle chunks and the footer hint arrives last.
 pub const DIALOG_WATCH_CHUNKS: u8 = 4;
 
-/// How many CONSECUTIVE renders must show no dialog before a *detected* dialog
-/// is considered gone. Codex repaints its whole screen continuously, so a
-/// render captured mid-repaint (the ring ends after codex cleared the dialog
-/// region but before it redrew it) misses the dialog for a single frame. If we
-/// dropped the hold on that lone frame, `awaiting_answer` would flicker false
-/// for ~one chunk — a window an injected send or mail nudge rides onto the
-/// dialog's default (a model downgrade). A real dismissal misses every frame,
-/// so consecutive misses climb to this threshold within a fraction of a second
-/// once the dialog is truly gone; a transient one-frame miss never does.
-/// Real incident 2026-07-09 (ab-mrekb3ze-17009): the "Additional safety
-/// checks / Retry with a faster model" hold oscillated true→false→true every
-/// ~15s, each ~20ms false window a chance to accept the downgrade.
+/// consecutive renders showing no dialog before a detected dialog counts as gone. a render captured
+/// mid-repaint misses the dialog for one frame; dropping the hold on that would flicker
+/// `awaiting_answer` false for a window an injected send could ride onto the downgrade default. a
+/// real dismissal misses every frame.
 pub const DIALOG_CLEAR_MISSES: u8 = 5;
 
-/// The selection-dialog footer codex renders under every arrow-key dialog
-/// ("Press enter to confirm or esc to go back"). Matching the stable prefix
-/// keeps us robust to suffix wording changes.
+/// matching the stable prefix survives suffix wording changes.
 const FOOTER_HINT: &str = "press enter to confirm";
 
-/// Cheap per-chunk trigger: is it worth rendering the screen after this
-/// chunk? Runs on the ANSI-stripped chunk text on the hot path, so it is a
-/// plain case-insensitive substring check, not a render.
+/// runs on the ANSI-stripped chunk on the hot path: a plain case-insensitive substring check.
 pub fn chunk_may_open_dialog(stripped: &str) -> bool {
     let lower = stripped.to_ascii_lowercase();
     lower.contains(FOOTER_HINT)
 }
 
-/// One parsed option row of a codex selection dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedOption {
-    /// 1-based ordinal codex printed (`N.`).
     pub ordinal: u64,
-    /// Whether codex's `›`/`❯` selection caret was on this row (the default a
-    /// bare Enter would accept).
     pub selected: bool,
     pub option: QuestionOption,
 }
 
-/// A codex selection dialog parsed off the rendered screen, keeping the
-/// ordinals and caret that [`PendingQuestion`] discards. Both the generic
-/// question hold ([`ParsedDialog::into_pending_question`]) and the
-/// model-downgrade auto-decline ([`ParsedDialog::downgrade`]) are derived from
-/// this single parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDialog {
     pub prompt: String,
     pub options: Vec<ParsedOption>,
 }
 
-/// A codex model-downgrade selection dialog and how to decline it while
-/// keeping the capable model. Only the two known downgrade prompts are
-/// classified — the rate-limit "switch to a mini model" nudge and the
-/// "additional safety checks / retry with a faster model" prompt. Every other
-/// selection dialog (a `/model` picker, a trust prompt, an approval) is left
-/// alone so it is never auto-answered.
+/// only the two known downgrade prompts are classified; every other selection dialog (a `/model`
+/// picker, trust prompt, approval) is never auto-answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DowngradeDialog {
     pub prompt: String,
-    /// 1-based ordinal codex currently highlights — the downgrade default that
-    /// a stray Enter would accept.
     pub selected_ordinal: u64,
-    /// 1-based ordinal of the option that keeps the capable model.
     pub keep_ordinal: u64,
-    /// Label of the keep option (for logs/alerts).
     pub keep_label: String,
-    /// Label of the downgrade option we are avoiding (for logs/alerts).
     pub downgrade_label: String,
 }
 
 impl DowngradeDialog {
-    /// Key tokens to inject to move codex's caret from its current (downgrade)
-    /// default to the keep option and confirm — e.g. `["down", "enter"]`.
-    /// Deterministic: codex opens these dialogs with the caret on the downgrade
-    /// (option 1) and the keep option sits below it, but the delta is computed
-    /// from the actual caret so it stays correct if that ever changes.
+    /// the delta is computed from the actual caret, though codex opens these dialogs with the caret
+    /// on the downgrade (option 1).
     pub fn decline_key_tokens(&self) -> Vec<String> {
         let delta = self.keep_ordinal as i64 - self.selected_ordinal as i64;
         let (key, count) = if delta >= 0 {
@@ -131,35 +73,22 @@ impl DowngradeDialog {
     }
 }
 
-/// A codex model change where the new model is a lower tier than the one the
-/// turn was previously running — a downgrade that slipped past prevention
-/// (auto-decline + config suppression). Detected off codex's authoritative
-/// `turn_context.model` event, not the rendered footer. The transport raises a
-/// loud user alert for it. `from` is the model the session was just running;
-/// `to` is the lower-tier model it dropped to.
+/// a downgrade that slipped past prevention, detected off codex's authoritative
+/// `turn_context.model` event, not the footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDowngrade {
     pub from: String,
     pub to: String,
 }
 
-/// How recently a codex downgrade PROMPT (the safety-buffering / rate-limit
-/// dialog Team Machine detects and auto-declines) must have been seen for a model
-/// tier drop to count as INVOLUNTARY — the "slipped past prevention" signature.
-/// A tier drop with no recent prompt is treated as a deliberate `/model` switch
-/// and does not alert. The prompt-to-drop gap is a turn or two (seconds), plus
-/// slack for slow safety checks; kept short so a stale witness can't attribute a
-/// much-later deliberate switch to a long-resolved prompt.
+/// how recently a downgrade prompt must have been seen for a tier drop to count as involuntary;
+/// with no recent prompt it is a deliberate `/model` switch. kept short so a stale witness cannot
+/// attribute a later switch to it.
 pub const DOWNGRADE_CORRELATION_MS: u64 = 120_000;
 
-/// Decide whether a codex model change warrants a loud user alert. Returns
-/// `Some` only for an INVOLUNTARY downgrade: the new model is a strictly lower
-/// tier than the previous one AND a downgrade prompt was seen within
-/// [`DOWNGRADE_CORRELATION_MS`] (`downgrade_seen_ms` is the witness timestamp,
-/// `0` = never). An upgrade, a same/higher tier, an unrankable model, or a drop
-/// with no recent prompt (a deliberate `/model` switch) returns `None`.
-/// Ranks come from reloadable policy (`[models]` ranks); with none
-/// configured nothing is rankable and nothing alerts.
+/// `Some` only for an involuntary downgrade: strictly lower tier AND a prompt within
+/// [`DOWNGRADE_CORRELATION_MS`] (`0` = never seen). ranks come from `[models]` policy; with none
+/// configured nothing alerts.
 pub fn involuntary_downgrade(
     previous: &str,
     current: &str,
@@ -173,7 +102,6 @@ pub fn involuntary_downgrade(
     involuntary_downgrade_with(previous, current, downgrade_seen_ms, now_ms, &ranks)
 }
 
-/// Decide with explicitly injected ranks (empty = neutral: never alerts).
 pub fn involuntary_downgrade_with(
     previous: &str,
     current: &str,
@@ -196,7 +124,6 @@ pub fn involuntary_downgrade_with(
     })
 }
 
-/// Rank with explicitly injected rows (empty = neutral: always `None`).
 pub fn model_tier_rank_with(model: &str, ranks: &[tm_policy::ModelRank]) -> Option<u8> {
     ranks.iter().find_map(|row| {
         regex::Regex::new(&row.model_regex)
@@ -206,37 +133,27 @@ pub fn model_tier_rank_with(model: &str, ranks: &[tm_policy::ModelRank]) -> Opti
     })
 }
 
-/// Find a codex selection dialog on the rendered screen and lift it into a
-/// [`PendingQuestion`], discarding ordinals/caret. Production code parses via
-/// [`parse_dialog`] (it also needs the downgrade classification); this is the
-/// convenience wrapper the tests assert against.
 #[cfg(test)]
 pub fn dialog_on_screen(screen: &[String]) -> Option<PendingQuestion> {
     parse_dialog(screen).map(ParsedDialog::into_pending_question)
 }
 
-/// Parse a codex selection dialog off the rendered screen, keeping ordinals and
-/// the caret. Returns `None` when no dialog is visible.
-///
-/// Shape on screen (as codex draws it):
-///
+/// returns `None` when no dialog is visible. shape on screen:
 /// ```text
-///    Approaching rate limits
-///    Switch to gpt-5.4-mini for lower credit usage?
+/// Approaching rate limits
+/// Switch to gpt-5.4-mini for lower credit usage?
 /// ›  1. Switch to gpt-5.4-mini                 Small, fast, and cost-efficient model…
-///    2. Keep current model
-///    3. Keep current model (never show again)  Hide future rate limit reminders…
-///    Press enter to confirm or esc to go back
+/// 2. Keep current model
+/// 3. Keep current model (never show again)  Hide future rate limit reminders…
+/// Press enter to confirm or esc to go back
 /// ```
 pub fn parse_dialog(screen: &[String]) -> Option<ParsedDialog> {
     let footer = screen
         .iter()
         .rposition(|row| row.trim().to_ascii_lowercase().starts_with(FOOTER_HINT))?;
 
-    // walk upward from the footer collecting `N. label` option rows. codex
-    // pads the dialog with blank rows (question / options / footer are each
-    // separated by one), so blanks are skipped; the walk is distance-bounded
-    // so a footer echo without a dialog never scans the whole screen.
+    // walk upward from the footer collecting `N. label` rows, skipping blank padding rows;
+    // distance-bounded so a footer echo without a dialog never scans the whole screen.
     let mut options: Vec<ParsedOption> = Vec::new();
     let mut idx = footer;
     let mut prompt_rows: Vec<String> = Vec::new();
@@ -251,19 +168,12 @@ pub fn parse_dialog(screen: &[String]) -> Option<ParsedDialog> {
             continue;
         }
         if options.is_empty() {
-            // text between the options and the footer we don't recognize —
-            // not a selection dialog (e.g. conversation echo of the hint).
             return None;
         }
-        // first non-option row above the options: the dialog title/question.
         prompt_rows.push(row.to_string());
-        // the row above may be the dialog header (e.g. "Approaching rate
-        // limits" above the question line); include it when it is short and
-        // title-like.
         if idx > 0 {
             let above = screen[idx - 1].trim();
             if !above.is_empty() && !row.ends_with('?') {
-                // row was already the title; stop.
             } else if !above.is_empty() && above.len() <= 60 && !above.ends_with('.') {
                 prompt_rows.push(above.to_string());
             }
@@ -271,7 +181,6 @@ pub fn parse_dialog(screen: &[String]) -> Option<ParsedDialog> {
         break;
     }
 
-    // a real dialog numbers its options from 1 and has at least two.
     if options.len() < 2 || options.first().map(|o| o.ordinal) != Some(1) {
         return None;
     }
@@ -358,23 +267,15 @@ impl ParsedDialog {
         }
     }
 
-    /// Classify this dialog as a known model-downgrade prompt, returning how to
-    /// decline it. Requires BOTH a downgrade option (offers a cheaper/faster
-    /// model) AND a keep option (keeps the capable model); any other dialog —
-    /// including a `/model` picker whose entries merely name models — returns
-    /// `None` and is never auto-answered.
+    /// requires BOTH a downgrade option and a keep option; a `/model` picker whose entries merely
+    /// name models returns `None`.
     pub fn downgrade(&self) -> Option<DowngradeDialog> {
-        // Match ONLY the two known codex model-downgrade prompts by their
-        // specific (downgrade, keep) option pair. A loose "any Switch-to + any
-        // Keep option" test would misfire on unrelated dialogs — e.g. plan mode
-        // ("Switch to Default and start coding" / "Continue planning") — so each
-        // pair is pinned to the wording codex actually renders.
+        // match only the two known (downgrade, keep) pairs by codex's actual wording; a loose
+        // "Switch to + Keep" test would misfire on plan mode ("Switch to Default and start coding"
+        // / "Continue planning").
         let (downgrade, keep) = self
             .safety_buffering_pair()
             .or_else(|| self.rate_limit_pair())?;
-        // caret / default codex would accept. These dialogs default to the
-        // downgrade (option 1); reading the actual caret keeps the decline
-        // delta correct if that ever changes.
         let selected_ordinal = self
             .options
             .iter()
@@ -390,8 +291,6 @@ impl ParsedDialog {
         })
     }
 
-    /// The "additional safety checks" prompt: "Retry with a faster model" +
-    /// "Keep waiting". Returns the (downgrade, keep) option pair.
     fn safety_buffering_pair(&self) -> Option<(&ParsedOption, &ParsedOption)> {
         let downgrade = self
             .options
@@ -407,10 +306,8 @@ impl ParsedDialog {
         Some((downgrade, keep))
     }
 
-    /// The rate-limit nudge: "Switch to <model>" + "Keep current model". Returns
-    /// the (downgrade, keep) option pair. The first "keep current model" is
-    /// option 2 — never the "(never show again)" row, so Team Machine never
-    /// silently persists a codex config change.
+    /// the first "keep current model" is option 2, never the "(never show again)" row, so Team
+    /// Machine never persists a codex config change.
     fn rate_limit_pair(&self) -> Option<(&ParsedOption, &ParsedOption)> {
         let downgrade = self.options.iter().find(|o| {
             o.option
@@ -429,26 +326,19 @@ impl ParsedDialog {
     }
 }
 
-/// Parse one dialog option row: an optional `›` selection caret, `N.`, a
-/// label, and an optional description separated by a run of 2+ spaces
-/// (codex column-aligns descriptions).
-/// cheap trigger for Claude's provider-safeguards pause dialog. Claude places
-/// the flag text word by word with cursor-column moves, so stripped text never
-/// holds that phrase; the title is drawn as one run.
+/// cheap trigger for Claude's provider-safeguards pause dialog: Claude places the flag text word by
+/// word with cursor-column moves, so stripped text never holds that phrase; the title is drawn as
+/// one run.
 pub fn chunk_may_open_claude_pause(stripped: &str) -> bool {
     stripped.contains("Session paused")
 }
 
 const CLAUDE_PAUSE_PHRASE: &str = "safeguards flagged this session";
 
-/// Claude's "Session paused" dialog: the provider's safeguards stopped the
-/// session and it waits for a person to switch models or edit the prompt.
-/// Claude writes no transcript row and fires no Stop for it, so the turn stays
-/// open and a parent waiting on a reply slept to its deadline (t-mv1dd4n2).
-/// Rendered, it is a rule row, the `Session paused` title, the flag text and
-/// numbered options, with nothing but status rows below. A copy quoted in a
-/// session's own output always has Claude's input box (rule rows) beneath it,
-/// so it never matches.
+/// Claude writes no transcript row and fires no Stop for the "Session paused" dialog, so the turn
+/// stays open and a waiting parent would sleep to its deadline. rendered, it is a rule row, the
+/// title, the flag text and numbered options with only status rows below; a copy quoted in a
+/// session's output has the input box beneath it and never matches.
 pub fn claude_pause_dialog(screen: &[String]) -> Option<PendingQuestion> {
     let dialog = parse_claude_pause_dialog(screen)?;
     Some(PendingQuestion {
@@ -472,7 +362,6 @@ pub(crate) fn parse_claude_pause_dialog(screen: &[String]) -> Option<ParsedDialo
             continue;
         }
         if !options.is_empty() {
-            // the input box came back: the dialog is gone, this is history.
             if trimmed.starts_with('─') {
                 return None;
             }
@@ -501,10 +390,7 @@ pub(crate) fn parse_claude_pause_dialog(screen: &[String]) -> Option<ParsedDialo
     Some(ParsedDialog { prompt, options })
 }
 
-/// Claude's `/config` settings panel is on screen. Its search box takes every
-/// keystroke as filter text, so a paste typed there is never a prompt: the
-/// panel shows the `Search settings…` placeholder, or `No settings match "…"`
-/// once the filter matches nothing.
+/// its search box takes every keystroke as filter text, so a paste typed there is never a prompt.
 pub fn claude_settings_panel(screen: &[String]) -> bool {
     screen.iter().any(|row| {
         let row = row.trim();
@@ -512,8 +398,6 @@ pub fn claude_settings_panel(screen: &[String]) -> bool {
     })
 }
 
-/// Row of a `Session paused` title that opens a dialog: a rule row sits above
-/// it.
 fn claude_pause_title_row(screen: &[String]) -> Option<usize> {
     let title = screen
         .iter()
@@ -526,11 +410,8 @@ fn claude_pause_title_row(screen: &[String]) -> Option<usize> {
         .then_some(title)
 }
 
-/// A Claude pause dialog whose title is drawn but whose flag row and options
-/// are still arriving: no rule row below the title yet. The dialog can span
-/// any number of chunks, so the render watch stays armed while this holds. A
-/// quoted copy in history has the input box's rule row beneath it and ends
-/// the watch.
+/// the dialog can span any number of chunks, so the render watch stays armed until a rule row
+/// appears below the title.
 pub fn claude_pause_in_progress(screen: &[String]) -> bool {
     claude_pause_title_row(screen).is_some_and(|title| {
         !screen[title + 1..]
@@ -540,7 +421,6 @@ pub fn claude_pause_in_progress(screen: &[String]) -> bool {
 }
 
 fn parse_option_row(row: &str) -> Option<ParsedOption> {
-    // the caret marks the default before we strip it; detect it first.
     let selected = {
         let start = row.trim_start();
         start.starts_with('›') || start.starts_with('❯') || start.starts_with('>')
@@ -569,16 +449,11 @@ fn parse_option_row(row: &str) -> Option<ParsedOption> {
     })
 }
 
-/// Slack over [`RING_CAPACITY`] before the ring is trimmed. Trimming on
-/// every append would memmove ~the whole ring per PTY chunk once full
-/// (256× copy amplification with codex's small repaint chunks — this runs
-/// on the hot path under the state mutex). With hysteresis the drain runs
-/// once per `RING_SLACK` bytes of traffic, so amortized copying stays ~2×.
+/// trimming on every append would memmove the whole ring per PTY chunk on the hot path under the
+/// state mutex; hysteresis amortizes copying to ~2×.
 const RING_SLACK: usize = 128 * 1024;
 
-/// Append `bytes` to `ring`, keeping at least the last [`RING_CAPACITY`]
-/// bytes. Plain `Vec` keeps the bytes contiguous for the renderer; the
-/// occasional over-capacity tail (up to `RING_SLACK`) only adds context.
+/// a plain `Vec` keeps the bytes contiguous for the renderer.
 pub fn append_ring(ring: &mut Vec<u8>, bytes: &[u8]) {
     ring.extend_from_slice(bytes);
     if ring.len() > RING_CAPACITY + RING_SLACK {
@@ -657,34 +532,28 @@ mod tests {
             let recent = now - 5_000; // a downgrade prompt seen 5s ago
             let stale = now - (DOWNGRADE_CORRELATION_MS + 1);
 
-            // the real burn: sol→luna with a recent prompt → involuntary, alert.
             let dg = involuntary_downgrade_with("gpt-5.6-sol", "gpt-5.6-luna", recent, now, &ranks)
                 .expect("a correlated tier drop must alert");
             assert_eq!(dg.from, "gpt-5.6-sol");
             assert_eq!(dg.to, "gpt-5.6-luna");
-            // sol→mini too.
             assert!(
                 involuntary_downgrade_with("gpt-5.6-sol", "gpt-5.4-mini", recent, now, &ranks)
                     .is_some()
             );
 
-            // a deliberate /model switch: same tier drop but NO recent prompt.
             assert_eq!(
                 involuntary_downgrade_with("gpt-5.6-sol", "gpt-5.6-luna", 0, now, &ranks),
                 None,
                 "a drop with no downgrade prompt is a deliberate switch, not an alert"
             );
-            // a prompt too long ago is not correlated either.
             assert_eq!(
                 involuntary_downgrade_with("gpt-5.6-sol", "gpt-5.6-luna", stale, now, &ranks),
                 None
             );
-            // an upgrade never alerts, even with a recent prompt.
             assert_eq!(
                 involuntary_downgrade_with("gpt-5.4-mini", "gpt-5.6-sol", recent, now, &ranks),
                 None
             );
-            // a same-tier or unrankable change never alerts.
             assert_eq!(
                 involuntary_downgrade_with("gpt-5.6-sol", "gpt-5.6-sol", recent, now, &ranks),
                 None
@@ -706,9 +575,4 @@ mod tests {
             })
             .collect()
     }
-
-    // synthetic repaint of the rate-limit switch dialog in the shape codex
-    // draws it (see `parse_dialog`): a clear-screen, then cursor-addressed
-    // dialog rows with spinner traffic around them — the screen-render path
-    // must lift the dialog off the rendered screen.
 }

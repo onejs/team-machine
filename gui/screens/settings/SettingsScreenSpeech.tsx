@@ -30,12 +30,10 @@ const removeModelButton = style(row, {
   paddingRight: 'var(--c-space-3-5)',
   borderRadius: 'var(--c-radius-10)',
   backgroundColor: { default: 'var(--color3)', active: 'var(--color5)' },
-  borderColor: 'var(--color6)',
   alignItems: 'center',
   justifyContent: 'center',
   gap: 'var(--c-space-1-5)',
-  borderStyle: 'solid',
-  borderWidth: 'var(--hairline)',
+  borderWidth: 0,
 })
 
 const removeModelLabel = style(textSize[3], { fontWeight: '700', color: 'var(--color11)' })

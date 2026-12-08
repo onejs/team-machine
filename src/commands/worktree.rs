@@ -24,9 +24,7 @@ struct AddOutput {
     setup_log: String,
 }
 
-/// Sends this process's stderr, and every child that inherits it, to a log
-/// file while hydration and install run, so a setup that prints hundreds of
-/// lines cannot bury the receipt or an error from the same command.
+/// keeps a setup that prints hundreds of lines from burying the receipt or an error.
 struct StderrLog {
     path: PathBuf,
     saved: libc::c_int,
@@ -102,8 +100,6 @@ pub fn run(request: WorktreeRequest) -> Result<i32> {
             json,
         } => {
             let report: ManagedWorktree = match machine.as_deref() {
-                // the worktree's machine re-reads this session's authority from
-                // its owner machine, so the release needs no credential here.
                 Some(machine) => crate::commands::federated::DaemonClient::load()?.post_json(
                     "/api/worktrees/release",
                     &serde_json::json!({ "target": target, "machine": machine }),
@@ -196,8 +192,6 @@ pub fn run(request: WorktreeRequest) -> Result<i32> {
                 .context("dependency writer command is required")?;
             let mut writer = std::process::Command::new(program);
             writer.args(args).current_dir(&path);
-            // a cache on another volume makes bun copy every package file
-            // into the tree; an explicit same-volume choice is kept.
             if let Some(cache) = crate::worktree_hydrate::same_volume_bun_cache(&path) {
                 writer.env("BUN_INSTALL_CACHE_DIR", cache);
             }
@@ -219,9 +213,8 @@ fn setup_service(path: &Path) -> Result<(PathBuf, GitOperations)> {
         .context("local machine identity is unavailable")?
         .id;
     let project = ProjectRecord::derive_for_inventory(&path, Some(&machine_id));
-    // an unreadable root commit (git busy or failing under setup load) derives a
-    // cwd-keyed project id that never matches the managed record, which setup-wait
-    // would report as an unexplained "identity is not current". name the real cause.
+    // an unreadable root commit derives a cwd-keyed project id that never matches the managed
+    // record; name the real cause.
     if project.root_commit.is_none() {
         bail!(
             "cannot read the git identity of {}: refusing to compare it with the managed record",
@@ -250,10 +243,8 @@ fn setup_status(path: &Path, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Body of the detached install `add` starts: finish the pending setup of one
-/// existing tree and nothing else. A tree released before this runs is
-/// refused, never recreated, so the copy cannot resurrect it unowned past the
-/// lane cap or reopen its branch.
+/// finish the pending setup of one existing tree and nothing else. a tree released before this runs
+/// is refused, never recreated.
 fn setup_only(worktree_id: &str, project: &str) -> Result<i32> {
     let service = open_service(&resolve_project_cwd(Some(project))?)?;
     service.ensure_worktree_setup(worktree_id, None)?;
@@ -298,8 +289,6 @@ fn add(request: WorktreeRequest) -> Result<i32> {
     else {
         bail!("worktree add received another request");
     };
-    // a path or an over-long name would be reshaped into a directory the
-    // caller never named, and its next `cd` would miss.
     let normalized = crate::git_operations::slug_for_path(&slug);
     if normalized != slug {
         bail!(
@@ -364,18 +353,10 @@ pub struct EnsuredWorktree {
     pub warnings: Vec<String>,
 }
 
-/// Create the managed worktree for `<project>-<slug>`, or hand back the live
-/// one that already carries that name.
-///
-/// Reuse is what makes `--worktree <slug>` addressable: asking for the same
-/// slug twice has to mean the same tree, not `…-<random>` beside it. It is also
-/// why the durable create takes a fresh request id every time. The receipt's
-/// idempotency key is per payload and never expires, so a stable key answered a
-/// re-add after a removal with the old receipt, pointing at a directory that no
-/// longer existed.
-///
-/// A new checkout returns with its dependency install still pending; reusing
-/// an existing slug finishes that install, which is the explicit retry path.
+/// reuse makes `--worktree <slug>` addressable: the same slug twice means the same tree. the
+/// durable create takes a fresh request id every time, because the receipt's idempotency key never
+/// expires and a stable key answered a re-add after removal with a stale receipt. a new checkout
+/// returns with its install pending; reusing a slug finishes it.
 pub fn ensure(
     cwd: &Path,
     slug: &str,
@@ -397,12 +378,9 @@ pub fn ensure(
     })
 }
 
-/// Hand back the checkout for `slug` without ever running its dependency
-/// install. `tm run --worktree` launches through here so a slow install can
-/// never stall the spawn API; the session works on the hydrated checkout and
-/// installs itself on the rare lockfile-mismatch miss.
-/// The caller comes from spawn resolution, since a daemon executor has no
-/// calling session in its environment.
+/// never runs the dependency install, so a slow install cannot stall the spawn API; the session
+/// installs itself on a lockfile-mismatch miss. the caller comes from spawn resolution, since a
+/// daemon executor has no calling session.
 pub fn ensure_fast(
     cwd: &Path,
     slug: &str,
@@ -457,7 +435,6 @@ impl SlugLock {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            // the lock drops with the descriptor, so a crashed holder frees it.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("lock {}", path.display()));
@@ -483,9 +460,8 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
         .map(crate::worktree_lifecycle::validate_managed_root)
         .transpose()?;
     let service = open_service(cwd)?;
-    // same-slug callers run the lookup and the create one at a time, so
-    // parallel launches of one slug reuse the winner's tree instead of racing
-    // it to the branch and failing "branch already exists".
+    // same-slug callers serialize, so parallel launches of one slug reuse the winner's tree instead
+    // of failing "branch already exists".
     let _slug_lock = SlugLock::acquire(cwd, slug)?;
     if let Some(managed) = live_managed_for_slug(&service, slug)? {
         if let Some(requested) = root.as_deref() {
@@ -504,8 +480,6 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
                 managed.canonical_path
             );
         }
-        // eager callers (an explicit re-add retry) finish the pending install
-        // here; launch callers never wait on it.
         let managed = if eager_setup {
             service.ensure_worktree_setup(&managed.managed_worktree_id, Some(slug))?
         } else {
@@ -532,15 +506,10 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
             .map(str::to_string)
             .unwrap_or_else(|| format!("tm/{slug}"))
     };
-    // a branch that exists (locally, or pushed from another machine) opens
-    // that branch, whether `--branch` names it or it is the default
-    // `tm/<slug>` a retired tree left behind. only an explicit `--branch`
-    // together with an explicit `--base` starts from the base (or refuses,
-    // when that branch already exists). the spawn path always passes a base
-    // (HEAD) with the default branch name, so gating on the base made a
-    // same-slug retry after a failed launch refuse the branch the retired
-    // tree left behind; gating on the branch name reopens it instead. a name
-    // that exists nowhere starts from the caller's base.
+    // an existing branch (local or pushed) opens as is, whether `--branch` names it or it is the
+    // default `tm/<slug>` a retired tree left behind; only an explicit `--branch` with an explicit
+    // `--base` starts from the base. the spawn path always passes a base with the default name, so
+    // gating on the base made a same-slug retry refuse the retired tree's branch.
     let named = (!detach && (base.is_none() || branch.is_none())).then_some(branch_name.as_str());
     let (base_ref, existing_branch) = match named {
         Some(name) => resolve_named_branch(cwd, name, base)?,
@@ -560,8 +529,6 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
         root,
         directory: None,
     })?;
-    // Running means the checkout exists with its dependency install still
-    // pending: add returns now and the install runs on an explicit re-add.
     if !matches!(
         receipt.state,
         crate::git_operations::OperationState::Succeeded
@@ -580,8 +547,6 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
         .worktree_id
         .clone()
         .context("create receipt missing worktree id")?;
-    // a branch started from its pushed copy tracks it, so push and pull work
-    // without naming the remote
     if let (Some(name), Some(base)) = (named, base_ref.as_deref())
         && base == format!("origin/{name}")
     {
@@ -593,12 +558,9 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
     }
     let mut managed = service.inspect_worktree(&worktree_id)?;
     let mut warnings = receipt.warnings;
-    // an explicit add promises a usable checkout, as its re-add does: the
-    // first create finishes setup and hydration before returning. launches
-    // (eager_setup false) keep the detached install.
-    // an explicit base may be stale source the caller will rebase before it
-    // installs, so that add leaves setup pending for `tm git worktree add {slug}`
-    // after the rebase instead of installing (and failing) on the old tree.
+    // an explicit add finishes setup and hydration before returning; launches keep the detached
+    // install. an explicit base may be stale source the caller will rebase, so setup stays pending
+    // for `tm git worktree add {slug}`.
     let defer_setup = eager_setup && base.is_some();
     if defer_setup && managed.pending_setup.is_some() {
         warnings.push(format!(
@@ -608,8 +570,7 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
         managed = service.ensure_worktree_setup(&managed.managed_worktree_id, None)?;
     }
     if !defer_setup && managed.pending_setup.is_some() {
-        // the install must not block this return, but a tree nobody finishes
-        // fails its first commit: the pre-commit hook refuses a checkout
+        // a tree nobody finishes fails its first commit: the pre-commit hook refuses a checkout
         // without an install.
         match start_background_setup(&service, cwd, &managed.managed_worktree_id) {
             Ok(()) => warnings.push(format!(
@@ -629,18 +590,14 @@ fn ensure_at(request: EnsureAtRequest<'_>) -> Result<EnsuredWorktree> {
     })
 }
 
-/// Finish a checkout's pending install without holding the caller: a detached
-/// `tm git worktree _setup` runs the tree's recorded setup after `add` or a launch
-/// has returned. It is keyed by worktree id and never creates a tree, it runs
-/// without the caller's session so it never attaches that session, and
-/// concurrent copies serialize on the tree's setup lock. A failed setup stays
-/// durable in the receipt for the next explicit re-add.
+/// a detached `tm git worktree _setup` runs the recorded setup after `add` or a launch returned.
+/// keyed by worktree id, never creates a tree, never attaches the caller's session, serialized on
+/// the tree's setup lock; a failed setup stays in the receipt for the next re-add.
 pub(crate) fn start_background_setup(
     service: &GitOperations,
     cwd: &Path,
     worktree_id: &str,
 ) -> Result<()> {
-    // unit tests re-enter the test harness, not `tm`
     if cfg!(test) {
         return Ok(());
     }
@@ -664,8 +621,6 @@ pub(crate) fn start_background_setup(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
-    // its own session via mark_detached in entrypoint(): the install
-    // outlives the launching command without forcing fork() before exec.
     crate::process_env::mark_detached(&mut command);
     let child = command
         .spawn()
@@ -684,8 +639,6 @@ pub(crate) fn live_managed_for_slug(
             continue;
         }
         let path = Path::new(&managed.canonical_path);
-        // creation suffixes the record's own id tail when the plain name was
-        // already taken, so that exact suffix is the same slug's tree too.
         let id = &managed.managed_worktree_id;
         let suffixed = format!("{name}-{}", &id[id.len().saturating_sub(8)..]);
         let base = path.file_name().and_then(|value| value.to_str());
@@ -696,11 +649,9 @@ pub(crate) fn live_managed_for_slug(
     Ok(None)
 }
 
-/// Refuse a new tree once the caller's lane already holds
-/// `worktree.max_per_lane` live trees in this project. Configured lane roots
-/// and children of configured lane parents stop ancestry at the nearest boundary;
-/// otherwise use the spawn root.
-/// A launch with no calling session has no lane and is not capped.
+/// configured lane roots and children of configured lane parents stop ancestry at the nearest
+/// boundary; otherwise the spawn root. a launch with no calling session has no lane and is not
+/// capped.
 fn refuse_past_lane_cap(
     cwd: &Path,
     service: &GitOperations,
@@ -735,8 +686,6 @@ fn refuse_past_lane_cap(
     )
 }
 
-/// Paths of active, attached (non-detached) trees a live lane member created or
-/// holds. A tree whose holders have all finished no longer needs a slot.
 fn lane_trees(managed: &[ManagedWorktree], in_lane: impl Fn(&str) -> bool) -> Vec<String> {
     managed
         .iter()
@@ -752,25 +701,20 @@ fn lane_trees(managed: &[ManagedWorktree], in_lane: impl Fn(&str) -> bool) -> Ve
         .collect()
 }
 
-/// A local holder counts while its control socket answers; a remote holder
-/// cannot be checked from here, so it keeps counting.
 fn holder_is_live(holder: &str) -> bool {
     if holder.contains('@') || !crate::session_id::is_canonical(holder) {
         return true;
     }
-    // no local record means the owner is remote or unknown, never proven finished.
     crate::session::load_record(holder)
         .map_or(true, |record| crate::session::is_record_live_fresh(&record))
 }
 
-/// Follow readable parents until a configured boundary or the spawn root.
 fn lane_root(session: &str, roots: &[String], parents: &[String]) -> String {
     let mut current = session.to_string();
     let mut seen = std::collections::HashSet::new();
     let mut child: Option<String> = None;
     while seen.insert(current.clone()) {
         let record = crate::session::load_record(&current);
-        // the child record proves an id boundary even if the parent is remote or missing.
         if let Some(child) = child.as_ref()
             && parents.iter().any(|parent| {
                 parent == &current
@@ -876,7 +820,6 @@ fn remove(target: &str, machine: Option<&str>, json: bool) -> Result<i32> {
         })?;
         return print_remove_report(&report, json);
     }
-    // stderr, so --json output stays a single document on stdout.
     static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     STARTED.get_or_init(std::time::Instant::now);
     worktree_lifecycle::report_phases_with(|phase| {
@@ -892,10 +835,8 @@ fn remove(target: &str, machine: Option<&str>, json: bool) -> Result<i32> {
         .unwrap_or_else(|| "cli".to_string());
     let report = match explicit_remove_report(&session, &path) {
         Ok(report) => report,
-        // the tree vanished after resolution (a finished-session cleanup
-        // removed it first): the failure came from observing a source that no
-        // longer exists, so decide again from the now-missing path. a tree
-        // that still exists keeps its original error and every hold.
+        // the tree vanished after resolution (finished-session cleanup): decide again from the
+        // missing path; a tree that still exists keeps its original error.
         Err(error) if path_is_missing(&path) => {
             explicit_remove_report(&session, &path).map_err(|_| error)?
         }
@@ -921,8 +862,7 @@ fn print_remove_report(report: &ReleaseReport, json: bool) -> Result<i32> {
     )
 }
 
-/// true only for a definite NotFound; a permission or other IO failure on the
-/// path is not proof the tree is gone and must not reroute a refusal.
+/// a permission or other IO failure is not proof the tree is gone.
 fn path_is_missing(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
@@ -943,8 +883,6 @@ fn explicit_remove_report(session: &str, path: &Path) -> Result<ReleaseReport> {
 fn list(project: Option<&str>, all: bool, json: bool) -> Result<i32> {
     let cwd = resolve_project_cwd(project)?;
     let machine_id = machine::this_machine_id().context("local machine identity is unavailable")?;
-    // listing reads the common-directory ledger. resolving the primary's
-    // display name would scan every worktree and can time out before this read.
     let service = GitOperations::resolve(
         ProjectRecord::derive(&cwd, Some(&machine_id)),
         &machine_id,
@@ -982,7 +920,6 @@ fn prune(
 ) -> Result<i32> {
     static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let started = STARTED.get_or_init(std::time::Instant::now);
-    // keep progress on stderr so stdout remains one complete JSON plan.
     worktree_lifecycle::report_phases_with(|phase| {
         let elapsed = STARTED
             .get()
@@ -1080,8 +1017,7 @@ fn resolve_remove_target(target: &str) -> Result<PathBuf> {
     }
     let cwd = std::env::current_dir()?;
     let service = open_service(&cwd)?;
-    // a slug names exactly the directory `tm git worktree add <slug>` made; a
-    // suffix match would pick a co-tenant's `<project>-<other>-<slug>` tree
+    // a suffix match would pick a co-tenant's `<project>-<other>-<slug>` tree.
     let directory = worktree_lifecycle::directory_name(service.project_name(), target);
     for managed in service.list_managed()? {
         if names_remove_target(
@@ -1105,7 +1041,6 @@ fn resolve_remove_target(target: &str) -> Result<PathBuf> {
 }
 
 fn names_remove_target(id: &str, canonical_path: &str, target: &str, directory: &str) -> bool {
-    // a full path still names its record after the tree itself is gone
     id == target
         || canonical_path == target
         || Path::new(canonical_path)
@@ -1124,8 +1059,6 @@ pub(crate) fn open_service(cwd: &Path) -> Result<GitOperations> {
                     project.name = name;
                 }
             }
-            // a linked tree that kept its own directory name would miss its
-            // slug's record and then try to create the tree it already is.
             Err(error) if root.join(".git").is_file() => {
                 return Err(error).with_context(|| {
                     format!(
@@ -1144,12 +1077,9 @@ pub(crate) fn open_service(cwd: &Path) -> Result<GitOperations> {
     GitOperations::open(project, &machine_id, "tm-worktree")
 }
 
-/// The name managed trees carry is the primary checkout's, so a tree made
-/// from inside another linked tree does not nest that tree's name. A symlink
-/// beside the primary that points at it (`~/example-app` while the checkout
-/// lives at `~/example-app.old-move`) is the name agents use, so it wins over the
-/// directory's own. Links are read, never followed, so a dead volume link in
-/// the parent cannot stall this.
+/// the name managed trees carry is the primary checkout's, so a tree made from a linked tree does
+/// not nest names. a symlink beside the primary pointing at it is the name agents use and wins.
+/// links are read, never followed, so a dead volume link cannot stall this.
 fn worktree_project_name(primary: &Path) -> Option<String> {
     let parent = primary.parent()?;
     let alias = fs::read_dir(parent)
@@ -1165,14 +1095,10 @@ fn worktree_project_name(primary: &Path) -> Option<String> {
     alias.or_else(|| primary.file_name()?.to_str().map(str::to_string))
 }
 
-/// Where a worktree for an explicitly named branch starts. A local branch is
-/// checked out as it is, fast-forwarded first when the pushed copy is strictly
-/// ahead of it (a second machine's stale ref). With no local branch, a pushed
-/// one is the base, so the new local branch starts from and tracks it. A
-/// name that exists nowhere starts from the caller's base (`fallback_base`,
-/// or the usual fetched base when none was passed). A caller that passed a
-/// base has said where the tree starts, so the pushed copy is read from the
-/// remote-tracking ref already here and nothing waits on the remote.
+/// a local branch is checked out as is, fast-forwarded when the pushed copy is strictly ahead; with
+/// none, a pushed one is the base; a name that exists nowhere starts from `fallback_base`. a caller
+/// that passed a base reads the pushed copy from the tracking ref already here and waits on
+/// nothing.
 fn resolve_named_branch(
     cwd: &Path,
     name: &str,
@@ -1195,12 +1121,9 @@ fn resolve_named_branch(
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
     };
-    // an explicitly pinned base (anything but HEAD, which the spawn path uses
-    // to mean "no pin") must win or refuse: reopening this name's existing
-    // tip instead built a stale tree with rc 0 and no warning. a tip already
-    // at the pinned commit reopens the identical tree below, so only a
-    // differing tip refuses. with a pinned base nothing waits on the remote,
-    // so the pushed copy is read from the tracking ref already here.
+    // an explicitly pinned base (anything but HEAD, which the spawn path uses for "no pin") must
+    // win or refuse: reopening the existing tip built a stale tree silently. only a differing tip
+    // refuses.
     if let Some(pinned) = fallback_base.filter(|base| *base != "HEAD") {
         let oid = rev(pinned).with_context(|| {
             format!("--base {pinned} does not resolve to a commit in this checkout; fetch it first")
@@ -1264,7 +1187,6 @@ fn resolve_named_branch(
         )
         .is_ok_and(|output| output.status.success());
         if behind {
-            // the expected old value makes this refuse if the ref moved since
             let _ = crate::git_operations::run_git_with_timeout(
                 cwd,
                 &["update-ref", &format!("refs/heads/{name}"), &remote, &local],
@@ -1292,8 +1214,8 @@ fn resolve_base(cwd: &Path, base: Option<&str>) -> Result<String> {
                 return Ok(branch.unwrap_or_else(|| "HEAD".into()));
             }
             let branch = branch.as_deref().unwrap_or("main");
-            // A stalled fetch hung `tm git worktree add` silently for an hour with
-            // no tree created. Bound it, announce it, and fail fast.
+            // a stalled fetch hung `tm git worktree add` silently: bound it, announce it, fail
+            // fast.
             let timeout = crate::git_operations::worktree_fetch_timeout();
             worktree_lifecycle::phase(&format!("fetching origin/{branch} for the worktree base"));
             eprintln!(
@@ -1302,8 +1224,6 @@ fn resolve_base(cwd: &Path, base: Option<&str>) -> Result<String> {
             );
             match fetch_branch_base_or_reason(cwd, branch, timeout)? {
                 Ok(base) => Ok(base),
-                // the cause is the point: a fetch that timed out on a slow
-                // volume and one that git refused call for different fixes.
                 Err(reason) => bail!(
                     "could not fetch origin/{branch}: {reason}; inspect the remote with `git ls-remote origin refs/heads/{branch}` in this checkout"
                 ),
@@ -1312,8 +1232,6 @@ fn resolve_base(cwd: &Path, base: Option<&str>) -> Result<String> {
     }
 }
 
-/// restrict negotiation and connectivity to upstream branch history. main
-/// gives the first fetch of a new branch a common ancestor.
 pub(crate) fn base_fetch_scope(cwd: &Path, branch: &str) -> Vec<String> {
     let tracking = format!("refs/remotes/origin/{branch}");
     let anchor = std::iter::once(tracking.as_str())
@@ -1348,7 +1266,6 @@ pub(crate) fn base_fetch_scope(cwd: &Path, branch: &str) -> Vec<String> {
     args
 }
 
-/// the fetched base, or why the fetch gave none.
 fn fetch_branch_base_or_reason(
     cwd: &Path,
     branch: &str,
@@ -1356,8 +1273,6 @@ fn fetch_branch_base_or_reason(
 ) -> Result<std::result::Result<String, String>> {
     let fetched_ref = format!("refs/team-machine/worktree-bases/{}", new_request_id());
     let refspec = format!("refs/heads/{branch}:{fetched_ref}");
-    // each request owns its fetched ref. neither another fetch nor a tracking-ref
-    // update can substitute its base; leave shared tracking and fetch_head alone.
     let mut args = base_fetch_scope(cwd, branch);
     args.extend(["--quiet", "--refmap=", "origin", &refspec].map(String::from));
     let fetched = crate::git_operations::run_git_with_timeout(
@@ -1374,10 +1289,8 @@ fn fetch_branch_base_or_reason(
         ))),
         Err(error) => Ok(Err(format!("{error:#}"))),
     };
-    // clean up even when fetch or resolution failed, including a timed-out fetch
-    // that committed its ref before its process returned. the base is already
-    // resolved, so a stalled volume must not fail the launch over a leftover
-    // request-unique ref: warn and leave it (t-mvqyqzk9-1sog0).
+    // clean up even when fetch or resolution failed; a stalled volume must not fail the launch over
+    // a leftover request-unique ref.
     match crate::git_operations::run_git_with_timeout(
         cwd,
         &["update-ref", "-d", &fetched_ref],
@@ -1436,12 +1349,9 @@ fn fetch_ok(cwd: &Path, branch: &str, timeout: std::time::Duration) -> bool {
     }
 }
 
-/// the agent a worktree command acts for. `tm exec` on the tree's machine runs
-/// as a shell child of the agent that asked, and remote peer-exec and detached
-/// waits forward TM_WAIT_SESSION for attribution without presenting incomplete
-/// credentials. a tree added from there still belongs to that agent: with no
-/// owner recorded the sweep archives it once it has been idle past the clean
-/// grace, between the agent's jobs (t-mvgt4ks4-3i0).
+/// `tm exec` runs as a shell child of the asking agent, and remote peer-exec and detached waits
+/// forward TM_WAIT_SESSION for attribution. a tree added from there still belongs to that agent, or
+/// the sweep archives it between the agent's jobs.
 fn acting_session() -> Option<String> {
     crate::authorization::current_session().or_else(|| {
         std::env::var("TM_WAIT_SESSION")
@@ -1450,9 +1360,6 @@ fn acting_session() -> Option<String> {
     })
 }
 
-/// the session that owns a tree created by `current`. a `tm exec` or shell
-/// helper runs one command for the agent that sent it, so that agent owns
-/// what the command creates and the tree outlives the command.
 pub(crate) fn tree_owner(current: &str) -> String {
     crate::session::load_record(current)
         .ok()
@@ -1501,7 +1408,6 @@ mod owner_tests {
             "wt-theirs",
             &directory
         ));
-        // a full path names only its own record, even once its tree is gone
         let by_path = worktree_lifecycle::directory_name("example-app", mine);
         assert!(names_remove_target("wt-mine", mine, mine, &by_path));
         assert!(!names_remove_target("wt-theirs", theirs, mine, &by_path));
@@ -1565,7 +1471,6 @@ mod owner_tests {
             &["config", "core.hooksPath", hooks.to_str().unwrap()],
         );
         let hook = hooks.join("reference-transaction");
-        // a co-tenant changes only shared tracking after this fetch commits its refs.
         std::fs::write(
             &hook,
             format!(
@@ -1665,32 +1570,25 @@ done
                 downstream.to_str().unwrap(),
             ],
         );
-        // origin/main advances past the leftover branch tip, like the report.
         std::fs::write(upstream.join("file.txt"), "second\n").unwrap();
         git(&upstream, &["commit", "-am", "second"]);
         let pinned = git(&upstream, &["rev-parse", "HEAD"]);
         assert_ne!(stale, pinned);
         git(&downstream, &["fetch", "origin"]);
-        // a retired tree left its default branch behind at the stale tip.
         git(&downstream, &["branch", "tm/stale", &stale]);
         git(&downstream, &["branch", "tm/exact", &pinned]);
 
-        // a diverged local branch must refuse, not silently build its tip.
         assert!(super::resolve_named_branch(&downstream, "tm/stale", Some(&pinned)).is_err());
-        // an unresolvable base must refuse too, not open the branch instead.
         assert!(super::resolve_named_branch(&downstream, "tm/stale", Some("deadbeef")).is_err());
-        // a branch already at the pinned tip reopens the identical tree.
         let (base, existing) =
             super::resolve_named_branch(&downstream, "tm/exact", Some(&pinned)).unwrap();
         assert!(existing, "matching tip must reopen, got base {base:?}");
         assert!(base.is_none());
-        // a fresh name starts from the pinned base.
         let (base, existing) =
             super::resolve_named_branch(&downstream, "tm/fresh", Some(&pinned)).unwrap();
         assert!(!existing);
         assert_eq!(base.as_deref(), Some(pinned.as_str()));
 
-        // a pushed branch at another tip must refuse as well.
         git(&upstream, &["branch", "tm/pushed", &stale]);
         git(&upstream, &["branch", "tm/pushed-exact", &pinned]);
         git(&downstream, &["fetch", "origin"]);
@@ -1700,7 +1598,6 @@ done
         assert!(!existing);
         assert_eq!(base.as_deref(), Some("origin/tm/pushed-exact"));
 
-        // the spawn path (HEAD) and the default base keep reopening.
         let (_, existing) =
             super::resolve_named_branch(&downstream, "tm/stale", Some("HEAD")).unwrap();
         assert!(existing, "HEAD must keep reopening the branch");

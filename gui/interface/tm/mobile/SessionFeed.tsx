@@ -65,7 +65,6 @@ import {
   rowDisclosureIds,
   rowsWithLiveReply,
   sameActiveTools,
-  shouldShowUserMessagePreview,
   streamingChatRow,
   partitionEventGroupItems,
   trailingToolGroup,
@@ -1815,11 +1814,12 @@ const TranscriptRow = memo(function TranscriptRow({
   let rendered: ReactNode
   switch (activeRow.type) {
     case 'assistant':
-      rendered = isLive ? (
-        <UI.VirtualList.ItemTransition layoutKey={activeRow.text} resize={feedTransition}>
+      // finishing keeps the row mounted and springs its last block and action bar in
+      rendered = (
+        <UI.VirtualList.ItemTransition layoutKey={`${isLive}:${activeRow.text}`} resize={feedTransition}>
           {content}
         </UI.VirtualList.ItemTransition>
-      ) : content
+      )
       break
     case 'eventGroup':
     case 'notice':
@@ -2804,7 +2804,11 @@ const UserRow = memo(function UserRow({
   const overflows = measured?.id === id && measured.text === text ? measured.overflows : undefined
   const needsMeasurement = !definitelyCollapsible && !definitelySingleLine && overflows === undefined
   const collapsible = definitelyCollapsible || overflows === true
-  const showPreview = shouldShowUserMessagePreview({ expanded, collapsible, needsMeasurement, desktop: DESKTOP })
+  const incoming = !!sender
+  // a sent message paints clamped until measured, so a long one never shrinks
+  // after its first frame. desktop paints an incoming one as markdown at once
+  // rather than flashing the plain-text preview.
+  const showPreview = !expanded && (collapsible || (needsMeasurement && !(DESKTOP && incoming)))
   const sending = status === 'sending'
   const connected = useTeamMachineConnected()
   const reconnecting = sending && !connected
@@ -2859,7 +2863,6 @@ const UserRow = memo(function UserRow({
     observer.observe(element)
     return () => observer.disconnect()
   }, [collapsedLines, id, measureLineHeight, needsMeasurement, text])
-  const incoming = !!sender
   // one quiet line under the bubble says where a send stands, from its first
   // frame until it lands; a settled send carries no note at all.
   const pendingNote = failed

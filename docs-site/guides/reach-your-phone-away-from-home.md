@@ -26,10 +26,10 @@ tm daemon tunnel status
 tm app connect
 ```
 
-By default this is a quick tunnel on `trycloudflare.com`, with a new address each time. For a fixed address on your own domain:
+By default this is a quick tunnel on `trycloudflare.com`, with a new address each time. For a fixed address on your own domain, create a tunnel with `cloudflared tunnel create` and `cloudflared tunnel route dns`, then point Team Machine at it (credentials default to `~/.cloudflared/<uuid>.json`):
 
 ```sh
-tm daemon tunnel setup cloudflare --cf-type named --domain example.com
+tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname tm.example.com
 tm daemon tunnel setup auto-start yes
 ```
 

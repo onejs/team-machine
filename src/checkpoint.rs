@@ -1,19 +1,6 @@
-//! M3a — local checkpoint records.
-//!
-//! A checkpoint is a finalized, durable bundle of attribution for a commit:
-//! the commit, the sessions linked to it (with reasons + confidence), and
-//! each linked session's turns and file changes. It is written as JSON
-//! under `~/.team-machine/scopes/<scope>/checkpoints/<id>/checkpoint.json` — no
-//! git writes (that is M3b, gated on redaction), so this is the
-//! single-machine durability step.
-//!
-//! Where `tm git why` computes attribution on demand, a checkpoint
-//! *freezes* it: the underlying sessions may be archived or pruned, but the
-//! checkpoint keeps the prompt → tool → file → commit chain readable.
-//!
-//! Only strong links (exact trailer or at least half the commit's files) have
-//! their events frozen. Weak overlap candidates stay compact in the recorded
-//! attribution, so a mass rename cannot freeze every session it touched.
+//! local checkpoint records: a frozen, durable bundle of attribution for a commit, its linked sessions' turns and file changes.
+//! written as JSON under `~/.team-machine/scopes/<scope>/checkpoints/<id>/checkpoint.json`; no git writes.
+//! only strong links (exact trailer or at least half the commit's files) have events frozen, so a mass rename cannot freeze every session it touched.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -29,7 +16,6 @@ use crate::session;
 use crate::state::State;
 use crate::turns::{Change, Turn, build_turns, collect_changes};
 
-/// A frozen attribution bundle for one commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     /// `chk-<short sha>`.
@@ -38,13 +24,10 @@ pub struct Checkpoint {
     pub repo_root: String,
     pub commit_sha: String,
     pub commit_subject: String,
-    /// The attribution as computed at checkpoint time.
     pub attribution: WhyResult,
-    /// Each linked session's full turn + change evidence, frozen.
     pub sessions: Vec<SessionBundle>,
 }
 
-/// One linked session's frozen evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBundle {
     pub session_id: String,
@@ -67,8 +50,6 @@ pub struct ForkedSession {
     pub pty_log_path: PathBuf,
 }
 
-/// Build a checkpoint for `rev` in `repo_root` by attributing the commit
-/// and freezing each linked session's evidence.
 pub fn create(repo_root: &Path, rev: &str) -> Result<Checkpoint> {
     let attribution = attribution::why(repo_root, rev)?;
     let mut sessions = Vec::new();
@@ -109,7 +90,6 @@ pub fn create(repo_root: &Path, rev: &str) -> Result<Checkpoint> {
     })
 }
 
-/// Persist a checkpoint under its repo's scope. Returns the file path.
 pub fn write(checkpoint: &Checkpoint) -> Result<std::path::PathBuf> {
     let scope = crate::scope::resolve(Path::new(&checkpoint.repo_root));
     let dir = crate::paths::checkpoint_dir(&scope, &checkpoint.id)?;
@@ -119,7 +99,6 @@ pub fn write(checkpoint: &Checkpoint) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// Load a checkpoint by id, searching every scope.
 pub fn load(id: &str) -> Result<Checkpoint> {
     crate::paths::validate_checkpoint_id(id)?;
     let scopes_root = crate::paths::scopes_dir()?;
@@ -269,12 +248,7 @@ fn copy_summary_prefix(
             .read_all()?
             .into_iter()
             .filter(|chunk| {
-                // a fork is the event-log prefix up to `event_seq`. legacy
-                // chunks (written before event-seq tracking, both seqs 0)
-                // carry no boundary, so they can't be proven in-prefix —
-                // excluding them avoids copying summary *and* pty content
-                // from past the checkpoint (pty_until is derived from the
-                // copied chunks' `until_pty_offset`).
+                // a fork is the event-log prefix up to `event_seq`; legacy chunks (both seqs 0) carry no boundary and could copy summary and pty content from past the checkpoint, so they are excluded.
                 let is_legacy = chunk.since_event_seq == 0 && chunk.until_event_seq == 0;
                 !is_legacy && chunk.until_event_seq <= event_seq
             })
@@ -379,7 +353,6 @@ mod tests {
     fn create_write_load_round_trips_a_checkpoint() {
         let (_guard, home) = crate::test_env::EnvGuard::temp_state_home();
 
-        // a repo with a seed, a registered session, and the agent's commit.
         let repo = home.path().join("work");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/a.js"), "old\n").unwrap();
@@ -484,9 +457,7 @@ mod tests {
                 waiting_on: String::new(),
             })
             .unwrap();
-        // a legacy chunk (no event-seq boundary) summarizing content past
-        // the fork cutoff: it must be excluded so the fork copies neither
-        // its summary nor its pty range (until_pty_offset 6 > the cutoff 3).
+        // legacy chunk summarizing content past the fork cutoff: excluded so the fork copies neither its summary nor its pty range.
         chunk_log
             .append(&SummaryChunk {
                 seq: 2,

@@ -1,8 +1,5 @@
-//! Read-only Git drift inventory.
-//!
-//! Every expensive Git projection is computed on the machine that owns the
-//! checkout. Federation carries only this bounded metadata; it never carries a
-//! diff, file body, or working-tree corpus.
+//! Read-only Git drift inventory. every expensive Git projection is computed on the machine that owns the
+//! checkout; federation carries only this bounded metadata, never a diff, file body or working-tree corpus.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -23,13 +20,11 @@ use crate::worktrees::{GIT_LOG_FORMAT, GitCommitSummary, WorktreeRecord, parse_g
 const RECENT_SESSIONS_FOR_OWNERSHIP: usize = 5_000;
 const MAX_SCAN_CONCURRENCY: usize = 4;
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(60);
-/// The scan cache mutex is held across a whole scan, so an unresponsive remote
-/// must never be able to wedge it. Generous because concurrent GitHub SSH
-/// handshakes queue behind one another: a scan's remotes all start together
-/// and the last can take several times one handshake.
+/// the scan cache mutex is held across a whole scan, so an unresponsive remote must never wedge it.
+/// generous because concurrent GitHub SSH handshakes queue behind one another.
 const REMOTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
-// local reads can run checkout-configured helpers too (for example fsmonitor).
-// bound their entire group, including a helper retaining an output pipe.
+// local reads can run checkout-configured helpers too (e.g. fsmonitor): bound their entire group,
+// including a helper retaining an output pipe.
 const LOCAL_INSPECTION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_PATH_LIMIT: usize = 50;
 pub const DEFAULT_COMMIT_LIMIT: usize = 20;
@@ -71,25 +66,16 @@ pub struct WorktreeDrift {
     pub ahead: Option<u32>,
     pub behind: Option<u32>,
     pub diverged: bool,
-    /// Commits reachable from HEAD but from no ref a reachable remote actually
-    /// has, established against live remote SHAs rather than `refs/remotes/*`.
-    ///
-    /// `0` is proof of publication: every commit was reachable from a ref some
-    /// real remote confirmed it holds. A non-zero count is reported only when
-    /// every remote answered and all advertised tips exist locally, making the
-    /// count exact.
-    ///
-    /// `None` when a positive count cannot be established from the local object
-    /// database and every configured remote. Nothing was proved, so there is no
-    /// honest count to report.
+    /// commits reachable from HEAD but from no ref a reachable remote actually has, established against
+    /// live remote SHAs rather than `refs/remotes/*`. `0` is proof of publication. a non-zero count is
+    /// reported only when every remote answered and all advertised tips exist locally, making it exact.
+    /// `None` when a positive count cannot be established: nothing was proved, so there is no honest count.
     pub unpublished_local_commits: Option<u32>,
     pub unpublished_commits: Vec<GitCommitSummary>,
     pub unpublished_commits_truncated: bool,
-    /// How current this checkout's local objects are, and nothing more. It is
-    /// FETCH_HEAD's mtime, so it cannot vouch for the counts above: a plain
-    /// `git fetch` bumps it while keeping a deleted branch's tracking ref
-    /// (only `--prune` drops it). Freshness was the mitigation that let the
-    /// stale-ref false-safe survive; publication is proven live instead.
+    /// how current this checkout's local objects are, and nothing more: FETCH_HEAD's mtime cannot vouch
+    /// for the counts above, since a plain `git fetch` bumps it while keeping a deleted branch's tracking ref
+    /// (only `--prune` drops it). publication is proven live instead.
     pub remote_refs_fetched_at_ms: Option<u64>,
     pub dirty: DriftDirtySummary,
     pub files: Vec<DriftFileStatus>,
@@ -102,15 +88,14 @@ pub struct WorktreeDrift {
 }
 
 impl WorktreeDrift {
-    /// Whether publication was established well enough to report a count.
     pub fn publication_verified(&self) -> bool {
         self.unpublished_local_commits.is_some()
     }
 
     pub fn has_drift(&self) -> bool {
         self.dirty.is_dirty()
-            // Unproven publication surfaces as drift: this listing gates
-            // deletion, so "cannot vouch for it" belongs in front of a human.
+            // unproven publication surfaces as drift: this listing gates deletion, so "cannot vouch for it"
+            // belongs in front of a human.
             || self.unpublished_local_commits.is_none_or(|count| count > 0)
             || self.ahead.unwrap_or(0) > 0
             || self.behind.unwrap_or(0) > 0
@@ -160,9 +145,8 @@ fn scan_cache() -> &'static Mutex<Option<CachedScan>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Single-flight owner-local scan. The mutex deliberately remains held during
-/// the scan: a second caller receives the same bounded answer instead of
-/// launching another `git status` wave across hundreds of worktrees.
+/// single-flight owner-local scan. the mutex stays held during the scan so a second caller receives the
+/// same bounded answer instead of launching another `git status` wave across hundreds of worktrees.
 pub fn scan_local_cached(
     explicit_paths: &[PathBuf],
     path_limit: usize,
@@ -195,10 +179,9 @@ pub fn scan_local_cached(
     Ok(snapshot)
 }
 
-/// Discover owner-local Git projects from live/recent sessions, or scan only
-/// the worktrees holding explicit paths. Without paths the current directory
-/// joins the inventory, so a clean checkout with no live session does not
-/// disappear from a local drift command.
+/// discover owner-local Git projects from live/recent sessions, or scan only the worktrees holding
+/// explicit paths. without paths the current directory joins the inventory, so a clean checkout with no
+/// live session does not disappear from a local drift command.
 pub fn scan_local(explicit_paths: &[PathBuf], path_limit: usize) -> Result<DriftSnapshot> {
     crate::worktree_lifecycle::phase("reading local sessions for worktree discovery");
     let machine = crate::machine::Machine::load_or_init()?;
@@ -206,8 +189,7 @@ pub fn scan_local(explicit_paths: &[PathBuf], path_limit: usize) -> Result<Drift
     let machine_label = machine.current_label();
     let sessions = local_sessions(&machine_id)?;
 
-    // a path question is about the trees holding it; scanning every tree on
-    // the machine to answer it ran past 20 seconds and buried the answer.
+    // a path question is about the trees holding it: scanning every tree to answer it ran past 20 seconds.
     let within = explicit_paths
         .iter()
         .map(|path| resolve_scope_path(path))
@@ -277,8 +259,8 @@ pub(crate) fn local_sessions(machine_id: &str) -> Result<Vec<SessionRecord>> {
     Ok(sessions)
 }
 
-/// An explicit path as the worktree list spells it: canonical, through its
-/// parent when the file itself is gone (a deleted file is drift too).
+/// an explicit path as the worktree list spells it: canonical, through its parent when the file itself
+/// is gone (a deleted file is drift too).
 fn resolve_scope_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
         .or_else(|error| {
@@ -290,9 +272,8 @@ fn resolve_scope_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The directory project and Git discovery runs from for a scope path: a file
-/// scope, existing or deleted, is discovered through its containing directory
-/// because `git -C` rejects anything that is not a directory.
+/// the directory discovery runs from for a scope path: a file scope, existing or deleted, is discovered
+/// through its containing directory because `git -C` rejects anything that is not a directory.
 fn discovery_dir(path: &Path) -> PathBuf {
     if path.is_dir() {
         return path.to_path_buf();
@@ -301,8 +282,6 @@ fn discovery_dir(path: &Path) -> PathBuf {
         .map_or_else(|| path.to_path_buf(), Path::to_path_buf)
 }
 
-/// Scan every worktree of `projects`, or only those containing a `within`
-/// path when any are given.
 pub fn scan_projects(
     machine_id: &str,
     machine_label: &str,
@@ -332,14 +311,10 @@ pub fn scan_projects(
 
     let mut rows = Vec::new();
     let mut errors = Vec::new();
-    // One verification round per remote for this scan, shared across every
-    // worktree in it and discarded with it.
     let remotes = RemoteRefs::default();
     let results = std::thread::scope(|scope| {
-        // the remote round trips run in their own bounded pool beside the
-        // local pass, so the publication pass rarely waits on the network.
-        // a thread per checkout ran every checkout's git pipes at once and
-        // hit the open-file limit on a machine with 60+ trees.
+        // the remote round trips run in their own bounded pool beside the local pass. a thread per checkout ran
+        // every checkout's git pipes at once and hit the open-file limit on a machine with 60+ trees.
         let publications = scope.spawn(|| {
             pool_map(jobs.iter().collect(), |(_, worktree)| {
                 remote_publication(Path::new(&worktree.path), &remotes)
@@ -401,9 +376,8 @@ pub fn scan_projects(
     })
 }
 
-/// Publication is established against the live remote. `--remotes` would read
-/// a branch deleted there as published, which is the false-safe answer that
-/// gets unpushed work deleted.
+/// publication is established against the live remote: `--remotes` would read a branch deleted there as
+/// published, the false-safe answer that gets unpushed work deleted.
 fn with_publication(
     mut row: WorktreeDrift,
     publication: Option<RemotePublication>,
@@ -419,10 +393,8 @@ fn with_publication(
             match unpublished_count(path, remotes, &mut publication, "HEAD")? {
                 Some(0) => (Some(0), Vec::new(), false),
                 Some(count) => {
-                    // A positive count answered fully, so every tip is present
-                    // and the proof root lists exactly what the tip list would,
-                    // for one lookup instead of thousands. Without a root the
-                    // tip list answers the same question the slower way.
+                    // a positive count answered fully means every tip is present, so the proof root lists exactly what the
+                    // tip list would for one lookup instead of thousands. without a root the tip list answers the slower way.
                     let (exclusions, alternate) = match publication.proof.as_ref() {
                         Some(proof) => (
                             std::slice::from_ref(&proof.sha),
@@ -452,9 +424,8 @@ fn with_publication(
         }
         None => (None, Vec::new(), false),
     };
-    // Unprovable publication counts as work at risk: an unowned
-    // worktree we cannot vouch for is exactly the one not to quietly
-    // write off.
+    // unprovable publication counts as work at risk: an unowned worktree we cannot vouch for is the one
+    // not to quietly write off.
     let work_at_risk =
         row.dirty.is_dirty() || row.unpublished_local_commits.is_none_or(|count| count > 0);
     row.orphaned = work_at_risk && row.live_owner_session_ids.is_empty();
@@ -507,9 +478,8 @@ pub(crate) fn scan_one(path: &Path) -> Result<DriftSnapshot> {
     })
 }
 
-/// Run `work` over `items` on at most `MAX_SCAN_CONCURRENCY` threads, keeping
-/// order. Each thread takes the next item as it frees up, so one slow checkout
-/// never holds the rest. A slot is `None` only when its worker panicked.
+/// run `work` over `items` on at most `MAX_SCAN_CONCURRENCY` threads, keeping order. each thread takes
+/// the next item as it frees up. a slot is `None` only when its worker panicked.
 fn pool_map<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<Option<R>> {
     let len = items.len();
     let queue = Mutex::new(items.into_iter().enumerate());
@@ -618,7 +588,6 @@ fn scan_worktree(
         ahead,
         behind,
         diverged: ahead.unwrap_or(0) > 0 && behind.unwrap_or(0) > 0,
-        // the publication pass fills these, and `orphaned`, once the remotes answer
         unpublished_local_commits: None,
         unpublished_commits: Vec::new(),
         unpublished_commits_truncated: false,
@@ -634,23 +603,16 @@ fn scan_worktree(
     })
 }
 
-/// Live remote refs, resolved at most once per remote URL per scan.
-///
-/// The lifetime is deliberately the scan and no longer: the worktrees of a
-/// project share one round trip, while a "published" answer never outlives the
-/// exchange that proved it. A TTL here would just rebuild, in miniature, the
-/// stale-evidence bug this type exists to kill.
+/// live remote refs, resolved at most once per remote URL per scan. the lifetime is deliberately the
+/// scan: the worktrees of a project share one round trip, while a "published" answer never outlives the
+/// exchange that proved it. a TTL would rebuild the stale-evidence bug this type exists to kill.
 type RemoteShas = Option<Arc<RemoteAdvertisement>>;
 type RemoteTagShas = Option<Arc<RemoteTagAdvertisement>>;
 
-/// One live remote's advertised tips, plus the SHA its HEAD names.
-///
-/// The default-branch tip is carried separately because it is the cheapest
-/// proof that matters: a tree behind its remote's default branch is published,
-/// and one exclusion answers that without walking the whole advertised set.
-/// `tips` are the advertised SHAs usable as commit parents: heads, HEAD, and
-/// peeled tag commits. Unpeeled annotated-tag lines name tag objects, which a
-/// revision walk peels on its own but which cannot parent a commit.
+/// one live remote's advertised tips, plus the SHA its HEAD names. the default-branch tip is carried
+/// separately as the cheapest proof: a tree behind its default branch is published, and one exclusion
+/// answers that. `tips` are the advertised SHAs usable as commit parents: heads, HEAD and peeled tag
+/// commits (unpeeled annotated-tag lines name tag objects, which cannot parent a commit).
 struct RemoteAdvertisement {
     shas: Vec<String>,
     tips: Vec<String>,
@@ -663,12 +625,9 @@ struct RemoteTagAdvertisement {
     tips: Vec<String>,
 }
 
-/// The synthetic exclusion root for one scan's advertised tips, plus the
-/// object store holding it. Excluding the root excludes every tip for the
-/// price of one object lookup instead of one per tip: a busy remote
-/// advertises thousands of refs, and excluding every one of them cost a
-/// revision walk whose object lookups dominated a drift scan past the
-/// per-command timeout.
+/// the synthetic exclusion root for one scan's advertised tips, plus the object store holding it.
+/// excluding the root excludes every tip for one object lookup instead of one per tip: a busy remote
+/// advertises thousands of refs, and per-tip exclusion pushed a drift scan past the command timeout.
 struct ProofRoot {
     sha: String,
     store: PathBuf,
@@ -676,19 +635,14 @@ struct ProofRoot {
 
 #[derive(Default)]
 pub(crate) struct RemoteRefs {
-    /// `None` records a remote that failed this scan, so an unreachable host
-    /// costs one timeout for the whole scan instead of one per worktree. The
-    /// cell is single-flight: concurrent askers wait on the first round trip
-    /// rather than each starting their own.
+    /// `None` records a remote that failed this scan, so an unreachable host costs one timeout for the
+    /// whole scan. the cell is single-flight: concurrent askers wait on the first round trip.
     by_url: Mutex<HashMap<String, Arc<OnceLock<RemoteShas>>>>,
-    /// Tag advertisements are fetched lazily only when heads and queue refs
-    /// leave a checkout unproven; querying thousands of tags up front dominated
-    /// every worktree removal and exit release.
+    /// tag advertisements are fetched lazily, only when heads and queue refs leave a checkout unproven:
+    /// querying thousands of tags up front dominated every worktree removal.
     tags_by_url: Mutex<HashMap<String, Arc<OnceLock<RemoteTagShas>>>>,
-    /// Object store for this scan's proof roots. Proof commits live outside
-    /// every scanned repository so the scan never writes user-visible objects,
-    /// and the directory is removed when the scan's `RemoteRefs` drops.
-    /// `None` remembers a creation failure so it costs one attempt per scan.
+    /// object store for this scan's proof roots, outside every scanned repository so the scan never writes
+    /// user-visible objects; removed when the scan's `RemoteRefs` drops. `None` remembers a creation failure.
     proof_store: OnceLock<Option<tempfile::TempDir>>,
 }
 
@@ -702,12 +656,9 @@ impl RemoteRefs {
             .or_default()
             .clone();
         cell.get_or_init(|| {
-            // network git runs from the shared git dir, never the tree: a
-            // probe outliving its tm parent (killed cli, daemon restart)
-            // escapes the timeout, and from inside the tree it pinned it
-            // against `tm git worktree remove`.
+            // network git runs from the shared git dir, never the tree: a probe outliving its tm parent escapes
+            // the timeout, and from inside the tree it pinned it against `tm git worktree remove`.
             let repo = crate::worktree_lifecycle::git_common_dir(path)?;
-            // the url can carry credentials, so the phase never names it.
             crate::worktree_lifecycle::phase("asking the remote which commits it holds");
             let advertisement = ls_remote_shas(&repo, url).ok()?;
             fetch_default_branch_if_behind(&repo, remote, url, advertisement.head.as_slice());
@@ -733,13 +684,10 @@ impl RemoteRefs {
         .clone()
     }
 
-    /// One commit whose parents are every advertised commit tip, written to
-    /// this scan's proof store. Excluding it excludes every tip for the price
-    /// of one object lookup. The content is fully determined by the sorted
-    /// tips, so identical advertisements share one root and concurrent writers
-    /// replace the same file with the same bytes. The far-future date is
-    /// load-bearing: rev-list pops its pending queue newest-first, and an
-    /// old-dated root pops after HEAD's commits are already counted.
+    /// one commit whose parents are every advertised commit tip, written to this scan's proof store.
+    /// content is fully determined by the sorted tips, so identical advertisements share one root. the
+    /// far-future date is load-bearing: rev-list pops its pending queue newest-first, and an old-dated
+    /// root pops after HEAD's commits are already counted.
     fn proof_root(&self, tips: &[String]) -> Result<ProofRoot> {
         let store = self
             .proof_store
@@ -762,7 +710,6 @@ impl RemoteRefs {
         let mut command = tm_machine::git::command("git");
         command
             .args(["hash-object", "-t", "commit", "-w", "--stdin"])
-            // set after the routing strip above, which clears ambient GIT_OBJECT_DIRECTORY.
             .env("GIT_OBJECT_DIRECTORY", &objects)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -799,16 +746,12 @@ impl RemoteRefs {
     }
 }
 
-/// Ask the remote itself which SHAs it currently has.
-///
-/// `refs/remotes/*` cannot answer this. A branch deleted or force-moved on the
-/// remote leaves its remote-tracking ref untouched, nothing local invalidates
-/// it, and a plain `git fetch` keeps it — only `--prune` drops it. So local
-/// refs go stale in the direction that reads unpublished work as safe.
+/// ask the remote itself which SHAs it currently has. `refs/remotes/*` cannot answer: a branch deleted
+/// or force-moved remotely leaves its tracking ref untouched (only `--prune` drops it), so local refs
+/// go stale in the direction that reads unpublished work as safe.
 fn ls_remote_shas(path: &Path, url: &str) -> Result<RemoteAdvertisement> {
-    // query heads, HEAD, and land-queue refs first; tags are fetched lazily
-    // only when a checkout stays unproven, because tag-heavy repos add tens of
-    // seconds to every worktree removal.
+    // query heads, HEAD and land-queue refs first; tags are fetched lazily only when a checkout stays
+    // unproven, because tag-heavy repos add tens of seconds to every worktree removal.
     let output = run_remote_git(
         path,
         &[
@@ -828,8 +771,6 @@ fn ls_remote_shas(path: &Path, url: &str) -> Result<RemoteAdvertisement> {
     let mut head = None;
     let mut queue = Vec::new();
     for line in stdout.lines() {
-        // "ref: refs/heads/main\tHEAD" names the symref target; its SHA is
-        // reported on its own line, which is the one collected here.
         if line.starts_with("ref: ") {
             continue;
         }
@@ -874,12 +815,9 @@ fn ls_remote_tag_shas(path: &Path, url: &str) -> Result<RemoteTagAdvertisement> 
     })
 }
 
-/// The advertised SHAs usable as commit parents for the proof root: heads,
-/// HEAD, and peeled tag commits. A `refs/tags/v1^{}` line proves v1 is
-/// annotated: its unpeeled line names a tag object, which cannot parent a
-/// commit, while the peeled commit covers the identical history. An unpeeled
-/// tag line with no peeled sibling is a lightweight tag naming a commit
-/// directly, so it stays.
+/// the advertised SHAs usable as commit parents for the proof root: heads, HEAD and peeled tag commits.
+/// a `refs/tags/v1^{}` line proves v1 is annotated, whose unpeeled line names a tag object that cannot
+/// parent a commit. an unpeeled line with no peeled sibling is a lightweight tag and stays.
 fn proof_tips(refs: &[(String, String)]) -> Vec<String> {
     let peeled: HashSet<&str> = refs
         .iter()
@@ -896,14 +834,10 @@ fn proof_tips(refs: &[(String, String)]) -> Vec<String> {
     tips
 }
 
-/// A checkout behind its remote lacks the advertised tips, and a HEAD that is
-/// only reachable from a tip it has never seen cannot be proven published: a
-/// clean tree on an old main read as unpublished and was kept forever in a
-/// busy repo whose main moves every few minutes. Fetch the remote's default
-/// branch objects (no ref is written) so the walk can see the tip. Runs once
-/// per remote per scan, inside the single-flight cell, and only when the
-/// advertised HEAD, the one tip this fetch can supply, is missing. A
-/// failure leaves the old answer: unproven.
+/// a HEAD only reachable from a tip the checkout has never seen cannot be proven published (a clean
+/// tree on an old main stayed unpublished forever). fetch the default branch's objects (no ref is
+/// written) so the walk can see the tip: once per remote per scan, inside the single-flight cell, and
+/// only when the advertised HEAD is missing. a failure leaves the old answer: unproven.
 fn fetch_default_branch_if_behind(path: &Path, remote: &str, url: &str, shas: &[String]) {
     let Ok(missing) = has_missing_remote_tip(path, shas) else {
         return;
@@ -912,14 +846,10 @@ fn fetch_default_branch_if_behind(path: &Path, remote: &str, url: &str, shas: &[
         return;
     }
     crate::worktree_lifecycle::phase("fetching the remote default branch to prove publication");
-    // fetch through the remote's name, not its url: only a named fetch applies
-    // a partial clone's filter and marks the pack promisor. a url fetch wrote
-    // main's whole history since HEAD, blobs included, as a non-promisor pack
-    // on every scan, and those copies made each later promisor fetch re-pack
-    // the same history again. negotiate from the remote-tracking default
-    // branch, which other fetches keep current, and this checkout's HEAD;
-    // walking every local ref of a repository with tens of thousands of them
-    // takes minutes.
+    // fetch through the remote's name, not its url: only a named fetch applies a partial clone's filter and
+    // marks the pack promisor (a url fetch wrote main's whole history as a non-promisor pack on every scan).
+    // negotiate from the remote-tracking default branch and this checkout's HEAD; walking every local ref of
+    // a repository with tens of thousands takes minutes.
     let tracking = format!("refs/remotes/{remote}/HEAD");
     let tracked = git_checked(path, &["rev-parse", "--verify", "--quiet", &tracking]).is_ok();
     let tracking_tip = format!("--negotiation-tip={tracking}");
@@ -942,9 +872,8 @@ fn fetch_default_branch_if_behind(path: &Path, remote: &str, url: &str, shas: &[
     let _ = run_remote_git(path, &args, url);
 }
 
-/// probe one tip at a time and stop at the first miss. missing-object lookups
-/// in a partial clone can retain large allocations inside git;
-/// feeding every advertised ref keeps paying for misses we already know about.
+/// probe one tip at a time and stop at the first miss: missing-object lookups in a partial clone can
+/// retain large allocations inside git.
 fn has_missing_remote_tip(path: &Path, shas: &[String]) -> Result<bool> {
     let (mut child, deadline) = crate::session_resources::spawn_with_kill_deadline(
         tm_machine::git::command("git")
@@ -987,8 +916,8 @@ fn has_missing_remote_tip(path: &Path, shas: &[String]) -> Result<bool> {
         }
         Ok(false)
     })();
-    // after a miss or a protocol error no more answers are needed. reap git
-    // before returning so a stopped scan cannot leave a growing child behind.
+    // after a miss or a protocol error no more answers are needed: reap git so a stopped scan cannot
+    // leave a growing child behind.
     if !matches!(result, Ok(false)) {
         let _ = child.kill();
     }
@@ -1002,24 +931,20 @@ fn has_missing_remote_tip(path: &Path, shas: &[String]) -> Result<bool> {
     result
 }
 
-/// One git command against a remote: never prompts, bounded by the verify
-/// timeout, and a failure carries git's own words.
 pub(crate) fn run_remote_git(
     path: &Path,
     args: &[&str],
     url: &str,
 ) -> Result<std::process::Output> {
-    // output goes to unlinked files, not pipes: git never blocks in write(2) on
-    // a full pipe nobody drains, which kept its ssh connection open for hours
-    // after the caller exited.
+    // output goes to unlinked files, not pipes: git never blocks in write(2) on a full undrained pipe,
+    // which kept its ssh connection open for hours after the caller exited.
     let mut stdout = tempfile::tempfile().context("create git stdout capture")?;
     let mut stderr = tempfile::tempfile().context("create git stderr capture")?;
     let mut child = tm_machine::git::command("git")
         .arg("-C")
         .arg(path)
         .args(args)
-        // A credential or host-key prompt would block until the timeout fires;
-        // refusing to ask turns those into a prompt failure we report instead.
+        // a credential or host-key prompt would block until the timeout: refuse to ask and report the failure.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
@@ -1028,9 +953,8 @@ pub(crate) fn run_remote_git(
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout.try_clone()?))
         .stderr(Stdio::from(stderr.try_clone()?))
-        // its own group, so a timeout ends git's ssh transport too: a killed git
-        // left ssh orphaned with its cwd in the tree, and that orphan pinned
-        // the tree against `tm git worktree remove` on every attempt.
+        // its own group, so a timeout ends git's ssh transport too: a killed git left ssh orphaned with its
+        // cwd in the tree, pinning it against `tm git worktree remove`.
         .process_group(0)
         .spawn()
         .with_context(|| format!("spawn git {} {url}", args[0]))?;
@@ -1042,8 +966,6 @@ pub(crate) fn run_remote_git(
     let status = match rx.recv_timeout(REMOTE_VERIFY_TIMEOUT) {
         Ok(result) => result.with_context(|| format!("run git {} {url}", args[0]))?,
         Err(_) => {
-            // The reader thread owns the handle, so signal the group to end its
-            // wait and let the thread reap the child.
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
             bail!(
                 "git {} timed out after {REMOTE_VERIFY_TIMEOUT:?}: {url}",
@@ -1076,13 +998,12 @@ struct RemotePublication {
     shas: Vec<String>,
     tips: Vec<String>,
     queue: Vec<(String, String, String, String)>,
-    /// Each remote's default-branch tip. A subset of `shas`, kept apart for the
-    /// cheap publication proof in `unpublished_count`.
+    /// each remote's default-branch tip: a subset of `shas`, kept apart for the cheap proof in `unpublished_count`.
     default_heads: Vec<String>,
     remote_urls: Vec<String>,
     tags_loaded: bool,
-    /// The exclusion root for the full walk, if the scan could write one. A
-    /// missing root leaves the tree's publication unknown, never published.
+    /// the exclusion root for the full walk, if the scan could write one. a missing root leaves publication
+    /// unknown, never published.
     proof: Option<ProofRoot>,
     has_remotes: bool,
     complete: bool,
@@ -1124,9 +1045,8 @@ impl RemotePublication {
     }
 }
 
-/// Every SHA the configured remotes currently advertise, plus whether every
-/// remote answered. A positive unpublished count is exact only when the answer
-/// is complete and every advertised SHA exists in the local object database.
+/// every SHA the configured remotes currently advertise, plus whether every remote answered. a positive
+/// unpublished count is exact only when the answer is complete and every advertised SHA exists locally.
 fn remote_publication(path: &Path, remotes: &RemoteRefs) -> Option<RemotePublication> {
     let configured = git_checked(path, &["remote"]).ok()?;
     let configured = configured
@@ -1171,10 +1091,9 @@ fn remote_publication(path: &Path, remotes: &RemoteRefs) -> Option<RemotePublica
     default_heads.dedup();
     remote_urls.sort();
     remote_urls.dedup();
-    // A remote advertising no refs yields a parentless root, and the walks
-    // below count the whole history against it, exactly as they would with an
-    // empty exclusion list. Only a store failure leaves no proof, and that
-    // tree then reads unknown, never published.
+    // a remote advertising no refs yields a parentless root, so the walks count the whole history against
+    // it, as with an empty exclusion list. only a store failure leaves no proof, and that tree reads
+    // unknown, never published.
     let proof = match remotes.proof_root(&tips) {
         Ok(proof) => Some(proof),
         Err(error) => {
@@ -1210,17 +1129,14 @@ fn unpublished_count(
         return Ok(by_sha);
     };
     let mut patch_tips = publication.default_heads.clone();
-    // Queue refs name commits containing metadata, not the source itself.
-    // The short SHA in the ref only narrows the fetch; the body must match
-    // the full source SHA, and a result must report a successful landing.
-    // A queued ticket further retains its source's whole history, so an
-    // ancestor of a queued carrier (the usual adopt/prescreen commit sitting
-    // above the worker's HEAD) is published without waiting for main.
+    // queue refs name commits containing metadata, not the source itself. the short SHA in the ref only
+    // narrows the fetch; the body must match the full source SHA and report a successful landing. a queued
+    // ticket retains its source's whole history, so an ancestor of a queued carrier is published without
+    // waiting for main.
     if source.len() == 40 && source.bytes().all(|b| b.is_ascii_hexdigit()) {
         let hint = format!("-{}-", &source[..7]);
-        // A ticket whose result is advertised was consumed: the queue has
-        // spoken, and a lingering ticket ref must not publish what its
-        // verdict rejected. Only an undecided ticket carries custody.
+        // a ticket whose result is advertised was consumed: a lingering ticket ref must not publish what its
+        // verdict rejected. only an undecided ticket carries custody.
         let decided: HashSet<String> = publication
             .queue
             .iter()
@@ -1283,7 +1199,6 @@ pub(crate) fn cherry_landed(path: &Path, tip: &str, head: &str) -> bool {
     patches_published(path, &[tip.to_owned()], head, None)
 }
 
-// the lander may rewrite a patch on replay; its trailers still name the source.
 const PUBLICATION_FORMAT: &str = "--format=%H %at %(trailers:key=Team-Machine-Session,valueonly,separator=%x2C) %(trailers:key=Original-Commit,valueonly,separator=%x2C) %s";
 
 struct PublishedCommit<'a> {
@@ -1376,7 +1291,6 @@ fn patches_published(path: &Path, tips: &[String], head: &str, proof: Option<&Pr
     if ahead.is_empty() {
         return true;
     }
-    // replay preserves author dates; use them to bound diffs on diverged histories.
     let short = behind.len() <= 256;
     let wanted_times: HashSet<_> = ahead.iter().map(|commit| commit.at).collect();
     let candidates: Vec<_> = behind
@@ -1411,7 +1325,6 @@ fn commit_patch_ids(path: &Path, shas: &[String]) -> Option<HashMap<String, Stri
     if shas.is_empty() {
         return Some(HashMap::new());
     }
-    // partial clones need the blobs behind replayed queue commits for patch ids.
     let mut diff_cmd = read_publication_git(path);
     diff_cmd
         .args(["diff-tree", "--stdin", "-p"])
@@ -1457,10 +1370,8 @@ fn commit_patch_ids(path: &Path, shas: &[String]) -> Option<HashMap<String, Stri
     Some(map)
 }
 
-/// A fetched queue commit's body, trusted only when the commit retains its
-/// claimed source as its first parent: the body alone is a claim, the
-/// parentage is the retention, and only the lander-written shape carries
-/// history a later refusal cannot silently drop.
+/// a fetched queue commit's body, trusted only when the commit retains its claimed source as its first
+/// parent: the body alone is a claim, the parentage is the retention.
 fn queue_record(path: &Path, tip: &str, result: bool) -> Option<serde_json::Value> {
     let file = if result {
         "land-result.json"
@@ -1485,8 +1396,8 @@ fn queue_record(path: &Path, tip: &str, result: bool) -> Option<serde_json::Valu
     Some(record)
 }
 
-/// Only undecided tickets retain work. A verdict shadows its ticket even if
-/// the ref still exists, and a landed replay is proven through the default tip.
+/// only undecided tickets retain work: a verdict shadows its ticket even if the ref still exists, and a
+/// landed replay is proven through the default tip.
 fn queued_carrier_tips(
     path: &Path,
     publication: &RemotePublication,
@@ -1509,8 +1420,6 @@ fn queued_carrier_tips(
     }
     let mut retained = Vec::new();
     for ((remote, url), rows) in by_remote {
-        // one round trip per remote however many tickets are queued; a ticket
-        // that resolves mid-scan fails its own ref while the rest still land.
         let pending: Vec<&str> = rows
             .iter()
             .filter(|(tip, _)| !fetched.contains(*tip))
@@ -1533,9 +1442,8 @@ fn queued_carrier_tips(
     retained
 }
 
-/// The tips among `tips` that [`queue_record`] would trust as tickets, read
-/// through one `git cat-file --batch`: each tip's commit for its first parent
-/// and its `land-ticket.json` for the source it claims.
+/// the tips among `tips` that [`queue_record`] would trust as tickets, read through one `git cat-file
+/// --batch`: each tip's commit for its first parent and its `land-ticket.json` for the claimed source.
 fn retaining_tickets(path: &Path, tips: &[&str]) -> Result<Vec<String>> {
     let (mut child, deadline) = crate::session_resources::spawn_with_kill_deadline(
         read_publication_git(path)
@@ -1616,9 +1524,8 @@ fn unpublished_by_sha(
     if !publication.has_remotes {
         return Ok(Some(0));
     }
-    // Both short answers below are reached only through live advertised tips,
-    // so they prove exactly what the full walk would: a checkout at a tip, or
-    // behind the remote's default branch, holds no unpublished commit.
+    // both short answers below are reached only through live advertised tips, so they prove what the full
+    // walk would: a checkout at a tip, or behind the remote's default branch, holds no unpublished commit.
     let resolved = git_checked(path, &["rev-parse", head]).ok();
     if let Some(resolved) = resolved.as_deref() {
         if publication.shas.iter().any(|sha| sha == resolved) {
@@ -1636,10 +1543,8 @@ fn unpublished_by_sha(
             return Ok(Some(0));
         }
     }
-    // The full walk starts from one proof root instead of every advertised
-    // tip: the same zero for one object lookup instead of thousands. A zero
-    // here is exact: pruning skips only missing tips, and every counted
-    // commit had to answer against the present ones. A nonzero count is an
+    // the full walk starts from one proof root instead of every advertised tip: the same zero for one
+    // lookup instead of thousands. a zero is exact (pruning skips only missing tips); a nonzero count is an
     // upper bound, so the legacy walk below decides it.
     if let Some(proof) = publication.proof.as_ref() {
         let root = std::slice::from_ref(&proof.sha);
@@ -1654,14 +1559,9 @@ fn unpublished_by_sha(
             return Ok(Some(0));
         }
     }
-    // Explicit exclusions are parse-checked, so a tip the clone lacks fails
-    // this walk instead of silently pruning: only a fully answered walk can
-    // support a positive count. The old --ignore-missing retry is subsumed by
-    // the proof walk above, which already proved zero from present tips.
-    // A checkout behind the remote fails here and reads unknown, and an
-    // unanswered walk degrades to unknown rather than failing the scan: the
-    // tree keeps its row and reads as work at risk instead of vanishing into
-    // a scan error.
+    // explicit exclusions are parse-checked, so a tip the clone lacks fails this walk instead of silently
+    // pruning: only a fully answered walk can support a positive count. an unanswered walk degrades to
+    // unknown rather than failing the scan, so the tree keeps its row as work at risk.
     let exact = git_excluding(
         path,
         &["rev-list", "--count", "--stdin", head],
@@ -1679,27 +1579,17 @@ fn unpublished_by_sha(
     Ok((count == 0 || publication.complete).then_some(count))
 }
 
-/// Run a revision walk that excludes `published`, fed over stdin because a
-/// busy remote can advertise more refs than a command line holds.
-/// Commits in one checkout that no reachable remote currently holds.
-///
-/// `None` means the question could not be answered: the checkout has remotes and
-/// none of them replied, so nothing may be assumed published. Callers deciding
-/// whether work is safe to destroy must read that as "unpublished".
-/// A checkout with no remotes likewise counts all local history as work at risk
-/// for this destructive caller, even though the drift report has no publication
-/// claim to display.
-///
-/// A full scan walks every project on the machine, which is far too much for a
-/// single tree's release decision, so this is the one-path door onto the same
-/// evidence: the remote is asked, never `refs/remotes/*`.
+/// run a revision walk that excludes `published`, fed over stdin because a busy remote can advertise
+/// more refs than a command line holds. commits in one checkout that no reachable remote currently
+/// holds: `None` means the question could not be answered (remotes exist and none replied), which
+/// callers deciding whether work is safe to destroy must read as "unpublished". a checkout with no
+/// remotes likewise counts all local history as at risk. the one-path door onto the same evidence as a
+/// full scan: the remote is asked, never `refs/remotes/*`.
 pub fn unpublished_local_commits(path: &Path) -> Option<u32> {
     RemoteRefs::default().unpublished_ref_commits(path, "HEAD")
 }
 
 impl RemoteRefs {
-    /// the same fresh remote proof for a retired worktree's pinned head, sharing
-    /// one exchange per remote during this drain.
     pub(crate) fn unpublished_ref_commits(&self, path: &Path, head: &str) -> Option<u32> {
         let mut publication = remote_publication(path, self)?;
         if !publication.has_remotes {
@@ -1723,17 +1613,15 @@ fn git_excluding(
         .arg("-C")
         .arg(path)
         .args(args)
-        // an excluded tip the partial clone lacks fails the walk instead of
-        // lazily fetching that one object; the --ignore-missing retry answers
-        // from the tips it has, so the count can only err toward unpublished.
+        // an excluded tip the partial clone lacks fails the walk instead of lazily fetching that one object;
+        // the --ignore-missing retry answers from the tips it has, so the count only errs toward unpublished.
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(store) = alternate {
-        // the proof root lives in the scan's own object store, never the
-        // scanned repository, so the walk reads it as an alternate. set
-        // after the routing strip above, which clears the ambient value.
+        // the proof root lives in the scan's own object store, never the scanned repository, so the walk reads
+        // it as an alternate. set after the routing strip above, which clears the ambient value.
         command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", store);
     }
     let (mut child, deadline) =
@@ -1746,12 +1634,9 @@ fn git_excluding(
             .map(|sha| format!("^{sha}\n"))
             .collect::<String>();
         if let Err(error) = stdin.write_all(exclusions.as_bytes()) {
-            // git exited before consuming stdin — rev-list fatals on the
-            // first unknown SHA — so the pipe is broken. it is already
-            // dead: kill (a no-op on the exited child) and wait to reap
-            // it before reporting, or the unreaped child wedges as a
-            // zombie. this is the normal "clone lacks remote tips" case,
-            // which the caller retries with --ignore-missing.
+            // git exited before consuming stdin (rev-list fatals on the first unknown SHA), so the pipe is
+            // broken: kill (a no-op on the exited child) and wait to reap it, or it wedges as a zombie. this is the
+            // normal "clone lacks remote tips" case, which the caller retries with --ignore-missing.
             let _ = child.kill();
             let _ = child.wait();
             if deadline.disarm() {
@@ -1784,10 +1669,9 @@ fn git_excluding(
         .to_string())
 }
 
-/// t-mvgjoadc-5vh0: the checked reads here include the working-file `status`
-/// prune and the drift scan run in every tree. a plain status refreshes the
-/// index under index.lock, so a long walk refused a concurrent base switch for
-/// over a minute. the flag precedes the subcommand; the env covers git children.
+/// the checked reads here include the working-file `status` prune and the drift scan run in every tree.
+/// a plain status refreshes the index under index.lock, so a long walk refused a concurrent base switch.
+/// the flag precedes the subcommand; the env covers git children.
 fn read_only_git(path: &Path) -> Command {
     let mut command = tm_machine::git::command("git");
     command
@@ -1926,7 +1810,6 @@ fn remote_refs_fetched_at_ms(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// both scan passes for one checkout, as `scan_projects` runs them
     fn scan_worktree(
         machine_id: &str,
         project: &ProjectRecord,
@@ -2035,8 +1918,6 @@ mod tests {
         git(&work, &["reset", "-q", "--hard", &source]);
         assert_ne!(unpublished_local_commits(&work), Some(0));
 
-        // a lingering ticket beside its refused verdict stays unpublished:
-        // the queue consumed the source, so the ticket no longer carries it.
         git(
             &work,
             &["push", "-q", "origin", &format!("{ticket_tip}:{reference}")],
@@ -2215,13 +2096,10 @@ mod tests {
         assert_ne!(unpublished_local_commits(&replay_work), Some(0));
     }
 
-    /// A queued carrier publishes the worker HEAD it was built on: the ticket
-    /// commit's parent is the carrier, so fetching the ticket retains the
-    /// whole ancestry. t-mw2r79vn-13hl0: finish refused custody of a tree at
-    /// da2a2d9 while its carrier 4c09079 sat queued, because only an exact
-    /// source match counted. Refused results and unrelated tickets still
-    /// publish nothing, a verdict shadows its lingering ticket, and a body
-    /// naming anything but the retaining parent is not retention.
+    /// a queued carrier publishes the worker HEAD it was built on: the ticket commit's parent is the
+    /// carrier, so fetching the ticket retains the whole ancestry. refused results and unrelated tickets
+    /// publish nothing, a verdict shadows its lingering ticket, and a body naming anything but the
+    /// retaining parent is not retention.
     #[test]
     fn a_queued_carrier_publishes_its_ancestor_source() {
         let root = tempfile::tempdir().unwrap();
@@ -2244,8 +2122,6 @@ mod tests {
         let carrier = git_checked(&work, &["rev-parse", "HEAD"]).unwrap();
         git(&work, &["reset", "-q", "--hard", &parent]);
 
-        // the worker never held the carrier: drop every dangling object so
-        // each phase below proves its answer over the remote alone.
         let prune = |extra: &str| {
             git(&work, &["reflog", "expire", "--expire=now", "--all"]);
             git(&work, &["prune", "--expire=now"]);
@@ -2254,8 +2130,6 @@ mod tests {
         };
         assert_eq!(unpublished_local_commits(&work), Some(1));
 
-        // a refused result for the carrier retains nothing usable: the ticket
-        // is gone and the verdict is not a landing.
         let result_ref = format!("refs/land-queue/results/0001-{}-abcd", &carrier[..7]);
         git(&work, &["checkout", "-q", &carrier]);
         std::fs::write(
@@ -2274,8 +2148,6 @@ mod tests {
         prune(&receipt);
         assert_eq!(unpublished_local_commits(&work), Some(1));
 
-        // the carrier queued under its own short sha: no hint matches the
-        // parent, yet fetching the ticket retains the parent through it.
         git(
             &work,
             &[
@@ -2314,9 +2186,6 @@ mod tests {
             "the publication check itself fetched the carrier through the ticket"
         );
 
-        // a refused verdict shadows the lingering ticket: the queue consumed
-        // the carrier, so its ancestors are back in custody even though the
-        // ticket ref is still advertised.
         git(
             &work,
             &[
@@ -2354,7 +2223,6 @@ mod tests {
             ],
         );
 
-        // an unrelated queued ticket retains nothing of this tree.
         git(&work, &["checkout", "-q", "-b", "other", &seed]);
         std::fs::write(work.join("other.txt"), "other\n").unwrap();
         git(&work, &["add", "other.txt"]);
@@ -2378,8 +2246,6 @@ mod tests {
         prune(&other_tip);
         assert_eq!(unpublished_local_commits(&work), Some(1));
 
-        // a ticket body naming the carrier while its commit keeps another
-        // parent retains nothing: the claim alone is not publication.
         git(&work, &["push", "-q", "origin", &format!(":{other_ref}")]);
         std::fs::write(
             work.join("land-ticket.json"),
@@ -2395,8 +2261,6 @@ mod tests {
         prune(&bad_tip);
         assert_eq!(unpublished_local_commits(&work), Some(1));
 
-        // the same holds on the exact path: a hint-matching body whose commit
-        // does not keep the claimed source publishes nothing.
         git(&work, &["push", "-q", "origin", &format!(":{bad_ref}")]);
         git(&work, &["checkout", "-q", &seed]);
         std::fs::write(
@@ -2480,9 +2344,8 @@ mod tests {
         );
     }
 
-    /// The proof root answers exactly what excluding every advertised tip
-    /// would: exact counts when every tip is present, zero through a
-    /// non-default tip, and unknown when a positive count needs tips the
+    /// the proof root answers exactly what excluding every advertised tip would: exact counts when every
+    /// tip is present, zero through a non-default tip, and unknown when a positive count needs tips the
     /// clone lacks.
     #[test]
     fn proof_root_matches_full_walk_verdicts() {
@@ -2505,8 +2368,6 @@ mod tests {
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
         git(&work, &["push", "-q", "-u", "origin", "main"]);
-        // Cloned before the feature branch exists, so the feature tip is
-        // advertised but missing locally for every check below.
         let thin = root.path().join("thin");
         git(
             root.path(),
@@ -2527,21 +2388,16 @@ mod tests {
         std::fs::write(work.join("tracked.txt"), "f2\n").unwrap();
         git(&work, &["commit", "-qam", "f2"]);
         git(&work, &["push", "-q", "-u", "origin", "feature"]);
-        // f1 is behind the feature tip but diverged from main, so the cheap
-        // default-tip walk misses and the proof root proves zero.
         git(&work, &["checkout", "-q", "HEAD~1"]);
         assert_eq!(unpublished_local_commits(&work), Some(0));
 
-        // The thin clone never fetched the feature tip: an unpublished
-        // commit there cannot prove a positive count and reads unknown.
         std::fs::write(thin.join("tracked.txt"), "thin\n").unwrap();
         git(&thin, &["commit", "-qam", "thin"]);
         assert_eq!(unpublished_local_commits(&thin), None);
     }
 
-    /// `tm run land` publishes a worker's patch under a new sha, leaving the
-    /// worker's own commit on no remote tip. The patch is on the default
-    /// branch, so the work is published and the tree can retire.
+    /// `tm run land` publishes a worker's patch under a new sha, leaving the worker's own commit on no
+    /// remote tip. the patch is on the default branch, so the work is published and the tree can retire.
     #[test]
     fn a_commit_landed_by_cherry_pick_counts_as_published() {
         let root = tempfile::tempdir().expect("root");
@@ -2565,7 +2421,6 @@ mod tests {
 
         let worker = git_checked(&repo, &["rev-parse", "HEAD"]).unwrap();
         git(&repo, &["checkout", "-q", "main"]);
-        // main moved on, so the cherry-pick below cannot reproduce the worker's sha
         std::fs::write(repo.join("other.txt"), "other\n").unwrap();
         git(&repo, &["add", "other.txt"]);
         git(&repo, &["commit", "-qm", "other work"]);
@@ -2575,9 +2430,8 @@ mod tests {
         assert_eq!(unpublished_local_commits(&repo), Some(0));
     }
 
-    /// A remote that cannot answer proves nothing, even when a cached
-    /// `origin/HEAD` survives from a former URL: changing the URL must not turn
-    /// an unreachable, possibly empty remote into proof that history is published.
+    /// a remote that cannot answer proves nothing, even when a cached `origin/HEAD` survives from a former
+    /// URL: changing the URL must not turn an unreachable remote into proof that history is published.
     #[test]
     fn an_unanswering_remote_publishes_nothing_even_with_a_cached_default_branch() {
         let root = tempfile::tempdir().expect("root");
@@ -2636,7 +2490,6 @@ mod tests {
         git(&repo, &["push", "-q", "-u", "origin", "main"]);
         git(&repo, &["remote", "set-head", "origin", "main"]);
 
-        // HEAD proven on main must not query refs/tags/* at all.
         let remotes = RemoteRefs::default();
         assert_eq!(remotes.unpublished_ref_commits(&repo, "HEAD"), Some(0));
         assert!(
@@ -2644,8 +2497,6 @@ mod tests {
             "heads already proved HEAD published; refs/tags/* should not be queried"
         );
 
-        // Commit published only through an annotated tag (no branch points to it)
-        // triggers the lazy tag fallback and still proves published.
         git(&repo, &["checkout", "-qb", "tagged-only"]);
         std::fs::write(repo.join("release.txt"), "v1\n").unwrap();
         git(&repo, &["add", "release.txt"]);

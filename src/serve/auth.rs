@@ -1,30 +1,14 @@
 use super::*;
 use crate::crypto::constant_time_eq;
 
-// --- middleware ------------------------------------------------------------
-
-/// True when the request's TCP peer is loopback — the connection physically
-/// originates on this machine. `ConnectInfo<SocketAddr>` is populated by
-/// `into_make_service_with_connect_info`; it is absent in unit tests that drive
-/// the router via `tower::ServiceExt::oneshot`, where this reads false (so the
-/// loopback bypass stays opt-in to real network serving).
+/// returns false in oneshot router tests where ConnectInfo is absent, keeping loopback bypass opt-in.
 pub(super) fn peer_is_loopback(req: &axum::http::Request<axum::body::Body>) -> bool {
     req.extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .is_some_and(|info| info.0.ip().is_loopback())
 }
 
-/// Did this request reach us through the public tunnel proxy rather than from a
-/// process on this machine?
-///
-/// The tokenless-loopback bypass in `auth_middleware` reads "the TCP peer is on
-/// this machine, so a person with a shell here could do this anyway". A reverse
-/// proxy silently breaks that reasoning: cloudflared and the PIN proxy both
-/// connect over loopback, so every public request would inherit the trust meant
-/// for local dev clients. `build_forwarded` in the tunnel proxy stamps
-/// `X-Team-Machine-Tunnel` on everything it forwards and strips any client-supplied
-/// copy first, so a public caller cannot clear the mark, and a local caller that
-/// sets it can only downgrade itself.
+/// tunnel proxies connect over loopback and stamp X-Team-Machine-Tunnel after stripping client copies so tunneled requests cannot inherit loopback trust.
 pub(super) fn request_is_tunneled(req: &axum::http::Request<axum::body::Body>) -> bool {
     req.headers().contains_key("x-team-machine-tunnel")
 }
@@ -47,10 +31,6 @@ pub(super) struct ConnectProfileV3 {
     connection_url: String,
 }
 
-/// `GET /api/endpoints` — carries no credential and mints none. It is
-/// authenticated like every other API route, so only a client that already holds
-/// this daemon's bearer (or reaches it through the PIN proxy / cloud sidecar,
-/// both of which authenticate first) can read it.
 pub(super) async fn endpoints_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -66,10 +46,7 @@ pub(super) async fn endpoints_handler(
         .map_err(|error| ApiError::internal(format!("resolve endpoints: {error:#}")))
 }
 
-/// Resolve this machine's current routes once for both the local HTTP handler
-/// and the federation machine-action reply. Keeping the probe path shared is
-/// what guarantees the coordinator never learns a route `/api/endpoints` would
-/// have rejected as dead.
+/// shared probe path so federation and /api/endpoints agree on live routes.
 async fn resolve_machine_endpoints(state: &AppState) -> Result<federation::MachineEndpointsV1> {
     let port = state.self_port.load(std::sync::atomic::Ordering::SeqCst);
     if port == 0 {
@@ -77,18 +54,9 @@ async fn resolve_machine_endpoints(state: &AppState) -> Result<federation::Machi
     }
     let machine_id = state.machine_id.to_string();
     let name = state.machine.label().to_string();
-    // getifaddrs, a config read, and the reachability probes all block, and this
-    // runs on every phone foreground, so keep them off the async worker.
+    // probes block and run on every phone foreground, so keep them off the async worker.
     let (urls, tunnel_url) = tokio::task::spawn_blocking(move || {
-        // Advertise only what ANSWERS. A machine that hands a phone an endpoint
-        // it cannot serve is how one dead carrier turns into "nothing works":
-        // the phone spends its whole happy-eyeballs budget on a candidate that
-        // was never going to answer, and the user is left re-pairing to escape a
-        // route the machine itself could have known was gone. Each candidate is
-        // one of this host's own addresses, so a probe resolves in microseconds
-        // when it works and refuses immediately when it does not. a firewall in
-        // stealth mode drops instead of refusing, so a loopback-bound daemon
-        // waits out every probe; run them together so that costs one timeout.
+        // probe every candidate in parallel so a stealth-dropping firewall costs one timeout instead of N.
         std::thread::scope(|scope| {
             let probes: Vec<_> = crate::commands::connect::live_candidate_urls(port)
                 .into_iter()
@@ -120,11 +88,7 @@ async fn resolve_machine_endpoints(state: &AppState) -> Result<federation::Machi
     })
 }
 
-/// The coordinator's background endpoint pull, answered from the same
-/// last-good routes as `/api/fleet/endpoints` for one TTL. Each fresh probe
-/// opens sockets and makes an outbound HTTPS request to the tunnel, which a
-/// saturated host cannot finish inside the pull's deadline; a failed probe
-/// still errors here so the coordinator keeps its own last-good entry.
+/// ttl-cached endpoint probe for coordinator pulls; returns error on failure so coordinator keeps last-good.
 pub(super) async fn cached_machine_endpoints(
     state: &AppState,
 ) -> Result<federation::MachineEndpointsV1> {
@@ -175,20 +139,7 @@ fn fleet_machine_from_local(
     }
 }
 
-/// Probe this machine's own routes at most once per `FLEET_ENDPOINT_TTL`.
-///
-/// The probe opens a socket per local candidate address AND makes an outbound
-/// HTTPS request to the tunnel. Three callers reach it: `reconcile_fanouts`
-/// every two seconds, `/api/fleet/endpoints` on every phone foreground, and the
-/// coordinator's own catalog build. Ungated, a machine with no pushed catalog
-/// (a participant before its first push, or one that is federated to nothing)
-/// probes its own tunnel every two seconds forever. The coordinator's PEER
-/// answers were already TTL-gated; this puts the local half on the same clock,
-/// so one mechanism now bounds both.
-///
-/// A failed probe keeps the last good entry with its original `refreshed_at`,
-/// matching `PeerEndpointCache`: a stale route that might work beats no route,
-/// and the timestamp lets the phone rank it last.
+/// ttl-gated own-route probe; keeps last-good entry with original timestamp on failure.
 async fn cached_own_fleet_machine(
     state: &AppState,
     role: federation::FleetEndpointRole,
@@ -220,9 +171,7 @@ async fn cached_own_fleet_machine(
             }
             Err(error) => {
                 tracing::warn!("fleet endpoint probe failed for this machine: {error:#}");
-                // `/api/fleet/endpoints` must remain usable before the listener
-                // is published and after a probe failure. Empty routes are
-                // honest; inventing an unverified route is not.
+                // return empty routes rather than unverified ones on probe failure.
                 let last_good = cached.and_then(|entry| entry.machine);
                 *state.own_endpoints.write().await = Some(PeerEndpointCache {
                     machine: last_good.clone(),
@@ -241,8 +190,7 @@ async fn cached_own_fleet_machine(
             }
         },
     };
-    // The cached entry predates any role change or relabel, and both are read
-    // from live state rather than from the probe.
+    // role and label come from live state, not the cached probe.
     machine.label = state.machine.label().to_string();
     machine.role = role;
     machine.online = true;
@@ -301,9 +249,6 @@ pub(super) async fn fleet_endpoints_handler(
         &crate::authorization::Resource::machine(state.machine_id.as_ref()),
     )?;
     let catalog = if state.participant {
-        // A participant never turns a missing/upstream-disconnected cache into
-        // an HTTP failure. Until the first v3 push, it truthfully serves only
-        // itself, which is the pre-catalog behavior.
         cached_or_local_fleet_catalog(&state).await
     } else {
         refresh_fleet_endpoint_catalog(&state).await
@@ -364,9 +309,7 @@ async fn record_peer_endpoint_result(
         }
         Err(message) => {
             tracing::warn!("peer endpoint refresh failed for {machine_id}: {message}");
-            // Preserve `machine` byte-for-byte, especially its older
-            // `refreshed_at`. The phone can rank the stale candidate last, but
-            // it still has a chance to recover through it.
+            // keep stale machine entry and its older refreshed_at so the phone ranks it last.
             endpoints
                 .entry(machine_id)
                 .and_modify(|cached| cached.attempted_at = attempted_at)
@@ -508,11 +451,6 @@ pub(super) async fn refresh_fleet_endpoint_catalog(
     catalog
 }
 
-/// Return the machine's pairing profile (direct routes, tunnel, trust anchor,
-/// and the cloud group when cloud pairing can emit one) to a phone that proved
-/// physical possession and direct reachability. This endpoint is
-/// deliberately stricter than ordinary daemon auth: loopback trust, tunnel PIN
-/// injection, query credentials, and sidecar credentials cannot read it.
 pub(super) async fn connect_profile_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -540,20 +478,7 @@ pub(super) async fn connect_profile_handler(
     }))
 }
 
-/// Read the machine record from DISK, not from `state.machine`.
-///
-/// `state.machine` is a clone taken when the daemon started. That is correct for
-/// `id()` and `current_label()`, which is what nearly every reader wants, and it
-/// is WRONG for the X25519 encryption keypair: enrollment creates that key from a
-/// separate `tm app connect` process and never updates the running daemon's copy. A
-/// machine that enrolled after its daemon started would otherwise refuse every
-/// request needing that key until someone restarted it, and it would refuse
-/// confidently, as "not enrolled" rather than as an error.
-///
-/// So this is deliberately narrow: reach for it when you need a field that can be
-/// created or changed after startup, and keep using `state.machine` for identity.
-/// Callers that need it are few, but two of them hand-rolling the same reload is
-/// how the third one gets it wrong.
+/// reload machine record from disk for fields mutated after daemon startup (like the x25519 keypair).
 pub(super) async fn durable_machine(state: &AppState) -> Result<crate::machine::Machine, ApiError> {
     let machine = tokio::task::spawn_blocking(crate::machine::Machine::load_or_init)
         .await
@@ -574,34 +499,12 @@ pub(super) struct ConnectProfileRefreshBody {
     pub(super) proof: String,
 }
 
-/// `POST /api/cloud/connect-profile` — hand an ALREADY-APPROVED device its
-/// current cloud credentials, so rotating anything on our side never costs the
-/// owner a QR scan.
-///
-/// This is deliberately narrower than the scan-time `GET /api/connect-profile`
-/// above, and the difference is the whole security argument. That endpoint
-/// authenticates on the daemon bearer alone, which it must, because at scan time
-/// the device is not trusted yet. Reusing it for refresh would mean a device the
-/// owner had REVOKED could keep pulling fresh credentials for as long as it held
-/// the bearer, which would make revocation unenforceable on this path.
-///
-/// So a refresh additionally requires proof of possession of an X25519 private
-/// key whose public half is approved in this machine's trusted-device registry
-/// AT THE MOMENT OF THE REQUEST. That check mints no trust of its own: it only
-/// re-delivers material to a principal the owner already approved, and it is the
-/// same registry `tm app relay device revoke` empties. Revocation therefore closes
-/// this path first, before any material is produced.
-///
-/// The pinned machine key in the response is unchanged by construction
-/// (`begin_encryption_enrollment` never rotates an existing key), and the phone
-/// refuses a profile whose pin differs from the one its QR anchored.
+/// requires proof of possession of an approved device key so revoked devices cannot refresh credentials via bearer alone.
 pub(super) async fn connect_profile_refresh_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::Json(body): axum::Json<ConnectProfileRefreshBody>,
 ) -> Result<axum::Json<ConnectProfileV3>, ApiError> {
-    // Same two gates as the scan-time profile: the daemon bearer, and a direct
-    // route. A tunnelled request can neither read nor refresh pairing state.
     require_direct_pairing_credential(state.token.as_deref(), &headers)
         .map_err(|_| ApiError::unauthorized("unauthorized"))?;
     if body.version != 1 {
@@ -627,10 +530,7 @@ pub(super) async fn connect_profile_refresh_handler(
     .await
     .map_err(|error| ApiError::internal(format!("verify device proof: {error}")))?
     .map_err(|error| ApiError::internal(format!("verify device proof: {error}")))?;
-    // One generic 401 for every rejection. A revoked device, a device that was
-    // never approved, a stale timestamp, and a forged proof must be
-    // indistinguishable from outside, exactly as the pairing path already
-    // collapses its authorization failures.
+    // collapse all rejection causes to one generic 401.
     if !matches!(verified, crate::cloud_devices::DeviceProof::Ok(_)) {
         return Err(ApiError::unauthorized("unauthorized"));
     }
@@ -881,13 +781,8 @@ pub(super) fn parse_cloud_site_proxy_request(
     ))
 }
 
-/// how long a participant waits on the coordinator for fleet loop rows or a
-/// lease transition; the runner retries on its next tick.
 const FLEET_LOOP_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// the machine a fleet loop request speaks for. the coordinator accepts a
-/// paired machine's forwarded request; every daemon accepts its own writer
-/// runtime over loopback with the sidecar credential.
 fn fleet_loop_caller(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -895,7 +790,6 @@ fn fleet_loop_caller(
     headers: &HeaderMap,
 ) -> Result<FleetLoopCaller, ApiError> {
     if headers.contains_key(federation::MACHINE_ID_HEADER) {
-        // the middleware verified this paired-machine credential.
         return match actor.machine_id.as_deref() {
             Some(machine) if machine != state.machine_id.as_ref() => {
                 Ok(FleetLoopCaller::Peer(machine.to_string()))
@@ -919,9 +813,6 @@ enum FleetLoopCaller {
     Peer(String),
 }
 
-/// the coordinator's view for a claim: a machine is reachable when it is this
-/// daemon or an online peer, and a recovery session is live while its record
-/// shows no exit.
 struct CoordinatorFleetLiveness {
     machine_id: String,
     peers: HashMap<String, (bool, HashSet<String>)>,
@@ -948,9 +839,6 @@ impl crate::fleet_loop_leases::FleetLiveness for CoordinatorFleetLiveness {
     }
 }
 
-/// fleet loop rows, held by the federation coordinator while the fleet cloud
-/// is off (`fleet_loop_leases`). a participant answers its writer runtime from
-/// the coordinator.
 pub(super) async fn fleet_loops_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -977,9 +865,6 @@ pub(super) async fn fleet_loops_handler(
     .map_err(|error| ApiError::internal(format!("fleet loops: {error:#}")))
 }
 
-/// one fleet loop lease transition. the answer mirrors a cloud mutation
-/// result, so the runner treats a refused transition the same way whichever
-/// store holds the lease.
 pub(super) async fn fleet_loop_transition_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1074,11 +959,7 @@ pub(super) async fn cloud_route_candidates_handler(
         for address in crate::netif::reachable_ipv4s() {
             let origin = format!("http://{}:{port}", address.ip);
             match address.kind {
-                // same rule as `/api/endpoints`: never advertise a carrier that
-                // is not answering. `direct_proxy_port` only proves the tunnel
-                // SUPERVISOR is alive, and a supervisor from an older binary
-                // left this port bound to loopback — so the tailnet origin built
-                // from it refused every connection while still being handed out.
+                // probe tailnet carrier because direct_proxy_port only shows the supervisor is alive, not externally bound.
                 crate::netif::AddrKind::Tailnet
                     if tailscale_origins.len() < 8
                         && crate::commands::connect::endpoint_answers(&origin) =>
@@ -1133,8 +1014,6 @@ pub(super) async fn cloud_fleet_interface_register_handler(
     }))
 }
 
-/// Carries the outbox's head sequence beside a batch, so the writer can tell
-/// backlog recovery from an idle steady state.
 const CLOUD_HEAD_SEQ_HEADER: &str = "x-team-machine-cloud-head-seq";
 
 pub(super) async fn cloud_rows_handler(
@@ -1163,10 +1042,7 @@ pub(super) async fn cloud_rows_handler(
     let batch = outbox
         .batch(after, query.limit.unwrap_or(250))
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    // The pending depth rides as a header rather than inside the batch: the
-    // batch envelope is forwarded verbatim to the edge and validated there, so
-    // a field added for the local drain loop's benefit would become part of the
-    // wire contract with the cloud for no reason.
+    // send pending depth as a header because the batch body is forwarded verbatim to the edge.
     let mut response = axum::Json(batch).into_response();
     response.headers_mut().insert(
         CLOUD_HEAD_SEQ_HEADER,
@@ -1205,12 +1081,6 @@ pub(super) async fn cloud_ack_handler(
     Ok(axum::Json(response))
 }
 
-/// Move the outbox cursor back to what the edge reports it durably holds.
-///
-/// Separate from the acknowledgement route because the preconditions are the
-/// opposite ones: an acknowledgement refuses to move backwards, and this refuses
-/// to move forwards or past the point where the records it would re-send have
-/// been compacted away.
 pub(super) async fn cloud_ack_rewind_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
@@ -1247,10 +1117,6 @@ pub(super) async fn cloud_ack_rewind_handler(
     Ok(axum::Json(response))
 }
 
-/// The sidecar writer reports the sessions the edge just refused for
-/// ownership. The daemon drops exactly those pending rows, logged, so the
-/// next drain makes progress instead of serving the same refused batch
-/// forever.
 pub(super) async fn cloud_refused_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
@@ -1312,8 +1178,7 @@ pub(super) async fn cloud_register_trusted_device_handler(
     if let Err(error) = require_direct_pairing_credential(state.token.as_deref(), &headers) {
         return device_error_response(error);
     }
-    // parsed here rather than via the `Json` extractor so a malformed or
-    // extra-field body is the contract's `400`, not axum's `422`.
+    // manual parse maps malformed/extra fields to 400 instead of axum's 422.
     let request: crate::cloud_devices::RegisterTrustedDeviceV1 = match serde_json::from_slice(&body)
     {
         Ok(request) => request,
@@ -1357,8 +1222,7 @@ pub(super) async fn cloud_trusted_device_status_handler(
     if let Err(error) = require_direct_pairing_credential(state.token.as_deref(), &headers) {
         return device_error_response(error);
     }
-    // a syntactically impossible id simply does not exist; answering `400` here
-    // would hand a prober an oracle that distinguishes it from an unknown one.
+    // return 404 rather than 400 on malformed id to avoid an existence oracle.
     if !crate::cloud_devices::valid_request_id(&request_id) {
         return device_error_response(crate::cloud_devices::DeviceError::NotFound);
     }
@@ -1375,18 +1239,11 @@ pub(super) async fn cloud_trusted_device_status_handler(
     }
 }
 
-/// The pairing endpoints do their own credential check on top of the global
-/// middleware, because that middleware deliberately accepts things this flow
-/// must not: a tokenless loopback request, a query-string token, the site-proxy
-/// cookie, and the Zero subprotocol. Registering a device key is the root of
-/// machine trust, so it requires the literal configured bearer and nothing else.
+/// pairing requires the literal bearer and a non-tunneled route; middleware alternatives are disallowed here.
 fn require_direct_pairing_credential(
     expected: Option<&str>,
     headers: &HeaderMap,
 ) -> Result<(), crate::cloud_devices::DeviceError> {
-    // the public Cloudflare tunnel is a reachability path, not a pairing
-    // authority. Checked before any registry access so a tunneled request can
-    // neither change nor observe pairing state.
     if headers
         .get_all("x-team-machine-tunnel")
         .iter()
@@ -1426,8 +1283,6 @@ fn device_record_response(record: crate::cloud_devices::DeviceRecord) -> axum::r
 fn device_error_response(error: crate::cloud_devices::DeviceError) -> axum::response::Response {
     use crate::cloud_devices::DeviceError;
     match error {
-        // one generic body for every authorization failure: tunnel marker,
-        // missing bearer, wrong bearer, or an unexpected phone identity.
         DeviceError::Unauthorized => ApiError::unauthorized("unauthorized").into_response(),
         DeviceError::BadRequest(message) => ApiError::bad_request(message).into_response(),
         DeviceError::Conflict(message) => (
@@ -1468,8 +1323,7 @@ pub(super) async fn cloud_trusted_devices_handler(
     }
     require_cloud_sidecar(&headers)?;
     require_actor_on_bound_machine(&actor, crate::authorization::Action::CloudRead)?;
-    // approved devices only — `list` never returns a pending key, so a request
-    // the owner has not confirmed can never reach the capability authority.
+    // list returns approved keys only so unconfirmed devices cannot access capability authority.
     let devices = tokio::task::spawn_blocking(crate::cloud_fleet::authorized_devices)
         .await
         .map_err(|error| ApiError::internal(format!("load trusted devices: {error}")))?
@@ -1664,7 +1518,7 @@ pub(super) async fn auth_middleware(
     mut req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, ApiError> {
-    // a detached predecessor can still forward requests during the carrier refresh.
+    // detached predecessor may still forward under the legacy tunnel header during carrier refresh.
     if req.headers().contains_key("x-agentbus-tunnel") {
         return Err(ApiError::forbidden("tunnel carrier must be upgraded"));
     }
@@ -1677,8 +1531,7 @@ pub(super) async fn auth_middleware(
         .unwrap_or("-")
         .to_string();
     let started = Instant::now();
-    // recognize the restricted bearer before public routes, paired-machine
-    // authentication, or the tokenless-loopback bypass can admit it.
+    // evaluate restricted bearer before public/loopback/paired bypasses.
     let header = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -1709,10 +1562,9 @@ pub(super) async fn auth_middleware(
             ));
         }
     }
-    // a webview reverse-proxying a site can carry the token only on its
-    // initial navigation. the path-scoped cookie authenticates subresources.
+    // webview subresources carry the path-scoped proxy cookie set on initial navigation.
     let cookie_token = token_from_cookie(req.headers());
-    // zero and orez wake websockets carry auth in their only available channel.
+    // zero and orez wake websockets carry auth in Sec-WebSocket-Protocol.
     let sync_token = token_from_sync_subprotocol(req.headers());
     let browser_session = state
         .token
@@ -1809,9 +1661,6 @@ pub(super) async fn auth_middleware(
 
     enforce_origin_policy(req.headers())?;
 
-    // these routes intentionally do not resolve a configured principal. public
-    // probes and assets have no product authority; self-authenticated handlers
-    // verify their narrower pairing or federation credential themselves.
     if matches!(
         credential,
         crate::route_authorization::RouteCredential::Public
@@ -1839,18 +1688,11 @@ pub(super) async fn auth_middleware(
         }
     }
 
-    // a participant calls the coordinator's ordinary REST surface with the
-    // same signed, pinned machine identity used by federation. `request_actor`
-    // verifies the signature and current bearer before the coordinator's UI
-    // bearer is skipped, so that bearer is neither needed nor shared
-    // with peer machines.
+    // paired machines verify signature + current bearer via request_actor, skipping the coordinator ui bearer.
     if paired_machine_request && route_rule.is_some() {
         let actor = request_actor(&state, req.headers()).await?;
         req.extensions_mut().insert(actor);
         let mut response = run_logged(req, next, method, path, client, started).await;
-        // Advertise this machine's LAN addresses to the paired caller so a
-        // participant on the same network can route direct instead of
-        // through the tailnet. Old participants ignore the header.
         if let Some(lan) = federation::lan_header_value()
             && let Ok(value) = lan.parse()
         {
@@ -1861,10 +1703,7 @@ pub(super) async fn auth_middleware(
         return Ok(response);
     }
 
-    // validate the transport before consulting configured principals. This
-    // keeps missing or rejected configuration from changing an unauthenticated
-    // request's response and avoids parsing product authority for a caller that
-    // has not passed the daemon boundary.
+    // validate transport before resolving principals so bad config cannot affect unauthenticated responses.
     let is_messenger_service = if !provided.is_empty()
         && crate::commands::messenger_ingress::is_service_token(provided)
     {
@@ -1875,8 +1714,7 @@ pub(super) async fn auth_middleware(
         }
         true
     } else {
-        // a browser can rebind its own hostname to loopback. local CLI trust
-        // requires a loopback Host too, even when no bearer is configured.
+        // require a loopback host too when tokenless so browser dns rebinding cannot inherit local trust.
         if !trusted_local && state.token.is_none() {
             return Err(ApiError::unauthorized("daemon requires a local request"));
         }
@@ -2035,10 +1873,7 @@ async fn device_request_actor(
                 now_ms,
             )
         } else {
-            // an approved device proving possession of its key over this daemon's
-            // authenticated client route inherits daemon-client's configured grants
-            // while carrying HumanDevice identity so finished-session resume works
-            // without a per-phone principal YAML file on every machine.
+            // approved device proof inherits daemon-client grants as HumanDevice so resume works without per-phone principal yaml.
             let mut actor = configured_principal_actor(
                 crate::config_engine::PrincipalKind::Service,
                 &format!("daemon-client@{}", machine.id()),
@@ -2055,9 +1890,7 @@ async fn device_request_actor(
     Ok(actor)
 }
 
-// the historical content-reader header is the opaque, capability-bound
-// authority carrier. a separate proof domain keeps content reads GET-only;
-// old owners reject these machine routes instead of using writer authority.
+// separate proof domain keeps content reads GET-only and distinct from writer authority.
 async fn cloud_launch_authority_actor(
     state: &AppState,
     req: &mut axum::extract::Request,
@@ -2121,8 +1954,7 @@ async fn cloud_launch_authority_actor(
             )
             .map_err(|_| ApiError::unauthorized("invalid launch authority"))?;
         let resource = crate::authorization::Resource::machine(machine.id());
-        // both the attested scopes and the owner's current principal grants
-        // must allow the operation. refreshing must never expand the proof.
+        // require both attested scopes and owner grants so refreshing never expands proof.
         require_actor(
             &refresh_long_lived_principal(&actor)?,
             operation.action(),
@@ -2222,9 +2054,6 @@ pub(super) async fn request_actor(
         {
             return Err(ApiError::unauthorized("ambiguous CLI origin credentials"));
         }
-        // a person's command on a participant reaches the coordinator directly
-        // under its machine credentials; the origin is signed with that same
-        // machine key, so verify it against the key recorded at pairing.
         let (origin_machine, public_key) = if headers.contains_key(federation::MACHINE_ID_HEADER) {
             let machine_id = authenticate_paired_machine_headers(headers).await?;
             let peer_id = machine_id.clone();
@@ -2292,9 +2121,6 @@ pub(super) async fn request_actor(
         return tokio::task::spawn_blocking(move || {
             crate::authorization::verified_session_actor(&actor_id, &actor_token, now_ms)
                 .inspect_err(|error| {
-                    // the caller only learns "invalid actor bearer"; the log
-                    // keeps the reason (unknown session, revoked, or a config
-                    // that cannot load mid-apply) so a 401 can be explained.
                     tracing::warn!("actor verification failed for {actor_id}: {error:#}")
                 })
         })
@@ -2352,9 +2178,7 @@ pub(super) async fn request_actor(
         )
         .await;
     }
-    // the daemon bearer and tokenless development access authenticate a daemon
-    // client, not a person. every process under the unix uid can read the
-    // bearer; tokenless mode additionally trusts other local users.
+    // daemon bearer and tokenless access authenticate a local client, not a person.
     configured_principal_actor_off_thread(
         crate::config_engine::PrincipalKind::Service,
         format!("daemon-client@{}", state.machine_id),
@@ -2372,11 +2196,7 @@ pub(super) fn configured_principal_actor(
         .map_err(|error| ApiError::internal(format!("resolve principal `{subject}`: {error}")))
 }
 
-/// Resolve a principal without blocking the async runtime.
-///
-/// Building an actor resolves the configuration, which stats the configuration
-/// tree and re-reads it whenever anything moved. This runs on every request, so
-/// it belongs on the blocking pool alongside the session-actor branch above.
+/// resolve principal off the async runtime because it stats and re-reads config on every request.
 pub(super) async fn configured_principal_actor_off_thread(
     kind: crate::config_engine::PrincipalKind,
     subject: String,
@@ -2387,8 +2207,7 @@ pub(super) async fn configured_principal_actor_off_thread(
         .map_err(|error| ApiError::internal(format!("principal resolution join: {error}")))?
 }
 
-/// `refresh_long_lived_principal` off the async runtime, per inbound frame,
-/// which on a terminal socket is per keystroke.
+/// off-thread principal refresh per inbound terminal frame.
 pub(super) async fn refresh_long_lived_principal_off_thread(
     actor: &crate::authorization::Actor,
 ) -> Result<crate::authorization::Actor, ApiError> {
@@ -2408,9 +2227,7 @@ pub(super) fn refresh_long_lived_principal(
         }
         crate::authorization::ActorKind::Service => crate::config_engine::PrincipalKind::Service,
         crate::authorization::ActorKind::AgentSession => {
-            // a session forwarded from another machine has no record here to
-            // re-check; its own machine owns revocation, so the claim holds
-            // only until it expires.
+            // forwarded remote sessions have no local record, so claims hold until expiry.
             if actor.machine_id.is_some() && actor.machine_id != crate::machine::this_machine_id() {
                 if !actor.is_current(now_ms) {
                     return Err(ApiError::forbidden("actor session claim is expired"));
@@ -2494,9 +2311,7 @@ async fn request_terminal_actor(
     .map_err(|error| actor_verification_error(&error, "invalid terminal actor bearer"))
 }
 
-/// a bearer is refused only when verification says so. a configuration that
-/// cannot load right now says nothing about the bearer, so that failure is a
-/// retryable 503 and the caller's command keeps its place.
+/// return 503 when config fails to load rather than falsely returning 401.
 fn actor_verification_error(error: &anyhow::Error, invalid: &str) -> ApiError {
     authority_unavailable_error(error).unwrap_or_else(|| ApiError::unauthorized(invalid))
 }
@@ -2568,10 +2383,7 @@ async fn run_logged(
     response
 }
 
-/// A caller that times out or disconnects drops the handler future mid-flight,
-/// so the completion log above never runs. On a starved host that is exactly
-/// when requests stall, and a spawn post that never finished must still leave
-/// a line saying it arrived and how long it waited.
+/// logs dropped requests on client timeout or disconnect before handler completion.
 struct AbandonedRequestLog<'a> {
     method: &'a axum::http::Method,
     path: &'a str,
@@ -2594,11 +2406,9 @@ impl Drop for AbandonedRequestLog<'_> {
     }
 }
 
-/// Longest caller-supplied header value a stop trace keeps.
 const STOP_TRACE_CLAIM_MAX: usize = 96;
 
-/// Printable ASCII only, bounded: a header value is the caller's text and
-/// must not forge or split a log line.
+// strip non-printable ascii so untrusted headers cannot forge or split log lines.
 fn untrusted_log_text(text: &str) -> String {
     let text = if text.is_empty() { "-" } else { text };
     text.chars()
@@ -2613,14 +2423,7 @@ fn untrusted_log_text(text: &str) -> String {
         .collect()
 }
 
-/// Leave one INFO line for every stop request, before it is routed, so a fast
-/// successful stop (which `log_http_request` keeps at DEBUG) still names who
-/// asked. `daemon-client@<machine>` is minted for every caller holding the
-/// daemon bearer or reaching loopback, so the actor alone cannot tell the app,
-/// a terminal and a script apart; the transport facts here narrow it. The
-/// client, user agent, origin and cloud device are the caller's own claims,
-/// never authority. Credentials, cookies and the query string are not read.
-/// Nothing here proves a person's presence or absence.
+/// logs every stop request at INFO before routing; caller claims are untrusted and credentials are omitted.
 pub(crate) fn log_stop_request(
     channel: &str,
     target: &str,
@@ -2652,7 +2455,6 @@ pub(crate) fn log_stop_request(
     );
 }
 
-/// A request slower than this is worth an INFO line even when it succeeded.
 const ROUTINE_REQUEST_MAX: Duration = Duration::from_millis(500);
 
 fn log_http_request(
@@ -2665,12 +2467,7 @@ fn log_http_request(
     if path == "/health" {
         return;
     }
-    // This daemon runs for weeks with UI clients polling a handful of endpoints
-    // every few seconds, so INFO-logging every successful request wrote hundreds
-    // of MB to daemon.out.log (launchd appends forever, nothing rotates it).
-    // Routine fast successes ride DEBUG — `diagnostics.log_filter: debug` brings them back
-    // when you actually want a request log. Anything failing or slow stays at
-    // INFO, where it is visible without setup and is the part worth keeping.
+    // keep fast 2xx polling at DEBUG so unrotated launchd logs do not grow unbounded.
     let routine = status.is_success() && elapsed < ROUTINE_REQUEST_MAX;
     if routine {
         tracing::debug!(
@@ -2704,9 +2501,6 @@ pub(super) fn token_from_query(query: Option<&str>) -> Option<&str> {
     None
 }
 
-/// The bearer carried by the site-proxy auth cookie (`ab_proxy`), if present.
-/// Set by [`site_proxy_handler`] so a proxied page's subresource requests stay
-/// authenticated without a query token.
 pub(super) fn token_from_cookie(headers: &HeaderMap) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie.split(';') {
@@ -2717,13 +2511,7 @@ pub(super) fn token_from_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// zero and orez encode WebSocket auth into the `Sec-WebSocket-Protocol`
-/// header rather than the URL or an Authorization header (the JS WebSocket API
-/// forbids the latter).
-///
-/// zero uses `urlencoded(base64(JSON({initConnectionMessage, authToken})))`.
-/// orez wake uses `orez-auth.<base64url(authToken)>`. the header itself is a
-/// comma-separated list, so accept the first element that decodes cleanly.
+/// decode Sec-WebSocket-Protocol token (zero: urlencoded base64 json, orez wake: orez-auth.<base64url>).
 pub(super) fn token_from_sync_subprotocol(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get("sec-websocket-protocol")?.to_str().ok()?;
     for part in raw.split(',') {
@@ -2779,16 +2567,11 @@ pub(super) fn enforce_origin_policy(headers: &HeaderMap) -> Result<(), ApiError>
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::forbidden("Origin requires Host header"))?;
 
-    // native clients and webviews also use LAN and tailnet hosts. same-origin
-    // requests are allowed here; auth_middleware separately requires a bearer
-    // for a non-loopback Host so DNS rebinding cannot inherit local CLI trust.
+    // same-origin non-loopback requests rely on auth_middleware's bearer check against dns rebinding.
     if origin_authority.eq_ignore_ascii_case(host) {
         return Ok(());
     }
-    // first-party loopback dev servers (4280 gui web, 5173 sootsim) connect
-    // cross-origin to a loopback daemon — allow that only while the daemon is
-    // itself reached on loopback, so a public Host can't pair with a forged
-    // loopback-dev Origin.
+    // allow cross-origin dev servers only when reached on loopback so public hosts cannot forge dev origin.
     if is_loopback_authority(host) && is_team_machine_dev_origin(&origin_authority) {
         return Ok(());
     }
@@ -2824,10 +2607,7 @@ fn is_loopback_authority(authority: &str) -> bool {
 }
 
 fn is_team_machine_dev_origin(authority: &str) -> bool {
-    // first-party browser dev servers connect cross-origin to the daemon on 7777:
-    //   4280 — the gui web dev server (One v3)
-    //   5173 — the sootsim engine, which serves the same app tree in its preview sim
-    // both are loopback-only, so a remote page can never forge these origins.
+    // loopback dev ports: 4280 (gui web) and 5173 (sootsim).
     matches!(authority_port(authority), Some(4280) | Some(5173)) && is_loopback_authority(authority)
 }
 
@@ -2847,8 +2627,6 @@ fn is_loopback_host(host: &str) -> bool {
     host.parse::<std::net::IpAddr>()
         .is_ok_and(|addr| addr.is_loopback())
 }
-
-// --- handlers --------------------------------------------------------------
 
 pub(crate) const FLEET_ERROR_BODY_PREFIX: &str = "\u{1e}team-machine-fleet-error:";
 
@@ -2896,13 +2674,7 @@ impl ApiError {
         }
     }
 
-    /// The message a person should read.
-    ///
-    /// A fleet error travels inside an encoded envelope so the HTTP layer can
-    /// answer structured JSON. Any path that surfaces the message as TEXT has
-    /// to decode it first: the mobile composer showed a failed send as
-    /// `failed (team-machine-fleet-error:{"version":1,"error...` because it was
-    /// handed this field raw.
+    /// human-readable error; callers displaying text must decode fleet error envelopes first.
     pub(super) fn client_message(&self) -> String {
         self.message
             .strip_prefix(FLEET_ERROR_BODY_PREFIX)
@@ -3044,9 +2816,7 @@ pub(super) fn session_start_api_error(error: anyhow::Error) -> ApiError {
         };
     }
     if let Some(pending) = error.downcast_ref::<crate::commands::spawn::SessionStartPending>() {
-        // the launch is still working past the HTTP budget: hand the client
-        // the pending id in a structured envelope so it polls the session
-        // instead of failing and double-spawning.
+        // return pending id in a structured envelope on HTTP timeout so clients poll instead of double-spawning.
         return fleet_error_to_api(
             crate::fleet::FleetError::new(
                 crate::fleet::FleetErrorCode::DeadlineExceeded,
@@ -3066,8 +2836,6 @@ impl From<anyhow::Error> for ApiError {
         ApiError::internal(format!("{err:#}"))
     }
 }
-
-// --- helpers ---------------------------------------------------------------
 
 impl ApiError {
     pub(super) fn from_serde(err: serde_json::Error) -> Self {
@@ -3126,15 +2894,12 @@ mod auth_tests {
                     .credential,
                 RouteCredential::SelfAuthenticated
             );
-            // the sidecar list is a different credential on the same path; it must
-            // keep its ordinary middleware pass.
             assert_eq!(
                 resolve(&Method::GET, "/api/cloud/trusted-devices")
                     .expect("trusted device registry route")
                     .credential,
                 RouteCredential::Principal
             );
-            // and the exemption must not spill onto neighbouring routes.
             assert!(resolve(&Method::POST, "/api/cloud/rows").is_none());
             assert!(resolve(&Method::POST, "/api/cloud/trusted-devices/requests/abc").is_none());
             assert!(
@@ -3149,8 +2914,6 @@ mod auth_tests {
         {
             assert!(require_direct_pairing_credential(Some("secret"), &bearer("secret")).is_ok());
 
-            // the global middleware lets a tokenless loopback request through; this
-            // endpoint must not, because it is the root of machine trust.
             assert!(
                 require_direct_pairing_credential(Some("secret"), &axum::http::HeaderMap::new())
                     .is_err()
@@ -3164,7 +2927,6 @@ mod auth_tests {
                 axum::http::HeaderValue::from_static("Bearer secret"),
             );
             assert!(require_direct_pairing_credential(Some("secret"), &duplicate).is_err());
-            // an unconfigured daemon has cloud pairing off entirely.
             assert!(require_direct_pairing_credential(None, &bearer("secret")).is_err());
         }
 
@@ -3189,8 +2951,6 @@ mod auth_tests {
 
     #[tokio::test]
     async fn pairing_failures_are_publicly_indistinguishable() {
-        // a prober must not learn *why* it was refused — tunnel, no bearer, a
-        // wrong bearer, and an unconfigured daemon all render byte-identically.
         let mut tunneled = bearer("secret");
         tunneled.insert(
             "x-team-machine-tunnel",
@@ -3219,9 +2979,7 @@ mod auth_tests {
 mod actor_authority_unavailable_tests {
     use super::*;
 
-    /// a good bearer whose authority cannot load yet (config mid-edit) was
-    /// answered 401 "invalid actor bearer", ending waited peer commands that
-    /// were still running. only a real credential failure may stay a 401.
+    /// config-load failure during bearer check must return 503 rather than 401.
     #[test]
     fn unloadable_config_is_a_retryable_503_not_an_invalid_bearer() {
         let unloadable = anyhow::Error::new(crate::authorization::AuthorityUnavailable(

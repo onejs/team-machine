@@ -133,6 +133,7 @@ mod session_skills;
 mod share;
 mod shell_argv;
 mod sidecar_api;
+mod sim_slim;
 mod sites;
 mod source_identity;
 mod ssh_owner;
@@ -176,8 +177,7 @@ mod worktrees;
 
 use anyhow::{Context, Result};
 
-/// every test process wires policy to the engine before its first test, as
-/// `entrypoint` does for the binary, so no test depends on which ran first
+/// every test process wires policy to the engine before its first test, as `entrypoint` does for the binary.
 #[cfg(test)]
 #[used]
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
@@ -213,12 +213,7 @@ pub fn entrypoint(build_identity: Option<&str>) {
         ));
     }
 
-    // rustls 0.23 refuses to guess a crypto provider when more than one backend
-    // is compiled in, and two are: reqwest brings aws-lc-rs and
-    // tokio-tungstenite brings ring. Without an explicit choice the first TLS
-    // handshake *panics* rather than returning an error, so `tm attach` against
-    // an `https://` coordinator aborted the process before any traffic flowed.
-    // Installed once here so every TLS client in the binary shares it.
+    // rustls 0.23 panics at the first TLS handshake when two crypto backends are compiled in (reqwest: aws-lc-rs, tokio-tungstenite: ring) and none is chosen.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     install_broken_pipe_handler();
@@ -257,10 +252,7 @@ fn command_exit_code(result: &Result<i32>) -> i32 {
     }
 }
 
-/// stdout and stderr are file descriptions shared with the shell and every
-/// tool before this one; a tool that left them non-blocking makes a large
-/// print meet EAGAIN, which `println!` turns into a panic. tm writes its
-/// output with blocking semantics, so it clears the flag before writing.
+/// a tool before us may have left stdout/stderr non-blocking, which makes a large print hit EAGAIN and panic in `println!`.
 fn restore_blocking_output() {
     #[cfg(unix)]
     for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
@@ -356,8 +348,6 @@ fn send_to_session(
             .with_context(|| {
                 format!("attach {} file(s) for {session}", request.attachments.len())
             })?;
-        // the stored path is on the target's machine, not this one, so
-        // say where each file actually landed.
         for path in staged.paths() {
             crate::tm_println!("attached on {session}'s machine: {path}");
         }
@@ -394,10 +384,7 @@ fn send_to_session(
     }
 }
 
-/// Stale project agent files warn on read-only commands instead of failing
-/// them; only a launch that selects the invalid agent fails, at resolution
-/// time. Remote-targeted reads skip local checkout warnings, and `run` and
-/// `context check` already emit warnings for the snapshot they resolve.
+/// stale project agent files warn on read-only commands; only a launch that selects the invalid agent fails. remote-targeted reads skip local checkout warnings.
 fn warn_for_stale_project_agents(invocation: &cli::Invocation) {
     let local = match invocation {
         cli::Invocation::List(request) => request.machine.is_none(),
@@ -410,9 +397,7 @@ fn warn_for_stale_project_agents(invocation: &cli::Invocation) {
         cli::Invocation::Prompts(_) => true,
         cli::Invocation::Summary(request) => request.machine.is_none(),
         cli::Invocation::Send(request) => request.machine.is_none(),
-        // the detached supervisor's stderr is the job log; repeating cwd
-        // warnings there fills completion previews. the arming `tm wait`
-        // still reports them, and `tm wait <id> --full` keeps the log.
+        // the detached supervisor's stderr is the job log; repeating cwd warnings there fills completion previews.
         cli::Invocation::Wait(request) => !matches!(
             request,
             crate::commands::wait::WaitRequest::Supervise { .. }
@@ -470,11 +455,7 @@ fn run() -> Result<i32> {
             _ => anyhow::bail!("service credentials permit only tm send --service"),
         };
     }
-    // A reboot leaves dead-but-running records on disk, and the first
-    // in-process reader archives them. Select reboot-recovery candidates here,
-    // before any reader runs: selection claims its ids, so every later reader
-    // (including early boot) leaves them for the resume pass. Daemonless and
-    // blocking; the boot hook takes the stash instead of selecting again.
+    // a reboot leaves dead-but-running records on disk; select recovery candidates before any reader archives them. selection claims its ids, so later readers leave them for the resume pass.
     let mut inherited_listeners = None;
     let _serve_gate = if let cli::Invocation::Serve(request) = &invocation {
         serve::require_serve_build(request)?;
@@ -489,18 +470,9 @@ fn run() -> Result<i32> {
         if inherited_listeners.is_none() {
             serve::ensure_serve_pidfile_available()?;
         }
-        let home = paths::home_dir()?;
-        home_layout::migrate_live(&home, request.isolated)?;
-        home_layout::set_serve_home(home);
         let boot_started_at_ms = crate::session::now_ms();
         let candidates = crate::startup_recovery::select_boot_candidates(boot_started_at_ms);
         crate::startup_recovery::stash_boot_preselection(candidates);
-        startup_progress::publish(
-            startup_progress::Phase::Starting,
-            Some("opening configuration layout".into()),
-        );
-        home_layout::migrate(&paths::home_dir()?)?;
-        home_layout::migrate_tree(&paths::config_dir()?)?;
         Some(gate)
     } else {
         None
@@ -869,6 +841,7 @@ fn run() -> Result<i32> {
         cli::Invocation::Permissions { grant } => commands::permissions::run(grant),
         cli::Invocation::CloudWriter(code) => Ok(code),
         cli::Invocation::Messenger(request) => commands::messenger::run(request),
+        cli::Invocation::MessengerSetup(request) => commands::messenger::run_setup(request),
         cli::Invocation::Cloud(code) => Ok(code),
         cli::Invocation::Setup { yes } => commands::setup::run(yes),
         cli::Invocation::SetupShell(request) => commands::setup_shell::run(request),
@@ -957,12 +930,14 @@ mod tests {
 
     #[test]
     fn recovery_serve_gate_excludes_competing_daemons_before_selection() {
-        let (_guard, home) = crate::test_env::EnvGuard::temp_state_home();
+        let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
         let first = serve::acquire_serve_gate().unwrap();
         assert!(serve::acquire_serve_gate().is_err());
         drop(first);
         let _second = serve::acquire_serve_gate().unwrap();
-        std::fs::write(home.join("serve.pid"), std::process::id().to_string()).unwrap();
+        let pidfile = paths::daemon_runtime_path("serve.pid").unwrap();
+        std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
+        std::fs::write(pidfile, std::process::id().to_string()).unwrap();
         assert!(serve::ensure_serve_pidfile_available().is_err());
     }
 

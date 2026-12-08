@@ -1,17 +1,4 @@
-//! `tm session respawn <session> --resume --machine <target>`: carry a session to another machine
-//! under the same Team Machine id, parent, and slug.
-//!
-//! The owner stops the session and serves exactly the files a resume needs:
-//! its Team Machine record, events, terminal log, summaries, and mailbox, plus
-//! the harness's own conversation state. The target pulls them through the
-//! coordinator, rewrites home-relative paths, and relaunches with the
-//! harness's native resume under the adopted id. The same account and harness
-//! version replay the identical prompt prefix, so the provider's prompt cache
-//! answers the next turn instead of a cold context (docs/session-machine-move.md).
-//!
-//! Every step is one [`SessionMoveAction`] on one machine, routed like any
-//! other machine action. The daemon drives them in order and puts the session
-//! back on its source when a step after the release fails.
+//! cross-machine session move (`tm session respawn --resume --machine`, docs/session-machine-move.md).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -29,8 +16,7 @@ use crate::execution_target::{MoveWorkspace, move_workspace, release_for_move};
 use crate::harness::Harness;
 use crate::session::{self, SessionKind, SessionRecord};
 
-/// One `Bundle` answer. The federation link carries far larger frames, but
-/// the cloud capability lane caps a body at 32 MiB and base64 adds a third.
+/// cloud capability lane caps bodies at 32 MiB and base64 adds a third.
 const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,53 +33,46 @@ pub enum SessionMoveAction {
         mail: Vec<crate::mailbox::Message>,
         activate: bool,
     },
-    /// Source: validate the session and describe what the target must match.
     Prepare {
         session_id: String,
         target: String,
-        /// The session is about to be replaced by a fresh successor, so a
-        /// turn in flight is not lost work and the session need not be idle.
+        /// fresh successor replaces the session, so an in-flight turn need not be idle.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace: bool,
     },
-    /// Target: refuse unless it can run this exact harness, runner, and account.
-    Preflight { requirements: Box<MoveRequirements> },
-    /// Source: stop the session, hand its cloud row back, freeze the file list.
+    Preflight {
+        requirements: Box<MoveRequirements>,
+    },
     Release {
         session_id: String,
         target: String,
-        /// The session is about to be replaced by a fresh successor, so a
-        /// turn in flight is not lost work and the session need not be idle.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace: bool,
     },
-    /// Source: the frozen file list.
-    Manifest { session_id: String },
-    /// Source: one byte range of one frozen file.
+    Manifest {
+        session_id: String,
+    },
     Bundle {
         session_id: String,
         file: usize,
         offset: u64,
     },
-    /// Target: pull the bundle from `source_machine` and install it.
     Import {
         source_machine: String,
         session_id: String,
-        /// Install the native thread into this account's home here instead
-        /// of the one it ran under (`tm session respawn --resume --machine --account`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
-    /// Source: the target runs the session now; retire the local copy.
-    Finalize { session_id: String },
-    /// Target: the source retired its copy; the imported session may publish
-    /// as this machine's own now. Until this lands the import stays withheld
-    /// from the cloud, so an interrupted move never leaves two publishers.
-    TargetFinalize { session_id: String },
-    /// Source: the move failed after release; relaunch the session here.
-    Rollback { session_id: String },
-    /// Target: the move failed; drop the imported record. The coordinator
-    /// hands ownership back to `source_machine`.
+    Finalize {
+        session_id: String,
+    },
+    /// target holds import withheld from cloud until source retires, preventing dual publishers.
+    TargetFinalize {
+        session_id: String,
+    },
+    Rollback {
+        session_id: String,
+    },
     Abort {
         source_machine: String,
         session_id: String,
@@ -101,7 +80,6 @@ pub enum SessionMoveAction {
 }
 
 impl SessionMoveAction {
-    /// The longest a release waits for the cloud edge to drain its backlog.
     pub const RELEASE_ACK_CEILING: Duration = Duration::from_secs(240);
 
     pub(crate) fn replacement_predecessor(&self) -> Option<&str> {
@@ -112,13 +90,10 @@ impl SessionMoveAction {
         }
     }
 
-    /// How long the coordinator waits for the machine to answer this step.
     pub fn timeout(&self) -> Duration {
         match self {
             Self::Import { .. } | Self::LaunchReplacement { .. } => Duration::from_secs(660),
             Self::Rollback { .. } => Duration::from_secs(150),
-            // the stop or record removal, then a cloud backlog drain of up to
-            // the ceiling
             Self::Release { .. } | Self::Abort { .. } => {
                 Self::RELEASE_ACK_CEILING + Duration::from_secs(60)
             }
@@ -232,7 +207,6 @@ pub struct MoveRequirements {
     pub runner: String,
     pub cwd: String,
     pub source_home: String,
-    /// The cwd's project, so the target lands in its own checkout of it.
     #[serde(default)]
     pub project: Option<crate::projects::ProjectIdentity>,
     #[serde(default)]
@@ -255,8 +229,7 @@ pub struct MoveAccount {
 pub struct PreflightReport {
     pub cwd: String,
     pub harness_version: String,
-    /// What already guarantees the next turn misses the provider cache. Empty
-    /// means the resumed prompt prefix is byte-identical.
+    /// empty means the resumed prompt prefix is byte-identical.
     #[serde(default)]
     pub cold_reasons: Vec<String>,
 }
@@ -270,9 +243,6 @@ pub struct MoveManifest {
     pub project: Option<crate::projects::ProjectIdentity>,
     #[serde(default)]
     pub(crate) worktree: Option<crate::worktree_lifecycle::MovedWorktree>,
-    /// The harness home the native files live under on the source (the
-    /// account's `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, ...). The target maps it
-    /// onto its own home for the same account.
     #[serde(default)]
     pub native_home: Option<String>,
     pub record: SessionRecord,
@@ -290,11 +260,8 @@ pub struct MoveFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileRole {
-    /// The archived Team Machine record, rewritten for the target.
     Record,
-    /// Events, terminal log, summaries, and mailbox.
     State,
-    /// The harness's own conversation state.
     Native,
 }
 
@@ -303,8 +270,6 @@ pub struct BundleChunk {
     pub data: String,
     pub eof: bool,
 }
-
-// ---- source side ----------------------------------------------------------
 
 pub fn prepare(session_id: &str, target: &str, replace: bool) -> Result<MoveRequirements> {
     let this = crate::machine::this_machine_id().context("machine identity is unavailable")?;
@@ -356,9 +321,6 @@ fn load_movable(session_id: &str, replace: bool) -> Result<SessionRecord> {
     if record.runner.is_none() {
         bail!("session `{id}` has no captured runner, so the target cannot relaunch it");
     }
-    // a session wedged on its account's limit holds no turn in flight, and
-    // moving it (with --account) is how it leaves a machine that no longer
-    // runs agents.
     if !replace
         && !matches!(
             record.state,
@@ -380,7 +342,7 @@ pub(crate) fn harness_resume(record: &SessionRecord) -> Option<Vec<std::ffi::OsS
     }
     let mut argv = crate::commands::resume::harness_resume_argv(record.harness, native)?;
     if record.harness == Harness::Codex {
-        // the native thread keeps its previous cwd unless the resume overrides it.
+        // native thread keeps its previous cwd unless resume overrides it.
         argv.extend(["--cd".into(), record.cwd.clone().into()]);
     }
     Some(argv)
@@ -403,12 +365,9 @@ fn move_account(record: &SessionRecord) -> Option<MoveAccount> {
     })
 }
 
-/// Stop the session and freeze the file list the target will pull. The
-/// daemon hands the session's cloud row back before answering.
 pub fn release(session_id: &str, target: &str, replace: bool) -> Result<Option<MoveManifest>> {
     let record = load_movable(session_id, replace)?;
-    // flag the move before the stop: both the stop and the exiting wrapper
-    // spare the session's children while rollback or finalize owns the move.
+    // flag move before stop so stop and exiting wrapper spare children during move.
     if !claim_release(session_id, target)? {
         return Ok(None);
     }
@@ -473,16 +432,14 @@ fn stop_for_move(mut record: SessionRecord) -> Result<SessionRecord> {
     }
 }
 
-/// the first release owns rollback. a second move gets a busy response before
-/// stopping the session or handing its cloud row back.
+/// first release owns rollback; concurrent moves fail busy before stopping.
 fn claim_release(session_id: &str, target: &str) -> Result<bool> {
     if cloud_publish_withheld(session_id) {
         return Ok(false);
     }
     let releasing = releasing_path(session_id)?;
     std::fs::create_dir_all(releasing.parent().context("move marker has no parent")?)?;
-    // a lapsed flag is a release that died, not a move in progress. a fresh one
-    // stays, so `create_new` below still refuses a concurrent claim.
+    // expired flag is a dead release; fresh flag stays so create_new rejects concurrent claims.
     if releasing.exists() && !is_moving_away(session_id) {
         clear_releasing(session_id)?;
     }
@@ -525,12 +482,7 @@ pub fn bundle(session_id: &str, file: usize, offset: u64) -> Result<BundleChunk>
     })
 }
 
-/// The target runs the session now. The local copy leaves every listing for
-/// `moved/<id>/`, where it stays for recovery. The retirement fence goes down
-/// first and never lifts: from here this machine publishes nothing for the
-/// session until an import brings it back. The move marker and release flag
-/// stay until [`complete_finalize`], so a failed local cleanup between the two
-/// leaves the step retryable. Idempotent.
+/// lay retirement fence before cleanup and keep markers until complete_finalize so retire stays retryable.
 pub fn retire(session_id: &str) -> Result<()> {
     let manifest = manifest(session_id)?;
     write_retired(session_id, &manifest.target)?;
@@ -577,8 +529,6 @@ pub fn retire(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The source's local rows are gone: drop the move marker and release flag.
-/// The retirement fence outlives both.
 pub fn complete_finalize(session_id: &str) -> Result<()> {
     session::forget_load_record_resolution(session_id);
     std::fs::remove_file(marker_path(session_id)?)?;
@@ -586,8 +536,6 @@ pub fn complete_finalize(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The move failed after release: bring the session back up here on its own
-/// native thread, exactly as `tm session resume` would.
 pub fn rollback(session_id: &str) -> Result<()> {
     let path = marker_path(session_id)?;
     if path.try_exists()? {
@@ -610,8 +558,7 @@ pub fn rollback(session_id: &str) -> Result<()> {
             record.machine_id.clone(),
             false,
         )?;
-        // the relaunch reuses this id: stamp it so the wait ignores the
-        // previous attempt's exited record (see `wait_for_ready_since`).
+        // stamp relaunch time so wait_for_ready_since ignores the prior exited record.
         let relaunched_at_ms = session::now_ms();
         let id = crate::commands::spawn::spawn_one(&request)?;
         crate::commands::spawn::wait_for_ready_since(
@@ -620,9 +567,7 @@ pub fn rollback(session_id: &str) -> Result<()> {
             relaunched_at_ms,
         )?;
     }
-    // only now: a release that failed after its stop can still have the old
-    // wrapper's cascade in flight. from here the relaunched session's own
-    // stops must cascade again.
+    // restore child cascade only after relaunch; an interrupted release's wrapper may still be exiting.
     move_workspace(
         Path::new(&record.cwd),
         Some(&record),
@@ -642,8 +587,7 @@ fn tm_files(record: &SessionRecord) -> Result<Vec<(FileRole, PathBuf)>> {
         );
     }
     let mut files = vec![(FileRole::Record, archived)];
-    // the timeline cursor stays behind on purpose: without it the target
-    // republishes the whole timeline under its own ownership.
+    // keep timeline cursor behind so target republishes timeline under its own ownership.
     let logs = crate::paths::scope_logs_dir(scope)?;
     for suffix in [
         "events.jsonl",
@@ -667,7 +611,6 @@ fn tm_files(record: &SessionRecord) -> Result<Vec<(FileRole, PathBuf)>> {
     Ok(files)
 }
 
-/// The env var naming the directory a harness keeps its conversations under.
 pub(crate) fn native_home_key(harness: Harness) -> Option<&'static str> {
     match harness {
         Harness::Claude => Some("CLAUDE_CONFIG_DIR"),
@@ -679,16 +622,12 @@ pub(crate) fn native_home_key(harness: Harness) -> Option<&'static str> {
     }
 }
 
-/// The harness home this session launched with; `None` means its default
-/// under `$HOME`.
 fn native_home(record: &SessionRecord) -> Result<Option<PathBuf>> {
     let key = native_home_key(record.harness).context("harness has no native home")?;
     let env = crate::commands::respawn::launch_env_from_record(record)?;
     Ok(env.get(key).map(PathBuf::from))
 }
 
-/// The harness's own conversation state for one native id: what its resume
-/// reads, and nothing it rebuilds on its own.
 pub(crate) fn native_files(record: &SessionRecord) -> Result<Vec<PathBuf>> {
     native_files_at(
         record,
@@ -795,8 +734,6 @@ fn native_files_at(
     Ok(files)
 }
 
-/// Where Muse keeps its sessions: under an account profile's data root, or
-/// the CLI's own default without one.
 fn muse_sessions(muse_home: Option<&Path>, home: &Path) -> PathBuf {
     match muse_home {
         Some(muse_home) => muse_home.join("data/muse/sessions"),
@@ -804,12 +741,7 @@ fn muse_sessions(muse_home: Option<&Path>, home: &Path) -> PathBuf {
     }
 }
 
-/// Copy a session's native conversation from the harness home it launched
-/// with into `target_env`'s home, so a resume under another account finds the
-/// thread. A divergent target copy refuses the transfer. A resume that also runs from `target_cwd`
-/// gets the files under the key it will look in (Claude's `projects/<cwd>`,
-/// Grok's `sessions/<cwd>`); harnesses that find a thread by id need no
-/// rekeying. The originals stay where they are.
+/// copy native thread into target_env's home and rekey cwd-scoped paths without modifying originals.
 pub(crate) fn carry_native_thread_to(
     record: &SessionRecord,
     target_env: &BTreeMap<String, String>,
@@ -846,12 +778,7 @@ pub(crate) fn carry_native_thread_to(
     Ok(())
 }
 
-/// Decide the copies [`carry_native_thread_to`] would make, without writing
-/// anything. The caller plans before the stop, so a divergent target, a bound
-/// thread, or a missing one refuses while the session is untouched, then
-/// carries after the teardown, when the harness is gone and the planned files
-/// are final. Planning twice is load-bearing: a live harness keeps writing
-/// until the stop, so only the post-stop plan sees the files the copy reads.
+/// dry-run plan before stop to reject bad state early, then re-plan post-stop for final files.
 pub(crate) fn plan_native_thread_carry(
     record: &SessionRecord,
     target_env: &BTreeMap<String, String>,
@@ -878,8 +805,6 @@ pub(crate) fn plan_native_thread_carry(
     if source == target && (source_cwd == target_cwd || record.harness == Harness::Codex) {
         return Ok(Vec::new());
     }
-    // decide every file before copying any: a divergent target would silently
-    // swap turns, so refuse before the caller stops anything.
     let mut expected = BTreeMap::new();
     for path in native_files(record)? {
         let relative = path.strip_prefix(&source)?;
@@ -953,7 +878,6 @@ pub(crate) fn ensure_native_account_switch(record: &SessionRecord) -> Result<()>
     }
 }
 
-/// Whether two files hold the same bytes.
 fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
@@ -972,8 +896,6 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-/// Where a native file under the harness home lives once the session runs from
-/// `target_cwd`: only the cwd-keyed directory name changes.
 fn rekey_for_cwd(
     harness: Harness,
     relative: &Path,
@@ -999,8 +921,7 @@ fn rekey_for_cwd(
     }
 }
 
-/// Claude groups a project's conversations under the cwd with every
-/// character outside `[A-Za-z0-9]` replaced by `-`.
+/// claude project dir key replaces non-[A-Za-z0-9] with '-'.
 fn claude_project_key(cwd: &str) -> String {
     cwd.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -1016,8 +937,6 @@ fn harness_version(harness: Harness, env: BTreeMap<String, String>) -> Option<St
     let version = text.lines().next()?.trim();
     (output.status.success() && !version.is_empty()).then(|| version.to_string())
 }
-
-// ---- target side ----------------------------------------------------------
 
 pub fn preflight(requirements: &MoveRequirements) -> Result<PreflightReport> {
     let home = home()?;
@@ -1051,7 +970,6 @@ pub fn preflight(requirements: &MoveRequirements) -> Result<PreflightReport> {
         bail!("session `{}` is already live here", requirements.session_id);
     }
     let snapshot = crate::config_engine::runtime_snapshot(Path::new(&project_cwd))?;
-    // a move is a launch here, so a builder-only machine refuses it like a pinned run.
     if let Some(reason) = snapshot.machine_refuses_runners() {
         bail!("{reason}");
     }
@@ -1138,7 +1056,6 @@ pub fn preflight(requirements: &MoveRequirements) -> Result<PreflightReport> {
     })
 }
 
-/// Pull a released session from its source and install it for adoption.
 pub fn import(
     source_machine: &str,
     session_id: &str,
@@ -1181,8 +1098,6 @@ pub fn import(
         .into_owned(),
         None => project_cwd.clone(),
     };
-    // the same account's harness home here, which need not sit where the
-    // plain home mapping would put it.
     let target_native_home = match (&manifest.native_home, &manifest.record.launch_account) {
         (Some(_), Some(launched)) => match (
             account.or(launched.name.as_deref()),
@@ -1198,8 +1113,6 @@ pub fn import(
         _ => None,
     };
     let rehome = |text: &str| -> String {
-        // the session's own directory lands in the target's checkout, which
-        // need not sit at the same home-relative path.
         if let Some(rest) = text.strip_prefix(source_cwd.as_str())
             && (rest.is_empty() || rest.starts_with('/'))
         {
@@ -1231,19 +1144,14 @@ pub fn import(
             );
         PathBuf::from(rehome(&path))
     };
-    // every path this import is about to install, resolved before the first
-    // byte lands. the marker goes down first so an import that dies halfway
-    // still aborts completely, and while it stands the session stays withheld
-    // from the cloud: the edge still holds the source's row, so publishing
-    // this copy as the target's own would wedge the writer on a refusal.
+    // write import marker before copying so failed imports abort cleanly and stay withheld from cloud.
     let destinations: Vec<PathBuf> = manifest
         .files
         .iter()
         .map(|file| rewrite(&file.path))
         .collect();
     let imported_marker = imported_path(session_id)?;
-    // the fence this import is about to lift, kept so an abort puts it back.
-    // a retried import finds the first attempt's marker already holding it.
+    // save any existing retirement fence so abort restores it.
     let retired_by = match std::fs::read(&imported_marker)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ImportedMarker>(&bytes).ok())
@@ -1268,9 +1176,6 @@ pub fn import(
             .context("move marker has no parent")?,
     )?;
     crate::paths::atomic_write_private(&imported_marker, &serde_json::to_vec_pretty(&marker)?)?;
-    // a session moving back onto a machine that once retired it: this machine
-    // owns it again. the import marker above already withholds it, so the
-    // fence lifts with no gap.
     clear_retired(session_id)?;
     if let Some(tree) = &manifest.worktree {
         crate::worktree_lifecycle::recreate_moved_worktree(
@@ -1342,15 +1247,12 @@ pub fn import(
         &crate::paths::archived_record_path(&moved.scope, &moved.id)?,
         &moved,
     )?;
-    // a local shell can still own a synced workspace that its launch will not prepare.
+    // local shell can still own a synced workspace that launch does not prepare.
     move_workspace(Path::new(&moved.cwd), Some(&moved), MoveWorkspace::Prepare)?;
     Ok(moved)
 }
 
-/// Why a Muse session cannot continue under another account: its thread holds
-/// reasoning the provider encrypted for the account that ran it, and every
-/// other account's next turn fails with "reasoning `encrypted_content` was not
-/// issued to this caller".
+/// muse threads hold encrypted reasoning tied to the original account.
 fn muse_thread_is_account_bound(id: &str) -> String {
     format!(
         "muse session `{id}` cannot resume under another account: its thread carries reasoning \
@@ -1369,8 +1271,6 @@ fn switch_launch_account(record: &mut SessionRecord, account: &str) {
     }
 }
 
-/// What one import installed, written before the first byte lands so an
-/// import that dies halfway still aborts completely.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ImportedMarker {
     #[serde(default)]
@@ -1378,12 +1278,8 @@ struct ImportedMarker {
     source_machine: String,
     session_id: String,
     scope: String,
-    /// every destination the import wrote (or was about to write), including
-    /// the installed record itself.
     files: Vec<String>,
-    /// the machine that owned the session when this machine had retired it
-    /// before the import; `abort` restores that fence, because the id is still
-    /// theirs when the move back fails.
+    /// prior owner if previously retired here, restored by abort.
     #[serde(default)]
     retired_by: Option<String>,
 }
@@ -1412,7 +1308,7 @@ pub(crate) fn suspend_failed_execution_imports() -> Result<()> {
 }
 
 fn suspend_failed_execution_import(id: &str) -> Result<()> {
-    // abort also takes custody before the execution tree lock.
+    // take custody before execution tree lock.
     let _custody = crate::launch_attempt::lock_session_custody(id)?;
     let marker: ImportedMarker = match std::fs::read(imported_path(id)?) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -1441,11 +1337,6 @@ fn suspend_failed_execution_import(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Drop everything a failed import installed once the target relaunch is settled.
-/// Without the import marker this is just the record, which is all an import
-/// that died before installing anything could have left. The marker and its
-/// files go even when the record is already gone (an import that died before
-/// installing it): with no record nothing is live and nothing can publish.
 pub fn abort(session_id: &str) -> Result<()> {
     let _custody = crate::launch_attempt::lock_session_custody(session_id)?;
     if crate::launch_attempt::session_resume_pending(session_id)? {
@@ -1466,8 +1357,7 @@ pub fn abort(session_id: &str) -> Result<()> {
                 move_workspace(&root, None, MoveWorkspace::Relinquish)?;
                 crate::worktree_lifecycle::on_explicit_remove(session_id, &root)?;
             }
-            // first, so the withholding never has a gap: the fence takes over
-            // from the import marker removed below.
+            // restore retirement fence before removing import marker so withholding has no gap.
             if let Some(owner) = &marker.retired_by {
                 write_retired(session_id, owner)?;
             }
@@ -1501,8 +1391,6 @@ pub fn abort(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The source retired its copy: the imported session may publish as this
-/// machine's own now. Idempotent, so a retried move never fails here.
 pub fn target_finalize(session_id: &str) -> Result<()> {
     let path = imported_path(session_id)?;
     if let Ok(bytes) = std::fs::read(&path) {
@@ -1522,13 +1410,7 @@ pub fn target_finalize(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether this machine must publish nothing for `session_id`: it is mid-move
-/// (released on its source but not yet finalized or rolled back, or imported
-/// on its target but not yet finalized there), or the source retired it to
-/// another machine for good. Either side publishing as its own while the edge
-/// holds the other's row wedges the writer on an ownership refusal. Every
-/// projection, stop and outbox writer asks this; the outbox asks inside its
-/// append lock, so no writer that raced a transition can slip a row through.
+/// true while mid-move or retired here so neither side publishes concurrently and wedges the cloud writer.
 pub fn cloud_publish_withheld(session_id: &str) -> bool {
     if crate::paths::validate_session_id(session_id).is_err() {
         return false;
@@ -1536,9 +1418,7 @@ pub fn cloud_publish_withheld(session_id: &str) -> bool {
     if let Some(withheld) = cached_moves_withheld(session_id) {
         return withheld;
     }
-    // a release flag lapses like `is_moving_away` says: one left by a release
-    // whose rollback died withheld the session's exit from the cloud forever,
-    // so the fleet listed it idle long after it was gone.
+    // release flags expire on TTL so a crashed rollback does not withhold exits forever.
     marker_path(session_id).is_ok_and(|path| path.exists())
         || is_moving_away(session_id)
         || imported_path(session_id).is_ok_and(|path| path.exists())
@@ -1558,9 +1438,7 @@ struct MovesDirStamp {
 struct MovesDirCache {
     dir: PathBuf,
     stamp: MovesDirStamp,
-    /// sessions with `.json`, `.imported.json`, or `.retired` markers.
     static_withheld: std::collections::HashSet<String>,
-    /// sessions with `.releasing` markers (still checked live for TTL expiry).
     releasing: std::collections::HashSet<String>,
 }
 
@@ -1572,7 +1450,7 @@ fn moves_dir_stamp(dir: &Path) -> Option<MovesDirStamp> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs() as i64)?;
-    // only cache a quiet directory so same-second transitions always stat live.
+    // skip caching same-second mtimes so rapid transitions stat live.
     if now_secs - mtime < 2 {
         return None;
     }
@@ -1593,7 +1471,6 @@ fn cached_moves_withheld(session_id: &str) -> Option<bool> {
     let stamp = match moves_dir_stamp(&dir) {
         Some(stamp) => stamp,
         None => {
-            // missing `moves/` dir has zero markers; avoid 4 failed per-session stats.
             if matches!(std::fs::metadata(&dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             {
                 return Some(false);
@@ -1639,19 +1516,11 @@ fn cached_moves_withheld(session_id: &str) -> Option<bool> {
     Some(has_releasing && is_moving_away(session_id))
 }
 
-/// Whether the source finalized `session_id` away: another machine owns it and
-/// this one keeps only the recovery files under `moved/<id>/`. Unlike a move in
-/// flight this never lapses; an import of the id back onto this machine is the
-/// only thing that clears it.
 pub fn is_retired(session_id: &str) -> bool {
     retired_path(session_id).is_ok_and(|path| path.exists())
 }
 
-// ---- coordinator ------------------------------------------------------------
-
-/// Machines that own a session other than the one its id prefix names. Only
-/// the coordinator keeps this: it routes by prefix, and a moved session keeps
-/// its id.
+/// coordinator override map for moved sessions that kept their original id prefix.
 fn owners_path() -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("moved-sessions.json"))
 }
@@ -1668,8 +1537,6 @@ pub fn moved_owner(session_id: &str) -> Option<String> {
     load_owners().remove(session_id)
 }
 
-/// Record that `machine_id` owns `session_id` now. `prefix_owner` is the
-/// machine its id names; landing back there needs no entry.
 pub fn set_owner(session_id: &str, machine_id: &str, prefix_owner: Option<&str>) -> Result<()> {
     static OWNER_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _write = OWNER_WRITES.lock().expect("move owner lock poisoned");
@@ -1682,10 +1549,7 @@ pub fn set_owner(session_id: &str, machine_id: &str, prefix_owner: Option<&str>)
     crate::paths::atomic_write_private(&owners_path()?, &serde_json::to_vec_pretty(&owners)?)
 }
 
-// ---- cli --------------------------------------------------------------------
-
-/// the driver must outlive release: stopping a session cancels its waits and
-/// revokes its bearer, including a detached watcher driving its own move.
+/// preserve the driver before release since stopping cancels waits and revokes its bearer.
 pub(crate) fn ensure_move_driver_survives(
     session_id: &str,
     caller: Option<&str>,
@@ -1701,7 +1565,6 @@ pub(crate) fn ensure_move_driver_survives(
     Ok(())
 }
 
-/// Move `session` (and with `tree`, every descendant) to `machine`.
 pub fn run(
     session_ref: &str,
     machine_ref: &str,
@@ -1733,8 +1596,6 @@ pub fn run(
             index += 1;
         }
     }
-    // validate the entire tree before releasing any member, including a caller
-    // below the root or an external caller's wait targeting a moved member.
     let caller = crate::authorization::current_session();
     let wait_target = std::env::var("TM_WAIT_SESSION").ok();
     let mut records = Vec::new();
@@ -1811,7 +1672,7 @@ pub(crate) const MOVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(1_800);
 pub(crate) struct MoveToMachineBody {
     pub machine_id: String,
     pub account: Option<String>,
-    /// A fresh successor replaces the session on the target.
+    /// fresh successor replaces the session on target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace: bool,
 }
@@ -1864,8 +1725,6 @@ pub(crate) async fn run_machine_move(
         )
         .await?,
     )?;
-    // another account's quota is not this session's: the target checks the
-    // account it will run under, whose identity the source cannot vouch for.
     if let Some(name) = account {
         if record.harness == Harness::Muse
             && record
@@ -1912,7 +1771,6 @@ pub(crate) async fn run_machine_move(
         bail!("session `{id}` is already being moved");
     }
     if let Err(error) = release {
-        // release may have stopped the session before it failed.
         return Err(
             match move_step(
                 state,
@@ -1950,9 +1808,7 @@ pub(crate) async fn run_machine_move(
     }
     .await;
     if let Err(error) = landed {
-        // relaunch on the source only once the target has let go: a start
-        // reported as failed can still come up on the target, and a rollback
-        // past a refused abort ran the session on both machines.
+        // abort target before rolling back source so both machines never run the session.
         if let Err(abort) = move_step(
             state,
             actor,
@@ -2002,8 +1858,7 @@ pub(crate) async fn run_machine_move(
              dir, unused and safe to delete once its old rows are gone"
         )
     })?;
-    // last: the import stays withheld from the cloud until the source retires
-    // its copy, so only now may the target publish the session as its own.
+    // finalize target only after source retires so cloud ownership never overlaps.
     move_step(
         state,
         actor,
@@ -2047,8 +1902,6 @@ fn step<T: serde::de::DeserializeOwned>(
     )
 }
 
-// ---- shared ---------------------------------------------------------------
-
 fn marker_path(session_id: &str) -> Result<PathBuf> {
     crate::paths::validate_session_id(session_id)?;
     Ok(crate::paths::state_dir()?
@@ -2060,15 +1913,11 @@ fn releasing_path(session_id: &str) -> Result<PathBuf> {
     Ok(marker_path(session_id)?.with_extension("releasing"))
 }
 
-/// The target-side marker an import writes before installing anything and
-/// `abort`/`target_finalize` remove. Same directory as the source-side
-/// manifest, a different extension so the two never collide.
+/// target-side marker written before import; distinct extension avoids manifest collision.
 fn imported_path(session_id: &str) -> Result<PathBuf> {
     Ok(marker_path(session_id)?.with_extension("imported.json"))
 }
 
-/// The source-side fence a finalize leaves behind, naming the machine that
-/// owns the session now. Same directory as the other markers.
 fn retired_path(session_id: &str) -> Result<PathBuf> {
     Ok(marker_path(session_id)?.with_extension("retired"))
 }
@@ -2079,7 +1928,6 @@ fn write_retired(session_id: &str, owner: &str) -> Result<()> {
     crate::paths::atomic_write_private(&fence, owner.as_bytes())
 }
 
-/// The machine the fence names, when this machine retired the session.
 fn retired_owner(session_id: &str) -> Result<Option<String>> {
     match std::fs::read_to_string(retired_path(session_id)?) {
         Ok(owner) => Ok(Some(owner)),
@@ -2095,15 +1943,9 @@ fn clear_retired(session_id: &str) -> Result<()> {
     }
 }
 
-/// How long a release flag spares a session's children. The explicit stop
-/// cascades before release's 30s stop wait ends; the exiting wrapper cascades
-/// after its own finalize, normally seconds later. A flag older than this is
-/// left over from a release that died, and a later real stop must cascade
-/// again. A flag dated in the future (clock skew) reads as not moving.
+/// release flag ttl; future timestamps (clock skew) read as not moving.
 const RELEASING_TTL: Duration = Duration::from_secs(120);
 
-/// Whether this machine is stopping `session_id` to hand it to another one.
-/// Its children stay.
 pub fn is_moving_away(session_id: &str) -> bool {
     releasing_path(session_id)
         .and_then(|path| Ok(std::fs::metadata(path)?.modified()?.elapsed()?))
@@ -2121,9 +1963,6 @@ fn home() -> Result<PathBuf> {
     crate::paths::login_home_dir()
 }
 
-/// Where a moved session runs here: this machine's own checkout of the
-/// session's project (or its worktree here), the same mapping `tm run
-/// --machine` applies, else the home-mapped path for a cwd with no project.
 fn target_cwd(
     cwd: &str,
     source_home: &str,
@@ -2142,8 +1981,6 @@ fn target_cwd(
     Ok(mapped.to_string_lossy().into_owned())
 }
 
-/// `/Users/alex/x` on a machine whose home is `/Users/macbookpro` is
-/// `/Users/macbookpro/x`. Paths outside the source home stay as they are.
 fn map_home(path: &str, source_home: &str, home: &Path) -> String {
     match path.strip_prefix(source_home) {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -2153,7 +1990,6 @@ fn map_home(path: &str, source_home: &str, home: &Path) -> String {
     }
 }
 
-/// Apply `rehome` to every absolute path string inside a JSON value.
 fn rehome_strings(value: &mut Value, rehome: &dyn Fn(&str) -> String) {
     match value {
         Value::String(text) if text.starts_with('/') => *text = rehome(text),
@@ -2175,7 +2011,6 @@ fn digest(path: &Path) -> Result<(u64, String)> {
     Ok((size, crate::crypto::hex(hasher.0.finish().as_ref())))
 }
 
-/// Every regular file at or under `path`.
 fn walk(path: &Path) -> Result<Vec<PathBuf>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -2199,7 +2034,6 @@ fn walk(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Directories exactly `depth + 1` levels under `root` (`YYYY/MM/DD/<id>`).
 fn walk_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
     let mut level = vec![root.to_path_buf()];
     for _ in 0..=depth {
@@ -2319,7 +2153,6 @@ mod tests {
             .join("m.json");
         std::fs::create_dir_all(mailbox_file.parent().unwrap()).unwrap();
         std::fs::write(&mailbox_file, "{}").unwrap();
-        // what the import wrote when it installed the record, alongside it
         let marker = crate::paths::state_dir()
             .unwrap()
             .join("moves")
@@ -2347,8 +2180,6 @@ mod tests {
         assert!(!mailbox_file.exists(), "imported mailbox stays");
         assert!(!marker.exists(), "import marker stays");
 
-        // an import that died before installing the record leaves the marker
-        // and a half-written partial: abort still removes both.
         let early = "m1abortearly";
         let dest = logs.join(format!("{early}.events.jsonl"));
         let partial = PathBuf::from(format!("{}.tm-move-partial", dest.display()));
@@ -2412,7 +2243,6 @@ mod tests {
             let id = "s-finalize-fail";
             let state_dir = crate::paths::state_dir().unwrap();
 
-            // Create a file in a subfolder and make the subfolder read-only
             let unremovable_dir = state_dir.join("protected_dir");
             std::fs::create_dir_all(&unremovable_dir).unwrap();
             let protected_file = unremovable_dir.join("test_file.txt");
@@ -2456,7 +2286,6 @@ mod tests {
             let releasing = releasing_path(id).unwrap();
             std::fs::write(&releasing, "mc-target").unwrap();
 
-            // Make parent directory read-only (0555) so rename/unlinking of protected_file fails
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2464,14 +2293,12 @@ mod tests {
                     .unwrap();
             }
 
-            // Finalize must fail loudly rather than reporting success
             let err = retire(id).expect_err("retire must fail when source file cannot be retired");
             assert!(
                 err.to_string().contains("retire"),
                 "expected retire error, got: {err:#}"
             );
 
-            // Move marker and releasing flag must still stand, keeping cloud publish withheld
             assert!(
                 marker.exists(),
                 "manifest marker must stay when finalize fails"
@@ -2485,7 +2312,6 @@ mod tests {
                 "cloud publish must remain withheld after finalize failure"
             );
 
-            // Restore permissions for cleanup
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

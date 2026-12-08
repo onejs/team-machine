@@ -1,10 +1,12 @@
 import { isLoaderJSXEnvelope, One, type JSXEnvelope } from 'one'
-import { renderMarkdownBlock } from 'one/markdown'
+import { createMarkdownRenderer, renderMarkdownBlock } from 'one/markdown'
+import { createElement, isValidElement, type ReactNode } from 'react'
 import {
   ensureShareMarkdownClientsRegistered,
   SHARE_MARKDOWN_COMPONENTS,
 } from './allowlist'
 import { sha256Hex } from './digest'
+import { StreamingBlock } from './streaming'
 
 export { ensureShareMarkdownClientsRegistered, SHARE_MARKDOWN_COMPONENTS }
 
@@ -57,25 +59,7 @@ function validateNode(node: JSXEnvelope['__oneJSX']): void {
       if (!clientId.startsWith('tm-share#') || !Object.hasOwn(SHARE_MARKDOWN_COMPONENTS, name)) {
         throw new Error('Unknown Markdown component')
       }
-      const key = requiredProps[name]
-      if (key && (typeof props[key] !== 'string' || !props[key].trim())) {
-        throw new Error(`<${name}> requires ${key}`)
-      }
-      for (const key of stringProps) {
-        if (Object.hasOwn(props, key) && typeof props[key] !== 'string') {
-          throw new Error(`<${name}> requires a string for ${key}`)
-        }
-      }
-      if (name === 'Bar') {
-        if (typeof props.value !== 'number' || !Number.isFinite(props.value)) {
-          throw new Error('<Bar> requires a finite number for value')
-        }
-      } else if (Object.hasOwn(props, 'value') && typeof props.value !== 'string') {
-        throw new Error(`<${name}> requires a string for value`)
-      }
-      if (name === 'Edge' && (typeof props.to !== 'string' || !props.to.trim())) {
-        throw new Error('<Edge> requires to')
-      }
+      validateProps(name, props)
       validateValue(props)
       if (fallback !== undefined) validateNode(fallback)
       return
@@ -83,6 +67,48 @@ function validateNode(node: JSXEnvelope['__oneJSX']): void {
     case 's':
       throw new Error('Unknown Markdown component')
   }
+}
+
+function validateProps(name: string, props: Record<string, unknown>): void {
+  const key = requiredProps[name]
+  if (key && (typeof props[key] !== 'string' || !props[key].trim())) {
+    throw new Error(`<${name}> requires ${key}`)
+  }
+  for (const key of stringProps) {
+    if (Object.hasOwn(props, key) && typeof props[key] !== 'string') {
+      throw new Error(`<${name}> requires a string for ${key}`)
+    }
+  }
+  if (name === 'Bar') {
+    if (typeof props.value !== 'number' || !Number.isFinite(props.value)) {
+      throw new Error('<Bar> requires a finite number for value')
+    }
+  } else if (Object.hasOwn(props, 'value') && typeof props.value !== 'string') {
+    throw new Error(`<${name}> requires a string for value`)
+  }
+  if (name === 'Edge' && (typeof props.to !== 'string' || !props.to.trim())) {
+    throw new Error('<Edge> requires to')
+  }
+}
+
+const componentNames = new Map<unknown, string>(
+  Object.entries(SHARE_MARKDOWN_COMPONENTS).map(([name, component]) => [component, name]),
+)
+
+// the markdown renderer only creates allowlisted components, so elements need prop checks alone
+function validateElements(node: ReactNode): void {
+  if (Array.isArray(node)) return node.forEach(validateElements)
+  if (!isValidElement<{ children?: ReactNode }>(node)) return
+  const name = componentNames.get(node.type)
+  if (name) validateProps(name, node.props as Record<string, unknown>)
+  validateElements(node.props.children)
+}
+
+// the live chat renders blocks in the same commit as the text that closes them
+export function renderShareMarkdownBlockSync(source: string): ReactNode {
+  const nodes = createMarkdownRenderer({ components: SHARE_MARKDOWN_COMPONENTS }).render(source)
+  validateElements(nodes)
+  return createElement(StreamingBlock, { source, children: nodes })
 }
 
 async function readCachedEnvelope(key: string): Promise<JSXEnvelope | null> {
@@ -115,13 +141,6 @@ async function writeCachedEnvelope(key: string, envelope: JSXEnvelope): Promise<
   }
 }
 
-export async function renderShareMarkdownBlockLocal(source: string): Promise<JSXEnvelope> {
-  ensureShareMarkdownClientsRegistered()
-  const envelope = await renderMarkdownBlock(source, { components: SHARE_MARKDOWN_COMPONENTS })
-  validateNode(envelope.__oneJSX)
-  return envelope
-}
-
 export type ShareEnvelopeStore = {
   read(blockHash: string): Promise<JSXEnvelope | null>
   write(blockHash: string, envelope: JSXEnvelope): Promise<void>
@@ -143,8 +162,8 @@ export function createShareMarkdownBlockRenderer(options?: {
     const memory = memoryEnvelopeCache.get(key)
     if (memory) return memory
     const cached = (await envelopeStore?.read(blockHash)) ?? (await readCachedEnvelope(key))
-    if (cached) validateNode(cached.__oneJSX)
-    const envelope = cached ?? await renderShareMarkdownBlockLocal(source)
+    const envelope = cached ?? await renderMarkdownBlock(source, { components: SHARE_MARKDOWN_COMPONENTS })
+    validateNode(envelope.__oneJSX)
     memoryEnvelopeCache.set(key, envelope)
     if (memoryEnvelopeCache.size > 256) {
       const oldest = memoryEnvelopeCache.keys().next().value

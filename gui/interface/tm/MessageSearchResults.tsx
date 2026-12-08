@@ -18,7 +18,7 @@ type Search = { query: string; hits: readonly ApiSearchHit[]; state: 'loading' |
 
 // message text is never in Zero: the daemon's fleet search answers on demand,
 // and a result opens its chat at the message.
-export function MessageSearchResults({ query, onOpenSession }: { query: string; onOpenSession: (id: string) => void }) {
+export function MessageSearchResults({ query, topInset = 0, onOpenSession }: { query: string; topInset?: number; onOpenSession: (id: string) => void }) {
   const connection = useTeamMachineConnectionValue()
   const [search, setSearch] = useState<Search>()
   const [attempt, setAttempt] = useState(0)
@@ -49,7 +49,7 @@ export function MessageSearchResults({ query, onOpenSession }: { query: string; 
     onOpenSession(hit.session_id)
   }
   return (
-    <div {...results}>
+    <div {...results} style={topInset ? { paddingTop: topInset } : undefined}>
       <SidebarSectionLabel
         title="Messages"
         trailing={search.state === 'error'

@@ -23,10 +23,7 @@ const LOCK_FILE: &str = "cloud-writer.lock";
 /// one previous generation so the log stays bounded without a retention clock.
 const LOG_ROTATE_BYTES: u64 = 32 * 1024 * 1024;
 const OWNER_VERSION: u8 = 1;
-// the subcommand path the supervisor re-execs itself through. a CLI regroup
-// that misses this leaves the writer unable to respawn, and nothing reports it
-// until the fleet stops publishing, so `supervise_argv_reaches_supervise`
-// parses this exact prefix.
+// the subcommand path the supervisor re-execs itself through: a CLI regroup that misses it leaves the writer unable to respawn, silently. `supervise_argv_reaches_supervise` parses this exact prefix.
 pub(crate) const SUPERVISE_ARGV: [&str; 4] = ["app", "relay", "writer", "supervise"];
 pub(crate) const SUPERVISOR_ARGV_MARKER: &str = "team-machine-cloud-writer";
 // a pre-rename supervisor can outlive the daemon that launched it.
@@ -59,20 +56,7 @@ pub(crate) fn bun_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("bun"))
 }
 
-/// `$PATH` for the writer runtime, with the directory of the bun it actually
-/// runs on guaranteed to be on it.
-///
-/// The supervisor already resolves bun to an absolute path, so the runtime
-/// always starts. Anything the runtime then spawns by bare name does not: a
-/// fleet loop probe is `["bun", "scripts/ops/production-smoke.ts"]`, and
-/// `Bun.spawn` resolves that through `$PATH`. The runtime inherits whatever
-/// `$PATH` its spawner happened to have, so the probe worked only by accident
-/// of who started the writer. Started by the launchd daemon it inherited the
-/// plist's captured login PATH (has `~/.bun/bin`, probes ran); restarted from a
-/// non-login ssh shell it inherited `/usr/bin:/bin:/usr/sbin:/sbin` and every
-/// probe on that machine died with `Executable not found in $PATH: "bun"`
-/// before it could run. Prepending bun's own directory makes the runtime's view
-/// of bun the same as the supervisor's, whoever started it.
+/// `$PATH` for the writer runtime, with the directory of the bun it actually runs on guaranteed to be on it. The runtime inherits whatever `$PATH` its spawner had, and anything it spawns by bare name (a fleet loop probe is `["bun", "scripts/ops/production-smoke.ts"]`, resolved through `$PATH` by `Bun.spawn`) died with `Executable not found in $PATH: "bun"` when the writer was restarted from a non-login ssh shell. Prepending bun's own directory makes the runtime's view of bun the supervisor's, whoever started it.
 fn runtime_path(bun: &Path, inherited: Option<&OsStr>) -> Option<OsString> {
     let dir = bun.parent().filter(|dir| !dir.as_os_str().is_empty())?;
     let mut dirs = vec![dir.to_path_buf()];
@@ -169,7 +153,7 @@ pub(crate) fn installed_runtime() -> Result<PathBuf> {
 }
 
 fn git_output(source_root: &Path, args: &[&str]) -> Result<String> {
-    // t-mvgjoadc-5vh0: these are read-only (rev-parse, status); no index.lock.
+    // read-only (rev-parse, status); no index.lock.
     let output = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(source_root)
@@ -934,22 +918,11 @@ pub fn drop_unowned() -> Result<i32> {
 
 /// Force this source onto a new sequence-numbering generation.
 ///
-/// The recovery for the state where the edge has consumed sequence numbers this
-/// source is about to reuse: it answers those batches "already seen", stores
-/// nothing, and the writer acknowledges rows no reader will ever get. Rotating
-/// tells the edge the old numbers no longer describe anything, so it restarts
-/// its cursor for this machine.
+/// Recovery for when the edge has consumed sequence numbers this source is about to reuse: it answers those batches "already seen", stores nothing, and the writer acknowledges rows no reader will get. Rotating tells the edge the old numbers no longer describe anything, so it restarts its cursor for this machine.
 ///
-/// DISCARDS THE PENDING QUEUE. It is the same operation as `reset-pending`
-/// plus the epoch stamp that makes the edge accept the re-projection, and the
-/// two share one implementation.
+/// DISCARDS THE PENDING QUEUE. Same operation as `reset-pending` plus the epoch stamp that makes the edge accept the re-projection; the two share one implementation.
 ///
-/// Restarting the edge's cursor is NOT by itself recovery, and reading it that
-/// way cost a fleet outage: the queue left over from the old generation holds
-/// message rows whose session rows were acknowledged and compacted away, the
-/// edge refuses them because nothing can establish their ownership, and the
-/// writer crash-loops. Recovery is the re-projection from durable state that
-/// follows, which the reconcile tick performs for live sessions.
+/// Restarting the cursor is not by itself recovery: the queue left from the old generation holds message rows whose session rows were acknowledged and compacted away, the edge refuses them because nothing can establish their ownership, and the writer crash-loops. Recovery is the re-projection from durable state that follows, which the reconcile tick performs for live sessions.
 pub fn rotate_sequence_epoch() -> Result<i32> {
     let config = crate::cloud_outbox::CloudWriterConfig::load_installed()?
         .context("cloud writer is not configured")?;
@@ -1025,9 +998,7 @@ pub fn status(json: bool) -> Result<i32> {
             0
         }
         None if state.local_unowned.is_empty() => {
-            // "stopped" alone reads as a deliberate choice, which is how a
-            // writer disabled by mistake survived every look at this command.
-            // Say which of the two it is, and name the one command that undoes it.
+            // "stopped" alone reads as a deliberate choice, hiding a writer disabled by mistake: say which of the two it is and name the one command that undoes it.
             if route_credentials(&paths)?.is_some() {
                 println!(
                     "cloud route lease stopped (machines.<this machine>.cloud_route: true); the daemon restarts it within a minute"
@@ -1408,7 +1379,7 @@ fn spawn_detached(paths: &WriterPaths, runtime: &Path) -> Result<()> {
         );
     }
     crate::cloud_outbox::sidecar_token()?;
-    let log_path = crate::home_layout::prepare_writer_log(&paths.state_dir)?;
+    let log_path = crate::home_layout::CLOUD_WRITER_LOG.prepare_at(&paths.state_dir)?;
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1611,9 +1582,7 @@ fn pump_runtime_stream(
 ) {
     use std::io::{BufRead, BufReader};
     for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-        // The runtime stamps no time; without one the log
-        // cannot date a stall or a death. Epoch millis
-        // matches the supervisor's own start line.
+        // the runtime stamps no time; without one the log cannot date a stall or a death. epoch millis matches the supervisor's own start line.
         if stamp {
             sink.write_line(&format!("{} {line}", crate::session::now_ms()));
         } else {
@@ -1728,24 +1697,7 @@ pub fn supervise(
             Err(error) => format!("failed to spawn runtime {}: {error}", runtime.display()),
         };
 
-        // the runtime reads serve.info once at startup and every cloud call it
-        // makes needs the daemon answering, so a daemon restart takes it down
-        // for a reason it did not cause. charging those exits to the crash
-        // budget spends all five inside one boot window (1s/2s/4s/8s backoff
-        // reaches the fifth exit about 15s in, against a boot measured near
-        // 17s), which stops the writer and pages someone for an outage the
-        // deploy itself created. so an exit while the daemon is not serving is
-        // a dependency outage: wait the restart out and start the runtime again
-        // without spending the budget. classifying after the exit rather than
-        // before the spawn is what lets one rule cover both ways the daemon
-        // takes the runtime down (the startup ENOENT and a daemon that vanished
-        // mid-drain), any number of restarts, and a restart no deploy started.
-        // whether the exits that spend the budget below are this writer's fault
-        // at all. a daemon that never came back inside our patience still took
-        // the writer down for a reason the writer did not cause, so the marker
-        // records that and clears itself the next time anything tries to start
-        // the writer — otherwise a daemon restart leaves the machine with no
-        // fleet projection until a human notices.
+        // the runtime reads serve.info once at startup and every cloud call needs the daemon answering, so a daemon restart takes it down for a reason it did not cause. charging those exits to the crash budget spends all five inside one boot window and pages someone for an outage the deploy itself created, so an exit while the daemon is not serving is a dependency outage: wait the restart out and start the runtime again without spending the budget. classifying after the exit covers both ways the daemon takes the runtime down (startup ENOENT, a daemon that vanished mid-drain), any number of restarts, and a restart no deploy started. a daemon that never came back inside our patience still took the writer down for a reason it did not cause, so the marker records that and clears itself the next time anything tries to start the writer.
         let mut dependency_outage = false;
         if !crate::commands::daemon::is_serving() {
             log_sink.write_line(&format!("[team-machine cloud-writer] {failure}; the local daemon is not serving, so this is a dependency outage rather than a writer crash. waiting for the daemon to bind again"));

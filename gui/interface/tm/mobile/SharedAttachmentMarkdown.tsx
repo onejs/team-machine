@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, type MouseEvent, type ReactNode } from 'react'
+import { memo, useMemo, type MouseEvent, type ReactNode } from 'react'
 import { style } from 'one'
 import { column } from '~/interface/layout'
 import { useSharesByIds } from '~/features/share/useShare'
@@ -36,14 +36,9 @@ export const SharedAttachmentMarkdown = memo(function SharedAttachmentMarkdown({
       ? previous
       : next
   }, [ids, shares])
-  // stay on LoadedAttachmentMarkdown once mounted so arriving shares never remount the markdown subtree
-  const useLoaderRef = useRef(false)
   if (!appendable && ids.length === 0) return renderText(source, !!streaming)
-  if (missing.length > 0 || !shares) useLoaderRef.current = true
-  if (useLoaderRef.current) {
-    return <LoadedAttachmentMarkdown {...{ ids, missingIds: missing, parts, renderText, streaming, initialShares: shares }} />
-  }
-  return <ResolvedAttachmentMarkdown {...{ ids, parts, renderText, streaming, shares: shares! }} />
+  // one component path, so shares arriving or a finished reply dropping them never remounts the markdown
+  return <LoadedAttachmentMarkdown {...{ ids, missingIds: missing, parts, renderText, streaming, initialShares: shares }} />
 })
 
 function ResolvedAttachmentMarkdown({

@@ -30,8 +30,10 @@ type NumberValue = ReturnType<typeof useValue<number>>
 function createRowPanGesture({
   enabled,
   canPage,
+  fullCard,
   stackKey,
   cardWidth,
+  bodyTop,
   bodyHeight,
   translationX,
   translationY,
@@ -46,8 +48,12 @@ function createRowPanGesture({
 }: {
   enabled: boolean
   canPage: boolean
+  // the whole card body throws, not just its edge and corner handles
+  fullCard: boolean
   stackKey: number
   cardWidth: number
+  // where the card body starts in the view the gesture is attached to
+  bodyTop: number
   bodyHeight?: number
   translationX: NumberValue
   translationY: NumberValue
@@ -93,12 +99,14 @@ function createRowPanGesture({
           return
         }
         const edge = Math.min(finger.x, cardWidth - finger.x)
-        const bottom = bodyHeight === undefined ? 0 : bodyHeight - finger.y
+        const bottom = bodyHeight === undefined ? 0 : bodyTop + bodyHeight - finger.y
         const inGrabZone = bodyHeight === undefined
           ? edge <= PAGE_EDGE_WIDTH
-          : (edge <= THROW_EDGE && bottom <= THROW_EDGE_HEIGHT) ||
+          : (fullCard && bottom >= 0) ||
+            (edge <= THROW_EDGE && bottom <= THROW_EDGE_HEIGHT) ||
             (edge <= THROW_CORNER && bottom <= THROW_CORNER)
-        if (!inGrabZone) {
+        // a horizontal scroller under the finger keeps its own swipes.
+        if (!inGrabZone || (fullCard && control.scroll('x'))) {
           control.fail()
           return
         }
@@ -114,7 +122,7 @@ function createRowPanGesture({
       const inCorner =
         bodyHeight !== undefined &&
         Math.min(start.x, cardWidth - start.x) <= THROW_CORNER &&
-        bodyHeight - start.y <= THROW_CORNER
+        bodyTop + bodyHeight - start.y <= THROW_CORNER
       const minDistance = inCorner
         ? CORNER_ACTIVATE_DISTANCE
         : bodyHeight !== undefined
@@ -163,16 +171,19 @@ function createRowPanGesture({
 
 export function useFloatingPipRow({
   enabled,
+  fullCard = false,
   stackKey,
   pos,
   screen,
   cardWidth,
+  bodyTop = 0,
   bodyHeight,
   stackCount = 1,
   onPage,
   onArchive,
 }: {
   enabled: boolean
+  fullCard?: boolean
   stackKey: number
   pos: FloatingPipStackPosition
   screen: Screen
@@ -180,6 +191,7 @@ export function useFloatingPipRow({
   // band below it). The right edge strip is measured from here; the pointer
   // coordinates arrive in that same view space.
   cardWidth: number
+  bodyTop?: number
   bodyHeight?: number
   stackCount?: number
   onPage?: (direction: 1 | -1) => void
@@ -258,8 +270,10 @@ export function useFloatingPipRow({
       createRowPanGesture({
         enabled,
         canPage,
+        fullCard,
         stackKey,
         cardWidth,
+        bodyTop,
         bodyHeight,
         translationX,
         translationY,
@@ -276,9 +290,11 @@ export function useFloatingPipRow({
       archiveKey,
       archiveProgress,
       bodyHeight,
+      bodyTop,
       canPage,
       cardWidth,
       enabled,
+      fullCard,
       getArmed,
       isCommitted,
       pageX,
@@ -291,51 +307,5 @@ export function useFloatingPipRow({
     ]
   )
 
-  const nativeSwipeActive = useRef(false)
-  const nativePageProgress = useMemo(() => {
-    const { abs, clamp, multiply } = Values
-    return clamp(multiply(abs(pageX), 1 / THROW_REVEAL_DISTANCE), 0, 1)
-  }, [pageX])
-
-  const onNativeSwipe = useCallback(
-    (dx: number, dy: number) => {
-      if (!canPage || isCommitted()) return
-      Values.batch(() => {
-        if (!nativeSwipeActive.current) {
-          nativeSwipeActive.current = true
-          armed.current = false
-          archiveKey.set(stackKey)
-          void archiveProgress.setSource(nativePageProgress)
-        }
-        pageX.set(dx)
-        pageY.set(dy)
-      })
-      const past = Math.abs(dx) >= THROW_COMMIT_DISTANCE
-      if (past !== armed.current) {
-        armed.current = past
-        if (past) void One.Haptics.selection()
-      }
-    },
-    [archiveKey, archiveProgress, canPage, isCommitted, nativePageProgress, pageX, pageY, stackKey]
-  )
-
-  const onNativeSwipeRelease = useCallback(
-    (dx: number, dy: number, vx: number, _vy: number, cancelled: boolean) => {
-      const wasSwiping = nativeSwipeActive.current
-      nativeSwipeActive.current = false
-      armed.current = false
-      if (!wasSwiping || isCommitted()) return
-      if (!cancelled && throwPage(dx, dy, vx)) return
-      Values.batch(() => {
-        void pageX.setSource(Values.spring(0, { ...PAGE_SPRING, velocity: vx }))
-        void pageY.setSource(Values.spring(0, PAGE_SPRING)).then((finished) => {
-          if (finished) archiveKey.set(NO_ARCHIVE_KEY)
-        })
-        void archiveProgress.setSource(ease(0, ARCHIVE_MS))
-      })
-    },
-    [archiveKey, archiveProgress, isCommitted, pageX, pageY, throwPage]
-  )
-
-  return { rowPan, archive, onNativeSwipe, onNativeSwipeRelease }
+  return { rowPan, archive }
 }

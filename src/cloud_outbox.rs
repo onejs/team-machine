@@ -1,10 +1,8 @@
 //! durable daemon-owned cloud row outbox.
-//!
-//! the daemon appends plaintext logical rows here before any upload attempt.
-//! the owner-only file is a local trust boundary. a JavaScript stock-Zero
-//! sidecar reads batches through the daemon API, and Orez encrypts selected
-//! columns at the final HTTP transport boundary. Rust never constructs or
-//! parses ciphertext.
+//! the daemon appends plaintext logical rows here before any upload attempt. the owner-only file is
+//! a local trust boundary: a JavaScript stock-Zero sidecar reads batches through the daemon API and
+//! Orez encrypts selected columns at the final HTTP boundary. Rust never constructs or parses
+//! ciphertext.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -30,51 +28,27 @@ const OUTBOX_RECORD_VERSION: u8 = 1;
 const OUTBOX_CHECKPOINT_VERSION: u8 = 1;
 const ACK_VERSION: u8 = 1;
 
-/// Bumped whenever this machine's sequence numbering restarts, so a caller that
-/// remembers what it already published can tell that the edge's cursor moved out
-/// from under it. Read it with [`sequence_generation`].
+/// bumped whenever this machine's sequence numbering restarts, so a caller that remembers what it
+/// published can tell the edge's cursor moved.
 static SEQUENCE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The current sequence generation. Changes only when the epoch rewinds.
 pub fn sequence_generation() -> u64 {
     SEQUENCE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Stamp a new sequence epoch, strictly greater than any the edge can hold.
-///
-/// THE INVARIANT: a rewind always produces an epoch strictly greater than any
-/// epoch this source has ever published, INCLUDING when the rewind destroyed
-/// every local record of the previous one.
-///
-/// That last clause is why this is a wall clock rather than a counter. The
-/// event that rewinds a cursor is usually the event that loses it — the legacy
-/// ack migration zeroes the file, and an operator recovering an outbox moves it
-/// aside by hand. A counter stored beside the cursor dies with it and restarts
-/// at the same value, so the SECOND rewind republishes an epoch the edge
-/// already holds, the edge reads equal epochs as an ordinary replay, and the
-/// silent drop returns — this time under a mechanism everyone believes is
-/// fixed. Time does not restart when a file is deleted.
-///
-/// `previous` floors it so the epoch is strictly monotonic even within a
-/// millisecond, or if local state survived. A clock that regresses is the one
-/// case this cannot cover, and it is covered at the other end instead: the edge
-/// refuses an epoch below its stored one loudly rather than dropping the batch.
+/// stamp a new sequence epoch, strictly greater than any the edge can hold, including when the
+/// rewind destroyed every local record of the previous one. that is why it is a wall clock, not a
+/// counter: the event that rewinds a cursor usually also loses it, and a counter stored beside the
+/// cursor restarts at the same value, so the edge reads the republished epoch as an ordinary replay
+/// and silently drops the batch. `previous` floors it within a millisecond. a regressing clock is
+/// covered at the other end: the edge refuses an epoch below its stored one loudly.
 fn stamp_sequence_epoch(previous: u64) -> u64 {
     crate::events::now_ms().max(previous.saturating_add(1))
 }
 
-/// Highest epoch this source has ever stamped, kept OUTSIDE the ack file.
-///
-/// The ack file is the thing that gets zeroed, migrated, and moved aside by
-/// hand, so an epoch stored only there restarts from the clock every time and
-/// two rewinds close together can stamp the same millisecond. This breadcrumb
-/// makes the floor survive losing the cursor, which is the common case; the
-/// clock in [`stamp_sequence_epoch`] covers the rarer one where this is lost
-/// too, because time has advanced since the epoch it would be replacing.
-///
-/// Read failures are floors of zero rather than errors: a missing or corrupt
-/// breadcrumb must not stop a source from publishing, it just falls back to the
-/// clock.
+/// highest epoch this source has stamped, kept outside the ack file, which gets zeroed, migrated
+/// and moved by hand. read failures are a floor of zero rather than errors: a missing or corrupt
+/// breadcrumb falls back to the clock instead of stopping publishing.
 fn read_epoch_floor(path: &Path) -> u64 {
     fs::read_to_string(path)
         .ok()
@@ -89,59 +63,35 @@ const PROJECTION_VERSION: u8 = 1;
 const CONFIG_FILE: &str = "cloud-writer.json";
 const SIDECAR_TOKEN_FILE: &str = "writer.token";
 const JS_MAX_SAFE_SEQUENCE: u64 = 9_007_199_254_740_991;
-/// minimum journal size before compaction is considered. a second gate below
-/// requires the acknowledged prefix to amortize the checkpoint and retained
-/// suffix that the rewrite must copy.
+/// minimum journal size before compaction is considered; a second gate requires the acknowledged
+/// prefix to amortize the checkpoint and suffix the rewrite must copy.
 const OUTBOX_COMPACTION_RECORDS: usize = 256;
 const OUTBOX_COMPACTION_BYTES: u64 = 4 * 1024 * 1024;
-/// force compaction past this acknowledged backlog even when the rewrite ratio
-/// is unfavorable. the ratio gate below optimizes disk i/o (don't rewrite 47mb
-/// to save 40mb), but a large acknowledged prefix also costs ram: 11k acked
-/// records hold ~300mb of `StoredRecord`s that nothing reads again, and the
-/// daemon kept them for its whole lifetime because 40mb never quite reached
-/// half of an 87mb file.
+/// force compaction past this acknowledged backlog even when the rewrite ratio is unfavorable: the
+/// ratio gate saves disk i/o, but a large acknowledged prefix also costs ram (11k acked records
+/// held ~300mb that nothing reads again).
 const OUTBOX_COMPACTION_FORCE_RECORDS: usize = 2000;
 const OUTBOX_COMPACTION_FORCE_BYTES: u64 = 8 * 1024 * 1024;
-/// keep one authoritative mutation below the Durable Object's working-set
-/// ceiling. a 250-row production batch encoded to 1.25 MiB and repeatedly
-/// reset the isolate before it could advance any writer cursor. The byte cap
-/// still protects unusually large rows; this row cap bounds the per-row query
-/// and mutation work that dominates ordinary projection batches.
+/// keeps one authoritative mutation below the Durable Object's working-set ceiling: a 250-row batch
+/// encoded to 1.25 MiB and repeatedly reset the isolate. the byte cap protects unusually large
+/// rows; this cap bounds per-row query work.
 const CLOUD_BATCH_MAX_ROWS: usize = 32;
-/// the push transport refuses a request body past this, measured on the
-/// encoded bytes, so it is the ceiling every batch has to clear after
-/// encryption (`MAX_HTTP_REQUEST_BYTES` in orez-lite's client transport).
+/// the push transport refuses a request body past this, measured on the encoded bytes
+/// (`MAX_HTTP_REQUEST_BYTES` in orez-lite's client transport).
 const CLOUD_TRANSPORT_MAX_BYTES: usize = 1024 * 1024;
-/// plaintext stays below this envelope so the encrypted batch still fits
-/// [`CLOUD_TRANSPORT_MAX_BYTES`].
-///
-/// encrypted columns are base64 ciphertext, so the wire batch is bigger than
-/// the plaintext that produced it, and this used to be set to the transport
-/// ceiling itself. A backlog then filled a batch to the full 1 MiB, it reached
-/// the wire at 1,373,359 bytes, and the writer retried that same rejected batch
-/// forever: the whole fleet stopped publishing behind one oversized push. Five
-/// eighths of the ceiling allows 1.6x growth against the 1.31x measured there,
-/// while still leaving a row carrying a [`CLOUD_VALUE_REFUSAL_BYTES`] column
-/// room to ship.
+/// plaintext stays below this so the encrypted batch still fits [`CLOUD_TRANSPORT_MAX_BYTES`].
+/// encrypted columns are base64, so the wire batch is bigger than its plaintext (1.31x measured); a
+/// batch filled to the full ceiling reached the wire oversized and the writer retried that rejected
+/// batch forever. five eighths allows 1.6x growth while leaving room for a row carrying a
+/// [`CLOUD_VALUE_REFUSAL_BYTES`] column.
 const CLOUD_BATCH_PLAINTEXT_MAX_BYTES: usize = CLOUD_TRANSPORT_MAX_BYTES / 8 * 5;
 
-/// largest single column value this outbox will accept.
-///
-/// a record here is a promise that the row can be shipped. A value the current
-/// destination cannot store breaks that promise in the worst possible way: the
-/// row is durable, the writer cannot apply it, and because a batch applies
-/// atomically it blocks every row behind it forever. That is what an
-/// unbounded `turn.summary_json` did. One turn's activity list reached 3.0 MB,
-/// rejected by the far side as `SQLITE_TOOBIG`, with the backlog growing at
-/// ~430 rows/min behind it.
-///
-/// this is a backstop, not the real ceiling, and it is not the destination's
-/// cap. It sits twice the projection's own turn-summary budget and under
-/// [`CLOUD_BATCH_PLAINTEXT_MAX_BYTES`], so a correctly bounded producer never
-/// approaches it and a value this outbox accepts can still ship. Tripping it
-/// means a column grew unbounded and nobody bounded it. The largest non-turn
-/// value observed across a live window was a 19 KB message body, 27x under
-/// this.
+/// largest single column value this outbox accepts. a record here is a promise that the row can
+/// ship: a value the destination cannot store is durable, unappliable, and blocks every row behind
+/// it because a batch applies atomically (an unbounded `turn.summary_json` reached 3.0 MB and was
+/// rejected as `SQLITE_TOOBIG`). this is a backstop, not the destination's cap: twice the
+/// projection's own turn-summary budget and under [`CLOUD_BATCH_PLAINTEXT_MAX_BYTES`]. tripping it
+/// means a column grew unbounded.
 const CLOUD_VALUE_REFUSAL_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,16 +136,7 @@ impl CloudWriterConfig {
 
     pub fn load_installed() -> Result<Option<Self>> {
         let path = config_path()?;
-        let Some(mut config) = Self::load_at(&path)? else {
-            return Ok(None);
-        };
-        let current_state = crate::paths::state_dir()?;
-        let legacy_state = crate::paths::login_home_dir()?.join(".agentbus");
-        if migrate_legacy_keyring_path(&mut config, &current_state, &legacy_state) {
-            write_atomic_json(&path, &config)
-                .with_context(|| format!("migrate keyring path in {}", path.display()))?;
-        }
-        Ok(Some(config))
+        Self::load_at(&path)
     }
 
     pub(crate) fn load_at(path: &Path) -> Result<Option<Self>> {
@@ -322,30 +263,6 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-// the rename left an absolute keyring path under .agentbus in existing config
-// files. migrate that exact path only when the durable keyring is already at
-// the current state root, preserving the network identity and key contents.
-fn migrate_legacy_keyring_path(
-    config: &mut CloudWriterConfig,
-    current_state: &Path,
-    legacy_state: &Path,
-) -> bool {
-    let legacy_path = legacy_state
-        .join("cloud-keyrings")
-        .join(format!("{}.json", config.network_id));
-    if config.keyring_path != legacy_path || config.keyring_path.is_file() {
-        return false;
-    }
-    let current_path = current_state
-        .join("cloud-keyrings")
-        .join(format!("{}.json", config.network_id));
-    if !current_path.is_file() {
-        return false;
-    }
-    config.keyring_path = current_path;
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloudRowBatch {
@@ -361,33 +278,23 @@ pub struct CloudRowBatch {
     pub acked_seq: u64,
     pub from_seq: u64,
     pub through_seq: u64,
-    /// Which generation of this source's numbering `from_seq`/`through_seq`
-    /// belong to. A sequence identifies content only within its epoch.
+    /// a sequence identifies content only within its epoch.
     pub sequence_epoch: u64,
     pub rows: Vec<CloudBatchRow>,
 }
 
-/// What one `reset_pending` discarded, for the operator who ran it.
 #[derive(Debug, Clone)]
 pub struct RetainPendingOutcome {
-    /// Unpublishable records removed from the log.
     pub dropped: usize,
-    /// Records kept and renumbered behind the acknowledged cursor.
     pub kept: usize,
-    /// The sequence epoch opened so the edge accepts the renumbered stream.
     pub epoch: u64,
-    /// The exact prior log, preserved before the rewrite.
     pub backup: PathBuf,
 }
 
 pub struct ResetPendingOutcome {
-    /// Unacknowledged records dropped from the log.
     pub discarded: usize,
-    /// The acknowledged cursor the log and projection were rewound to.
     pub through_seq: u64,
-    /// Timeline rows queued for removal from the old cloud projection.
     pub retired_timeline_rows: usize,
-    /// The exact prior log, preserved before the rewrite.
     pub backup: PathBuf,
 }
 
@@ -398,8 +305,6 @@ pub struct CloudBatchRow {
     pub op: CloudRowOp,
 }
 
-/// The sessions the edge just refused for ownership, reported by the sidecar
-/// writer so the daemon can drop exactly those pending rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloudRefused {
@@ -417,14 +322,9 @@ pub struct CloudAck {
     #[serde(rename = "sourceID")]
     pub source_id: String,
     pub through_seq: u64,
-    /// The epoch the batch being acknowledged was issued under.
-    ///
-    /// Without this an acknowledgement minted under one generation of numbering
-    /// can advance the cursor of another, which is the same defect this whole
-    /// mechanism exists to remove: a cursor moving over rows that were never
-    /// stored under the numbering it now claims. Defaults to 0 so an
-    /// acknowledgement from a writer that predates epochs is refused rather
-    /// than silently applied.
+    /// the epoch the batch being acknowledged was issued under: without it an acknowledgement
+    /// minted under one numbering can advance the cursor of another. defaults to 0 so an
+    /// acknowledgement from a writer that predates epochs is refused.
     #[serde(default)]
     pub sequence_epoch: u64,
 }
@@ -583,14 +483,9 @@ struct AckState {
     version: u8,
     source_id: String,
     through_seq: u64,
-    /// Which generation of this source's sequence numbering the cursor belongs
-    /// to. See [`CloudOutbox::sequence_epoch`].
-    ///
-    /// Zero means "no epoch on record", which is both a file written before
-    /// epochs existed and a file that was deleted and re-created. Open stamps a
-    /// fresh one in either case, because both are exactly the situation whose
-    /// numbering may already have been rewound underneath an edge that kept
-    /// counting.
+    /// zero means "no epoch on record": a file written before epochs or deleted and re-created.
+    /// open stamps a fresh one in either case, since the numbering may already have been rewound
+    /// under an edge that kept counting. see [`CloudOutbox::sequence_epoch`].
     #[serde(default)]
     sequence_epoch: u64,
 }
@@ -601,8 +496,8 @@ impl Default for AckState {
             version: ACK_VERSION,
             source_id: String::new(),
             through_seq: 0,
-            // stamped by `open`, never a constant: a constant is what makes a
-            // second rewind collide with the epoch the edge already holds.
+            // stamped by `open`, never a constant: a constant makes a second rewind collide with
+            // the epoch the edge already holds.
             sequence_epoch: 0,
         }
     }
@@ -612,12 +507,9 @@ impl Default for AckState {
 struct ProjectionEntry {
     checksum: String,
     key: CloudKey,
-    /// Shared, because the outbox holds two projections (the acknowledged
-    /// checkpoint and the live one) that agree on nearly every row, and
-    /// compaction and reconcile copy them again. The values are every row this
-    /// source ever published — tens of thousands of session rows, hundreds of
-    /// MB as `Value` trees — so an owned value per copy is what held a
-    /// daemon at gigabytes of RSS. Serializes exactly as the bare value.
+    /// shared because the outbox holds two projections (the acknowledged checkpoint and the live
+    /// one) that agree on nearly every row and are copied by compaction and reconcile; an owned
+    /// value per copy held a daemon at gigabytes of RSS. serializes exactly as the bare value.
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<Arc<CloudValue>>,
 }
@@ -667,19 +559,11 @@ fn compact_projection(projection: &mut ProjectionState) {
     }
 }
 
-/// Exclusive ownership of one outbox, held for the lifetime of the handle.
-///
-/// The outbox is a single-writer log: [`CloudOutbox::append_batch`] numbers
-/// each record from the tail it holds in memory, so a second process appending
-/// to the same file restarts numbering from whatever tail it read at its own
-/// open. `O_APPEND` keeps both writers' bytes intact, which is what makes this
-/// so quiet: the file stays parseable while the sequence walks backwards, and
-/// nothing notices until the next open revalidates it and the outbox is already
-/// unusable. A non-blocking lock turns that into a failure at open.
-///
-/// The lock lives on its own file rather than on the JSONL because
-/// [`write_compacted_outbox`] renames a fresh file over the outbox path; a lock
-/// held on the data file would survive only on the unlinked inode.
+/// exclusive ownership of one outbox for the lifetime of the handle. the outbox is a single-writer
+/// log numbered from the tail held in memory: a second process appending would restart numbering
+/// from its own tail, and `O_APPEND` keeps the file parseable while the sequence walks backwards. a
+/// non-blocking lock fails that at open. the lock lives on its own file because
+/// [`write_compacted_outbox`] renames a fresh file over the outbox path.
 struct OutboxLock(File);
 
 impl OutboxLock {
@@ -727,17 +611,12 @@ pub struct CloudOutbox {
     records: Vec<StoredRecord>,
     ack: AckState,
     projection: ProjectionState,
-    /// Pending records dropped by the most recent rewind, for the operator who
-    /// asked for one.
     last_discarded: usize,
-    /// Declared last so it is released only after every other field is dropped.
     _lock: OutboxLock,
 }
 
-/// The session a session-owned child row proves ownership through, mirroring
-/// the edge's `assertRowsOwned`: child tables resolve through their value's
-/// `session_id`, everything else (including deletes, which carry no value)
-/// resolves to nothing. Keep in step with `isSessionOwnedCloudTable` in
+/// mirrors the edge's `assertRowsOwned`: child tables resolve through their value's `session_id`,
+/// everything else resolves to nothing. keep in step with `isSessionOwnedCloudTable` in
 /// `gui/server/src/cloud/batch.ts`.
 fn session_owned_child_session(op: &CloudRowOp) -> Option<&str> {
     match op.table() {
@@ -749,9 +628,8 @@ fn session_owned_child_session(op: &CloudRowOp) -> Option<&str> {
     }
 }
 
-/// The session a put publishes for, whose move this machine must not publish
-/// through. Deletes carry no value and pass: a release hands its row back with
-/// one, and an edge that no longer holds the row ignores it.
+/// the session a put publishes for, whose move this machine must not publish through. deletes carry
+/// no value and pass.
 fn session_put_owner(op: &CloudRowOp) -> Option<&str> {
     op.value()?;
     match op.table() {
@@ -774,8 +652,8 @@ impl CloudOutbox {
         let legacy_projection_path = dir.join(format!("{source_id}.projection.json"));
         let legacy_projection_temp_path = legacy_projection_path.with_extension("tmp");
         let lock_path = dir.join(format!("{source_id}.lock"));
-        // claimed before the file is read: a writer that must not be here pays
-        // nothing, and never gets far enough to append.
+        // claimed before the file is read, so a writer that must not be here never gets far enough
+        // to append.
         let lock = OutboxLock::acquire(&lock_path)?;
         ensure_outbox_file(&outbox_path)?;
         let mut ack = read_json_or_default::<AckState>(&ack_path)?;
@@ -786,12 +664,9 @@ impl CloudOutbox {
         if !ack.source_id.is_empty() && ack.source_id != source_id {
             bail!("cloud ack source identity mismatch");
         }
-        // No epoch on record means the cursor state was written before epochs
-        // existed OR was destroyed and re-created — a hand-moved ack file looks
-        // exactly like a fresh one. Both mean this source may be about to reuse
-        // sequence numbers the edge still holds, so stamp a fresh epoch rather
-        // than assume continuity. This is the path that makes recovery work on
-        // the second rewind and every one after it, not just the first.
+        // no epoch on record means the cursor state predates epochs or was destroyed and re-created
+        // (a hand-moved ack file looks like a fresh one): this source may reuse sequence numbers
+        // the edge still holds, so stamp a fresh epoch rather than assume continuity.
         let mut stamped_fresh_epoch = false;
         if ack.sequence_epoch == 0 {
             ack.sequence_epoch = stamp_sequence_epoch(read_epoch_floor(&epoch_floor_path));
@@ -799,17 +674,12 @@ impl CloudOutbox {
             write_atomic_json(&ack_path, &ack)?;
             stamped_fresh_epoch = true;
         }
-        // Old writers did not persist an ack state until the edge accepted a
-        // row. A newly enrolled source could therefore accumulate a complete
-        // local projection before its first upload, including rows mirrored
-        // from another machine. None of those records can be durable cloud
-        // history when the source has never established an acknowledgement.
-        //
-        // Preserve the exact log, reset it before parsing it into memory, and
-        // persist the zero cursor as the one-time migration marker. The daemon
-        // rebuild immediately below reprojects every durable source. Fresh
-        // outboxes also persist this marker before their first append, so an
-        // ordinary restart never discards a current pending queue.
+        // old writers did not persist an ack state until the edge accepted a row, so a new source
+        // could accumulate a complete local projection (including rows mirrored from another
+        // machine) before its first upload. none of those can be durable cloud history: preserve
+        // the exact log, reset it before parsing, and persist the zero cursor as the one-time
+        // migration marker. the daemon rebuild reprojects every durable source. fresh outboxes
+        // persist the marker before their first append.
         if ack.source_id.is_empty() {
             let pending_bytes = fs::metadata(&outbox_path)?.len();
             let durable_floor = durable_checkpoint_floor(&outbox_path)?;
@@ -828,10 +698,8 @@ impl CloudOutbox {
                 Some(backup)
             };
             ack.source_id = source_id.to_string();
-            // This migration rewinds numbering to zero, so the edge must be
-            // told the numbers it already consumed no longer mean what they
-            // did. Stamping here rather than relying on the open-time stamp
-            // below keeps the bump attached to the rewind that needs it.
+            // this migration rewinds numbering to zero, so the edge must be told the numbers it
+            // consumed no longer mean what they did.
             ack.sequence_epoch =
                 stamp_sequence_epoch(ack.sequence_epoch.max(read_epoch_floor(&epoch_floor_path)));
             write_epoch_floor(&epoch_floor_path, ack.sequence_epoch)?;
@@ -858,32 +726,22 @@ impl CloudOutbox {
         if ack.through_seq > durable_last_seq {
             bail!("cloud ack cursor is ahead of the durable outbox");
         }
-        // records written before turn summaries were bounded can never ship.
-        // regenerate them here, at the one place the log is already being read
-        // and validated, so the lane heals on start instead of needing a
-        // manual repair while the backlog grows.
+        // records written before turn summaries were bounded can never ship: regenerate them where
+        // the log is already being read and validated.
         let oversized_repairs = rebound_oversized_records(&mut records)?;
-        // auto-exposed sites used to be keyed by port alone, so two machines
-        // running the same dev port minted one shared `site` row id. The edge
-        // refuses the machine that did not get there first, and that refusal is
-        // permanent and total: it blocks the outbox cursor, so every record
-        // queued behind it, including the acknowledgements every fleet control
-        // verb waits on, can never ship. The machine goes on serving reads from
-        // what it published before the wedge while accepting no commands at
-        // all. Re-key pending auto sites onto the machine-scoped id the fixed
-        // projector emits. Acknowledged rows stay immutable; only the row's real
-        // owner could ever have published one.
+        // auto-exposed sites used to be keyed by port alone, so two machines on the same dev port
+        // minted one shared `site` row id; the edge permanently refuses the machine that lost,
+        // which blocks the cursor and every record behind it. re-key pending auto sites onto the
+        // machine-scoped id the projector now emits. acknowledged rows stay immutable.
         let legacy_auto_site_prefix = format!("site-{}-", crate::sites::AUTO_SESSION_ID);
         let mut auto_site_rekeys = Vec::new();
         for record in records
             .iter_mut()
             .filter(|record| record.seq > ack.through_seq && record.op.table() == "site")
         {
-            // key off the key, not the value: a delete carries no value, and a
-            // pending delete of the shared id wedges the cursor exactly as hard
-            // as the put does. Scope by this outbox's own source, which is
-            // always known here, rather than the row's machine_id, which a put
-            // may omit and a delete never carries at all.
+            // key off the key, not the value: a delete carries no value, and a pending delete of
+            // the shared id wedges the cursor as hard as the put. scope by this outbox's own
+            // source, since a delete never carries machine_id.
             let Some(port) = record
                 .op
                 .key()
@@ -918,12 +776,10 @@ impl CloudOutbox {
             record.encoded_len = serde_json::to_vec(&record)?.len() as u64 + 1;
             auto_site_rekeys.push(record.seq);
         }
-        // the old share projector treated every locally stored share as this
-        // machine's cloud row, including peer mirrors. collect each affected
-        // identity before filtering so a later compensating delete from the
-        // corrected projector cannot remain behind and delete the real owner's
-        // row. only pending records are eligible; the edge could never have
-        // acknowledged one of these ownership violations.
+        // the old share projector treated every locally stored share as this machine's cloud row,
+        // including peer mirrors. collect each affected identity before filtering so a later
+        // compensating delete cannot remain behind and delete the real owner's row. only pending
+        // records are eligible.
         let mut repairable_share_identities: std::collections::HashSet<String> = records
             .iter()
             .filter(|record| record.seq > ack.through_seq)
@@ -937,14 +793,10 @@ impl CloudOutbox {
                     .and_then(|_| record.op.identity().ok())
             })
             .collect();
-        // the pre-fix projector also stamped mirrored rows with this source's
-        // machine id, so their payload alone looks valid. the corrected
-        // projector follows each one with a delete after recovering the real
-        // owner. when this source has never uploaded anything, a pending share
-        // history ending in delete is an unpublished no-op. remove its whole
-        // history so the false put cannot block the compensating delete behind
-        // it. a source with any acknowledgement keeps deletes because they can
-        // target rows that really reached the edge.
+        // the old projector also stamped mirrored rows with this source's machine id. when this
+        // source has never uploaded, a pending share history ending in delete is an unpublished
+        // no-op: remove it all so the false put cannot block the compensating delete. a source with
+        // any acknowledgement keeps deletes.
         if ack.through_seq == 0 {
             let mut final_share_operations = HashMap::new();
             for record in records
@@ -989,21 +841,12 @@ impl CloudOutbox {
                 record.encoded_len = serde_json::to_vec(&record)?.len() as u64 + 1;
             }
         }
-        // The edge requires a batch to begin at ackedSeq + 1 and to carry
-        // strictly contiguous sequences (`assertCloudBatch` in
-        // server/src/cloud/batch.ts), so a gap anywhere above the cursor wedges
-        // the writer on "cloud batch does not start after the daemon
-        // acknowledgement" and the supervisor crash-loops it.
-        //
-        // A backstop for the repairs above: `read_records` already closes a
-        // gap it finds on disk, so on a healthy log this walk is a no-op.
-        // Acknowledged records keep the sequences they shipped under: the walk
-        // starts at the checkpoint and every sequence at or below the cursor is
-        // already contiguous with it, so only pending records can move, and
-        // only downward into a hole. Never renumber a sequence the edge has
-        // already applied - it treats a sequence as the durable identity of
-        // content (`batch.ts:63-69`), so reusing one for different content
-        // makes it silently apply nothing. See plans/outbox-pending-collapse.md.
+        // the edge requires a batch to start at ackedSeq + 1 with strictly contiguous sequences
+        // (`assertCloudBatch` in server/src/cloud/batch.ts), so a gap above the cursor wedges the
+        // writer. a backstop for the repairs above; on a healthy log this is a no-op. only pending
+        // records move, downward into a hole: never renumber a sequence the edge has applied, since
+        // it treats a sequence as the durable identity of content. see
+        // plans/outbox-pending-collapse.md.
         let mut resequenced_records = 0_usize;
         for (seq, record) in (checkpoint.through_seq + 1..).zip(records.iter_mut()) {
             if record.seq == seq {
@@ -1037,9 +880,8 @@ impl CloudOutbox {
                     std::mem::take(&mut checkpoint.projection),
                 )?;
             }
-            // the rewrite below replaces values in place. preserve the exact
-            // original log first and sync both the copy and its directory, so
-            // the repair remains reversible after a crash.
+            // preserve the exact original log first and sync both the copy and its directory, so
+            // the repair stays reversible after a crash.
             let backup = backup_outbox(&outbox_path)?;
             write_compacted_outbox(&outbox_path, &checkpoint, &records)?;
             if resequenced_records > 0 {
@@ -1101,10 +943,8 @@ impl CloudOutbox {
             }
         }
         let projection = projection_from_checkpoint(&checkpoint, &records)?;
-        // this sidecar was never authoritative and duplicated the entire
-        // projection on every checkpoint. remove it only after the durable
-        // checkpoint and record log have rebuilt successfully. the temp can
-        // remain after a crash during the former atomic cache replacement.
+        // this sidecar was never authoritative and duplicated the whole projection on every
+        // checkpoint; remove it only after the checkpoint and record log rebuilt successfully.
         let mut removed_legacy_projection = false;
         for path in [&legacy_projection_path, &legacy_projection_temp_path] {
             match fs::remove_file(path) {
@@ -1137,18 +977,14 @@ impl CloudOutbox {
             last_discarded: 0,
             _lock: lock,
         };
-        // An operator asks for a pending reset by dropping a marker beside the
-        // outbox, and it is consumed HERE rather than by the CLI, because the
-        // outbox is single-writer and the daemon holds that lock for its whole
-        // life. A CLI that opened the log directly would either be refused or,
-        // worse, race the daemon for the lock. Requesting it out of band and
-        // performing it inside the one legitimate writer keeps the invariant.
+        // an operator requests a pending reset by dropping a marker beside the outbox, and it is
+        // consumed here, not by the CLI: the daemon holds the single-writer lock for its whole
+        // life.
         let reset_marker = outbox.outbox_path.with_extension("reset-pending");
         let mut reset_performed = false;
         if reset_marker.exists() {
             let outcome = outbox.reset_pending()?;
-            // remove only after the rewrite is durable, so a crash mid-reset
-            // replays it rather than skipping it.
+            // remove only after the rewrite is durable, so a crash mid-reset replays it.
             fs::remove_file(&reset_marker)
                 .with_context(|| format!("clear reset marker {}", reset_marker.display()))?;
             tracing::warn!(
@@ -1161,33 +997,23 @@ impl CloudOutbox {
             );
             reset_performed = true;
         }
-        // Same out-of-band request, same single-writer reason. This one forces
-        // a fresh epoch WITHOUT discarding anything: the recovery for a source
-        // whose numbering the edge has already consumed but whose content it
-        // never stored.
-        // A fresh epoch stamped above means the edge will restart this source's
-        // cursor, so the memory of what was already shipped describes rows the
-        // edge is about to forget. Clearing it is what makes the rows lost
-        // during a silent window get re-projected rather than deduplicated away.
+        // same out-of-band request and single-writer reason. forces a fresh epoch without
+        // discarding anything: the recovery for a source whose numbering the edge consumed but
+        // whose content it never stored. a fresh epoch means the edge restarts this source's
+        // cursor, so the memory of what was shipped describes rows the edge is about to forget;
+        // clearing it makes rows lost during a silent window re-project rather than dedupe away.
         if stamped_fresh_epoch && !reset_performed {
             outbox.drop_previous_generation()?;
         }
-        // Remove pending rows this machine cannot publish, keeping the rest.
-        // Ownership comes from the durable session records, which are the same
-        // authority the writer now uses when it decides what to project, and
-        // NOT from the local Zero projection: the bug that produced these rows
-        // was the projection branding another machine's session as this one's,
-        // so asking it would agree with the bug.
+        // remove pending rows this machine cannot publish, keeping the rest. ownership comes from
+        // the durable session records, not the local Zero projection: the bug that produced these
+        // rows was the projection branding another machine's session as this one's.
         let drop_marker = outbox.outbox_path.with_extension("drop-unowned");
         if drop_marker.exists() {
-            // Read the records tolerantly and one at a time. `list_records_durable`
-            // is all-or-nothing and a single unreadable file fails the whole walk:
-            // there is a 0-byte session record in this fleet's state directory
-            // right now, and taking the error as an empty set would clear the
-            // marker having dropped nothing while reporting success. A record this
-            // cannot read leaves that session's ownership UNKNOWN, and unknown
-            // ownership keeps the row. Only a session positively proven to belong
-            // to another machine is dropped.
+            // read records tolerantly, one at a time: `list_records_durable` is all-or-nothing and
+            // one unreadable file would fail the walk. a record it cannot read leaves ownership
+            // unknown, and unknown keeps the row; only a session proven to belong to another
+            // machine is dropped.
             let mut unowned: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut unreadable = 0usize;
             let mut session_dirs = vec![root.join("sessions")];
@@ -1219,9 +1045,8 @@ impl CloudOutbox {
                     }
                 }
             }
-            // the coordinator id belongs to the network host, so on a participant
-            // any row under it is a duplicate the edge refuses, whatever the local
-            // record claims.
+            // the coordinator id belongs to the network host, so on a participant any row under it
+            // is a duplicate the edge refuses, whatever the local record claims.
             if root.join("network.json").exists() {
                 unowned.insert("coordinator".to_string());
             }
@@ -1275,54 +1100,30 @@ impl CloudOutbox {
         Ok(outbox)
     }
 
-    /// Drop pending rows the edge would refuse as not owned by this
-    /// source, plus child inserts whose parent session is retired. One such
-    /// row crash-loops the writer and freezes the projection. Ownership here
-    /// is the machine_id on the pending op itself, not the durable session
-    /// file: those files can still name this machine after a row was branded,
-    /// which is how drop-unowned missed the poison row.
-    ///
-    /// A retired parent is a session whose last retained session-table op is
-    /// a delete: the edge has applied (or will apply, earlier in this same
-    /// queue) the parent delete, so a child insert for it fails the
-    /// parent-session ownership proof and the whole batch is refused. Child
-    /// deletes for retired parents are kept: the edge explicitly accepts a
-    /// delete whose session row is already absent, so those drain on their own.
-    ///
-    /// A reordered parent is the shape retirement misses: the edge provably
-    /// lacks the session (an acknowledged dismiss that already landed) while
-    /// a session put for it sits LATER in the pending queue than a child
-    /// insert (a dismiss, then a summarizer backfill, then a reconcile
-    /// re-projection, as alpha-32 showed with `summary_chunk m14875:1`
-    /// wedging the writer 8,834 times). Nothing here is unowned and nothing
-    /// is retired, so without this trigger the poison batch is served
-    /// forever. Running the retain re-sorts every session put first, which
-    /// covers the child in its batch with zero rows dropped; the trigger is
-    /// one-shot because after the sort no child precedes its put.
-    ///
-    /// "The edge lacks the session" is read compaction-durably: retained
-    /// acknowledged records where they survive, else the checkpoint
-    /// projection, whose entries compaction removes on delete and keeps on
-    /// put. A session absent from both had its dismiss compacted away or was
-    /// never published; the edge holds neither, so a child of one still
-    /// needs its put re-sorted ahead of it. Coverage itself is positional:
-    /// the last pending session op before the child must be a put, since a
-    /// pending delete lands first no matter what precedes it.
-    ///
-    /// edge state can disagree with local ownership after a move. those
-    /// rows are handled by the existing writer-to-daemon refusal feedback
-    /// in `drop_refused_sessions`, using the exact session identity.
+    /// drop pending rows the edge would refuse as not owned by this source, plus child inserts
+    /// whose parent session is retired; one such row crash-loops the writer. ownership is the
+    /// machine_id on the pending op itself, not the durable session file, which can still name this
+    /// machine after a row was branded.
+    /// a retired parent is a session whose last retained session-table op is a delete: a child
+    /// insert for it fails the parent-session ownership proof and the whole batch is refused. child
+    /// deletes for retired parents are kept: the edge accepts a delete whose session row is absent.
+    /// a reordered parent is the shape retirement misses: the edge lacks the session while a
+    /// session put sits later in the queue than a child insert. running the retain re-sorts every
+    /// session put first, covering the child with zero rows dropped; one-shot, since after the sort
+    /// no child precedes its put. "the edge lacks the session" is read compaction-durably: retained
+    /// acknowledged records, else the checkpoint projection. coverage is positional: the last
+    /// pending session op before the child must be a put.
+    /// edge state can disagree with local ownership after a move; those rows are handled by
+    /// `drop_refused_sessions`.
     pub fn drop_unpublishable_pending(&mut self) -> Result<usize> {
         let unowned = self.unowned_pending_session_rows("session");
         let unowned_rosters = self.unowned_pending_session_rows("session_roster");
-        // scan retained history, not just the pending tail: a delete the edge
-        // already acknowledged removed the parent too.
+        // scan retained history, not just the pending tail: a delete the edge already acknowledged
+        // removed the parent too.
         let mut last_session_put: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
-        // for the reorder trigger below: per session, whether the last
-        // ACKNOWLEDGED session op is a put, and the newest pending session
-        // put. collected in this same pass so the drain loop pays no extra
-        // full scan.
+        // for the reorder trigger below, collected in this same pass so the drain loop pays no
+        // extra full scan.
         let mut last_acked_put: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
         let mut pending_put_max: std::collections::HashMap<String, u64> =
@@ -1354,26 +1155,14 @@ impl CloudOutbox {
             .filter(|(_, is_put)| !is_put)
             .map(|(id, _)| id)
             .collect();
-        // a child insert the edge would refuse, yet no drop set catches.
-        // coverage is positional: the child ships in some batch, covered only
-        // by a session put in that same batch or an earlier one, or by a
-        // session row the edge already stores. in queue order that means the
-        // last session op before the child must be a put — an earlier put
-        // followed by a pending delete does NOT cover, the delete lands
-        // first — else the acknowledged state must still hold the session.
-        // when neither covers it but a later pending put would after a
-        // re-sort, run the retain: its session-first sort covers the child
-        // with zero rows dropped. fires at most once per wedge: after the
-        // sort every pending put precedes every pending child. a rescuing
-        // put that would have shared the child's batch anyway makes this one
-        // harmless reorder: the batch row limit is supplied per request by
-        // the writer, so the daemon cannot predict boundaries and firing is
-        // the safe side of unknowable.
-        //
-        // `record.op`, not `expanded_op`: turn-summary expansion only
-        // rewrites summary_json, so table, key, put-vs-delete and session_id
-        // are identical either way, and this pass skips a clone plus a JSON
-        // parse per compacted turn on every drain.
+        // a child insert the edge would refuse, yet no drop set catches. it is covered only by a
+        // session put in the same or an earlier batch, or by a row the edge stores; in queue order
+        // the last session op before the child must be a put (a pending delete lands first). when
+        // neither covers it but a later pending put would after a re-sort, run the retain. fires at
+        // most once per wedge. firing is the safe side when the writer's per-request row limit
+        // makes batch boundaries unpredictable. `record.op`, not `expanded_op`: turn-summary
+        // expansion only rewrites summary_json, so skipping the clone and parse per compacted turn
+        // is safe.
         let mut pending_last_is_put: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
         let mut reorder_sessions: Vec<String> = Vec::new();
@@ -1395,8 +1184,6 @@ impl CloudOutbox {
             };
             let covered = match pending_last_is_put.get(session_id) {
                 Some(is_put) => *is_put,
-                // no pending session op precedes the child: covered only if
-                // the edge still stores the session row.
                 None => {
                     if let Some(is_put) = last_acked_put.get(session_id) {
                         *is_put
@@ -1416,8 +1203,8 @@ impl CloudOutbox {
             }
         }
         let keep = |op: &CloudRowOp| {
-            // the roster owns itself through machine_id, even if its session
-            // copy differs or is absent. it does not need a live parent.
+            // the roster owns itself through machine_id, even if its session copy differs or is
+            // absent.
             if op.table() == "session_roster" {
                 return op
                     .key()
@@ -1440,18 +1227,15 @@ impl CloudOutbox {
             }
             !(retired.contains(id) && op.value().is_some())
         };
-        // `retired` holds every session whose retained history ends in a
-        // delete, pending children or not, so it is non-empty after any session
-        // delete. the retain below backs up and rewrites the whole log and opens
-        // a sequence epoch, so run it only when it drops or re-sorts something.
+        // `retired` is non-empty after any session delete, and the retain below backs up, rewrites
+        // the whole log and opens an epoch: run it only when it drops or re-sorts something.
         let drops_any = self
             .records
             .iter()
             .filter(|row| row.seq > self.ack.through_seq)
             .any(|row| {
-                // a foreign put a later owned put supersedes passes `keep`, yet
-                // the edge refuses the batch carrying it: the coalescing retain
-                // must still run.
+                // a foreign put that a later owned put supersedes passes `keep`, yet the edge
+                // refuses the batch carrying it: the coalescing retain must still run.
                 !keep(&row.op)
                     || (matches!(row.op.table(), "session" | "session_roster")
                         && row
@@ -1491,8 +1275,7 @@ impl CloudOutbox {
         Ok(outcome.dropped)
     }
 
-    /// apply the same direct ownership proof to sessions and rosters. retained
-    /// puts and the acknowledged checkpoint preserve legitimate move deletes.
+    /// retained puts and the acknowledged checkpoint preserve legitimate move deletes.
     fn unowned_pending_session_rows(&self, table: &str) -> std::collections::HashSet<String> {
         let mut owners = std::collections::HashMap::new();
         for record in self.records.iter() {
@@ -1510,8 +1293,8 @@ impl CloudOutbox {
             }
         }
 
-        // the latest pending op per identity decides, matching the coalescing
-        // in `retain_pending`: a later owned put corrects an earlier foreign one.
+        // the latest pending op per identity decides, matching `retain_pending`: a later owned put
+        // corrects an earlier foreign one.
         let mut unowned = std::collections::HashSet::new();
         for record in self
             .records
@@ -1532,9 +1315,9 @@ impl CloudOutbox {
             {
                 machine_id != self.source_id
             } else {
-                // a row the edge acknowledged from this source is this
-                // source's to delete, whatever the id prefix says: a failed
-                // move's target hands back the row its import published.
+                // a row the edge acknowledged from this source is this source's to delete, whatever
+                // the id prefix says: a failed move's target hands back the row its import
+                // published.
                 match owners.get(id).map(String::as_str).or_else(|| {
                     self.checkpoint_session_row(table, id)
                         .and_then(|value| value.get("machine_id"))
@@ -1553,16 +1336,11 @@ impl CloudOutbox {
         unowned
     }
 
-    /// Drop the pending rows the edge just refused for ownership, and nothing
-    /// else. The edge names the sessions it still holds under another source;
-    /// every pending row that proves ownership through one of them — its
-    /// session and roster puts and deletes, its timeline puts, and its timeline deletes
-    /// resolved through the projection — is unpublishable by this source, and
-    /// keeping any one of them serves the same refused batch forever.
-    ///
-    /// A report that matches nothing pending drops nothing and, unlike the
-    /// other retains, opens no new sequence epoch: a stale or duplicate
-    /// report must not churn the edge cursor.
+    /// drop the pending rows the edge just refused for ownership, and nothing else. the edge names
+    /// the sessions it holds under another source; every pending row that proves ownership through
+    /// one of them is unpublishable and would serve the same refused batch forever. a report
+    /// matching nothing drops nothing and opens no epoch, so a stale or duplicate report cannot
+    /// churn the edge cursor.
     pub fn drop_refused_sessions(
         &mut self,
         source_id: &str,
@@ -1579,9 +1357,8 @@ impl CloudOutbox {
         if refused.is_empty() {
             return Ok(0);
         }
-        // a pending delete has already erased its value from the current
-        // projection. resolve its session from the acknowledged checkpoint
-        // and the last put in the retained log instead.
+        // a pending delete has already erased its value from the projection: resolve its session
+        // from the acknowledged checkpoint and the last put in the retained log.
         let pending_child_deletes: std::collections::HashSet<String> = self
             .records
             .iter()
@@ -1660,29 +1437,20 @@ impl CloudOutbox {
         Ok(outcome.dropped)
     }
 
-    /// Whether the compaction-durable checkpoint still holds a session row.
-    ///
-    /// Compaction folds acknowledged records into the checkpoint with deletes
-    /// removing the entry and puts keeping it, so a valued entry means the
-    /// last compacted op was a put and the edge stores the row. Absent means
-    /// the last compacted op was a delete — or the session was never
-    /// published — and the edge holds nothing either way. Callers prefer
-    /// retained acknowledged records where they survive; this answers for the
-    /// compacted past they no longer cover.
+    /// a valued checkpoint entry means the last compacted op was a put and the edge stores the row;
+    /// absent means the last was a delete or it was never published. callers prefer retained
+    /// acknowledged records where they survive.
     fn checkpoint_holds_session(&self, session_id: &str) -> bool {
         self.checkpoint_session(session_id).is_some()
     }
 
-    /// The session row the edge acknowledged from this source, if it still
-    /// holds one.
     fn checkpoint_session(&self, session_id: &str) -> Option<&CloudValue> {
         self.checkpoint_session_row("session", session_id)
     }
 
     fn checkpoint_session_row(&self, table: &str, session_id: &str) -> Option<&CloudValue> {
-        // reuse the one identity formatter rather than hand-rolling
-        // `session:{"id":...}`: if the session key ever becomes composite,
-        // this keeps matching instead of silently missing every session.
+        // reuse the one identity formatter: if the session key ever becomes composite this keeps
+        // matching.
         let key = CloudKey::from([("id".to_string(), Value::String(session_id.to_string()))]);
         let identity = CloudRowOp::del(table, key)
             .and_then(|op| op.identity())
@@ -1695,9 +1463,8 @@ impl CloudOutbox {
             .as_deref()
     }
 
-    /// append a changed logical row exactly once per observed projection. the
-    /// projection index is rebuilt from the fsynced JSONL on restart, so a
-    /// crash between the append and the next open cannot duplicate the row.
+    /// the projection index is rebuilt from the fsynced JSONL on restart, so a crash between the
+    /// append and the next open cannot duplicate the row.
     pub fn append(&mut self, op: CloudRowOp) -> Result<Option<u64>> {
         Ok(self.append_batch(vec![op])?.into_iter().next())
     }
@@ -1746,22 +1513,14 @@ impl CloudOutbox {
         Ok((projected, record))
     }
 
-    /// Append a projection tick with one JSONL sync.
-    ///
-    /// Deduplication advances through the staged projection in input order, so
-    /// repeated identities in a batch have the same final state as individual
-    /// appends. The JSONL is durable before in-memory state moves.
-    ///
-    /// the fsynced JSONL is the only projection authority. `open` rebuilds the
-    /// in-memory index from its checkpoint and records, so an additional
-    /// projection metadata write bought no durability. It cost a full
-    /// re-serialization of the entire projection per appended row, which is
-    /// O(total state) work to record one row: with a 20 MB projection and a
-    /// backlog draining at ~430 rows/min it held a core at 100%.
+    /// append a projection tick with one JSONL sync. deduplication advances through the staged
+    /// projection in input order, so repeated identities in a batch end in the same state as
+    /// individual appends. the fsynced JSONL is the only projection authority: `open` rebuilds the
+    /// index from it, and an extra projection metadata write re-serialized the whole projection per
+    /// appended row (a core at 100%).
     pub fn append_batch(&mut self, ops: Vec<CloudRowOp>) -> Result<Vec<u64>> {
-        // stage only identities changed by this input. Looking in the overlay
-        // first preserves ordered dedupe when one batch names the same row more
-        // than once, without copying every unrelated projected row.
+        // stage only identities changed by this input; looking in the overlay first preserves
+        // ordered dedupe without copying unrelated rows.
         let mut staged = BTreeMap::new();
         let mut records = Vec::new();
         let mut seq = self
@@ -1770,11 +1529,9 @@ impl CloudOutbox {
             .map(|row| row.seq + 1)
             .unwrap_or(self.checkpoint.through_seq + 1);
 
-        // the one fence every session writer ends at. a writer that checked
-        // its session before a release or finalize landed is refused here,
-        // under the append lock, instead of queueing a put the edge would
-        // refuse against the other machine's row. nothing is written for a
-        // refused batch.
+        // the one fence every session writer ends at: a writer that checked its session before a
+        // release or finalize landed is refused here, under the append lock, instead of queueing a
+        // put the edge would refuse. nothing is written for a refused batch.
         let mut checked = std::collections::HashMap::new();
         for op in &ops {
             if let Some(id) = session_put_owner(op)
@@ -1949,9 +1706,8 @@ impl CloudOutbox {
                 self.append(CloudRowOp::del(table, key)?)?;
             }
         }
-        // roster rows key by the session id, so the same stale set drops them.
-        // they move with their session or not at all: a roster row without its
-        // session is undiscoverable, and the edge refuses neither half alone.
+        // roster rows key by session id, so the same stale set drops them. they move with their
+        // session or not at all: a roster row without its session is undiscoverable.
         let roster_values: std::collections::HashMap<String, (CloudKey, Arc<CloudValue>)> = self
             .projection
             .entries
@@ -1980,9 +1736,8 @@ impl CloudOutbox {
                 self.append(CloudRowOp::del("session", key)?)?;
                 continue;
             }
-            // a session mid-move keeps even its exited mark local: the edge
-            // still holds the other side's row, so any write as this machine
-            // is refused and wedges the writer.
+            // a session mid-move keeps even its exited mark local: the edge still holds the other
+            // side's row, so any write as this machine is refused and wedges the writer.
             if value.get("machine_id").and_then(Value::as_str) == Some(self_machine)
                 && (value.get("exited_at_ms").is_none_or(Value::is_null)
                     || value.get("live") != Some(&Value::Bool(false)))
@@ -1993,21 +1748,16 @@ impl CloudOutbox {
                     ("state".into(), Value::String("exited".into())),
                     ("live".into(), Value::Bool(false)),
                 ]);
-                // repair old live flags without changing the recorded exit time.
                 if value.get("exited_at_ms").is_none_or(Value::is_null) {
                     patch.insert("exited_at_ms".into(), Value::from(now_ms));
                     patch.insert("last_state_change_ms".into(), Value::from(now_ms));
                 }
                 self.patch_row("session", key, patch)?;
-                // the roster follows its session's accepted authority: the
-                // same mark, on its scalars and inside its blob. the exit
-                // timestamp lives in the metadata, repaired under the same
-                // rule, so the two rows agree on when the session ended.
+                // the roster follows its session's accepted authority: the same mark, on its
+                // scalars and inside its blob, with the same exit timestamp.
                 if let Some((roster_key, roster_value)) = roster_values.get(&id)
                     && roster_value.get("machine_id").and_then(Value::as_str) == Some(self_machine)
                 {
-                    // repair rule matches the session mark: a missing exit
-                    // timestamp is stamped now, a recorded one is preserved.
                     let repaired_exit = roster_value
                         .get("metadata")
                         .and_then(|metadata| metadata.get("exited_at_ms"))
@@ -2035,11 +1785,9 @@ impl CloudOutbox {
         Ok(())
     }
 
-    /// Delete the timeline of sessions that exited before `cutoff_ms`, and the
-    /// session row itself, with every child row, for sessions that exited
-    /// before `session_cutoff_ms`. Children go first, as in
-    /// [`Self::reconcile_sessions`], so no child is ever left without its
-    /// session.
+    /// delete the timeline of sessions exited before `cutoff_ms`, and the session row with every
+    /// child row for those exited before `session_cutoff_ms`. children go first, as in
+    /// [`Self::reconcile_sessions`], so no child is left without its session.
     pub fn prune_exited_history(
         &mut self,
         cutoff_ms: u64,
@@ -2062,10 +1810,9 @@ impl CloudOutbox {
             let Some(id) = entry.key.values().next().and_then(Value::as_str) else {
                 continue;
             };
-            // a session mid-move is pruned from neither its timeline nor
-            // itself: a delete the edge refuses wedges the writer exactly
-            // like a refused put. kept sessions (parked agents' latest) stay
-            // readable past the window, timelines included.
+            // a session mid-move is pruned from neither its timeline nor itself: a delete the edge
+            // refuses wedges the writer like a refused put. kept sessions (parked agents' latest)
+            // stay readable past the window.
             if keep_session_ids.contains(id) {
                 continue;
             }
@@ -2105,8 +1852,7 @@ impl CloudOutbox {
         for (_, key) in &expired {
             deletions.push(CloudRowOp::del("session", key.clone())?);
         }
-        // the roster retires with its session: same expired set, same batch,
-        // so the edge never holds a roster row for a session it dropped.
+        // the roster retires with its session: same expired set, same batch.
         let expired_roster_keys: Vec<CloudKey> = self
             .projection
             .entries
@@ -2182,43 +1928,18 @@ impl CloudOutbox {
         Ok(self.batch_from_rows(rows))
     }
 
-    /// Which generation of this source's sequence numbering the log is on.
-    ///
-    /// A sequence number only identifies content within one epoch. Every path
-    /// that rewinds numbering — discarding the pending queue, or the legacy ack
-    /// migration — must bump this through [`CloudOutbox::rewind_sequence_epoch`],
-    /// because the edge dedupes by sequence and cannot otherwise tell content it
-    /// has already applied from different content reusing those numbers. It
-    /// answered the second case as "already seen, success" and dropped it, which
-    /// is how a healthy-looking fleet went dark for a day.
-    /// Start a new generation of sequence numbering, because the old one is
-    /// about to be reused for different content.
-    ///
-    /// Persisted BEFORE the rewind it authorizes, so a crash in between leaves
-    /// an epoch the edge has not seen rather than reused numbers it cannot
-    /// distinguish. A spare epoch costs one cursor reset; a reused one costs
-    /// silent history loss.
-    /// Drop everything that belonged to the previous numbering generation:
-    /// the memory of what was shipped, AND the queue still numbered for it.
-    ///
-    /// Clearing only the memory is what took the fleet down. A machine that ran
-    /// through a silent window has session rows that were enqueued,
-    /// "acknowledged" by an edge that stored nothing, and compacted away, while
-    /// the message rows for those sessions stayed queued. Carry that queue into
-    /// a new generation and the edge is handed message rows whose owning
-    /// session it has never seen and which no longer exist anywhere, so
-    /// `assertRowsOwned` refuses every batch and the writer crash-loops until
-    /// its budget trips. Two machines reached that state.
-    ///
-    /// Those orphaned rows are DELIBERATELY dropped and this is not data loss.
-    /// Their sessions exited longer ago than `EXITED_HISTORY_RETENTION_MS`, so
-    /// nothing re-projects the session rows that would authorise them, and the
-    /// edge could never have accepted them under any epoch. Restoring them is
-    /// not a fix, it is a re-break -- do not "repair" this by keeping the queue.
-    ///
-    /// What replaces them is a re-projection from durable state, which the
-    /// reconcile tick performs for live sessions, newest first, upserting each
-    /// session row before mirroring its messages so ownership always resolves.
+    /// drop everything that belonged to the previous numbering generation: the memory of what was
+    /// shipped, and the queue still numbered for it. every path that rewinds numbering must bump
+    /// the epoch through [`CloudOutbox::rewind_sequence_epoch`]: the edge dedupes by sequence and
+    /// answers different content reusing numbers as "already seen, success". the epoch is persisted
+    /// before the rewind it authorizes, so a crash leaves an unseen epoch rather than reused
+    /// numbers.
+    /// clearing only the memory is not enough: queued message rows for sessions the edge never
+    /// stored would make `assertRowsOwned` refuse every batch and crash-loop the writer. those
+    /// orphaned rows are deliberately dropped, not lost: their sessions exited past
+    /// `EXITED_HISTORY_RETENTION_MS`, so nothing re-projects the session rows that would authorise
+    /// them. do not repair this by keeping the queue. the reconcile tick re-projects live sessions
+    /// newest first, upserting each session before its messages.
     fn drop_previous_generation(&mut self) -> Result<usize> {
         let through_seq = self.ack.through_seq;
         let discarded = self
@@ -2236,10 +1957,9 @@ impl CloudOutbox {
     }
 
     fn open_sequence_epoch(&mut self) -> Result<u64> {
-        // A rewind restarts the edge's cursor for this machine, so anything a
-        // caller remembers having already published is no longer true. Bump the
-        // generation before the epoch changes so a suppressor keyed on it
-        // republishes rather than skipping rows the edge no longer holds.
+        // a rewind restarts the edge's cursor, so anything a caller remembers having published is
+        // no longer true: bump the generation before the epoch changes so a suppressor keyed on it
+        // republishes.
         SEQUENCE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         let floor = self
             .ack
@@ -2257,12 +1977,9 @@ impl CloudOutbox {
         Ok(epoch)
     }
 
-    /// The last sequence the log holds, acknowledged or not.
-    ///
-    /// `head_seq() - ack.through_seq` is the pending depth, which is what tells
-    /// a drain loop whether it is recovering a backlog or merely idling. The
-    /// writer cannot infer that from a batch: a short batch means "no more
-    /// rows" and "the byte cap cut this one short" equally.
+    /// `head_seq() - ack.through_seq` is the pending depth: it tells a drain loop whether it is
+    /// recovering a backlog or idling, which a short batch cannot (it means "no more rows" and "the
+    /// byte cap cut it short" equally).
     pub fn head_seq(&self) -> u64 {
         self.records
             .last()
@@ -2297,10 +2014,8 @@ impl CloudOutbox {
         if source_id != self.source_id {
             bail!("cloud acknowledgement source identity mismatch");
         }
-        // An acknowledgement is only meaningful for the numbering it was issued
-        // under. A rotation between the batch and its acknowledgement makes this
-        // stale, and applying it would advance the cursor over rows that were
-        // never sent under the current epoch.
+        // an acknowledgement is only meaningful for the numbering it was issued under: applying a
+        // stale one would advance the cursor over rows never sent under the current epoch.
         if sequence_epoch != self.ack.sequence_epoch {
             bail!(
                 "cloud acknowledgement is for sequence epoch {sequence_epoch}, but this source \
@@ -2338,28 +2053,14 @@ impl CloudOutbox {
         })
     }
 
-    /// Move the cursor BACK to a sequence the edge reports it actually holds,
-    /// so the rows between there and the local cursor ship again.
-    ///
-    /// The edge is authoritative for what it durably kept, and it can hold less
-    /// than it acknowledged: `acknowledge` above advances this cursor on the
-    /// strength of a mutation result, and nothing afterwards re-reads the edge
-    /// to confirm the write survived. When it does not, the two cursors part
-    /// and every later batch is refused as a gap, because the edge only accepts
-    /// a batch starting at its own cursor + 1.
-    ///
-    /// Recovering that by rotating the sequence epoch works but is lossy: the
-    /// rotation discards the whole pending queue to restart numbering, and on
-    /// 2026-08-14 that queue held about 60,000 rows. Rewinding instead re-sends
-    /// exactly the disputed range, whose rows are unchanged content under
-    /// unchanged sequence numbers, so the edge applies them as it would have
-    /// the first time.
-    ///
-    /// Refused unless the rows are all still here to send. Below the checkpoint
-    /// they have been compacted away, and pretending to rewind there would
-    /// advance the cursor over content the edge never receives — the silent
-    /// drop this whole mechanism exists to prevent. A caller that hits that
-    /// refusal still has `rotate-sequence-epoch`.
+    /// move the cursor back to a sequence the edge reports it holds, so the rows between there and
+    /// the local cursor ship again. the edge can hold less than it acknowledged (`acknowledge`
+    /// advances on a mutation result and nothing re-reads the edge), after which every batch is
+    /// refused as a gap. rotating the epoch recovers that but discards the whole pending queue;
+    /// rewinding re-sends exactly the disputed range under unchanged numbers. refused unless the
+    /// rows are all still here: below the checkpoint they were compacted away, and rewinding there
+    /// would advance the cursor over content the edge never receives. such a caller still has
+    /// `rotate-sequence-epoch`.
     pub fn rewind_acknowledgement(
         &mut self,
         source_id: &str,
@@ -2447,84 +2148,42 @@ impl CloudOutbox {
             }
         }
         if let Err(error) = self.compact_acknowledged() {
-            // the acknowledgement is already durable. a failed atomic
-            // compaction leaves the prior JSONL intact and must not make the
-            // sidecar retry from a cursor the daemon has advanced. open calls
-            // this gate too, so a restart retries a due compaction.
+            // the acknowledgement is already durable: a failed atomic compaction leaves the prior
+            // JSONL intact and must not make the sidecar retry from a cursor the daemon has
+            // advanced. open calls this gate too, so a restart retries a due compaction.
             tracing::warn!("cloud outbox compaction deferred: {error:#}");
         }
     }
 
-    /// Discard every unacknowledged record and rewind the projection to the
-    /// state the edge actually holds, so the next rebuild re-projects current
-    /// state from scratch.
-    ///
-    /// This is a recovery path for a log whose PENDING region cannot ship and
-    /// cannot be repaired in place — rows ordered so the edge refuses them, for
-    /// instance, where the only fix is to stop replaying that history and
-    /// project current state again.
-    ///
-    /// Two properties make it safe, and both must hold or this loses data
-    /// silently:
-    ///
-    /// * The projection is rewound with the records, not left alone.
-    ///   `append_batch` skips an append whose identity already carries the same
-    ///   checksum in `projection.entries`, so dropping records while keeping
-    ///   the projection makes a rebuild re-emit NOTHING and the dropped content
-    ///   is gone with no error.
-    /// * Only records ABOVE the acknowledged cursor are dropped, and the
-    ///   checkpoint stays at that cursor. The edge treats a sequence as the
-    ///   durable identity of content, so the rows appended afterwards start at
-    ///   `ack + 1` — exactly where the edge expects them — carrying content it
-    ///   has never seen under those numbers.
-    ///
-    /// The discarded rows are a projection of durable local state, not the only
-    /// copy: `sync::bootstrap::rebuild` re-enumerates every durable session and
-    /// its event log. The cost is the cloud mirror missing anything that is
-    /// never written again.
-    /// Remove pending records this source cannot publish, keeping every other
-    /// queued row.
-    ///
-    /// `reset_pending` is the blunt version of this: it discards the whole
-    /// unacknowledged tail, which also throws away timeline history for
-    /// sessions whose window has passed. This keeps that history and removes
-    /// only what the edge is right to refuse.
-    ///
-    /// Renumbering is not optional, and it is why this opens an epoch. The
-    /// edge requires a batch to be contiguous and to start exactly at its
-    /// cursor + 1, so simply omitting a record leaves a gap that is refused as
-    /// `cloud batch rows are not contiguous` before it is ever sent. A fresh
-    /// epoch tells the edge these sequence numbers describe a new generation
-    /// and makes it restart its cursor for this source.
-    ///
-    /// Every removal is logged with its identity. A row that vanishes without
-    /// a record of what it was is indistinguishable from data loss.
+    /// `reset_pending`: discard every unacknowledged record and rewind the projection to the state
+    /// the edge holds, so the next rebuild re-projects current state. a recovery path for a pending
+    /// region that cannot ship or be repaired in place. the projection is rewound with the records
+    /// (`append_batch` skips an identity whose checksum is already in `projection.entries`, so
+    /// keeping it would make a rebuild re-emit nothing), and only records above the acknowledged
+    /// cursor are dropped, so the rows appended afterwards start at `ack + 1`, carrying content the
+    /// edge never saw under those numbers. the discarded rows are a projection of durable state:
+    /// `sync::bootstrap::rebuild` re-enumerates every durable session and event log.
+    /// `retain_pending`: remove pending records this source cannot publish, keeping every other
+    /// queued row, unlike `reset_pending`, which also throws away timeline history past its window.
+    /// renumbering is required and opens an epoch: the edge needs a contiguous batch starting at
+    /// its cursor + 1, so omitting a record leaves a gap refused as `cloud batch rows are not
+    /// contiguous`. every removal is logged with its identity.
     pub fn retain_pending(
         &mut self,
         keep: impl Fn(&CloudRowOp) -> bool,
     ) -> Result<RetainPendingOutcome> {
         let through_seq = self.ack.through_seq;
         let backup = backup_outbox(&self.outbox_path)?;
-        // Opened before the rewrite for the same reason the reset does it: a
-        // crash in between must spend an epoch rather than reuse numbers.
+        // opened before the rewrite: a crash in between must spend an epoch rather than reuse
+        // numbers.
         let epoch = self.open_sequence_epoch()?;
 
-        // Collapse superseded writes to the last op per identity, then drop the
-        // unpublishable ones.
-        //
-        // Collapsing is content-preserving, not a sample. The edge applies a
-        // put as an upsert, so its stored state after replaying every queued
-        // write is exactly the last write per identity; the intermediate values
-        // were never retained there and replaying them changes nothing. It
-        // matters because the edge charges ONE SPEND UNIT PER ROW against a
-        // 100,000/day budget, and this queue is 28 superseded writes per
-        // identity: sending it verbatim spends 84% of a day's writes to reach
-        // state that ~3% reproduces exactly, and exhausting that budget stalls
-        // every cloud write, the phone's included, until midnight UTC.
-        //
-        // This is only sound because no producer emits a partial row any more.
-        // While one did, an earlier put could carry a column a later put
-        // omitted, and keeping only the last would have lost it.
+        // collapse superseded writes to the last op per identity, then drop the unpublishable ones.
+        // collapsing is content-preserving: the edge applies a put as an upsert, so its state after
+        // replaying every queued write is the last write per identity. it matters because the edge
+        // charges one spend unit per row against a 100,000/day budget, and exhausting it stalls
+        // every cloud write until midnight UTC. sound only because no producer emits a partial row
+        // any more.
         let mut last_by_identity: std::collections::HashMap<String, (u64, CloudRowOp)> =
             std::collections::HashMap::new();
         let mut unencodable = Vec::new();
@@ -2533,8 +2192,8 @@ impl CloudOutbox {
                 Ok(identity) => {
                     last_by_identity.insert(identity, (record.seq, record.op.clone()));
                 }
-                // An op whose identity will not serialize cannot be collapsed
-                // safely, so it is kept as-is rather than silently discarded.
+                // an op whose identity will not serialize cannot be collapsed safely, so it is kept
+                // as-is.
                 Err(_) => unencodable.push((record.seq, record.op.clone())),
             }
         }
@@ -2544,11 +2203,10 @@ impl CloudOutbox {
 
         let mut surviving: Vec<(u64, CloudRowOp)> =
             last_by_identity.into_values().chain(unencodable).collect();
-        // A session row must not land in a later batch than rows that prove
-        // their ownership through it: the edge resolves a session-owned row's
-        // owner from the session rows in the SAME batch, falling back to what
-        // it already stores. Ordering every session put first keeps that
-        // resolvable no matter where the batch boundaries fall.
+        // a session row must not land in a later batch than rows that prove ownership through it:
+        // the edge resolves a session-owned row's owner from session rows in the same batch,
+        // falling back to what it stores. ordering every session put first keeps that resolvable at
+        // any batch boundary.
         surviving.sort_by_key(|(seq, op)| {
             let session_first = !(op.table() == "session" && op.value().is_some());
             (session_first, *seq)
@@ -2572,10 +2230,8 @@ impl CloudOutbox {
              value for each identity"
         );
 
-        // The checkpoint must describe state through the ACKNOWLEDGED cursor,
-        // which is what the edge actually holds. `self.projection` also has
-        // every pending record applied, so using it would claim the edge
-        // already stores rows that have not been sent.
+        // the checkpoint must describe state through the acknowledged cursor, which is what the
+        // edge holds; `self.projection` also has every pending record applied.
         let mut acknowledged = self.checkpoint.projection.clone();
         for record in self.records.iter().filter(|r| r.seq <= through_seq) {
             apply_projection_record(&mut acknowledged, record, false)?;
@@ -2607,13 +2263,10 @@ impl CloudOutbox {
 
     pub fn reset_pending(&mut self) -> Result<ResetPendingOutcome> {
         let through_seq = self.ack.through_seq;
-        // A sequence rewind has to forget the prior projection because an old
-        // acknowledgement is not proof that the edge stored that row. Timeline
-        // bodies are the exception we must remember long enough to remove:
-        // current writers no longer publish them, so a rebuild cannot replace
-        // the old rows with anything that would let reconciliation discover
-        // them again. Queue their exact keys as deletes in the new generation
-        // before the old projection is discarded.
+        // a rewind forgets the prior projection because an old acknowledgement is not proof the
+        // edge stored the row. timeline bodies are the exception: current writers no longer publish
+        // them, so a rebuild cannot rediscover the old rows. queue their exact keys as deletes in
+        // the new generation before the projection is discarded.
         let retired_timeline_rows = self
             .projection
             .entries
@@ -2629,12 +2282,10 @@ impl CloudOutbox {
                 Some((table, entry.key.clone()))
             })
             .collect::<Vec<_>>();
-        // Preserve the exact prior log before anything rewrites it, so the
-        // discard stays reversible after a crash.
+        // preserve the exact prior log first, so the discard stays reversible after a crash.
         let backup = backup_outbox(&self.outbox_path)?;
-        // Opening the epoch first is deliberate. If the process stops before
-        // the atomic outbox rewrite, the reset marker remains and the next boot
-        // spends another epoch rather than reusing sequence numbers.
+        // opening the epoch first is deliberate: if the process stops before the rewrite, the reset
+        // marker remains and the next boot spends another epoch rather than reusing numbers.
         let epoch = self.open_sequence_epoch()?;
         let discarded = self
             .records
@@ -2648,15 +2299,13 @@ impl CloudOutbox {
             let op = CloudRowOp::del(table, key)?;
             let op_checksum = checksum_json(&op)?;
             let (_, mut record) = self.prepare_record(seq, op, op_checksum)?;
-            // append_records normally fills this after serialization. The
-            // reset installs the prepared records through one atomic rewrite,
-            // so it records the same byte cost here for in-memory batching.
+            // the reset installs prepared records through one atomic rewrite, so it records the
+            // byte cost here for in-memory batching.
             record.encoded_len = serde_json::to_vec(&record)?.len() as u64 + 1;
             records.push(record);
         }
-        // Publish the empty baseline and every retirement together. There is
-        // no crash window where the old identities have been forgotten but
-        // only part of their delete set is durable.
+        // publish the empty baseline and every retirement together, so there is no window where old
+        // identities are forgotten but only part of their delete set is durable.
         write_compacted_outbox(&self.outbox_path, &checkpoint, &records)?;
         let retired_timeline_rows = records.len();
         self.checkpoint = checkpoint;
@@ -2738,15 +2387,10 @@ fn apply_projection_record(
 
 type SharedOutbox = Arc<Mutex<CloudOutbox>>;
 
-/// What this process knows about one outbox identity.
-///
-/// [`CloudOutbox::open`] validates every record in the durable log, so on a
-/// file the daemon cannot use, the failure is both deterministic and as
-/// expensive as the log is large. Caching only success meant each periodic
-/// projection re-read, re-parsed and re-hashed the entire file to reach the
-/// same verdict, and a 15 MB outbox turned one bad record into a pegged core.
-/// The verdict is latched instead, and re-evaluated by the next daemon start
-/// once the durable state has actually been repaired.
+/// what this process knows about one outbox identity. `open` validates every record, so on an
+/// unusable file the failure is deterministic and as expensive as the log is large; the verdict is
+/// latched instead of re-read and re-hashed each projection tick, and re-evaluated by the next
+/// daemon start once the durable state is repaired.
 enum OutboxSlot {
     Open(SharedOutbox),
     Unopenable(String),
@@ -2785,10 +2429,8 @@ fn sync_parent(path: &Path) -> Result<()> {
         .with_context(|| format!("sync {}", parent.display()))
 }
 
-/// move the owner-only writer credentials out of the daemon's configured path.
-///
-/// a stopped writer must stay stopped after the daemon restarts. The credentials
-/// remain intact so an explicit `tm app relay writer start` can restore them.
+/// a stopped writer must stay stopped after the daemon restarts; the credentials remain so an
+/// explicit `tm app relay writer start` can restore them.
 pub(crate) fn disable_config_at(config: &Path) -> Result<bool> {
     if !can_disable_config_at(config)? {
         return Ok(false);
@@ -2802,7 +2444,6 @@ pub(crate) fn disable_config_at(config: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// verify that stopping can durably disable the configured writer first.
 pub(crate) fn can_disable_config_at(config: &Path) -> Result<bool> {
     if CloudWriterConfig::load_at(config)?.is_none() {
         return Ok(false);
@@ -2817,7 +2458,6 @@ pub(crate) fn can_disable_config_at(config: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// restore credentials that a prior `tm app relay writer stop` retained locally.
 pub(crate) fn restore_disabled_config_at(config: &Path) -> Result<bool> {
     if config.try_exists()? {
         return Ok(false);
@@ -2832,13 +2472,9 @@ pub(crate) fn restore_disabled_config_at(config: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether a writer that WAS enrolled is being held offline.
-///
-/// `stop` retains the credentials at the disabled path so the writer stays down
-/// across restarts. Nothing else on disk tells that apart from a machine that
-/// never enrolled, so a stopped writer reads exactly like "no cloud here" while
-/// the machine publishes nothing to the fleet. Every place that reports writer
-/// state asks this so the two cannot be confused again.
+/// stop retains the credentials at the disabled path, and nothing else on disk tells that from a
+/// machine that never enrolled, so a stopped writer would read as "no cloud here" while publishing
+/// nothing. every place that reports writer state asks this.
 pub fn is_disabled() -> Result<bool> {
     is_disabled_at(&config_path()?)
 }
@@ -2878,11 +2514,9 @@ pub fn sidecar_token_path() -> Result<PathBuf> {
         .join(SIDECAR_TOKEN_FILE))
 }
 
-/// load or create the credential reserved for the headless cloud writer.
-///
-/// the general daemon bearer deliberately has a loopback development bypass.
-/// cloud outbox plaintext and acknowledgements cannot share that trust path,
-/// so their handlers require this separate owner-only secret as well.
+/// the general daemon bearer has a loopback development bypass; cloud outbox plaintext and
+/// acknowledgements cannot share that trust path, so their handlers require this separate
+/// owner-only secret as well.
 pub fn sidecar_token() -> Result<String> {
     let path = sidecar_token_path()?;
     sidecar_token_at(&path)
@@ -2938,7 +2572,6 @@ pub fn is_policy_off() -> bool {
     crate::windows::configured_local_policy().is_ok_and(|policy| !policy.cloud_writer)
 }
 
-/// the fleet default for cloud writers (`machines.defaults.cloud_writer`), on when unset.
 pub fn fleet_policy_on() -> bool {
     crate::config_engine::runtime_global_engine()
         .ok()
@@ -2951,9 +2584,8 @@ pub fn fleet_policy_on() -> bool {
         .unwrap_or(true)
 }
 
-/// whether fleet reads come from the cloud projection. A host that still runs
-/// a writer while the fleet default is off is the only publisher: every peer's
-/// projection rows are frozen, so it reads the live federation mirror instead.
+/// a host that still runs a writer while the fleet default is off is the only publisher: every
+/// peer's projection rows are frozen, so it reads the live federation mirror instead.
 pub fn reads_fleet_projection() -> bool {
     is_configured() && fleet_policy_on()
 }
@@ -3096,8 +2728,8 @@ fn read_sidecar_token(path: &Path) -> std::io::Result<String> {
 }
 
 fn ensure_owner_permissions(path: &Path, mode: u32) -> Result<()> {
-    // chmod emits a filesystem event even when the mode is already correct.
-    // outbox reads and appends must not generate their own metadata churn.
+    // chmod emits a filesystem event even when the mode is already correct; outbox reads and
+    // appends must not generate their own metadata churn.
     if fs::metadata(path)?.permissions().mode() & 0o7777 != mode {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .with_context(|| format!("chmod {mode:04o} {}", path.display()))?;
@@ -3111,8 +2743,6 @@ fn ensure_owner_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What one durable outbox load yielded, including the sequence repairs the
-/// read had to apply to make the log usable at all.
 #[derive(Default)]
 struct LoadedOutbox {
     checkpoint: StoredCheckpoint,
@@ -3151,9 +2781,8 @@ fn read_records(path: &Path, acknowledged_through: u64) -> Result<LoadedOutbox> 
             file.sync_all()?;
             break;
         }
-        // Peek the kind without building a `Value`: the checkpoint line carries
-        // the whole projection (tens of MB), and a generic tree of it on the way
-        // to the typed parse tripled the daemon's peak memory at open.
+        // peek the kind without building a `Value`: the checkpoint line carries the whole
+        // projection, and a generic tree of it tripled peak memory at open.
         #[derive(Deserialize)]
         struct LineKind {
             kind: Option<String>,
@@ -3188,16 +2817,10 @@ fn read_records(path: &Path, acknowledged_through: u64) -> Result<LoadedOutbox> 
             sequence_offset += 1;
             duplicate_sequence_repairs.push(disk_seq);
         } else if disk_seq != expected {
-            // A gap ABOVE the cursor is repairable, and refusing it is worse
-            // than closing it: the edge rejects any batch that is not
-            // contiguous from its cursor, so a log with a hole can never ship
-            // again, and refusing to open makes /api/cloud/rows 500 so the
-            // writer cannot even start. That combination took this machine's
-            // whole projection down. Close the hole by shifting the rest down,
-            // the mirror of the duplicate repair above. A gap at or below the
-            // cursor is different: those records already shipped, so a missing
-            // one means the durable log lost data the edge has, and that must
-            // still fail loudly.
+            // a gap above the cursor is repairable, and refusing it is worse: the edge rejects any
+            // non-contiguous batch, and refusing to open makes /api/cloud/rows 500 so the writer
+            // cannot start. close the hole by shifting the rest down. a gap at or below the cursor
+            // means the durable log lost data the edge has, and must still fail loudly.
             if disk_seq > expected && expected > acknowledged_through {
                 sequence_offset -= disk_seq.saturating_sub(expected) as i64;
                 gap_sequence_repairs.push(disk_seq);
@@ -3325,16 +2948,11 @@ fn validate_checkpoint(checkpoint: &StoredCheckpoint) -> Result<()> {
     Ok(())
 }
 
-/// refuse a row carrying a column no destination can store.
-///
-/// refusing rather than truncating is the point. The caller still holds the
-/// source the row was folded from, so it can produce a correctly bounded row;
-/// silently shrinking one here would put a value on the wire that claims to be
-/// the whole row and is not. The refusal surfaces as a `sync writer: cloud …
-/// append failed` error in the daemon log and stops that one session's
-/// timeline mirror from advancing its cursor, so the fold retries every tick
-/// until the producer is fixed. Nothing durable is written, no other session
-/// is affected, and the durable event log still holds everything.
+/// refusing rather than truncating is the point: the caller still holds the source and can produce
+/// a bounded row, while silently shrinking one would put a value on the wire that claims to be the
+/// whole row. the refusal stops that session's timeline mirror from advancing its cursor, so the
+/// fold retries every tick until the producer is fixed; nothing durable is written and the event
+/// log still holds everything.
 fn refuse_oversized_value(op: &CloudRowOp) -> Result<()> {
     let Some(value) = op.value() else {
         return Ok(());
@@ -3359,11 +2977,8 @@ fn decimal_digits(value: u64) -> usize {
         .map_or(1, |digits| digits as usize + 1)
 }
 
-/// byte budget used only to repair legacy `turn.summary_json` outbox rows.
-///
-/// old writers let one turn grow to 8342 activities and 3.0 MB, wedging the
-/// cloud writer with `SQLITE_TOOBIG`. current sync ticks never build turn rows,
-/// but an old durable outbox must still drain before its projection can retire.
+/// old writers let one turn grow to 3.0 MB and wedge the cloud writer with `SQLITE_TOOBIG`; current
+/// sync ticks never build turn rows, but an old durable outbox must still drain.
 const LEGACY_TURN_SUMMARY_BUDGET_BYTES: usize = 256 * 1024;
 
 fn bound_legacy_turn_summary(summary: &mut Value) -> usize {
@@ -3391,9 +3006,8 @@ fn bound_legacy_turn_summary(summary: &mut Value) -> usize {
     };
 
     let total = activities.len();
-    // serialize the small envelope once with the largest elision count this
-    // call can produce. its digit count can only shrink after the keep count is
-    // known, so the remaining budget is conservative and exact to a few bytes.
+    // serialize the small envelope once with the largest elision count this call can produce; its
+    // digit count can only shrink, so the remaining budget is conservative.
     summary["elided_activities"] = serde_json::json!(prior_elided.saturating_add(total));
     let envelope = serialized_len(summary);
     let mut budget = LEGACY_TURN_SUMMARY_BUDGET_BYTES.saturating_sub(envelope);
@@ -3413,22 +3027,12 @@ fn bound_legacy_turn_summary(summary: &mut Value) -> usize {
     elided
 }
 
-/// bring records written before their column was bounded back inside the
-/// budget, so a legacy oversized row cannot wedge the writer forever.
-///
-/// this is the counterpart to [`refuse_oversized_value`], and the split is
-/// deliberate. At append the producer is still holding the source and must be
-/// made to emit a correct row, so an oversized value is refused. Here the
-/// producer is long gone and the record is already durable, so the only
-/// choices are to bring it back inside the budget or to leave the whole cloud
-/// lane wedged behind it. the legacy value drops its oldest activities only so
-/// the pending row and its retirement can drain; every activity remains in the
-/// durable event log, which is what `build_turns` reads.
-///
-/// only that one column is understood. an oversized value anywhere else is
-/// left alone and reported, because blindly trimming a column whose shape we
-/// do not know would be data loss rather than regeneration. `open` then
-/// refuses the outbox instead of quietly mangling it.
+/// the counterpart to [`refuse_oversized_value`]: at append the producer still holds the source and
+/// must emit a correct row, but here it is long gone and the record durable, so the choice is to
+/// bring it back inside the budget or leave the lane wedged. the legacy value drops its oldest
+/// activities only; every activity remains in the durable event log. only that one column is
+/// understood: an oversized value elsewhere is left alone and reported, and `open` refuses the
+/// outbox rather than mangle it.
 fn rebound_oversized_records(records: &mut [StoredRecord]) -> Result<Vec<(u64, usize)>> {
     let mut repairs = Vec::new();
     for record in records.iter_mut() {
@@ -3544,11 +3148,9 @@ fn write_compacted_outbox(
 
 fn backup_outbox(path: &Path) -> Result<PathBuf> {
     let parent = path.parent().context("cloud outbox path has no parent")?;
-    // back-to-back repairs land in one millisecond and share a clock stamp
-    // (linux ci collided three migration backups onto one stamp), so the
-    // stamp alone cannot name the file: the pid separates processes and the
-    // counter separates same-stamp repairs in this process. create_new still
-    // guards against a foreign file winning the same name.
+    // back-to-back repairs land in one millisecond and share a clock stamp, so the pid separates
+    // processes and the counter separates same-stamp repairs in this process; create_new guards
+    // against a foreign file winning the same name.
     static BACKUP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stamp = crate::events::now_ms();
     let pid = std::process::id();
@@ -3650,13 +3252,9 @@ mod tests {
             let root = TempDir::new().unwrap();
             let mut outbox =
                 CloudOutbox::open(root.path(), config(root.path()), "mc-test").unwrap();
-            // one identity written three times: only its last value matters, because
-            // the edge stores an upsert and charges a spend unit per row
             outbox.append(share_put("keep", "mc-test")).unwrap();
             outbox.append(share_put("keep", "mc-test")).unwrap();
             outbox.append(share_put("keep", "mc-test")).unwrap();
-            // a session this machine does not own; the edge refuses it and one such
-            // row wedges the whole drain
             outbox
                 .append(
                     CloudRowOp::put(
@@ -3679,7 +3277,6 @@ mod tests {
                 .unwrap();
 
             assert_eq!(outcome.dropped, 1);
-            // three writes to "keep" collapse to one, plus "other"
             assert_eq!(outcome.kept, 2);
             let rows = outbox.batch(outbox.acked_seq(), 1_000).unwrap().rows;
             let identities: Vec<String> =
@@ -3687,8 +3284,6 @@ mod tests {
             assert!(identities.iter().any(|i| i.contains("keep")));
             assert!(identities.iter().any(|i| i.contains("other")));
             assert!(!identities.iter().any(|i| i.contains("s-foreign")));
-            // renumbered contiguously behind the acknowledged cursor, which is what
-            // lets the edge accept the stream at all
             let seqs: Vec<u64> = rows.iter().map(|row| row.seq).collect();
             assert_eq!(seqs, vec![1, 2]);
             assert!(outcome.backup.exists());
@@ -3698,7 +3293,6 @@ mod tests {
             let root = TempDir::new().unwrap();
             let mut outbox =
                 CloudOutbox::open(root.path(), config(root.path()), "mc-test").unwrap();
-            // an acknowledged roster owner wins over the id prefix and session copy.
             outbox.append(roster_put_op("m14311", "mc-test")).unwrap();
             outbox
                 .append(roster_put_op("s-checkpoint-foreign", "mc-other"))
@@ -3804,20 +3398,15 @@ mod tests {
                 )
                 .unwrap()
             };
-            // live parent: child insert ships
             outbox.append(session_put("s-live")).unwrap();
             outbox
                 .append(child_put("message", "m-live", "s-live"))
                 .unwrap();
-            // retired parent: the late summary insert would fail the edge's
-            // parent-session ownership proof and refuse the whole batch
             outbox.append(session_put("s-gone")).unwrap();
             outbox.append(session_del("s-gone")).unwrap();
             outbox
                 .append(child_put("summary_chunk", "c-orphan", "s-gone"))
                 .unwrap();
-            // child deletes drain: the edge accepts a delete whose session row is
-            // already absent
             outbox
                 .append(
                     CloudRowOp::del(
@@ -3827,7 +3416,6 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-            // re-mirrored parent: last session op is a put, so the child ships
             outbox.append(session_put("s-back")).unwrap();
             outbox.append(session_del("s-back")).unwrap();
             outbox
@@ -3944,8 +3532,6 @@ mod tests {
     const HOUR: u64 = 60 * 60 * 1000;
     const NOW: u64 = 100 * HOUR;
 
-    /// Outbox holding a session past the row cutoff, one past only the
-    /// timeline cutoff, one recently exited and one live, each with children.
     fn outbox_with_exited_sessions(root: &Path) -> CloudOutbox {
         let mut outbox = CloudOutbox::open(root, config(root), "mc-test").unwrap();
         for (id, exited_at) in [
@@ -4046,9 +3632,6 @@ mod tests {
 
     #[test]
     fn outbox_retention_and_checkpoints_preserve_surviving_rows() {
-        // The pruned checkpoint must be a valid checkpoint whose surviving rows are
-        // byte-identical to what they were before the prune: deletion removes rows,
-        // it never rewrites the ones it keeps.
         {
             let root = TempDir::new().unwrap();
             let mut outbox = outbox_with_exited_sessions(root.path());
@@ -4265,10 +3848,7 @@ mod sequence_epoch_tests {
         .unwrap()
     }
 
-    /// An acknowledgement is only meaningful for the numbering it was issued
-    /// under. Applying one across a rotation would advance the cursor over rows
-    /// that were never sent under the epoch it now claims -- the same defect
-    /// this mechanism exists to remove, one level up.
+    /// an acknowledgement is only meaningful for the numbering it was issued under.
     #[test]
     fn an_acknowledgement_from_another_epoch_is_refused() {
         let root = TempDir::new().unwrap();

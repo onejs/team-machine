@@ -1,6 +1,6 @@
 ---
 title: First session
-description: Start your first chat in the Mac or web app, review diffs and commit, or drive the exact same session from the CLI.
+description: Start your first chat in the Mac or web app, review its diff and commit. The same session works from the CLI.
 order: 2
 ---
 
@@ -71,12 +71,13 @@ tm wait --exec 'bun test'     # wake when the command exits
 tm wait --reply fix-login     # wake when that session replies or finishes
 ```
 
-**Switch models mid-task.** Move a session from Claude to Codex (or another machine) with a short handoff note:
+**Switch models or move machines mid-task.** Hand a session from Claude to Codex with a short note, or move an idle session (along with its worktree and uncommitted edits) to another machine:
 
 ```sh
 tm session respawn fix-login --who model:codex --handoff handoff.md
+tm session respawn fix-login --resume --machine desk
 ```
 
-See [switching models mid-task](/guides/switch-models-mid-task).
+See [switching models and machines mid-task](/guides/switch-models-mid-task).
 
 Next: [connect your phone and set up remote access](/getting-started/phone-and-web).

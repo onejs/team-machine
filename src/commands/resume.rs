@@ -1,25 +1,6 @@
-//! `tm session resume <query>` finds a session by plain-language description
-//! and resume it.
-//!
-//! The hard part of "which of my sessions was that?" is semantic matching, so
-//! resume hands a small, fast model the same data `tm list`/`summary`
-//! would show (titles + rolling summaries, scoped to the cwd's repo by default)
-//! and asks which session(s) match the query. Then:
-//!
-//! - exactly one match → resume it immediately,
-//! - more than one (or none) → an interactive picker showing titles + last
-//!   summary so the human chooses.
-//!
-//! "Resume it" means: if the session is still live, attach its PTY in this
-//! terminal; if it has exited, relaunch it through the harness's own
-//! `--resume` using the captured harness-native session id (e.g.
-//! `claude --resume <uuid>`), wrapped by Team Machine and **adopting the same
-//! Team Machine session id** (see `pty::resolve_adopt_id`) so the rolling summary,
-//! event/pty history and commit attribution all continue under one id rather
-//! than forking a fresh stub.
-//!
-//! The matcher model is configurable via `resume.model` / `--model`, so you
-//! can point it at something cheap and fast like deepseek-v4 via pi.
+//! `tm session resume <query>` finds a session by plain-language description. a small fast model gets the data `tm list`/`summary` show (titles + rolling summaries, scoped to the cwd's repo) and picks matches: one match resumes immediately, none or several open an interactive picker.
+//! resuming a live session attaches its PTY; an exited one relaunches through the harness's own `--resume` with the captured native id, **adopting the same Team Machine session id** (`pty::resolve_adopt_id`) so summary, history and commit attribution continue under one id.
+//! the matcher model is `resume.model` / `--model`.
 
 use super::truncate;
 use std::ffi::OsString;
@@ -41,31 +22,19 @@ use crate::harness::Harness;
 use crate::scope;
 use crate::session::{self, ScopeFilter, SessionKind, SessionRecord};
 
-/// Hard cap on how many sessions reach the matcher / picker. Small on purpose:
-/// a short, query-relevant list makes the model think harder and pick better,
-/// keeps the prompt (and so the latency) small, and the picker scannable.
+/// hard cap on sessions reaching the matcher and picker: a short relevant list makes the model pick better, keeps the prompt small and the picker scannable.
 const MAX_CANDIDATES: usize = 6;
-/// Per-session summary text budget in the model digest — tight so a handful of
-/// candidates stays a small prompt.
 const SUMMARY_BUDGET_CHARS: usize = 400;
-/// How many times to re-ask the matcher when its reply doesn't parse (a
-/// refusal, prose, or malformed JSON). Each retry includes a corrective note.
+/// re-asks when the matcher reply doesn't parse (refusal, prose, bad JSON), with a corrective note.
 const MAX_MATCH_ATTEMPTS: usize = 3;
-/// Hard ceiling on a single matcher invocation — past this we kill it and fall
-/// back to the relevance picker rather than ever hanging (a wedged provider
-/// call, a stuck CLI startup). A normal call is a few seconds.
+/// past this the matcher is killed and the relevance picker used rather than hanging on a wedged provider or CLI startup. a normal call takes seconds.
 const MATCHER_TIMEOUT: Duration = Duration::from_secs(25);
-/// Sentinels the matcher must wrap its JSON in, so we can lift it out of any
-/// stray prose deterministically.
 const REPLY_START: &str = "<<<resume-match>>>";
 const REPLY_END: &str = "<<<end>>>";
 
 struct Candidate {
     record: SessionRecord,
-    /// Owner-computed liveness for a federated record. Local candidates probe
-    /// their process and socket directly.
     remote_live: Option<bool>,
-    /// Trimmed rolling-summary text for display + ranking (may be empty).
     summary: String,
 }
 
@@ -82,7 +51,6 @@ impl Candidate {
         }
     }
 
-    /// `live(2m)` / `exited(3h ago)` — the at-a-glance state badge.
     fn state_badge(&self) -> String {
         let now = session::now_ms();
         if let Some(detached_at) = self.record.terminal_detached_at_ms {
@@ -144,11 +112,7 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
         return resume_selected_candidate(&candidate, request.account.as_deref(), request.summary);
     }
 
-    // A session reference names one exact session. A bare id, alias, or
-    // harness-native id resumes directly. The same reference with more words
-    // after it is still that session: those words are not a description, and
-    // they must not go through the scope matcher. Only a free-text description
-    // is matched.
+    // a session reference (bare id, alias or harness-native id) names one exact session and resumes directly, even with more words after it: those are not a description and must not reach the scope matcher.
     if let Some(direct) = direct_target(&request.query) {
         let mut record = direct?;
         session::enrich_latest_summary(&mut record);
@@ -168,8 +132,6 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
         return resume_selected_candidate(&candidate, request.account.as_deref(), request.summary);
     }
 
-    // Paint the status line as the very first thing, before any work, so
-    // `tm ›` shows in ~30ms.
     let spinner = Spinner::start("scanning sessions");
 
     let cwd = std::env::current_dir().ok();
@@ -187,9 +149,7 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
         request.all_scopes,
     )?;
 
-    // Order by query relevance (then live-first, then recency) and cap, so the
-    // matcher sees the most plausible sessions first and the picker fallback is
-    // already ranked rather than arbitrary.
+    // order by relevance, then live-first, then recency, and cap, so the matcher and the fallback picker see the most plausible sessions first.
     let terms = query_terms(&request.query);
     candidates.sort_by_cached_key(|c| {
         (
@@ -198,17 +158,13 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
             std::cmp::Reverse(c.record.last_state_change_ms),
         )
     });
-    // When the query has keyword signal, drop zero-relevance filler so the
-    // matcher chooses among genuinely-related sessions and can't pick something
-    // unrelated. With no signal (or none match), keep the recent set.
+    // with keyword signal, drop zero-relevance filler so the matcher cannot pick something unrelated; with none, keep the recent set.
     if candidates.first().is_some_and(|c| relevance(&terms, c) > 0) {
         candidates.retain(|c| relevance(&terms, c) > 0);
     }
     candidates.truncate(MAX_CANDIDATES);
 
-    // Ask the matcher which sessions fit the query. A failure here (no model,
-    // no key, CLI missing) is non-fatal: fall through to the picker over all
-    // candidates so resume still works as a manual chooser.
+    // a matcher failure (no model, no key, CLI missing) is non-fatal: the picker over all candidates keeps resume usable as a manual chooser.
     let cfg = match &cwd {
         Some(cwd) => Config::load_for_cwd(cwd),
         None => Config::load(),
@@ -222,10 +178,7 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
         .clone()
         .unwrap_or_else(|| cfg.resume_model_uri());
 
-    // Hand the matcher (and any relaunch) the environment it needs to reach the
-    // right account — e.g. CLAUDE_CONFIG_DIR for a custom work/personal claude
-    // setup, CODEX_HOME, or an API key. Without this, resume runs the bare CLI
-    // under the default config, which often has stale/absent creds (a 401).
+    // give the matcher and any relaunch the environment for the right account (CLAUDE_CONFIG_DIR, CODEX_HOME, API key); the bare CLI under the default config often has stale creds (401).
     apply_config_env(&cfg.resume.env);
 
     if candidates.is_empty() {
@@ -238,8 +191,6 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
         return Ok(0);
     }
 
-    // Keep the same spinner running through the matcher — including the silent
-    // direct-API call — so there's never a blank gap.
     spinner.set(&format!("matching with {}", model_label(&model_uri)));
     let mut note: Option<String> = None;
     let ranked_full: Vec<(usize, Option<String>)> = match rank_candidates(
@@ -257,7 +208,6 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
             Vec::new()
         }
     };
-    // Matcher done — wipe the status line before any result/picker output.
     drop(spinner);
     let ranked: Vec<usize> = ranked_full.iter().map(|(idx, _)| *idx).collect();
 
@@ -265,12 +215,10 @@ pub fn run(request: ResumeRequest) -> Result<i32> {
         return emit_json(&candidates, &ranked_full, note.as_deref());
     }
 
-    // Resolve to a single session to resume.
     let chosen: usize = match ranked.as_slice() {
         [only] => *only,
         _ => {
-            // 0 or >1 matches → picker. Show the matches when we have several,
-            // else the full candidate set.
+            // 0 or >1 matches go to the picker: the matches when several, else all candidates.
             let pool: Vec<usize> = if ranked.is_empty() {
                 (0..candidates.len()).collect()
             } else {
@@ -338,16 +286,11 @@ fn run_remote(request: ResumeRequest) -> Result<i32> {
     )
 }
 
-/// Bound for one authoritative pre-launch view read. The coordinator retries a
-/// stalled SessionView through about 31s internally, so this fits one full
-/// cycle plus the loopback hops instead of the client's 120s default.
+/// one authoritative pre-launch view read: the coordinator retries a stalled SessionView through ~31s, so this fits one full cycle plus loopback hops instead of the client's 120s default.
 const RESUME_VIEW_TIMEOUT: Duration = Duration::from_secs(60);
-/// Cap for one readiness-poll read inside the wait below. Same full-cycle fit,
-/// so a slow-but-live owner still answers inside a single poll instead of
-/// every poll timing out and the wait burning its whole budget on retries.
+/// cap for one readiness-poll read: same full-cycle fit, so a slow-but-live owner answers within one poll instead of every poll timing out.
 const RESUME_VIEW_POLL_TIMEOUT: Duration = Duration::from_secs(45);
-/// Silence before the resume paths narrate what they are waiting on. The
-/// original defect was a resume that waited over a minute without output.
+/// silence before the resume paths narrate what they wait on.
 const RESUME_WAIT_NOTICE_AFTER: Duration = Duration::from_secs(10);
 
 fn load_exact_remote_candidate(
@@ -357,9 +300,7 @@ fn load_exact_remote_candidate(
     load_exact_remote_candidate_with_notice(session_ref, expected_owner)
 }
 
-/// Pre-launch read: bounded, narrated when slow, and explicit that no launch
-/// was submitted when it fails, so the caller can retry without fearing a
-/// duplicate author.
+/// bounded, narrated when slow, and explicit that no launch was submitted on failure, so a retry cannot duplicate an author.
 fn load_exact_remote_candidate_with_notice(
     session_ref: &str,
     expected_owner: Option<&str>,
@@ -427,8 +368,7 @@ fn load_exact_remote_candidate_with_client(
             expected_owner.unwrap()
         );
     }
-    // only an owner socket observation can authorize relaunch; a cached exited
-    // record or a cloud lease says nothing about the current control socket.
+    // only an owner socket observation can authorize relaunch: a cached exited record or cloud lease says nothing about the control socket.
     let liveness = view
         .liveness
         .as_ref()
@@ -621,9 +561,7 @@ fn wait_for_remote_ready_using(
 ) -> Result<()> {
     let started = Instant::now();
     let mut noticed = false;
-    // An owner shedding load answers 503 `owner busy` instead of going quiet.
-    // That refusal proves the owner is up, not that the launch failed, so the
-    // final verdict names it instead of reading saturation as a dead session.
+    // an owner shedding load answers 503 `owner busy`, which proves it is up rather than that the launch failed: name it instead of reading saturation as a dead session.
     let mut busy_seen = false;
     loop {
         match load_candidate(RESUME_VIEW_POLL_TIMEOUT) {
@@ -671,10 +609,7 @@ fn wait_for_remote_ready_using(
     }
 }
 
-/// Deterministically select the most recently closed session in the requested
-/// scope. A still-live ordinary session is not "last": only an active terminal
-/// detach or an exited worker participates. Ties are broken by launch time and
-/// id so filesystem enumeration order can never change the answer.
+/// the most recently closed session in scope. a live ordinary session is not "last": only an active terminal detach or an exited worker counts. ties break by launch time and id so enumeration order never changes the answer.
 fn last_closed_target(scope_name: Option<&str>, all_scopes: bool) -> Result<SessionRecord> {
     let cwd = std::env::current_dir().ok();
     let default_scope = cwd.as_deref().map(scope::project_name);
@@ -722,8 +657,6 @@ fn last_closed_target(scope_name: Option<&str>, all_scopes: bool) -> Result<Sess
     })
 }
 
-/// guidance for a refusal caused by a missing native id: the original thread
-/// cannot be resumed, but a fresh replacement can start from a handoff.
 fn missing_native_id_hint(id: &str) -> String {
     format!(
         "The original native thread cannot be resumed. Read it with `tm show summary {id}` or \
@@ -732,26 +665,12 @@ fn missing_native_id_hint(id: &str) -> String {
     )
 }
 
-/// Resolve a query that names one specific session rather than describing one.
-///
-/// A description has spaces ("debugging perf react native") and no leading
-/// session reference. A direct reference is a Team Machine id (`p042`/`ab-…`),
-/// the `latest` alias, or a harness-native session id. Words after that
-/// reference are not part of the lookup. Returns:
-/// - `Some(Ok(record))` when the token resolves to that same session → resume it,
-/// - `Some(Err(_))` when it's clearly an id/alias but it does not resolve, it
-///   resolves to a different session, or more words follow it → a hard miss,
-/// - `None` when the query isn't a direct reference → fall through to semantic
-///   matching.
+/// a query naming one specific session rather than describing one: a Team Machine id (`p042`/`ab-…`), the `latest` alias or a harness-native id, with no description words. returns `Some(Ok(record))` when it resolves to that session, `Some(Err(_))` for a hard miss (unresolved, resolves elsewhere, or more words follow), `None` to fall through to semantic matching.
 fn direct_target(query: &str) -> Option<Result<SessionRecord>> {
     let mut parts = query.split_whitespace();
     let token = parts.next()?;
     let trailing = parts.next().is_some();
-    // A Team Machine id or `latest` is unambiguously id intent: if it doesn't
-    // resolve, say so rather than silently matching an unrelated session.
-    // Words after the id are the same intent. On 2026-10-21 `tm session resume m49510
-    // "<instruction>"` was searched as a description in the caller's scope and
-    // relaunched r112460, so the instruction reached that session.
+    // a Team Machine id or `latest` is unambiguous id intent: if it doesn't resolve, say so. words after the id are the same intent; searching them as a description once relaunched an unrelated session with the instruction.
     let explicit = is_explicit_resume_ref(token);
     if explicit && trailing {
         return Some(Err(anyhow::anyhow!(
@@ -791,8 +710,6 @@ fn is_explicit_resume_ref(token: &str) -> bool {
         || token.starts_with("pi-")
 }
 
-/// A canonical session id already names one session. The `coordinator` role is
-/// canonical too, and it resolves to whoever currently holds the role.
 fn names_one_session(token: &str) -> bool {
     crate::session_id::is_canonical(token)
 }
@@ -811,16 +728,10 @@ fn load_federated_resume_record(session_ref: &str) -> Result<SessionRecord> {
     Ok(load_exact_remote_candidate(session_ref, None)?.record)
 }
 
-/// How many of the freshest meaningful sessions to enrich (read events +
-/// summary for). The caller relevance-ranks then keeps [`MAX_CANDIDATES`];
-/// enriching a few more than that gives ranking room without reading every
-/// session in the scope.
+/// freshest meaningful sessions to enrich; the caller ranks and keeps [`MAX_CANDIDATES`], so a few extra give ranking room without reading every session.
 const PRE_ENRICH_CAP: usize = 20;
 
-/// Live + exited sessions in scope that actually did work, minus the caller's
-/// own session, enriched with title + summary. Sorted
-/// newest-first and capped before the (file-reading) enrich, so we touch a
-/// bounded number of event/summary files no matter how big the archive is.
+/// in-scope sessions that did work, minus the caller's own, enriched with title + summary. capped before the file-reading enrich so work stays bounded however big the archive.
 fn gather_candidates(
     project_cwd: Option<&std::path::Path>,
     scope: Option<&str>,
@@ -836,14 +747,10 @@ fn gather_candidates(
         })?
     };
     let self_id = authorization::current_session();
-    // Cheap, no-I/O filter first.
     records.retain(|record| self_id.as_deref() != Some(record.id.as_str()));
-    // Freshest first using only the record field, so the bounded enrich below
-    // reads the most relevant sessions.
     records.sort_by_key(|record| std::cmp::Reverse(record.last_state_change_ms));
 
-    // Enrich up to the cap, skipping sessions that never did real work (a bare
-    // `echo hi` shell, a prompt-only worker). Stops early once we have enough.
+    // enrich up to the cap, skipping sessions that never did real work (bare shells, prompt-only workers); stops early once enough.
     let mut candidates = Vec::new();
     for mut record in records {
         if candidates.len() >= PRE_ENRICH_CAP {
@@ -859,9 +766,7 @@ fn gather_candidates(
             remote_live: None,
             record,
         };
-        // Skip resume's own machinery: a matcher run that went through a
-        // tracked CLI (its prompt is our system text), and bare smoke-test
-        // prompts. They're noise that should never be a resume target.
+        // skip resume's own machinery (tracked matcher runs, smoke-test prompts): never a resume target.
         if is_resume_noise(&candidate) {
             continue;
         }
@@ -870,8 +775,6 @@ fn gather_candidates(
     Ok(candidates)
 }
 
-/// A session that exists only because of resume's own plumbing or a smoke test
-/// — never something a human means to resume.
 fn is_resume_noise(candidate: &Candidate) -> bool {
     let title = candidate.title().to_ascii_lowercase();
     title.starts_with("you are an internal team machine tool")
@@ -879,16 +782,7 @@ fn is_resume_noise(candidate: &Candidate) -> bool {
         || title.contains("<<<resume-match>>>")
 }
 
-/// Apply a configured env map to THIS process so a spawned CLI, the API
-/// client, and any relaunched session all inherit it. A value expands a leading
-/// `~`/`$HOME`; a value starting with `!` is a command whose stdout is used
-/// (pi's auth convention) — e.g. read a key from a `.env` without baking the
-/// secret into config: `!sed -n 's/^DEEPSEEK_API_KEY=//p' ~/chat/.env`. Shared
-/// by `resume` (matcher env).
-///
-/// SAFETY: callers must invoke this while the process is still single-threaded
-/// (before any API runtime / CLI child / worker threads spawn), so mutating
-/// the process environment here races nothing.
+/// applies a configured env map to THIS process so a spawned CLI, the API client and relaunched sessions inherit it. a value expands a leading `~`/`$HOME`; a value starting with `!` is a command whose stdout is used (pi's auth convention), e.g. `!sed -n 's/^DEEPSEEK_API_KEY=//p' ~/chat/.env`. SAFETY: call while single-threaded, before any runtime, CLI child or worker spawns.
 pub(crate) fn apply_config_env(env: &std::collections::BTreeMap<String, String>) {
     for (key, value) in env {
         if key.trim().is_empty() {
@@ -911,21 +805,15 @@ fn env_var_nonempty(key: &str) -> bool {
     std::env::var(key).is_ok_and(|value| !value.trim().is_empty())
 }
 
-/// Resolve a configured env value: `!cmd` runs the command and yields its
-/// trimmed stdout; anything else is `~`/`$HOME`-expanded literal. Shared by
-/// resume's matcher env and custom-harness spawn env injection.
+/// `!cmd` runs the command and yields trimmed stdout; anything else is a `~`/`$HOME`-expanded literal. shared with custom-harness spawn env injection.
 pub(crate) fn resolve_env_value(value: &str) -> Option<String> {
     resolve_env_value_checked(value).ok()
 }
 
-/// resolve one configured environment value without hiding why it failed.
-/// launch recipes use this strict form so a missing secret can never fall
-/// through to the harness account default.
+/// strict form for launch recipes: a missing secret must never fall through to the harness account default.
 pub(crate) fn resolve_env_value_checked(value: &str) -> Result<String> {
     if let Some(cmd) = value.strip_prefix('!') {
-        // every agent catalog build resolves each account's secrets to decide
-        // availability: 48 resolver shells per build, every 30s on every mac.
-        // the same few commands answer each time, so one run per minute each.
+        // every agent catalog build resolves each account's secrets (48 resolver shells per build, every 30s on every mac) and the same commands answer each time, so run each once a minute.
         type Resolved = std::collections::HashMap<String, (Instant, Result<String, String>)>;
         static RESOLVED: Mutex<Option<Resolved>> = Mutex::new(None);
         let now = Instant::now();
@@ -953,8 +841,7 @@ pub(crate) fn resolve_env_value_checked(value: &str) -> Result<String> {
     Ok(resolved)
 }
 
-/// How long a `!cmd` resolver's answer is reused. A rotated secret reaches
-/// launches within this window.
+/// how long a `!cmd` answer is reused: a rotated secret reaches launches within this window.
 const RESOLVER_COMMAND_TTL: Duration = Duration::from_secs(60);
 
 fn run_resolver_command(cmd: &str) -> Result<String> {
@@ -973,9 +860,6 @@ fn run_resolver_command(cmd: &str) -> Result<String> {
     Ok(resolved)
 }
 
-/// A short, human display name for the matcher model, for the spinner label —
-/// the last meaningful segment of the uri (`api://deepseek/deepseek-v4` →
-/// `deepseek-v4`, `sidecar:claude` → `claude`).
 fn model_label(model_uri: &str) -> String {
     let trimmed = model_uri.trim();
     if trimmed.is_empty() || trimmed == "auto" {
@@ -992,7 +876,6 @@ fn model_label(model_uri: &str) -> String {
         .to_string()
 }
 
-/// Expand a leading `~`/`~/` and any `$HOME` to the home directory.
 fn expand_home(value: &str) -> String {
     let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().into_owned()) else {
         return value.to_string();
@@ -1007,7 +890,6 @@ fn expand_home(value: &str) -> String {
     value.replace("$HOME", &home)
 }
 
-/// Distinct, meaningful lower-cased words in the query (drops 1–2 char filler).
 fn query_terms(query: &str) -> Vec<String> {
     query
         .to_lowercase()
@@ -1019,10 +901,7 @@ fn query_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Cheap lexical relevance: how many distinct query terms appear anywhere in a
-/// candidate's title + summary + cwd + harness. Orders both the digest handed
-/// to the model and the picker shown when the model is unavailable, so resume
-/// is useful even with no working matcher.
+/// cheap lexical relevance over title + summary + cwd + harness. orders the model digest and the fallback picker, so resume works with no matcher.
 fn relevance(terms: &[String], candidate: &Candidate) -> usize {
     if terms.is_empty() {
         return 0;
@@ -1042,20 +921,17 @@ fn relevance(terms: &[String], candidate: &Candidate) -> usize {
     terms
         .iter()
         .filter(|term| {
-            // direct substring, or a shared ≥4-char prefix with some word so
-            // "performance" matches "perf", "native" matches "natively", etc.
+            // direct substring, or a shared ≥4-char prefix with some word ("performance" matches "perf").
             hay.contains(term.as_str()) || words.iter().any(|w| shared_prefix_len(w, term) >= 4)
         })
         .count()
 }
 
-/// Length of the common leading run of two ascii strings.
 fn shared_prefix_len(a: &str, b: &str) -> usize {
     a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
 }
 
-/// Latest non-empty rolling-summary chunk body, trimmed. Reads the summaries
-/// file directly (no `ChunkLog::open`, which would create it as a side effect).
+/// reads the summaries file directly: `ChunkLog::open` would create it.
 fn summary_text(record: &SessionRecord) -> Option<String> {
     let path = chunks::chunks_path(&record.scope, &record.id).ok()?;
     let text = std::fs::read_to_string(path).ok()?;
@@ -1067,8 +943,6 @@ fn summary_text(record: &SessionRecord) -> Option<String> {
         .find(|body| !body.is_empty())?;
     Some(truncate(&body, SUMMARY_BUDGET_CHARS))
 }
-
-// ---- matcher ------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct MatchList {
@@ -1083,11 +957,7 @@ struct MatchEntry {
     reason: Option<String>,
 }
 
-/// Returns `(candidate index, reason)` for each session the model judged a
-/// match, best first. Bounded-retries when the reply doesn't parse — a coding
-/// agent will sometimes refuse a bare "reply with JSON" as a suspected test or
-/// return prose; each retry re-asks with a corrective note. Errors only after
-/// every attempt fails, so the caller can fall back to the relevance picker.
+/// `(candidate index, reason)` for each matched session, best first. a coding agent may refuse a bare "reply with JSON" as a test or return prose, so unparsed replies are re-asked with a corrective note; errors only after every attempt fails so the caller falls back to the picker.
 fn rank_candidates(
     model_uri: &str,
     query: &str,
@@ -1110,7 +980,6 @@ fn rank_candidates(
                     attempt + 1,
                     started.elapsed()
                 );
-                // transient (usage limit, flaky spawn) — retry the same prompt
                 last_err = Some(err);
                 continue;
             }
@@ -1125,8 +994,7 @@ fn rank_candidates(
             Ok(parsed) => return Ok(resolve_matches(parsed, candidates)),
             Err(err) => {
                 crate::vnote!("[resume] attempt {} parse failed: {err:#}", attempt + 1);
-                // the model answered but not in our format (refusal / prose) —
-                // re-ask with its bad reply quoted so it can self-correct
+                // the model answered in the wrong format: re-ask with its bad reply quoted.
                 last_err = Some(err);
                 user = format!("{base_user}\n\n{}", corrective_note(&response));
             }
@@ -1135,8 +1003,6 @@ fn rank_candidates(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("matcher returned no usable answer")))
 }
 
-/// Map a parsed match list onto candidate indices, dropping invented ids and
-/// de-duping (keeping the first/best mention of each).
 fn resolve_matches(parsed: MatchList, candidates: &[Candidate]) -> Vec<(usize, Option<String>)> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -1227,9 +1093,7 @@ fn user_payload(query: &str, candidates: &[Candidate]) -> String {
     out
 }
 
-/// Pull the JSON object out of a model reply and parse it. Prefers the region
-/// between our sentinels; otherwise tolerates ``` fences and stray prose by
-/// scanning for the outermost braces.
+/// prefers the region between our sentinels, else tolerates ``` fences and stray prose by scanning for outermost braces.
 fn parse_matches(response: &str) -> Result<MatchList> {
     let region = between(response, REPLY_START, REPLY_END).unwrap_or(response);
     let unfenced = strip_code_fence(region.trim());
@@ -1242,7 +1106,6 @@ fn parse_matches(response: &str) -> Result<MatchList> {
     serde_json::from_str(json).context("parse matches JSON")
 }
 
-/// The text between the first `start` marker and the next `end` after it.
 fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let after = text.find(start)? + start.len();
     let rest = &text[after..];
@@ -1255,15 +1118,10 @@ fn strip_code_fence(text: &str) -> &str {
     let Some(rest) = text.strip_prefix("```") else {
         return text;
     };
-    // drop the optional language tag on the opening fence line
     let rest = rest.split_once('\n').map(|x| x.1).unwrap_or(rest);
     rest.strip_suffix("```").unwrap_or(rest).trim()
 }
 
-// ---- model backends -----------------------------------------------------
-
-/// One completion from the configured matcher model. A CLI sidecar runs
-/// headless; an `api://` uri goes straight to the provider.
 fn complete(
     model_uri: &str,
     system: &str,
@@ -1271,8 +1129,7 @@ fn complete(
     cfg: &Config,
     account_cfg: &crate::config_engine::EffectiveConfigSnapshot,
 ) -> Result<String> {
-    // No worker context here, so "auto" resolves to claude (the common default
-    // and the cleanest headless `-p`).
+    // no worker context here, so "auto" resolves to claude, the cleanest headless `-p`.
     let plan = config::resolve_model_uri(model_uri)?;
     match plan {
         MatcherPlan::Sidecar { cli, args } => {
@@ -1284,7 +1141,6 @@ fn complete(
     }
 }
 
-/// Run the configured matcher in the harness's non-interactive mode.
 fn complete_via_cli(
     cli: &str,
     model_args: &[String],
@@ -1312,8 +1168,7 @@ fn complete_via_cli(
     if let Some(path) = clean_path {
         command.env("PATH", path);
     }
-    // Never let the spawned matcher inherit this session's identity — it must
-    // be an untracked one-shot, not a child of the caller's Team Machine session.
+    // never inherit this session's identity: the matcher is an untracked one-shot.
     command.env_remove("TM_SESSION");
     command.env_remove("TM_ROLE_TOKEN");
     command.env("TERM", "xterm-256color");
@@ -1371,18 +1226,12 @@ fn apply_active_codex_matcher_env(
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// Spawn the matcher CLI, capture its stdout, and surface stdout+stderr on
-/// failure. No rendering of its own — the [`Spinner`] owns the status line for
-/// the whole matcher phase (so the silent direct-API path is covered too).
-/// Bounded by a timeout and a Ctrl+C handler that kills the whole child tree.
+/// no rendering of its own: the [`Spinner`] owns the status line for the whole matcher phase. bounded by a timeout and a Ctrl+C handler that kills the child tree.
 fn run_with_marquee(mut command: Command, cli: &str) -> Result<String> {
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    // Run the matcher in its own process group. Ctrl+C from the terminal then
-    // hits only us (the foreground group), not the child tree — so we kill the
-    // child deterministically on interrupt instead of orphaning it (a `claude`
-    // under `safe`/`zsh -ic` that kept holding the terminal).
+    // own process group: Ctrl+C then hits only us, so we kill the child deterministically instead of orphaning it (a `claude` under `safe`/`zsh -ic` held the terminal).
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1400,9 +1249,7 @@ fn run_with_marquee(mut command: Command, cli: &str) -> Result<String> {
     let out_reader = spawn_reader(stdout, Arc::clone(&out_buf));
     let err_reader = spawn_reader(stderr, Arc::clone(&err_buf));
 
-    // Catch Ctrl+C for the duration of the matcher: flip a flag instead of the
-    // default terminate, so we can kill the child group + wipe the status line.
-    // Unregistered before we return so the picker's Ctrl+C is normal.
+    // catch Ctrl+C for the matcher phase: flip a flag so we can kill the child group and wipe the status line; unregistered on return so the picker's Ctrl+C is normal.
     let interrupted = Arc::new(AtomicBool::new(false));
     let sig_id =
         signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted)).ok();
@@ -1411,8 +1258,7 @@ fn run_with_marquee(mut command: Command, cli: &str) -> Result<String> {
     let status = loop {
         let timed_out = started.elapsed() > MATCHER_TIMEOUT;
         if interrupted.load(Ordering::SeqCst) || timed_out {
-            // SIGTERM the whole child group (zsh → safe → claude), then SIGKILL
-            // the direct child, reap, and leave the terminal clean.
+            // SIGTERM the whole child group, then SIGKILL the direct child and reap.
             #[cfg(unix)]
             unsafe {
                 libc::kill(-child_pid, libc::SIGTERM);
@@ -1426,14 +1272,12 @@ fn run_with_marquee(mut command: Command, cli: &str) -> Result<String> {
                 signal_hook::low_level::unregister(id);
             }
             if timed_out {
-                // bounded failure → caller falls back to the picker rather than
-                // hanging forever (a wedged --chrome connect, a stuck spawn).
+                // bounded failure: the caller falls back to the picker instead of hanging (a wedged --chrome connect, stuck spawn).
                 bail!(
                     "`{cli}` matcher timed out after {}s",
                     MATCHER_TIMEOUT.as_secs()
                 );
             }
-            // 128 + SIGINT(2): the conventional Ctrl+C exit code.
             std::process::exit(130);
         }
         if let Some(status) = child.try_wait().context("await matcher process")? {
@@ -1451,9 +1295,7 @@ fn run_with_marquee(mut command: Command, cli: &str) -> Result<String> {
         String::from_utf8_lossy(&out_buf.lock().expect("matcher stdout buffer poisoned"))
             .into_owned();
     if !status.success() {
-        // Coding CLIs often print the real reason (usage limit, folder-trust,
-        // auth) to stdout, not stderr — include both so failures are never
-        // silent the way `exit 1` with empty stderr was.
+        // coding CLIs print the real reason (usage limit, folder-trust, auth) to stdout, so include both.
         let stderr_s =
             String::from_utf8_lossy(&err_buf.lock().expect("matcher stderr buffer poisoned"))
                 .into_owned();
@@ -1471,8 +1313,7 @@ fn run_with_marquee(mut command: Command, cli: &str) -> Result<String> {
     Ok(stdout_s)
 }
 
-/// Drain a child pipe into a shared buffer on its own thread, so stdout and
-/// stderr are read concurrently (no pipe-full deadlock) while we render.
+/// drained on its own thread so stdout and stderr are read concurrently with no pipe-full deadlock.
 fn spawn_reader(
     mut reader: impl Read + Send + 'static,
     buf: Arc<Mutex<Vec<u8>>>,
@@ -1496,7 +1337,6 @@ fn render_marquee(chip: &str, spinner: char, tail: &str) {
     } else {
         ("\x1b[2m", "\x1b[0m")
     };
-    // \r to column 0, clear the whole line, then repaint.
     eprint!("\r\x1b[2K{chip} {spinner} {dim}{tail}{reset}");
     let _ = io::stderr().flush();
 }
@@ -1506,12 +1346,7 @@ fn clear_status_line() {
     let _ = io::stderr().flush();
 }
 
-/// A `tm › ⠋ <label>…` spinner that paints on its own thread the instant
-/// it starts (no blocking work on the calling path). It owns the whole
-/// pre-result UI — `set()` swaps the label as resume moves through its phases
-/// (scanning → matching), so there's never a blank gap, including during the
-/// silent direct-API matcher call. Stops + wipes its line on drop. No-op off a
-/// TTY.
+/// paints on its own thread the instant it starts; `set()` swaps the label across phases so there is never a blank gap, including the silent direct-API call. wipes its line on drop; no-op off a TTY.
 struct Spinner {
     label: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
@@ -1548,7 +1383,6 @@ impl Spinner {
         }
     }
 
-    /// Swap the spinner's label (e.g. "scanning sessions" → "matching with …").
     fn set(&self, label: &str) {
         if let Ok(mut current) = self.label.lock() {
             *current = label.to_string();
@@ -1568,9 +1402,7 @@ impl Drop for Spinner {
     }
 }
 
-/// Build the argv (after the program) for a headless one-shot completion.
-/// `model_args` is the `--model X` / `-m X` pair resolved from the uri (may be
-/// empty); the prompt is always the final positional.
+/// `model_args` is the `--model X` / `-m X` pair from the uri (may be empty); the prompt is the final positional.
 fn headless_argv(cli: &str, model_args: &[String], prompt: &str) -> Option<Vec<OsString>> {
     let model: Vec<OsString> = model_args.iter().map(OsString::from).collect();
     let mut argv: Vec<OsString> = Vec::new();
@@ -1581,9 +1413,7 @@ fn headless_argv(cli: &str, model_args: &[String], prompt: &str) -> Option<Vec<O
             argv.push(prompt.into());
         }
         "pi" => {
-            // ephemeral, but keep tools so it CAN run read-only Team Machine
-            // commands to inspect a session more closely than the digest shows.
-            // Restrict to bash (no edit/write) so it can't touch the repo.
+            // keep tools so the matcher can run read-only Team Machine commands, restricted to bash (no edit/write) so it cannot touch the repo.
             argv.push("-p".into());
             argv.push("--no-session".into());
             argv.push("--tools".into());
@@ -1605,8 +1435,6 @@ fn headless_argv(cli: &str, model_args: &[String], prompt: &str) -> Option<Vec<O
     }
     Some(argv)
 }
-
-// ---- resume action ------------------------------------------------------
 
 fn confirm_cli_resume(
     record: &SessionRecord,
@@ -1696,7 +1524,6 @@ fn resume_candidate(
         return summary_resume(record, account.as_deref());
     }
 
-    // Exited: relaunch via the harness's native resume, or relaunch fresh if never prompted.
     let native = record
         .harness_session_id
         .as_deref()
@@ -1750,12 +1577,7 @@ fn resume_candidate(
             pretty.join(" "),
         );
     }
-    // muse holds its native session log under an exclusive pid-checked lock.
-    // relaunching while any process still holds the thread parks the new
-    // process in the resume picker instead of the conversation. use the
-    // shared respawn pre-stop path before relaunching, whatever tm's
-    // recorded state is — a socket-dead record can still own a live holder.
-    // fresh relaunches start a new thread and need no pre-stop.
+    // muse holds its native session log under an exclusive pid-checked lock: relaunching while any process holds the thread parks the new one in the resume picker. use the shared respawn pre-stop path whatever tm's record says (a socket-dead record can still own a live holder). fresh relaunches need none.
     if !fresh && crate::commands::respawn::resume_needs_pre_stop(record.harness, true) {
         crate::commands::control_verbs::stop(&record.id).with_context(|| {
             format!(
@@ -1764,18 +1586,14 @@ fn resume_candidate(
             )
         })?;
         crate::commands::respawn::ensure_no_muse_holder(&record.id, record.harness, true)?;
-        // same-id adoption must not coexist with the old teardown: the old
-        // wrapper can linger after its holder dies and archive by id,
-        // archiving the replacement out from under it.
+        // same-id adoption must not coexist with the old teardown: the old wrapper can linger and archive by id, archiving the replacement.
         crate::commands::respawn::wait_for_muse_teardown(&record.id, record.harness, true)?;
     }
     let attempt_log_start = crate::transcript::logical_bounds(&record.pty_log_path)
         .ok()
         .map(|(_, head)| head)
         .unwrap_or(0);
-    // the relaunch reuses this id, so until the new wrapper overwrites the
-    // record this wait still sees the previous attempt's terminal state.
-    // stamp the relaunch so only a fresh exit fails it.
+    // the relaunch reuses this id, so until the new wrapper overwrites the record the wait sees the previous attempt's terminal state: stamp the relaunch so only a fresh exit fails it.
     let relaunched_at_ms = session::now_ms();
     let resumed_id = crate::commands::spawn::spawn_one(&request)?;
     if resumed_id != record.id {
@@ -1855,9 +1673,7 @@ pub(crate) fn resume_spawn_request(
         env.remove("CLAUDE_CONFIG_DIR");
         launch_account = None;
     }
-    // a native thread lives in one home. resume runs as the account that owns
-    // that home, name and home together. an unnamed recorded home stays put
-    // instead of taking the agent's pool.
+    // a native thread lives in one home: resume runs as the account owning it, name and home together; an unnamed recorded home stays put instead of taking the agent's pool.
     let identity = if check_local_health && has_resume_argv {
         codex_resume_identity(record, env.get("CODEX_HOME"))?
     } else {
@@ -1976,13 +1792,7 @@ pub(crate) fn stage_resume_note(record: &SessionRecord, note: Option<&str>) -> R
     Ok(())
 }
 
-/// the continuation a resumed harness needs when its previous process died
-/// with work in flight. a resumed harness waits at its prompt, so without
-/// this turn the session idles forever. `None` for a session that was idle
-/// with nothing lost. A finished session is never interrupted: the finish
-/// itself ended the turn that ran it, so resuming it waits for its next
-/// message instead of replaying the finish. Called on the owner, which holds
-/// the waits and children.
+/// the continuation a resumed harness needs when its process died mid-work: it waits at its prompt, so without this turn the session idles forever. `None` for an idle session. a finished session is never interrupted: the finish ended its turn, so resuming waits for its next message. called on the owner, which holds the waits and children.
 pub(crate) fn interrupted_work_prompt(record: &SessionRecord) -> Option<String> {
     use crate::state::State;
     if record.finished_at_ms.is_some() {
@@ -2083,12 +1893,7 @@ struct CodexResumeIdentity {
     home: String,
 }
 
-/// Account that owns this session's Codex rollout.
-///
-/// `None` means there is no native Codex thread to place. A recorded home
-/// that does not hold the thread is replaced by the configured account home
-/// that does, or by the default Codex home when no account owns it. The name
-/// is that account, or none when the directory is not a configured account.
+/// `None` means no native Codex thread to place. a recorded home without the thread is replaced by the account home that has it, else the default Codex home; the name is that account, or none for an unconfigured directory.
 fn codex_resume_identity(
     record: &SessionRecord,
     recorded_home: Option<&String>,
@@ -2226,8 +2031,7 @@ fn codex_unnamed_home(account: Option<&crate::accounts::LaunchAccountMetadata>) 
         .map(str::to_string)
 }
 
-/// Unnamed Codex home a same-id resume must keep. The agent's account pool
-/// would otherwise replace it and leave the rollout behind.
+/// unnamed Codex home a same-id resume must keep: the agent's account pool would replace it and leave the rollout behind.
 pub(crate) fn pinned_unnamed_codex_home(
     request: &crate::commands::spawn::SpawnRequest,
 ) -> Option<String> {
@@ -2363,9 +2167,7 @@ fn resume_startup_error(
     )
 }
 
-/// The argv (including the CLI name) that resumes a harness's own session by id.
-/// Shared with `handoff --native` (native-thread handoff) so the resume launch
-/// recipe lives in exactly one place.
+/// shared with `handoff --native` so the resume launch recipe lives in one place.
 pub(crate) fn harness_resume_argv(harness: Harness, native_id: &str) -> Option<Vec<OsString>> {
     let argv = match harness {
         Harness::Claude => vec!["claude".into(), "--resume".into(), native_id.into()],
@@ -2378,8 +2180,7 @@ pub(crate) fn harness_resume_argv(harness: Harness, native_id: &str) -> Option<V
         ],
         Harness::Pi => vec!["pi".into(), "--session".into(), native_id.into()],
         Harness::OpenCode => vec!["opencode".into(), "--session".into(), native_id.into()],
-        // Grok control sessions resume through its embedded engine. The adopted
-        // Team Machine record supplies the native conversation id.
+        // grok control sessions resume through its embedded engine; the adopted record supplies the native id.
         Harness::Grok => vec!["grok".into()],
         Harness::Fx => vec!["fx".into()],
         Harness::Agy => vec!["agy".into(), "--conversation".into(), native_id.into()],
@@ -2389,14 +2190,11 @@ pub(crate) fn harness_resume_argv(harness: Harness, native_id: &str) -> Option<V
     Some(argv)
 }
 
-// ---- picker + json ------------------------------------------------------
-
 fn pick(candidates: &[Candidate], pool: &[usize], note: Option<&str>) -> Result<Option<usize>> {
     if pool.is_empty() {
         return Ok(None);
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        // Non-interactive: print the shortlist + ids, exit without resuming.
         if let Some(note) = note {
             println!("{note}");
         }
@@ -2416,7 +2214,6 @@ fn pick(candidates: &[Candidate], pool: &[usize], note: Option<&str>) -> Result<
     interactive_pick(candidates, pool, note)
 }
 
-/// One-char summary blurb for a candidate (headline, else first summary line).
 fn candidate_blurb(c: &Candidate) -> String {
     c.record
         .latest_summary
@@ -2427,9 +2224,7 @@ fn candidate_blurb(c: &Candidate) -> String {
         .unwrap_or_default()
 }
 
-/// A keyboard-driven selector: ↑/↓ (or k/j) move, Enter resumes, q/Esc cancels.
-/// The selected row is bold with a filled ● bullet; others are muted with ○.
-/// The selected row's summary shows on a live line below the list.
+/// ↑/↓ (or k/j) move, Enter resumes, q/Esc cancels; the selected row is bold with ●, others muted with ○, and its summary shows below the list.
 fn interactive_pick(
     candidates: &[Candidate],
     pool: &[usize],
@@ -2450,7 +2245,6 @@ fn interactive_pick(
         "\x1b[1mresume which session?\x1b[0m  \x1b[2m↑/↓ move · enter resume · q cancel\x1b[0m"
     );
 
-    // body height = one row per candidate + one live summary line.
     let body = pool.len() + 1;
     let mut cursor = 0usize;
 
@@ -2495,20 +2289,16 @@ fn interactive_pick(
             Ok(_) => continue,
             Err(_) => break None,
         };
-        // redraw in place
         print!("\x1b[{body}A");
         render(cursor);
     };
 
     disable_raw_mode().ok();
-    // wipe the interactive body so the result prints on a clean line.
     print!("\x1b[{body}A\r\x1b[J");
     let _ = io::stdout().flush();
     Ok(chosen)
 }
 
-/// A single selector row: `● live(3h)   claude   <title>` — bold + accent when
-/// selected, muted (and dimmer still when exited) otherwise.
 fn candidate_row(c: &Candidate, selected: bool, width: usize) -> String {
     let marker = if selected { '●' } else { '○' };
     let content = format!(
@@ -2532,8 +2322,7 @@ fn emit_json(
     ranked: &[(usize, Option<String>)],
     note: Option<&str>,
 ) -> Result<i32> {
-    // When ranking failed/empty, report every candidate (best-effort order)
-    // with no reason; otherwise report the ranked matches with their reasons.
+    // when ranking failed or is empty, report every candidate without reasons; otherwise the ranked matches with reasons.
     let order: Vec<(usize, Option<String>)> = if ranked.is_empty() {
         (0..candidates.len()).map(|idx| (idx, None)).collect()
     } else {
@@ -2584,7 +2373,7 @@ mod tests {
             use axum::response::IntoResponse;
             use std::sync::atomic::AtomicUsize;
 
-            let (_env, home) = crate::test_env::EnvGuard::isolated_home();
+            let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
             let id = "s123456";
             let source: SessionRecord = serde_json::from_value(serde_json::json!({
                 "id": id, "machine_id": "mc-source", "pid": 1,
@@ -2630,7 +2419,7 @@ mod tests {
                 let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
                 listener.set_nonblocking(true).unwrap();
                 std::fs::write(
-                    home.join("serve.info"),
+                    crate::paths::serve_info_path().unwrap(),
                     serde_json::to_vec(&crate::serve::ServeInfo {
                         pid: std::process::id(),
                         addr: listener.local_addr().unwrap().to_string(),
@@ -2675,7 +2464,6 @@ mod tests {
                     selected = Some(DaemonClient::load().unwrap());
                 }
             }
-            // the ordinary caller still selects the source daemon for its archive.
             assert!(session::load_record(id).is_ok());
             let error =
                 wait_for_remote_ready("mc-target", "target", id, Duration::ZERO).unwrap_err();
@@ -2733,7 +2521,6 @@ mod tests {
         }
 
         {
-            // an exited claude session record (the durable shape `resume` reads).
             let record: SessionRecord = serde_json::from_str(
                 r#"{
                 "id": "ab-orig",
@@ -2766,12 +2553,10 @@ mod tests {
 
                 assert_eq!(request.adopt_session_id.as_deref(), Some("ab-orig"));
                 assert_eq!(request.parent_id.as_deref(), Some("ab-parent"));
-                // the throttle the session chose survives its restart.
                 assert_eq!(request.throttle_interval_ms, Some(2_700_000));
                 assert_eq!(request.runner.as_deref(), Some("claude"));
                 assert_eq!(request.command, ["--resume", "claude-uuid-1"]);
                 assert_eq!(request.account_strategy, None);
-                // the recorded working directory, not the recorded config context.
                 assert_eq!(
                     request.cwd.as_deref(),
                     Some(std::path::Path::new("/tmp/proj"))

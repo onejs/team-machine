@@ -7,6 +7,8 @@ import { Linking } from '~/interface/platform/linking'
 import { ShareFormProvider } from '../interactiveMarkdown/ShareFormContext'
 import { ShareSubmitFooter } from '../interactiveMarkdown/ShareSubmitFooter'
 import { sha256Hex } from '../interactiveMarkdown/digest'
+import { renderShareMarkdownBlockSync } from '../interactiveMarkdown/registry'
+import { StreamingMarkdownSource } from '../interactiveMarkdown/streaming'
 import type { ShareAnswerData } from '../interactiveMarkdown/types'
 import { useMentionMarkdown } from '../MentionText'
 import { openMentionLink } from '../openMentionLink'
@@ -27,16 +29,6 @@ export function chatMarkdownPreamble(text: string): string {
 }
 
 const pickerBlock = /(?:^|\n) {0,3}<(?:SingleChoice|YesNo|MultiSelect|MultiSelectGrid)(?=[\s/>]|$)/
-const renderChatBlock: NonNullable<OneMarkdownProps['renderBlock']> = async (source) => {
-  const { renderShareMarkdownBlockLocal } = await import('../interactiveMarkdown/registry')
-  try {
-    return await renderShareMarkdownBlockLocal(source)
-  } catch {
-    return {
-      __oneJSX: ['h', 'pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, ['h', 'code', {}, source]],
-    }
-  }
-}
 
 type AssistantMarkdownProps = MarkdownProps & {
   allowBlocks?: boolean
@@ -55,11 +47,15 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
   const [startedStreaming] = useState(!!streaming)
   const source = useMentionMarkdown(text)
   const hasBlocks = !!allowBlocks && hasChatMarkdownBlock(text)
-  const renderBlock = hasBlocks ? renderChatBlock : undefined
+  const renderBlock = hasBlocks ? renderShareMarkdownBlockSync : undefined
   const renderText = useCallback((text: string, streaming?: boolean) => (
     <MarkdownText {...{ text, streaming, compact, renderBlock, onLinkPress, bleed }} stopBubbleTap={hasBlocks} />
   ), [bleed, compact, hasBlocks, onLinkPress, renderBlock])
-  const markdown = <SharedAttachmentMarkdown {...{ source, renderText, streaming, shares }} appendable={startedStreaming} />
+  const markdown = (
+    <StreamingMarkdownSource.Provider value={streaming ? source : undefined}>
+      <SharedAttachmentMarkdown {...{ source, renderText, streaming, shares }} appendable={startedStreaming} />
+    </StreamingMarkdownSource.Provider>
+  )
   if (allowBlocks && sessionId && messageId) {
     const digest = !streaming && pickerBlock.test(text) ? sha256Hex(text) : undefined
     if (!startedStreaming && !digest) return markdown

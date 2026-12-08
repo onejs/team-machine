@@ -27,7 +27,6 @@ pub struct Binding {
     pub machine_id: String,
     pub source_machine_id: String,
     pub repository: PathBuf,
-    /// receiver-owned Git identity, independent of the grant's project resource.
     pub repository_project_id: String,
     /// a receiver-configured git fetch URL, never a request field.
     pub source_repository: String,
@@ -242,8 +241,7 @@ fn apply_inner(actor: &Actor, request: Request, machine: &str) -> Result<serde_j
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
                 }
-                // acceptance is durable before launch. a crash here stays unknown;
-                // neither a duplicate nor altered request may start another check.
+                // acceptance is durable before launch; a crash here stays unknown and no duplicate or altered request may start another check.
                 write_acceptance(&directory, &stored)?;
                 let output = std::fs::File::create(directory.join("output"))?;
                 let mut command = Command::new("bun");
@@ -272,7 +270,6 @@ fn apply_inner(actor: &Actor, request: Request, machine: &str) -> Result<serde_j
                 }
                 let child = command.spawn().context("start receiver landing recipe")?;
                 let receipt = serde_json::json!({ "request_id": stored.check.request_id, "directory": directory, "pid": child.id() });
-                // reap without tying the check's lifetime to an HTTP connection.
                 std::thread::spawn(move || {
                     let mut child = child;
                     let _ = child.wait();
@@ -331,8 +328,6 @@ fn apply_inner(actor: &Actor, request: Request, machine: &str) -> Result<serde_j
                         == Some(true),
                     "landing descendant cleanup remains unconfirmed"
                 );
-                // retain acceptance as a tombstone so delayed cloud redelivery
-                // cannot execute an already released request again.
                 for name in ["source", "snapshot", "delivery", "backend-join"] {
                     let path = directory.join(name);
                     if path.is_dir() {
@@ -574,8 +569,6 @@ mod tests {
             .remove("repository_project_id");
         assert!(serde_json::from_value::<Binding>(incomplete).is_err());
 
-        // replay an inert acceptance through the real Git/configuration path.
-        // no dispatcher is installed and no check process may be launched.
         assert_ne!(prior.binding.repository_project_id, prior.check.project_id);
         let mut engine = crate::config_engine::EngineFile::default();
         engine.projects.roots = vec![repository];
@@ -606,7 +599,6 @@ mod tests {
             receipt
         );
 
-        // the authority resource cannot stand in for the receiver's Git identity.
         engine
             .execution
             .landing_checks
@@ -700,7 +692,6 @@ mod tests {
                 code
             );
         }
-        // malformed persisted acceptance cannot prove a refusal or permit relaunch.
         std::fs::write(directory.join("request.json"), b"{").unwrap();
         assert_eq!(
             status(apply(&actor, request.clone(), "mc-target").unwrap_err()),

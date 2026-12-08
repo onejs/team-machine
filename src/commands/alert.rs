@@ -57,16 +57,7 @@ pub enum AlertSeverity {
     Critical,
 }
 
-/// The severity name to read a STORED item by.
-///
-/// Items written before severities existed carry the TIER name, and an
-/// unescalated one would match no rule and become silently unbatched, which is
-/// a one-time repeat of the exact bug this feature exists to fix.
-///
-/// Deliberately the opposite of what config does with the same two names. A
-/// config rule is text a human wrote and can fix once, so rejecting it names
-/// the replacement and is a service. A stored item is data nobody can go back
-/// and rewrite, so refusing to read it just loses the alert.
+/// falls back to legacy tier name for pre-severity stored items
 pub fn stored_severity_name(raw: Option<&str>) -> Option<&str> {
     match raw {
         Some("strong") => Some("warn"),
@@ -84,13 +75,7 @@ impl AlertSeverity {
         }
     }
 
-    /// What a caller that named no severity meant, read from the loudness it
-    /// did name. `--strong` has been what real failures use, so it maps to the
-    /// level that gets triaged; a bare alert is the chatter level.
-    ///
-    /// This is what makes every existing caller keep working, in both
-    /// directions across a version skew: an old CLI posts no severity and the
-    /// daemon derives one, a new CLI posts one and an old daemon ignores it.
+    /// default severity inferred from loudness tier when caller omitted severity
     pub fn derived_from_tier(tier: AlertTier) -> Self {
         match tier {
             AlertTier::Strong => AlertSeverity::Warn,
@@ -98,9 +83,7 @@ impl AlertSeverity {
         }
     }
 
-    /// Strict parse. Anything unrecognised is an error rather than a silent
-    /// fall back to a default, because a typo in a config rule that quietly
-    /// becomes `info` is how a lane stops triaging without anyone noticing.
+    /// strict parse so unknown config rules fail instead of silently becoming `info`
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "info" => Ok(AlertSeverity::Info),
@@ -110,7 +93,6 @@ impl AlertSeverity {
         }
     }
 
-    /// The loudness a severity implies when the caller did not name one.
     pub fn default_tier(self) -> AlertTier {
         match self {
             AlertSeverity::Info => AlertTier::Subtle,
@@ -121,71 +103,43 @@ impl AlertSeverity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertRequest {
-    /// require a durable coordinator receipt, including for informational alerts.
+    /// require a durable coordinator receipt, including for info alerts
     #[serde(default)]
     pub require_coordinator: bool,
     pub title: String,
     pub message: String,
     pub tier: AlertTier,
-    /// The session that raised the alert, captured from `TM_SESSION`.
-    /// Lets the app tell WHICH session sent it and deep-link the notification
-    /// tap straight into that session's chat. `None` when raised outside a
-    /// wrapped session (a bare shell).
+    /// `TM_SESSION` id for notification deep-linking (`None` outside a wrapped session)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Human-friendly name for that session (derived title or slug), resolved
-    /// where the session record actually lives. A federated alert carries it
-    /// across, so the coordinator can name the origin without a second lookup.
+    /// origin-resolved session label preserved across federation
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_label: Option<String>,
-    /// Label of the machine the alert was raised on. Stamped at the origin, so
-    /// a coordinator rendering a participant's alert still says alpha-24 rather
-    /// than its own name.
+    /// origin machine label preserved when rendered on the coordinator
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
-    /// The lane this alert belongs to, as a scope name (`team-machine`, `soot`).
-    /// This is what the alert is ADDRESSED by: the daemon resolves the live
-    /// manager of this lane and delivers there, instead of every alert landing
-    /// on the coordinator regardless of who owns the work. Stamped at the
-    /// origin like the other attribution, because the raising session's record
-    /// and the supervised service's checkout both live on that machine.
-    ///
-    /// Deliberately the same `scope::resolve` name a session record stores, so
-    /// the addressing key and the routing key are one value rather than two
-    /// that can disagree.
+    /// `scope::resolve` lane name used for owner routing, stamped at origin
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// How bad this is, and therefore who acts. Absent means the caller named
-    /// no severity, and [`AlertRequest::severity`] derives one from the tier,
-    /// which is what keeps every pre-severity caller working unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<AlertSeverity>,
-    /// Where to read more: a CI run URL, a standing incident issue. Carried so
-    /// whoever triages this lands on the existing record instead of rebuilding
-    /// it. Excluded from the content digest, because two failures of the same
-    /// thing from different runs are the same alert.
+    /// external reference (e.g. CI run URL); excluded from `content_digest`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
 }
 
 impl AlertRequest {
-    /// The severity the caller stated, or the one their tier implies.
     pub fn severity(&self) -> AlertSeverity {
         self.severity
             .unwrap_or_else(|| AlertSeverity::derived_from_tier(self.tier))
     }
 
-    /// Whether this is worth an agent's time at all. The threshold for
-    /// forwarding to the coordinator, for entering a batch, and for counting
-    /// toward a storm. `info` is recorded and nothing else.
+    /// true for warn+ alerts that should be batched or escalated; info is recorded only
     pub fn wants_triage(&self) -> bool {
         self.severity() >= AlertSeverity::Warn
     }
 
-    /// What makes two alerts "the same alert" for dedupe: identical text from
-    /// an identical origin. Deliberately excludes tier, so a repeat cannot
-    /// escape suppression by changing loudness, and is computed before the
-    /// suppressed-count suffix is added to a display copy.
+    /// dedupe digest over message and origin, excluding tier and reference
     pub(crate) fn content_digest(&self) -> String {
         let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         for part in [
@@ -200,8 +154,7 @@ impl AlertRequest {
         crate::crypto::hex(hasher.finish().as_ref())
     }
 
-    /// "cloud-pull-fix (p12113) on alpha-24" — whatever of the origin is known.
-    /// `None` only when nothing at all identifies the sender.
+    /// formatted session and machine origin, or None when anonymous
     pub(crate) fn origin(&self) -> Option<String> {
         let session = match (self.session_label.as_deref(), self.session_id.as_deref()) {
             (Some(label), Some(id)) if label != id => Some(format!("{label} ({id})")),
@@ -218,11 +171,7 @@ impl AlertRequest {
     }
 }
 
-/// Fill in who is raising this alert, at the point where that is knowable: the
-/// session record and the machine identity live on the origin machine, not on
-/// whichever machine ends up rendering the notification. Only fills empty
-/// fields, so an explicit caller value and an already-stamped federated alert
-/// both survive untouched.
+/// populates unset origin fields from this machine's session and scope state
 pub(crate) fn stamp_origin(request: &mut AlertRequest) {
     if request.session_id.is_none() {
         request.session_id = crate::authorization::current_session();
@@ -244,10 +193,6 @@ pub(crate) fn stamp_origin(request: &mut AlertRequest) {
             .ok();
     }
     if request.project.is_none() {
-        // A session alert belongs to the lane that session is working in. A
-        // bare-shell alert belongs to the lane its cwd is in. Both read the
-        // scope the same way a session record does, so an alert and the
-        // manager who owns it agree on the name without a translation step.
         request.project = request
             .session_id
             .as_deref()
@@ -263,45 +208,26 @@ pub(crate) fn stamp_origin(request: &mut AlertRequest) {
     }
 }
 
-/// Where an alert is addressed, and why it resolved there. The reason is
-/// carried rather than recomputed so the daemon's log line and the supervisor's
-/// both state the same routing decision.
+/// resolved recipient and routing reason
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AlertRoute {
-    /// Session ref to deliver the alert to.
+    /// session ref to deliver the alert to
     pub session_id: String,
-    /// machine policy or project ownership decision used to select the recipient.
+    /// policy or ownership decision that selected the recipient
     pub reason: String,
 }
 
-/// What became of this alert, as opposed to whether a screen lit up.
-///
-/// `delivered` and `listeners` answer "did a connected app render this", which
-/// is a real question and the wrong one for a caller deciding whether the alert
-/// has an owner. A production probe on a self-hosted runner at 04:00 gets
-/// `delivered: false, listeners: 0` when everything is working exactly as
-/// designed; what it needs to know is whether anything will look.
+/// triage disposition reported by the daemon, separate from app listener render state
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertHandling {
-    /// In the inbox, and nothing is scheduled to act on it. The honest answer
-    /// for an `info`, and the one a caller with a durable fallback of its own
-    /// (a standing incident issue) should notice.
+    /// stored in inbox without scheduling an agent hand-off
     Recorded,
-    /// A hand-off to an agent was started for it, and had not finished when
-    /// this was reported.
-    ///
-    /// The intent, deliberately, not the outcome. The hand-off runs after the
-    /// response so an alert POST does not block on a send to a live session,
-    /// and the callers here are CI scripts and watchers for which added
-    /// latency is worse than a weaker word. Whether it ARRIVED lives on the
-    /// inbox item as `escalated_ok`; anything that needs the outcome reads
-    /// that, and nothing should infer it from this word.
+    /// async hand-off started; final arrival is written to inbox `escalated_ok`
     Dispatching,
-    /// Identical content already reached the owner inside the dedupe window.
+    /// deduplicated against an identical alert inside the window
     SuppressedDuplicate,
-    /// Recorded, but a spawn budget was already spent, so no worker was
-    /// started. The record is never what a cap suppresses.
+    /// stored in inbox, but spawn budget suppressed launching a worker
     SuppressedRateCap,
 }
 
@@ -315,8 +241,7 @@ impl AlertHandling {
         }
     }
 
-    /// Whether anything is scheduled to look at this. `--require handled` is
-    /// what turns this into an exit code for callers that want one.
+    /// true when `--require handled` considers this alert owned
     pub fn has_an_owner(self) -> bool {
         matches!(
             self,
@@ -327,52 +252,35 @@ impl AlertHandling {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertResponse {
-    /// the coordinator durably accepted this alert, independent of app listeners.
+    /// true when the coordinator durably accepted this alert, independent of app listeners
     #[serde(default)]
     pub coordinator_accepted: bool,
     pub delivered: bool,
     pub listeners: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// The daemon recognised this as an identical repeat inside the dedupe
-    /// window and rendered nothing. The caller must not sound or notify
-    /// locally either, or suppression would only move the noise one hop.
+    /// local callers must also stay quiet when the daemon suppressed this alert
     #[serde(default)]
     pub suppressed: bool,
-    /// The reader's inbox policy says this one does not ping: it is in the
-    /// inbox and that is all it asked for. The caller must not sound or show a
-    /// desktop notification either, or "silent" would only mean "silent on
-    /// whichever machine happens not to be running the command".
+    /// inbox policy silenced pings; local callers must also suppress sound/notifications
     #[serde(default)]
     pub silent: bool,
-    /// What became of the alert beyond whether an app rendered it. Absent from
-    /// an older daemon's reply, which reads as `recorded`: that daemon has no
-    /// batching and no spawn, so nothing was scheduled to act.
+    /// triage disposition; omitted by older daemons without batching/spawn
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handling: Option<AlertHandling>,
-    /// The inbox item this became, so a caller can quote it in its own durable
-    /// record and a later reader can find the same row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
 }
 
-/// What actually happened when an alert was delivered (before any CLI
-/// printing): how many connected apps took the broadcast, whether a local
-/// system notification was posted, and any daemon-broadcast error.
 pub struct AlertOutcome {
     pub coordinator_accepted: bool,
     pub listeners: usize,
     pub notified: bool,
     pub sound: bool,
     pub error: Option<String>,
-    /// An identical alert was already delivered inside the dedupe window, so
-    /// nothing was sounded, shown, or broadcast.
     pub suppressed: bool,
-    /// What the daemon says will happen to this alert. `None` means nobody
-    /// said: the daemon was unreachable, so the alert is not even recorded.
-    /// That is strictly worse than `Recorded` and must not read as handled.
+    /// None when daemon was unreachable (distinct from Recorded)
     pub handling: Option<AlertHandling>,
-    /// The inbox item id, when the daemon reported one.
     pub item_id: Option<String>,
 }
 
@@ -430,20 +338,18 @@ impl MachineAlertPolicy {
 }
 
 pub(crate) fn machine_alert_policy() -> Result<MachineAlertPolicy> {
-    // synced config: the context repository delivers the fleet's routes.
+    // synced config from context repo
     let path = crate::paths::config_file("machine-alerts.yaml")?;
     serde_yaml::from_slice(&fs::read(&path).with_context(|| format!("read {}", path.display()))?)
         .context("decode machine alert policy")
 }
 
-/// the fleet's routes as a fixture; tests no longer read a checkout file.
 #[cfg(test)]
 pub(crate) const TEST_MACHINE_ALERTS: &str = r#"{"routes": [
     {"pattern": "(?i)^git (packs over trigger|loose objects over alert level|maintenance missed runs) in ", "session": "fleet-sync"},
     {"pattern": "(?i)\\bdisk\\b", "session": "disk"},
     {"pattern": "(?s).*", "session": "load-monitor"}]}"#;
 
-/// installs the fixture routes in the current (temporary) state dir.
 #[cfg(test)]
 pub(crate) fn install_test_machine_alerts() {
     let path = crate::paths::config_file("machine-alerts.yaml").unwrap();
@@ -456,8 +362,7 @@ pub(crate) fn machine_agent_mail_body(request: &AlertRequest) -> String {
     format!("[{} on {machine}] {}", request.title, request.message)
 }
 
-// machine housekeeping has its own configured owners; project routing can
-// select unrelated workers or the coordinator and must never address it.
+/// routes machine housekeeping via machine-alerts.yaml instead of project owners
 pub(crate) fn mail_machine_agent(request: &AlertRequest, source: &str) -> Result<String> {
     mail_machine_agent_keyed(request, source, None)
 }
@@ -478,9 +383,7 @@ pub(crate) fn mail_machine_agent_keyed(
     Ok(recipient.id)
 }
 
-/// `tm app alert --agents`: machine housekeeping (disk, load, a stalled job) for the
-/// agents that run the machine. recipients come from ~/.team-machine/config/machine-alerts.yaml,
-/// through the same durable mailbox the daemon's own housekeeping uses.
+/// `tm app alert --agents`: mails recipients in `~/.team-machine/config/machine-alerts.yaml`
 pub fn run_for_agents(mut request: AlertRequest, json: bool) -> Result<i32> {
     stamp_origin(&mut request);
     match mail_machine_agent(&request, "tm app alert --agents") {
@@ -504,10 +407,7 @@ pub fn run_for_agents(mut request: AlertRequest, json: bool) -> Result<i32> {
             } else {
                 eprintln!("tm app alert --agents: {error:#}");
             }
-            // a failed agents alert used to live only in the caller's captured
-            // output, so a lost CI log left no invocation and no error behind.
-            // record it beside the coordinator path's own undelivered markers.
-            // recorded, never retried: replaying agents mail would double-deliver.
+            // record once without retrying so agents mail cannot double-deliver
             match record_agents_failure(&request, &format!("{error:#}")) {
                 Ok(path) => {
                     crate::tm_eprintln!("recorded undelivered agents alert: {}", path.display())
@@ -526,11 +426,7 @@ pub(crate) fn queue_for_coordinator(request: &AlertRequest) -> Result<String> {
     queue_for_coordinator_in(&dir, request)
 }
 
-/// A queued alert as it sits on disk: the request plus how many times this
-/// machine has tried to get it confirmed. The attempt count is durable rather
-/// than in-memory because a federation reconnect builds fresh per-connection
-/// state, and a counter that resets on reconnect bounds nothing — a flapping
-/// link would retry forever, which is the behaviour being removed.
+/// queued coordinator alert with durable attempt counter across reconnects
 #[derive(Serialize, Deserialize)]
 struct PendingEnvelope {
     #[serde(flatten)]
@@ -570,7 +466,6 @@ fn queue_for_coordinator_in(dir: &Path, request: &AlertRequest) -> Result<String
 pub(crate) struct PendingAlert {
     pub id: String,
     pub request: AlertRequest,
-    /// Confirmed-delivery attempts already spent on this alert.
     pub attempts: u32,
 }
 
@@ -612,8 +507,6 @@ fn pending_for_coordinator_in(dir: &Path) -> Result<Vec<PendingAlert>> {
         .collect()
 }
 
-/// Record one more confirmed-delivery attempt against a queued alert and return
-/// the new total. Durable, so the bound survives reconnects and daemon restarts.
 pub(crate) fn record_coordinator_attempt(id: &str) -> Result<u32> {
     record_coordinator_attempt_in(&pending_dir()?, id)
 }
@@ -667,15 +560,9 @@ fn acknowledge_coordinator_delivery_in(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// How many times a participant will try to get one alert confirmed by the
-/// coordinator before it gives up. An alert nobody can confirm is a broken
-/// route, and re-sending it forever spends a coordinator turn per attempt
-/// while telling the reader nothing new.
 pub(crate) const MAX_COORDINATOR_ATTEMPTS: u32 = 5;
 
-/// Stop trying to hand this alert to the coordinator. The content is kept in a
-/// durable marker rather than deleted, so an alert that never reached anyone is
-/// still inspectable afterwards, and the local machine says so once.
+/// moves an exhausted alert to a durable marker for inspection instead of deleting it
 pub(crate) fn abandon_coordinator_delivery(id: &str, request: &AlertRequest) -> Result<PathBuf> {
     let state_dir = crate::paths::state_dir()?;
     abandon_coordinator_delivery_in(
@@ -717,17 +604,7 @@ fn abandon_coordinator_delivery_in(
     Ok(path)
 }
 
-/// Durable record of an agents-only alert that never reached its lane owner.
-///
-/// `tm app alert --agents` mails through the local daemon, so a down daemon or an
-/// unreachable owner fails the whole invocation. That failure used to live
-/// only in the caller's captured output: on a CI runner whose log is discarded
-/// or lost, the exit code, the signal, and stdout all vanish, and the next
-/// investigator gets no invocation and no error. Recording the stamped request
-/// and the error beside the coordinator path's own undelivered markers keeps
-/// one directory where an alert that reached nobody stays inspectable.
-/// Recorded, never retried: replaying agents mail would double-deliver, and
-/// agents-only content must never fall back into the human inbox path.
+/// writes an undelivered agents-only alert once; never retried or put in human inbox
 pub(crate) fn record_agents_failure(request: &AlertRequest, error: &str) -> Result<PathBuf> {
     let state_dir = crate::paths::state_dir()?;
     record_agents_failure_in(&state_dir.join("alerts/undelivered"), request, error)
@@ -767,16 +644,7 @@ fn record_agents_failure_in(dir: &Path, request: &AlertRequest, error: &str) -> 
     Ok(path)
 }
 
-/// Perform the alert side effects — local sound, daemon broadcast to connected
-/// apps, and (for strong alerts or when no app is listening) a system
-/// notification — WITHOUT any CLI printing. Shared by the `alert` command and
-/// by in-process callers such as the session state ticker (a codex model
-/// downgrade that slipped past prevention). The origin is stamped here, so no
-/// caller has to remember to identify itself.
-///
-/// The daemon owns dedupe, so the broadcast goes first and the local sound and
-/// notification follow its verdict. Doing the local half first would sound the
-/// chime for every repeat and leave suppression covering only the app.
+/// broadcasts to daemon before local sound/notification so daemon dedupe applies first
 pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
     stamp_origin(request);
     let broadcast = DaemonClient::load().and_then(|client| {
@@ -787,9 +655,7 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
         )
     });
 
-    // A duplicate is only known to be one when the daemon said so. An
-    // unreachable daemon has no dedupe state to consult, and dropping the alert
-    // on a guess is the failure that loses a real incident, so it renders.
+    // render when daemon is unreachable since dedupe state cannot be consulted
     if broadcast.as_ref().is_ok_and(|response| response.suppressed) {
         let response = broadcast.as_ref().ok();
         return AlertOutcome {
@@ -799,7 +665,6 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
             sound: false,
             error: None,
             suppressed: true,
-            // An older daemon reports the suppression without naming it.
             handling: response
                 .and_then(|response| response.handling)
                 .or(Some(AlertHandling::SuppressedDuplicate)),
@@ -807,9 +672,6 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
         };
     }
 
-    // An unreachable daemon and a reachable one with no subscribers are the same
-    // outcome for the human: no app showed the alert. Collapse both to zero so
-    // the escalation and the exit code below read one number.
     let listeners = match &broadcast {
         Ok(response) if response.delivered => response.listeners,
         _ => 0,
@@ -827,14 +689,7 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
         (false, false)
     };
 
-    // a participant daemon normally persists the alert in its HTTP handler.
-    // if the daemon is unavailable, persist it here instead so the next
-    // federation connection still carries the escalation to the coordinator.
-    //
-    // Keyed on SEVERITY, not tier. Severity decides who acts, so it decides
-    // what has to reach the machine where acting happens. Keying this on
-    // loudness meant `--severity warn --subtle` was collected into a batch on
-    // the participant and never reached the coordinator that runs batches.
+    // persist locally by severity (not tier) so warn+ alerts forward to coordinator on reconnect
     if (request.wants_triage() || request.require_coordinator) && broadcast.is_err() {
         let queue_error = match crate::federation::Network::load() {
             Ok(Some(_)) => queue_for_coordinator(request).err(),
@@ -850,10 +705,7 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
         }
     }
 
-    // The whole point of an alert is that the owner learns about it. A subtle
-    // alert is sound-only, so with no app listening it is a chime that vanishes
-    // if the owner is away, so escalate to a notification, which persists in
-    // Notification Center until read.
+    // escalate sound-only subtle alerts to a persistent notification when no app is listening
     if local && !silent && !notified && listeners == 0 && show_desktop_notification(request) {
         notified = true;
     }
@@ -867,9 +719,6 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
         sound,
         error,
         suppressed: false,
-        // An older daemon has no batching and no spawn path, so a reply that
-        // omits the field means nothing is scheduled to act on this. That is
-        // exactly `Recorded`, and saying so is honest rather than optimistic.
         handling: match &broadcast {
             Ok(response) => response.handling.or(Some(AlertHandling::Recorded)),
             Err(_) => None,
@@ -887,8 +736,6 @@ pub(crate) struct LocalDelivery {
     pub notification: bool,
 }
 
-/// deliver the sound and any persistent notification on this machine without
-/// posting back through the local daemon.
 pub(crate) fn deliver_on_this_machine(request: &AlertRequest) -> LocalDelivery {
     let sound = play_sound(request.tier);
     let notification = if request.tier == AlertTier::Strong {
@@ -921,11 +768,6 @@ pub fn run(
         item_id,
     } = deliver(&mut request, local);
 
-    // `handling` answers "will anything look at this", which is a different
-    // question from "did a screen light up" and the one a CI job is really
-    // asking. Only `--require handled` turns it into an exit code; the default
-    // exit code is unchanged, because flipping it would turn green jobs red
-    // across every repository that already calls `tm app alert`.
     let unhandled = require_handled && !handling.is_some_and(AlertHandling::has_an_owner);
     let unaccepted = require_coordinator && !coordinator_accepted;
 
@@ -956,15 +798,7 @@ pub fn run(
         return Ok(i32::from(unaccepted));
     }
 
-    // Non-zero only when we *know* nobody could have received it: no app took the
-    // broadcast and no local fallback ran. A played sound or posted notification
-    // may still be missed, but the CLI cannot know that, so it does not claim to.
-    //
-    // `--require handled` replaces that test rather than adding to it. A CI
-    // runner passes `--no-local`, so an alert that IS owned (batched, or handed
-    // to a running agent) would still exit non-zero on "no app was listening" —
-    // which is the exact reasoning that let a real outage read as a failed
-    // alert. A caller that asked about ownership gets its answer, not this one.
+    // --require handled replaces the no-listener failure for headless callers (`--no-local`)
     let reached_nobody = !coordinator_accepted && listeners == 0 && !local && !require_handled;
 
     if json {
@@ -1007,8 +841,6 @@ pub fn run(
         crate::tm_eprintln!("alert reached nobody (--no-local with no connected app)");
         return Ok(1);
     }
-    // `local` was implied here until `--require handled` let a `--no-local`
-    // call reach this line, where claiming a local fallback would be false.
     if listeners == 0 && local && !json {
         let channel_desc = match (notified, sound) {
             (true, true) => "notification and sound",
@@ -1076,9 +908,7 @@ fn play_sound(tier: AlertTier) -> bool {
     true
 }
 
-/// The origin rides in the notification's own subtitle slot rather than being
-/// glued into the body, so the sender stays readable when the body is a
-/// truncated stack trace.
+/// puts origin in the subtitle slot so truncated bodies keep sender context
 fn show_desktop_notification(request: &AlertRequest) -> bool {
     let origin = request.origin();
 
@@ -1146,13 +976,8 @@ mod tests {
             queue_for_coordinator_in(&pending, &probe_alert()).unwrap();
             let id = pending_for_coordinator_in(&pending).unwrap()[0].id.clone();
 
-            // a fresh queue starts with no budget spent
             assert_eq!(pending_for_coordinator_in(&pending).unwrap()[0].attempts, 0);
 
-            // every attempt is readable by the NEXT reader, which is what a
-            // federation reconnect is: brand-new in-memory state over the same
-            // queue. An in-memory counter would report 0 here every time and the
-            // retry would never terminate.
             for expected in 1..=MAX_COORDINATOR_ATTEMPTS {
                 assert_eq!(
                     record_coordinator_attempt_in(&pending, &id).unwrap(),
@@ -1164,7 +989,6 @@ mod tests {
                 );
             }
 
-            // and the alert survives intact across all of it
             let exhausted = &pending_for_coordinator_in(&pending).unwrap()[0];
             assert_eq!(exhausted.attempts, MAX_COORDINATOR_ATTEMPTS);
             assert_eq!(exhausted.request, probe_alert());
@@ -1185,9 +1009,7 @@ mod tests {
                 abandon_coordinator_delivery_in(&pending, &undelivered, &queued[0].id, &request)
                     .unwrap();
 
-            // the queue stops retrying...
             assert!(pending_for_coordinator_in(&pending).unwrap().is_empty());
-            // ...but an alert that reached nobody is still readable afterwards
             let kept: serde_json::Value =
                 serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
             assert_eq!(kept["attempts"], MAX_COORDINATOR_ATTEMPTS);

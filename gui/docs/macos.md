@@ -86,9 +86,9 @@ Resizing uses stepped geometry to leave keyboard focus and the pointer alone.
 
 Use the AppKit window material as the ground of the workspace, Settings and
 detached windows. The sidebar sits straight on that ground with no vertical
-divider or rule beneath its section tabs, so sidebar content scrolls softly
-under the tabs. The detail is an opaque surface flush to the top, right and
-bottom edges (`interface/tm/workspace/WorkspaceSurface.tsx`). Web and Linux use
+divider. Sidebar content scrolls under its section tabs behind a hard scroll
+edge, so row titles never read through the tab icons. The detail is an opaque
+surface flush to the top, right and bottom edges (`interface/tm/workspace/WorkspaceSurface.tsx`). Web and Linux use
 the same flush detail surface beside a flat sidebar ground with no divider.
 Keep the native traffic lights and toolbar controls on their shared centre line
 in the full-height window.

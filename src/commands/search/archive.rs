@@ -1,9 +1,4 @@
-//! Full-history search over the compact agent history in the retention
-//! destination. `tm machine artifacts index-history` builds one contentless FTS index
-//! of every `<session>/logs/events.jsonl.gz` there and stores it beside them
-//! as `_index/archive-search.sqlite.gz`; `tm search --archive` fetches it when
-//! the stored copy changed, queries it locally, and reads only the matching
-//! lines back from the compact objects.
+//! full-history search over archived compact event logs via an fts5 index in the retention store.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -74,7 +69,6 @@ impl Archive {
         Ok(output.stdout)
     }
 
-    /// size and modification time of the stored index, `None` before the first build.
     fn index_stamp(&self) -> Result<Option<String>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
@@ -86,8 +80,7 @@ impl Archive {
         let stdout = self
             .run(&["lsjson", "--no-mimetype", &target])
             .or_else(|error| {
-                // a missing object is an empty listing for rclone; a missing
-                // directory is an error, which also means no index yet.
+                // rclone lsjson errors on a missing dir instead of returning [].
                 if format!("{error:#}").contains("directory not found") {
                     Ok(b"[]".to_vec())
                 } else {
@@ -100,7 +93,6 @@ impl Archive {
             .map(|object| format!("{} {}", object.size, object.mod_time)))
     }
 
-    /// make the local index match the stored one; returns whether one exists.
     fn fetch_index(&self, local: &Path) -> Result<bool> {
         let Some(stamp) = self.index_stamp()? else {
             return Ok(false);
@@ -154,7 +146,6 @@ impl Archive {
         Ok(())
     }
 
-    /// decoded compact lines of one session, numbered over non-empty lines.
     fn session_events(&self, key: &str) -> Result<Vec<Event>> {
         let mut cat = Command::new(&self.rclone)
             .args([
@@ -196,8 +187,7 @@ fn decode(gz: impl std::io::Read) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-/// the searchable text of one event; a send is a duplicate of the harness's
-/// user turn when `delivered` holds its message id.
+// deduplicates send events already recorded as user turns via message_id.
 fn searchable<'a>(
     event: &'a Event,
     delivered: &HashSet<&str>,
@@ -252,7 +242,7 @@ struct IndexedSession {
     cwd: String,
     scope: String,
     started_ms: u64,
-    /// (line, ts_ms, kind, text)
+    // (line, ts_ms, kind, text)
     documents: Vec<(usize, u64, &'static str, String)>,
 }
 
@@ -298,7 +288,7 @@ fn index_session(archive: &Archive, key: &str, size: u64) -> Result<IndexedSessi
 
 fn open_index(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
-    // the file is uploaded whole, so keep it a single file with no journal.
+    // single-file mode so the sqlite db can be uploaded whole.
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     connection.pragma_update(None, "synchronous", "OFF")?;
     connection.execute_batch(
@@ -323,8 +313,6 @@ struct Listed {
     size: u64,
 }
 
-/// `tm machine artifacts index-history`: add every stored compact session the index
-/// has not seen, then store the index beside the history.
 pub(crate) fn build(concurrency: usize, rebuild: bool, dry_run: bool) -> Result<i32> {
     let archive = Archive::load()?;
     let path = local_index()?;
@@ -378,8 +366,7 @@ pub(crate) fn build(concurrency: usize, rebuild: bool, dry_run: bool) -> Result<
             let sender = sender.clone();
             threads.spawn(|| {
                 let sender = sender;
-                // pop in its own statement: a `while let` scrutinee would hold
-                // the queue lock through the download and serialize every worker
+                // pop in its own statement so while-let does not hold the queue lock across the download.
                 loop {
                     let Some((key, size)) = queue.lock().expect("index queue poisoned").pop_front()
                     else {
@@ -456,8 +443,6 @@ struct Candidate {
     kind: String,
 }
 
-/// `tm search --archive`: query the archive index and read the matching
-/// lines back from their compact objects.
 pub(super) fn run(request: &SearchRequest) -> Result<i32> {
     let archive = Archive::load()?;
     let path = local_index()?;
@@ -509,8 +494,7 @@ pub(super) fn run(request: &SearchRequest) -> Result<i32> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    // read back only what the final page can show: the per-session cap first,
-    // then twice the limit to absorb candidates the matcher rejects.
+    // take 2x limit to absorb candidates the regex matcher later rejects.
     let mut per_session: HashMap<&str, usize> = HashMap::new();
     let wanted: Vec<&Candidate> = rows
         .iter()

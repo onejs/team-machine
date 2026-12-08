@@ -7,26 +7,32 @@ export type WorkspaceMenuItem = {
   title: string
   subtitle?: string
   subtitleWarning?: boolean
+  checked?: boolean
   disabled?: boolean
 }
 
 export function WorkspaceMenu({
   items,
   title,
+  triggerLabel,
   onSelect,
   children,
   showSingle,
+  fixed,
 }: {
   items: WorkspaceMenuItem[]
   title?: string
+  triggerLabel?: string
   onSelect: (id: string) => void
   children: ReactElement
   showSingle?: boolean
+  // keeps its width in a row that scrolls
+  fixed?: boolean
 }) {
   if (!items.length || (items.length === 1 && !showSingle)) return children
   return (
     <UI.Menu.Root>
-      <UI.Menu.Trigger className="tm-menu-trigger">{children}</UI.Menu.Trigger>
+      <UI.Menu.Trigger className="tm-menu-trigger" aria-label={triggerLabel} style={fixed ? { flexShrink: 0 } : undefined}>{children}</UI.Menu.Trigger>
       {menuPopup({ children: (
         <UI.Menu.Group className="tm-menu-scroll">
           {title ? <UI.Menu.GroupLabel className="tm-menu-label">{title}</UI.Menu.GroupLabel> : null}
@@ -36,8 +42,10 @@ export function WorkspaceMenu({
               className="tm-menu-item"
               label={item.title}
               disabled={item.disabled}
+              aria-checked={item.checked}
               onClick={() => onSelect(item.id)}
             >
+              {item.checked ? <UI.Menu.ItemIcon className="tm-menu-icon" ios={{ name: 'checkmark' }} /> : null}
               <span>{item.title}</span>
               {item.subtitle ? (
                 <UI.Menu.ItemSubtitle

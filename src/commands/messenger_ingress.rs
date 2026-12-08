@@ -1,9 +1,4 @@
-//! ingress authority and authenticated dispatch for external messenger accounts.
-//!
-//! owns the daemon-issued service credential for the messenger bridge,
-//! narrowing of bridge activity subscriptions to bound agent sessions,
-//! inbound message verification against stored durable routes, daemon-stamped
-//! external origin attribution, and authenticated outbound posting to Slack.
+//! ingress authority and authenticated dispatch for messenger accounts: the daemon-issued bridge service credential, narrowing of bridge activity subscriptions to bound sessions, inbound verification against stored durable routes, daemon-stamped origin attribution, and authenticated outbound Slack posting.
 
 use std::sync::RwLock;
 use std::time::Duration;
@@ -18,7 +13,6 @@ use crate::config_engine::{ExplicitResourceKind, PermissionScope};
 
 static SERVICE_TOKEN: RwLock<Option<String>> = RwLock::new(None);
 
-/// register one daemon-owned credential; replacing it revokes the previous child.
 pub fn register_service_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng
@@ -39,14 +33,7 @@ pub fn is_service_token(candidate: &str) -> bool {
     })
 }
 
-/// check whether a method and path are permitted for the dedicated messenger service token.
-///
-/// restricted strictly to:
-/// - `GET /ws`
-/// - `GET /api/messenger/accounts/{id}/binding`
-/// - `POST /api/messenger/accounts/{id}/inbound`
-///
-/// all other routes (e.g. `/post`, session control, admin, account management) are forbidden.
+/// routes the dedicated messenger service token may use: `GET /ws`, `GET /api/messenger/accounts/{id}/binding` and `POST /api/messenger/accounts/{id}/inbound`; everything else is forbidden.
 pub fn is_allowed_messenger_service_route(method: &axum::http::Method, path: &str) -> bool {
     if method == axum::http::Method::GET && path == "/ws" {
         return true;
@@ -70,13 +57,10 @@ pub fn is_allowed_messenger_service_route(method: &axum::http::Method, path: &st
     false
 }
 
-/// canonical subject for the messenger bridge service principal:
-/// `messenger-bridge@<machine_id>`.
 pub fn messenger_bridge_subject(machine_id: &str) -> String {
     format!("messenger-bridge@{machine_id}")
 }
 
-/// intersect configured read authority with current account bindings for activity sockets.
 pub fn narrow_messenger_bridge_actor(actor: Actor) -> Actor {
     let Some(machine) = actor.machine_id.as_deref() else {
         return narrow_activity_targets(actor, &[]);
@@ -172,7 +156,6 @@ pub struct InboundDeliveryResponse {
     pub delivery: crate::delivery::SendDelivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// an on-demand start was requested; the route stays pending without a thread notice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,7 +173,6 @@ pub struct SessionBindingResponse {
 pub struct MessengerPostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
-    /// channel for a top-level post; a route reply uses its own channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     pub text: String,
@@ -200,7 +182,6 @@ pub struct MessengerPostRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MessengerReactRequest {
     pub route: String,
-    /// emoji name without colons, e.g. `eyes`.
     pub emoji: String,
 }
 
@@ -234,11 +215,7 @@ pub fn load_messenger_state() -> Result<Option<StoredMessengerState>> {
     Ok(Some(state))
 }
 
-/// resolve the configured target for `account_id` to its current live canonical session.
-///
-/// if the agent is desired-stopped, this returns an error and never starts or resumes it.
-/// if no live session is currently running for the agent, this also returns an error
-/// without launching a replacement.
+/// resolve the configured target for `account_id` to its live canonical session. errors, without starting or resuming anything, when the agent is desired-stopped or has no live session.
 pub fn resolve_account_binding(account_id: &str, machine_id: &str) -> Result<String> {
     let config = crate::commands::messenger::load_config()?
         .context("no messenger configuration; add an account first")?;
@@ -250,9 +227,6 @@ pub fn resolve_account_binding(account_id: &str, machine_id: &str) -> Result<Str
     resolve_binding_reference(account.session(), machine_id)
 }
 
-/// resolves one binding reference (a configured agent, or for telegram a
-/// session or slug) to its live session id, under the same rules as
-/// `resolve_account_binding`.
 pub fn resolve_binding_reference(session_ref: &str, machine_id: &str) -> Result<String> {
     let qualified = session_ref.starts_with("global:") || session_ref.starts_with("project:");
     if !qualified {
@@ -459,12 +433,7 @@ pub(crate) fn private_account(
     Ok(account)
 }
 
-/// validate inbound request parameters against configuration and durable state.
-///
-/// returns `(target_session_id, on_demand, platform, stamped_text, client_message_id)`.
-/// if the agent is desired-stopped or has no live session, `target_session_id` is `None`
-/// so caller can return an offline delivery response while the route remains pending in TS;
-/// `on_demand` names a global Slack agent the daemon's reconciler should start for it.
+/// validate inbound parameters against configuration and durable state. `target_session_id` is `None` when the agent is desired-stopped or has no live session, so the caller returns an offline delivery response while the route stays pending in TS; `on_demand` names a global Slack agent the reconciler should start.
 pub fn prepare_inbound(
     account_id: &str,
     machine_id: &str,
@@ -591,9 +560,7 @@ fn validate_route_scope(
     Ok(())
 }
 
-/// stamp external platform, author, team, channel, and thread metadata onto inbound text.
-///
-/// prevents text from spoofing human user instructions or internal approvals.
+/// stamp external platform, author, team, channel and thread metadata onto inbound text, so it cannot spoof human instructions or internal approvals.
 pub fn format_inbound_prompt(route: &MessengerRoute, platform: &str) -> String {
     if platform != "slack" {
         return route.inbound_text.clone();
@@ -611,9 +578,6 @@ pub fn format_inbound_prompt(route: &MessengerRoute, platform: &str) -> String {
     )
 }
 
-/// validate caller actor, account parameters, and accepted route proof for posting.
-///
-/// returns `(target_session_id, bot_token, channel, thread_ts)`.
 pub fn prepare_post(
     account_id: &str,
     machine_id: &str,
@@ -629,7 +593,6 @@ pub fn prepare_post(
     prepare_target(account_id, machine_id, actor, body)
 }
 
-/// validate caller actor, account, and accepted route scope shared by posts and reactions.
 fn prepare_target(
     account_id: &str,
     machine_id: &str,
@@ -712,10 +675,6 @@ fn prepare_target(
     Ok((target_session_id, bot_token, channel, thread_ts))
 }
 
-/// validate a reaction request: same actor, account, and route scope as a reply post.
-///
-/// returns `(target_session_id, bot_token, channel, message_ts, emoji)` for the route's
-/// own inbound message.
 pub fn prepare_react(
     account_id: &str,
     machine_id: &str,
@@ -747,7 +706,6 @@ pub fn prepare_react(
     Ok((session, token, channel, route.message_id.clone(), emoji))
 }
 
-/// add a Slack reaction to an inbound message with `reactions.add`.
 pub async fn execute_slack_react(
     actor: &Actor,
     account_id: &str,
@@ -794,9 +752,7 @@ pub async fn execute_slack_react(
     })
 }
 
-/// execute a single Slack `chat.postMessage` REST call without retries on uncertain outcomes.
-///
-/// content and tokens are never logged. Audits actor, account, route, and outcome.
+/// one Slack `chat.postMessage` call, without retries on uncertain outcomes. content and tokens are never logged.
 pub async fn execute_slack_post(
     actor: &Actor,
     account_id: &str,
@@ -904,7 +860,6 @@ pub async fn execute_slack_post(
     }
 }
 
-/// cli helper invoking the authenticated daemon RPC path for `POST /api/messenger/accounts/{id}/post`.
 pub fn post(id: &str, route: Option<&str>, channel: Option<&str>, text: &str) -> Result<i32> {
     let client =
         crate::commands::federated::DaemonClient::load().context("connect to local daemon RPC")?;

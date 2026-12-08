@@ -225,8 +225,6 @@ fn inspect_process(row: PsRow, own_uid: u32) -> ProcRow {
     }
 }
 
-// ---------------------------------------------------------------- ownership
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Proof {
@@ -256,15 +254,7 @@ pub enum Owner {
     None,
 }
 
-/// the nearest proven session wrapper above each of our processes, by
-/// walking the parent chain. wrappers themselves are not their own
-/// descendants. the walk gives up at any ancestor that proves the process is
-/// not simply the session's: a `tm` binary (it launches detached waits and
-/// sidecars on purpose) or an independent lifetime. an ancestor carrying a
-/// session marker ends the walk at that marker's owner, this machine's or a
-/// remote exec's: launchers such as Playwright start the browser with a
-/// cleared environment, so the marked parent is the only proof. an Apple
-/// binary's hidden environment cannot say it opted out, so its ancestors have to.
+/// the nearest proven session wrapper above each of our processes, found by walking the parent chain; wrappers are not their own descendants. the walk gives up at an ancestor that shows the process is not simply the session's: a `tm` binary (it launches detached waits and sidecars on purpose) or an independent lifetime. an ancestor carrying a session marker ends the walk at that marker's owner, since launchers such as Playwright clear the browser's environment and the marked parent is the only proof. an Apple binary's hidden environment cannot say it opted out, so its ancestors must.
 pub fn lineage_sessions(
     rows: &[ProcRow],
     wrappers: &HashMap<u32, String>,
@@ -328,10 +318,7 @@ pub fn lineage_sessions(
     out
 }
 
-/// the environment decides when it names anyone; lineage only fills in for a
-/// process whose environment is unreadable or carries no session marker. a
-/// child session's processes therefore stay the child's even while they sit
-/// under a parent's tree.
+/// the environment decides when it names anyone; lineage only fills in for a process whose environment is unreadable or unmarked, so a child session's processes stay the child's under a parent's tree.
 pub fn resolve_owner(row: &ProcRow, this_machine: Option<&str>, lineage: Option<&Owner>) -> Owner {
     if let Some(markers) = &row.markers {
         if markers.independent {
@@ -358,8 +345,6 @@ pub fn resolve_owner(row: &ProcRow, this_machine: Option<&str>, lineage: Option<
     }
     lineage.cloned().unwrap_or(Owner::None)
 }
-
-// ---------------------------------------------------------------- reaping
 
 #[derive(Clone, Copy)]
 struct SessionTree {
@@ -454,13 +439,7 @@ fn cleanup_targets(
         .collect()
 }
 
-/// signal each target only while it is still the same process (exact kernel
-/// start time), still provably its session's (marker proof re-read; lineage
-/// proof rests on the start time), and `still_eligible` (its owner is still
-/// exited, or still idle) — checked immediately before every signal. TERM
-/// everything first, then KILL what is left. the check and `kill(2)` are two
-/// calls, so a pid recycled between them in that microsecond window is the
-/// one hazard left; macOS has no pidfd to close it.
+/// signal each target only while it is still the same process (exact kernel start time), still provably its session's (marker proof re-read; lineage proof rests on the start time) and `still_eligible`, checked immediately before every signal. TERM everything first, then KILL what is left. the check and `kill(2)` are two calls, so a pid recycled between them is the one hazard left; macOS has no pidfd to close it.
 pub fn terminate(
     targets: &[ReapTarget],
     still_eligible: impl Fn(&ReapTarget) -> bool,
@@ -511,8 +490,6 @@ pub fn terminate(
         .map(|target| (target.clone(), gone(target)))
         .collect()
 }
-
-// ---------------------------------------------------------------- cpu
 
 /// helper to identify if a process belongs to a simulator runtime rooted at a `launchd_sim`
 pub fn simulator_runtime_head(row: &ProcRow, by_pid: &HashMap<u32, &ProcRow>) -> Option<u32> {
@@ -809,10 +786,7 @@ pub fn proves_own_job(session_id: &str, now_ms: u64) -> bool {
     fresh_idle_snapshot(now_ms, |snapshot| snapshot.with_jobs.contains(session_id)).unwrap_or(false)
 }
 
-/// A quiet prompt is only quiet when its own process tree has used less than
-/// five percent of a core throughout the requested window. A missing or stale
-/// scan cannot prove quiet. Five percent clears language servers and MCP
-/// helpers at rest while detecting builds, tests, and other active jobs.
+/// a quiet prompt is only quiet when its process tree used under five percent of a core throughout the window; a missing or stale scan cannot prove quiet. five percent clears language servers and MCP helpers at rest while detecting builds and tests.
 pub fn descendants_quiet(session_id: &str, now_ms: u64, window_ms: u64) -> bool {
     fresh_idle_snapshot(now_ms, |snapshot| {
         snapshot
@@ -823,20 +797,10 @@ pub fn descendants_quiet(session_id: &str, now_ms: u64, window_ms: u64) -> bool 
     .unwrap_or(false)
 }
 
-/// longest window the backstop measures on demand. tick history cannot
-/// resolve a window below its own sampling period, so the sweep measures
-/// those directly instead of waiting a full tick for history that postdates
-/// the window. the sleep runs inside the sweep's blocking probe, so the cap
-/// also bounds one sweep pass's stall per unobserved candidate; longer
-/// windows resolve via tick history within about two ticks.
+/// longest window the backstop measures on demand: tick history cannot resolve a window below its sampling period, so the sweep measures those directly. the sleep runs inside the sweep's blocking probe, so the cap also bounds the stall per unobserved candidate; longer windows resolve via tick history within about two ticks.
 const ON_DEMAND_QUIET_MAX_MS: u64 = 10_000;
 
-/// The backstop also checks CPU accumulated since the latest hygiene tick.
-/// Its sweep can fall between ticks, including when a scan takes longer than
-/// a test's shortened finish window. This is one boundary scan at a candidate
-/// decision, using the existing tick as its baseline. A session the ticks
-/// have never observed has no baseline at all: short windows are measured on
-/// demand, longer ones wait for tick history like before.
+/// the backstop also checks CPU accumulated since the latest hygiene tick, because its sweep can fall between ticks. one boundary scan at a candidate decision, using the existing tick as baseline. a session the ticks never observed has no baseline: short windows are measured on demand, longer ones wait for tick history.
 pub fn descendants_quiet_now(record: &SessionRecord, now_ms: u64, window_ms: u64) -> bool {
     let Some((worked_recently, covered, observed, sampled_at, baseline)) =
         fresh_idle_snapshot(now_ms, |snapshot| {
@@ -1021,16 +985,7 @@ pub(crate) fn descendant_cores_between(
     (work_cs as f64) / (elapsed_cs as f64)
 }
 
-/// a session's process that is one of its jobs: in a process group of its
-/// own apart from the harness's and the wrapper's, and not a `tm` process (the
-/// session wrapper, detached waits) or a known harness helper.
-/// codex runs its app-server in the wrapper's group and starts
-/// `codex-code-mode-host` in a group of its own; both live as long as the
-/// session, so counting them made every codex session read as running a job
-/// forever, and its idle nudge, task continuation and reply watcher all
-/// waited on it (t-mvh0lqwv-4gi0).
-/// a background command that already exited but was never reaped is a zombie
-/// in its own group; it is done, and must not pin the session as busy.
+/// a session's process that is one of its jobs: in a process group apart from the harness's and the wrapper's, and not a `tm` process or known harness helper. codex runs its app-server in the wrapper's group and `codex-code-mode-host` in its own; both live as long as the session, so counting them made every codex session read as running a job forever. a zombie in its own group is done and must not pin the session as busy.
 pub fn is_session_job(row: &ProcRow, harness: &ProcRow) -> bool {
     row.pid != harness.pid
         && row.pgid != harness.pgid
@@ -1045,15 +1000,8 @@ pub fn is_session_job(row: &ProcRow, harness: &ProcRow) -> bool {
 /// background shows up there, never in the harness itself.
 pub const IDLE_BURN_WORK_CORES: f64 = 0.05;
 
-/// cores of CPU one launchd-rooted (ppid 0 or 1) outside-tree process may
-/// average in a one second sample before a quiet window treats it as
-/// contention. resident services idle far below half a core, while an
-/// indexing, syncing or wedged daemon holds one or more (laptop-24,
-/// 2026-11-05: siriactionsd ~95%, MenuBarAgent to 106%, corespotlightd
-/// to 218% while a quiet admission saw a quiet host).
+/// cores of CPU one launchd-rooted (ppid 0 or 1) outside-tree process may average in a one second sample before a quiet window treats it as contention. resident services idle far below half a core, while an indexing, syncing or wedged daemon holds one or more.
 pub const QUIET_SYSTEM_CORES: f64 = 0.5;
-
-// ---------------------------------------------------------------- simulators
 
 /// a claim may come this long before the boot it owns (claim, then boot)...
 pub const SIM_CLAIM_BEFORE_BOOT_MS: u64 = 10 * 60_000;
@@ -1120,10 +1068,7 @@ fn directory_identity(_path: &std::path::Path) -> Option<(u64, u64)> {
     None
 }
 
-// A virtual machine's XPC service is reparented to launchd. Its open disk
-// identifies the VM directory; a process using that directory as its cwd can
-// provide additional job context. This is reporting evidence only, never an
-// ownership proof or a reason to signal or exempt a process.
+// a virtual machine's XPC service is reparented to launchd; its open disk identifies the VM directory, and a process using that directory as cwd gives job context. reporting evidence only, never ownership proof or a reason to signal or exempt a process.
 fn virtual_machine_context(
     row: &ProcRow,
     rows: &HashMap<u32, &ProcRow>,
@@ -1140,8 +1085,7 @@ fn virtual_machine_context(
     if !crate::session_resources::same_process(row.pid, start) {
         return None;
     }
-    // open files from the kernel, not a bounded `lsof -p` child: a child that
-    // misses its deadline silently drops the VM directory (CI 42196761841).
+    // open files from the kernel, not a bounded `lsof -p` child: a child that misses its deadline silently drops the VM directory.
     let files = crate::session_resources::process_open_files(row.pid)?;
     let directories: HashSet<_> = files
         .iter()
@@ -1158,10 +1102,7 @@ fn virtual_machine_context(
     }
     let mut evidence = format!("VM directory {name}");
     let mut ci_live = false;
-    // cwd holders from the kernel, one lookup per census row: a full-system
-    // `lsof -d cwd` scan slows with machine load and its timeout silently
-    // drops the controller (CI 42045555446). an unreadable cwd reads as "not
-    // a holder", never an error.
+    // cwd holders from the kernel, one lookup per census row: a full-system `lsof -d cwd` scan slows with machine load and its timeout silently drops the controller. an unreadable cwd reads as "not a holder", never an error.
     let identity = directory_identity(directory);
     let candidates: HashSet<u32> = rows
         .values()
@@ -1251,8 +1192,6 @@ fn ci_run(pid: u32, rows: &HashMap<u32, &ProcRow>) -> Option<CiRun> {
     }
     (ci.live || ci.run.is_some()).then_some(ci)
 }
-
-// ---------------------------------------------------------------- attribution
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1419,8 +1358,6 @@ pub(crate) struct SuspendedProcess {
     owner: Attribution,
 }
 
-// ---------------------------------------------------------------- state
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Persisted {
     /// (pid, start_ms) → session, from lineage.
@@ -1466,6 +1403,7 @@ pub struct Hygiene {
     idle_reaping: Option<IdleReaping>,
     descendant_work_at: HashMap<String, u64>,
     descendant_quiet_since: HashMap<String, u64>,
+    sim_slim: crate::sim_slim::SimSlim,
 }
 
 impl Hygiene {
@@ -1488,6 +1426,7 @@ impl Hygiene {
             idle_reaping: None,
             descendant_work_at: HashMap::new(),
             descendant_quiet_since: HashMap::new(),
+            sim_slim: crate::sim_slim::SimSlim::default(),
         }
     }
 
@@ -1530,6 +1469,7 @@ impl Hygiene {
             }
         };
         let own_uid = unsafe { libc::getuid() };
+        self.sim_slim.tick(&rows, now);
         let this_machine = crate::machine::this_machine_id();
 
         // the live set must be a real answer: an unreadable one skips every
@@ -1998,8 +1938,6 @@ fn suspended_processes(
     }
 }
 
-// ---------------------------------------------------------------- idleness
-
 fn session_idle_cleanup_quiet(record: &SessionRecord, now_ms: u64, window_ms: u64) -> bool {
     !crate::idle_sessions::eligible(record)
         && !record.awaiting_answer
@@ -2112,8 +2050,7 @@ mod tests {
             assert_eq!(parse_cpu_time_cs("junk"), None);
         }
 
-        // c3498: a background command that already exited but was never reaped
-        // kept `tm wait --open` answering open and the backstop from settling.
+        // a background command that exited but was never reaped must not keep `tm wait --open` answering open.
         {
             let mut harness = row(10, 1, "/bin/node");
             harness.pgid = 10;
@@ -2223,7 +2160,7 @@ mod tests {
         {
             let boot = 3 * 24 * 60 * 60_000;
             let history = vec![
-                // claimed, then booted: p53156's order.
+                // claimed, then booted.
                 event("AAA", "s101", boot - 60_000),
                 // borrowed long after someone else booted it: not the owner.
                 event("BBB", "s202", boot + 30 * 60_000),

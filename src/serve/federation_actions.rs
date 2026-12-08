@@ -1,18 +1,13 @@
 use super::*;
 
-/// What the participant should do after handling one coordinator frame.
 pub(super) enum FrameAction {
-    /// Keep the session running.
     Continue,
-    /// The coordinator revoked us — break the session loop and stop dialing.
     Kicked,
 }
 
-/// Route one coordinator → participant frame. Control frames (`kick`,
-/// `rotate`) act inline; `command` frames go to the ordered command lane;
-/// data reads (`data_request`/`machine_request`/`spawn`/`lifecycle`) each run
-/// in their own task, gated by `read_limits`, so no read can block the
-/// select loop or another read. large data replies use the bulk outbound lane.
+/// control frames (`kick`, `rotate`) act inline; `command` frames go to the ordered lane; data
+/// reads each run in their own task gated by `read_limits`, so no read blocks the select loop.
+/// large replies use the bulk outbound lane.
 fn spawn_federated_attachment(
     state: &AppState,
     control_tx: &tokio::sync::mpsc::Sender<TungMessage>,
@@ -151,12 +146,9 @@ pub(super) async fn dispatch_fed_server_frame(
             FrameAction::Continue
         }
         FedServerMsg::ShareSnapshot { machine_id, shares } => {
-            // The coordinator forwards its whole fleet view, so file each
-            // item under its owning machine rather than the sender; items
-            // without a stamp belong to the sender. Same retained store and
-            // Zero publication as `ShareSync` rows, so the local share list
-            // carries the fleet view while the link is up and degrades
-            // through the same grace window when it drops.
+            // the coordinator forwards its whole fleet view: file each item under its owning
+            // machine rather than the sender (unstamped items belong to the sender), through the
+            // same retained store as `ShareSync` rows.
             if !machine_id.is_empty() {
                 let now_ms = crate::session::now_ms();
                 let mut grouped: HashMap<String, HashMap<String, ShareItem>> = HashMap::new();
@@ -192,25 +184,18 @@ pub(super) async fn dispatch_fed_server_frame(
             FrameAction::Continue
         }
         msg @ (FedServerMsg::AuthorizedCommand { .. } | FedServerMsg::AuthorizedTermCtl { .. }) => {
-            // Ordered lane — enqueue from the select loop itself so two
-            // back-to-back commands can never race into the queue out of
-            // order (keystroke order, attach → input → detach). Awaiting a
-            // full queue (64 unprocessed commands) is deliberate
-            // backpressure; commands themselves are cheap.
+            // ordered lane: enqueue from the select loop itself so back-to-back commands cannot
+            // race out of order. awaiting a full queue is deliberate backpressure.
             if cmd_tx.send(msg).await.is_err() {
                 tracing::warn!("federation client: command lane closed");
             }
             FrameAction::Continue
         }
         FedServerMsg::Spawn { request_id, spec } => {
-            // Spawn a new local agent and report its id back in the ack; it
-            // mirrors up to the coordinator via the normal SessionStart frame.
-            // The attempt is pre-recorded under the caller's launch token
-            // before anything that can outlive this frame, the same receipt
-            // the local `/api/spawn` path writes: a `SpawnLookup` that lands
-            // while this spawn is still resolving must see "preparing", never
-            // "absent", and a frame that arrives after the caller settled the
-            // attempt as abandoned must refuse to launch a second session.
+            // the attempt is pre-recorded under the caller's launch token before anything that can
+            // outlive this frame, as the local `/api/spawn` path does: a `SpawnLookup` during
+            // resolution must see "preparing", never "absent", and a frame arriving after the
+            // caller abandoned the attempt must not launch a second session.
             let out = control_tx.clone();
             let launch_state = state.clone();
             tokio::spawn(async move {
@@ -255,8 +240,8 @@ pub(super) async fn dispatch_fed_server_frame(
                     None => None,
                 };
                 let result = start_local_spawn(&launch_state, *spec, attempt, Some(gate)).await;
-                // an unsettled launch is no rejection: answer pending so the coordinator
-                // reconciles it by token instead of retrying elsewhere.
+                // an unsettled launch is no rejection: answer pending so the coordinator reconciles
+                // by token instead of retrying elsewhere.
                 let result = match result {
                     Err(error)
                         if error.is::<crate::commands::spawn::SessionPreparationPending>() =>
@@ -290,11 +275,9 @@ pub(super) async fn dispatch_fed_server_frame(
             launch_token,
             read_only,
         } => {
-            // Answer from this machine's own records and attempt receipts: the
-            // token is stamped on the session record at spawn, and the
-            // coordinator cannot read it back from the mirror because
-            // federated session payloads are redacted on the way up.
-            // a read-only lookup (tm show) never settles a missing attempt.
+            // answer from this machine's own records and attempt receipts: federated session
+            // payloads are redacted on the way up, so the coordinator cannot read the token back
+            // from the mirror. a read-only lookup never settles a missing attempt.
             let out = control_tx.clone();
             tokio::spawn(async move {
                 let looked_up = tokio::task::spawn_blocking(move || {
@@ -426,8 +409,8 @@ pub(super) async fn dispatch_fed_server_frame(
                     crate::authorization::Action::FleetObserve,
                     crate::authorization::Resource::Network,
                 ),
-                // The metadata view carries no conversation content, and
-                // `/api/sessions/{id}` gates on the same action locally.
+                // the metadata view carries no conversation content and gates on the same action as
+                // `/api/sessions/{id}`.
                 DataRequestKind::SessionView => (
                     crate::authorization::Action::FleetObserve,
                     crate::authorization::Resource::session(&session_id),
@@ -457,8 +440,6 @@ pub(super) async fn dispatch_fed_server_frame(
                     crate::authorization::Action::AccountRead,
                     crate::authorization::Resource::machine(state.machine_id.as_ref()),
                 ),
-                // one boolean of wait metadata, no conversation content: the
-                // same gate as the session metadata view.
                 DataRequestKind::WaitsOpen => (
                     crate::authorization::Action::FleetObserve,
                     crate::authorization::Resource::session(&session_id),
@@ -494,16 +475,10 @@ pub(super) async fn dispatch_fed_server_frame(
                 });
                 return FrameAction::Continue;
             }
-            // Bound concurrent federated reads for this (session, kind) on the
-            // OWNER, where the work actually runs. Without this, one slow
-            // session's ~1/s poll storm spawns a task per request that queues on
-            // the 8-permit FED_DATA_CONCURRENCY semaphore and can occupy every
-            // permit, starving other sessions' reads and spawn/lifecycle/machine
-            // work. Shed BEFORE spawning so no unbounded waiter queue forms, and
-            // hold the lease until the spawned task actually finishes (real
-            // completion, not the coordinator's timeout), so the cap reflects
-            // live work. Uploads are distinct writes and must all reach the
-            // global data semaphore instead of being shed as duplicate polls.
+            // bound concurrent reads per (session, kind) on the owner: one slow session's poll
+            // storm otherwise queues on the `FED_DATA_CONCURRENCY` semaphore and starves other
+            // reads. shed before spawning and hold the lease until the task really finishes.
+            // uploads are distinct writes and must reach the global semaphore.
             let inflight = if kind == DataRequestKind::AttachmentUpload || mutation {
                 None
             } else {
@@ -522,9 +497,8 @@ pub(super) async fn dispatch_fed_server_frame(
                 };
                 Some(inflight)
             };
-            // a view takes its pool permit now or is shed: a queued view would
-            // pin its per-session in-flight slot while the caller times out and
-            // retries, which is the pile-up the separate pool exists to prevent.
+            // a view takes its pool permit now or is shed: a queued view would pin its in-flight
+            // slot while the caller retries.
             let view_permit = if kind == DataRequestKind::SessionView {
                 match Arc::clone(&read_limits.session_view).try_acquire_owned() {
                     Ok(permit) => Some(permit),
@@ -553,11 +527,8 @@ pub(super) async fn dispatch_fed_server_frame(
             let compute_state = state.clone();
             let received_at = Instant::now();
             tokio::spawn(async move {
-                // Released when this task completes (compute + ack), whatever the
-                // outcome — this is the real per-(session, kind) work bound. A
-                // view compute that hits its deadline moves both guards into a
-                // reaper instead (see below), so they stay held until the
-                // still-running blocking read exits.
+                // released when this task completes; a view compute that hits its deadline moves
+                // both guards into a reaper instead.
                 let mut _inflight = inflight;
                 let mut _permit = if let Some(sem) = sem {
                     let Ok(permit) = sem.acquire_owned().await else {
@@ -580,20 +551,16 @@ pub(super) async fn dispatch_fed_server_frame(
                     )
                 });
                 let result = if is_view {
-                    // borrow the handle so a timeout drops only the borrow:
-                    // dropping the handle itself would detach the blocking
-                    // thread while the guards below are released, letting
-                    // stalled reads pile up past the caps.
+                    // borrow the handle so a timeout drops only the borrow: dropping the handle
+                    // would detach the blocking thread while the guards are released.
                     match tokio::time::timeout(FED_SESSION_VIEW_COMPUTE_DEADLINE, &mut compute)
                         .await
                     {
                         Ok(joined) => joined.unwrap_or_else(|e| Err(anyhow::anyhow!("join: {e}"))),
                         Err(_) => {
-                            // the blocking read is still running and cannot be
-                            // cancelled out from under a stalled volume, so a
-                            // reaper holds the guards until it exits. the caps
-                            // then count live work: later views shed promptly
-                            // instead of spawning unbounded threads.
+                            // the blocking read cannot be cancelled out from under a stalled
+                            // volume, so a reaper holds the guards until it exits and later views
+                            // shed promptly.
                             let live_permit = _permit.take();
                             let live_inflight = _inflight.take();
                             tokio::spawn(async move {
@@ -613,12 +580,9 @@ pub(super) async fn dispatch_fed_server_frame(
                         .unwrap_or_else(|e| Err(anyhow::anyhow!("join: {e}")))
                 };
                 let compute_us = compute_started.elapsed().as_micros();
-                // the view pool permit bounds compute only. the ack enqueue
-                // awaits the control channel, which a stalled link keeps full;
-                // holding it across that let four wedged acks shed every later
-                // view as "at view admission cap". bulk and metadata permits
-                // stay held through the enqueue: they are the global bound on
-                // completed responses waiting for the channel.
+                // the view pool permit bounds compute only: holding it across the ack enqueue let
+                // four wedged acks shed every later view. bulk and metadata permits stay held
+                // through the enqueue.
                 if is_view {
                     drop(_permit);
                 }
@@ -652,7 +616,6 @@ pub(super) async fn dispatch_fed_server_frame(
                 &read_limits.bulk
             });
             let request_state = state.clone();
-            // the action's wire tag, e.g. `Machine:inventory`
             let key = format!(
                 "Machine:{}",
                 serde_json::to_value(&action)
@@ -660,9 +623,8 @@ pub(super) async fn dispatch_fed_server_frame(
                     .and_then(|value| value.get("type")?.as_str().map(str::to_string))
                     .unwrap_or_default()
             );
-            // a timed-out caller leaves its real inventory work running.
-            // only one inventory may occupy metadata admission: a duplicate
-            // must not take the other slot from session and endpoint reads.
+            // only one inventory may occupy metadata admission, so a timed-out caller's leftover
+            // work cannot take the other slot from session and endpoint reads.
             let inventory = if matches!(&action, federation::MachineAction::Inventory { .. }) {
                 let Some(inventory) =
                     try_acquire_remote_data_slot_with_limit(&read_limits.inflight, key.clone(), 1)
@@ -853,16 +815,13 @@ pub(super) async fn dispatch_fed_server_frame(
         | FedServerMsg::CommandAck { .. }
         | FedServerMsg::DataAck { .. } => FrameAction::Continue,
         FedServerMsg::Kick { reason } => {
-            // Close this connection. The client loop retries with bounded
-            // backoff; every attempt is authenticated, so a revoked peer stays
-            // rejected while a restored peer recovers without a daemon restart.
+            // the client loop retries with bounded backoff; every attempt is authenticated, so a
+            // revoked peer stays rejected while a restored one recovers.
             tracing::warn!("federation client: kicked — {reason}");
             FrameAction::Kicked
         }
         FedServerMsg::Rotate { new_token } => {
-            // The coordinator issued a fresh short-lived bearer. Adopt it
-            // by rewriting `network.json`; it is used on the next
-            // reconnect (R6 — `plans/remote.md` §8).
+            // adopted by rewriting `network.json`; used on the next reconnect.
             match adopt_rotated_token(&new_token) {
                 Ok(()) => tracing::info!("federation client: adopted rotated token"),
                 Err(e) => tracing::warn!("federation client: failed to adopt rotated token: {e:#}"),
@@ -872,11 +831,9 @@ pub(super) async fn dispatch_fed_server_frame(
     }
 }
 
-/// One coordinator-side ws client attached to a local session's terminal
-/// through federation. Owns a synthetic conn id in the process-wide viewport
-/// registry, a Subscription map (the same machinery a local `/ws` client
-/// uses), and the pump that wraps outgoing ws frames into `TermStream`
-/// federation frames.
+/// one coordinator-side ws client attached to a local session's terminal through federation, with a
+/// synthetic conn id in the viewport registry and a pump wrapping ws frames into `TermStream`
+/// frames.
 pub(super) struct FedTermClient {
     pub(super) conn_id: u64,
     pub(super) subs: HashMap<String, Subscription>,
@@ -887,8 +844,6 @@ pub(super) struct FedTermClient {
 
 pub(super) type FedTermClientMap = Arc<tokio::sync::Mutex<HashMap<String, FedTermClient>>>;
 
-/// Tear one federated terminal client down: deregister its viewport (so the
-/// PTY renegotiates), stop its forwarding tasks, stop its pump.
 pub(super) async fn teardown_fed_term_client(client: FedTermClient) {
     for (session, sub) in client.subs {
         stop_wrapper_terminal_stream(&sub);
@@ -903,23 +858,11 @@ pub(super) async fn teardown_fed_term_client(client: FedTermClient) {
     client.pump.abort();
 }
 
-/// Execute one coordinator `command` / `term_ctl` on the ordered lane.
-/// Keystrokes (`term.input`) and sends mutate a session's input stream, so
-/// these run strictly in arrival order — one lane, one at a time. Sharing the
-/// lane also means attach → input → detach for one terminal can never
-/// reorder.
-/// Apply one federated command, but only the first time this `command_id` is
-/// seen; later deliveries of the same id replay the original result.
-///
-/// This is what makes the coordinator's retry safe. A federated command is an
-/// injection into a live agent, and the ack travels back over a link that flaps,
-/// so "the ack timed out" has never meant "the command did not run". Retrying
-/// blind therefore typed the same message into an agent two or three times and
-/// still reported failure. Keyed on the logical command, a retry now returns the
-/// real outcome of the delivery that already landed.
-///
-/// An empty `command_id` means a pre-idempotency coordinator: apply it, since
-/// at-least-once is what that peer already expects.
+/// execute one coordinator `command` / `term_ctl` on the ordered lane: keystrokes and sends run
+/// strictly in arrival order. apply it only the first time this `command_id` is seen; later
+/// deliveries replay the original result. "the ack timed out" never meant "the command did not
+/// run", and blind retry typed the same message into an agent several times. an empty `command_id`
+/// means a pre-idempotency coordinator: apply it.
 pub(super) async fn apply_command_once(
     state: &AppState,
     actor: crate::authorization::Actor,
@@ -929,8 +872,8 @@ pub(super) async fn apply_command_once(
 ) -> AppliedCommandResult {
     let sid = session_id.to_string();
     let apply = |command: FedCommand, sid: String| async move {
-        // an id that handed off names the same agent: control arrives at its
-        // current run, and authorization is re-checked against that run.
+        // an id that handed off names the same agent: control reaches its current run and
+        // authorization is re-checked against that run.
         let resolved = tokio::task::spawn_blocking({
             let id = sid.clone();
             move || crate::succession::current(&id)
@@ -1085,10 +1028,8 @@ pub(super) async fn apply_command_once(
 
     let (slot, is_first) = state.applied_commands.lock().await.slot(command_id);
     if !is_first {
-        // Either the original already finished (replay its result) or it is
-        // still injecting on another connection (wait for it) — never a second
-        // injection. `get_or_init` is skipped for a settled slot, so the
-        // closure below only runs for a slot that was claimed and then dropped.
+        // either the original finished (replay) or is still injecting on another connection (wait):
+        // never a second injection.
         if let Some(done) = slot.get() {
             tracing::info!(
                 command_id,
@@ -1170,10 +1111,8 @@ pub(super) async fn handle_fed_command_frame(
     }
 }
 
-/// Drive one federated terminal op against this participant's own terminal
-/// engine, impersonating a local ws client (`FedTermClient`). Frames the
-/// engine emits for this client are pumped back to the coordinator as
-/// `TermStream`, already redacted + machine-stamped.
+/// drive one federated terminal op against this participant's engine, impersonating a local ws
+/// client; emitted frames are pumped back as `TermStream`, already redacted and machine-stamped.
 #[allow(clippy::too_many_arguments)]
 async fn handle_fed_term_ctl(
     state: &AppState,
@@ -1187,8 +1126,7 @@ async fn handle_fed_term_ctl(
 ) {
     use federation::FedTermOp as Op;
     let mut map = term_clients.lock().await;
-    // Attach/Viewport create the client on first use; the rest act on an
-    // existing one (a stale op after detach is a silent no-op).
+    // attach/viewport create the client on first use; a stale op after detach is a silent no-op.
     if matches!(op, Op::Attach { .. } | Op::Viewport { .. }) && !map.contains_key(&client_id) {
         let conn_id = next_conn_id();
         let (client_out, client_rx) = tokio::sync::mpsc::channel::<Arc<WsEvent>>(256);
@@ -1343,11 +1281,8 @@ async fn handle_fed_term_ctl(
     }
 }
 
-/// Persist a coordinator-rotated bearer into `network.json`. The new token
-/// takes effect on the next federation reconnect — the current connection
-/// keeps running on the old token until it cycles. Locked: short-lived CLIs
-/// cache LAN URLs in the same file, and an unlocked read-modify-write would
-/// drop whichever field it did not load.
+/// takes effect on the next reconnect. locked: short-lived CLIs cache LAN URLs in the same file,
+/// and an unlocked read-modify-write would drop a field it did not load.
 fn adopt_rotated_token(new_token: &str) -> Result<()> {
     Network::update_locked(|network| {
         network.machine_token = new_token.to_string().into();
@@ -1355,7 +1290,6 @@ fn adopt_rotated_token(new_token: &str) -> Result<()> {
     .context("persist rotated network.json")
 }
 
-/// The HTTP status a failed federated request carries to the coordinator, so
 /// a refusal that started nothing stays distinct from an outcome that may have.
 #[derive(Debug)]
 pub(super) struct AckStatus {
@@ -1380,8 +1314,6 @@ impl std::fmt::Display for AckStatus {
 
 impl std::error::Error for AckStatus {}
 
-/// Send a `CommandAck` for a coordinator request back through the
-/// participant's writer channel.
 pub(super) async fn send_request_ack(
     out_tx: &tokio::sync::mpsc::Sender<TungMessage>,
     request_id: String,
@@ -1417,7 +1349,6 @@ static SERVED_DATA_TALLY: std::sync::LazyLock<std::sync::Mutex<federation::RxTal
     std::sync::LazyLock::new(Default::default);
 
 struct DataAckTrace {
-    /// `Kind:session` for a data request, `Machine:<action>` for a machine one.
     key: String,
     semaphore_wait_us: u128,
     compute_us: u128,
@@ -1446,9 +1377,8 @@ async fn send_data_ack(
             request_id,
             ok: false,
             error: Some(crate::redaction::redact(&format!("{e:#}"))),
-            // Only this daemon holds the session's records, so only it can
-            // distinguish "I have no such session" from "I could not read it".
-            // Say which, so the coordinator does not have to read the prose.
+            // only this daemon holds the session's records, so only it can tell "no such session"
+            // from "could not read it".
             error_code: e
                 .chain()
                 .any(|cause| cause.is::<session::SessionNotFound>())
@@ -1464,8 +1394,6 @@ async fn send_data_ack(
         let enqueue_started = Instant::now();
         let enqueued = out_tx.send(TungMessage::Text(text.into())).await.is_ok();
         if let Some(trace) = trace {
-            // which reads cost the link: data replies are most of what a peer
-            // sends, and only the owner knows each one's kind and session.
             let served = SERVED_DATA_TALLY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1537,11 +1465,9 @@ async fn send_context_propose_ack(
     }
 }
 
-/// Spawn a new local agent for a coordinator `Spawn` request, returning the
-/// new session id. The session announces itself via `SessionStart` so it
-/// mirrors up to the coordinator like any locally-started one.
-/// the independent executor owns preparation and delivery across daemon
-/// restarts. a peer's acknowledgement waits for the actual launch outcome.
+/// the session announces itself via `SessionStart` so it mirrors up like a locally-started one. the
+/// independent executor owns preparation and delivery across daemon restarts; a peer's ack waits
+/// for the actual launch outcome.
 pub(super) async fn start_local_spawn(
     state: &AppState,
     spec: federation::SpawnSpec,
@@ -1574,8 +1500,7 @@ pub(super) async fn start_local_spawn(
     .await
 }
 
-// both cloud-local and peer launches materialize the carried task after cwd
-// mapping, before either resolver can look it up in the target lane.
+// both cloud-local and peer launches materialize the carried task after cwd mapping.
 pub(super) fn materialize_spawn_task(
     request: &crate::commands::spawn::SpawnRequest,
     task_record: Option<&str>,
@@ -1609,9 +1534,8 @@ pub(super) fn resolve_local_spawn(
         }
     }
     let continues_admitted_session = request.continues_admitted_session();
-    // Map the caller cwd onto this machine's checkout and validate it with the
-    // same helper the read-only preview uses, so a preview and a real launch
-    // can never validate different paths.
+    // same validation helper as the read-only preview, so the two can never validate different
+    // paths.
     let resumed = resolve_launch_cwd_on_target(
         &mut request,
         spec.cwd.clone(),
@@ -1732,11 +1656,8 @@ pub(super) fn finish_resume_spawn_preparation(
     Ok(())
 }
 
-/// Map a caller cwd onto this machine's own checkout of the same project and
-/// validate it with the same helper the real launch uses. Read-only: no task
-/// materialization, worktree, or round-robin state. Shared by
-/// `resolve_local_spawn` and the federated preview so a preview and a real
-/// launch can never validate different paths.
+/// read-only: no task materialization, worktree or round-robin state. shared with the federated
+/// preview so preview and launch cannot validate different paths.
 pub(super) fn resolve_spawn_cwd_on_target(
     cwd: Option<String>,
     source_home: Option<&str>,
@@ -1744,10 +1665,8 @@ pub(super) fn resolve_spawn_cwd_on_target(
     cwd_implicit: bool,
     exec_explicit_cwd: bool,
 ) -> Result<PathBuf> {
-    // An explicit exec cwd names a path on this machine: validate it
-    // literally, with no home-relative and no project mapping. A missing
-    // directory is refused even when a project identity rode along (an
-    // older sender still derives one).
+    // an explicit exec cwd names a path on this machine: validate literally, with no home-relative
+    // or project mapping.
     if exec_explicit_cwd {
         let literal = cwd;
         return crate::commands::spawn::validate_spawn_cwd(
@@ -1756,14 +1675,10 @@ pub(super) fn resolve_spawn_cwd_on_target(
     }
     let own_home = std::env::var("HOME").ok();
     let mapped = cwd.map(|cwd| spawn_cwd_on_this_machine(&cwd, source_home, own_home.as_deref()));
-    // An implicit caller cwd outside a project carries no identity to map
-    // by: when its home-relative path is missing here, run in this
-    // machine's home instead of refusing the launch. An explicit --cwd (or
-    // an older caller) keeps exact semantics and fails loudly below, and a
-    // caller-given project identity that resolves to no checkout here is
-    // still refused in map_spawn_cwd_onto_local_checkout. an implicit exec
-    // (cwd_implicit, no --cwd) is the caller that can rerun without a
-    // checkout; tm run leaves the flag false and keeps the bare refusal.
+    // an implicit caller cwd outside a project carries no identity to map by: when its
+    // home-relative path is missing here, run in this machine's home instead of refusing. an
+    // explicit --cwd keeps exact semantics and fails loudly; `tm run` leaves the flag false and
+    // keeps the bare refusal.
     let mapped = match mapped {
         Some(path) if cwd_implicit && project.is_none() && !path.is_dir() => {
             match own_home.filter(|home| std::path::Path::new(home).is_dir()) {
@@ -1783,9 +1698,8 @@ pub(super) fn resolve_spawn_cwd_on_target(
     crate::commands::spawn::validate_spawn_cwd(mapped.as_deref())
 }
 
-/// A requester's `/Users/alex/project` is this machine's `/Users/macbookpro/project`:
-/// home-relative project paths map across machines whose user homes differ.
-/// Anything outside the requester's home is already a target path.
+/// home-relative project paths map across machines whose user homes differ; anything outside the
+/// requester's home is already a target path.
 fn spawn_cwd_on_this_machine(
     cwd: &str,
     source_home: Option<&str>,
@@ -1818,8 +1732,6 @@ mod spawn_cwd_mapping_tests {
 
     #[test]
     fn preview_validation_allows_only_authorized_launch_selectors() {
-        // A plan that carries a secret or write-intent field is refused, not
-        // silently stripped, so a malformed caller is told exactly what is wrong.
         {
             let request = crate::commands::spawn::SpawnPreviewRequest {
                 who: Vec::new(),
@@ -1894,9 +1806,6 @@ mod spawn_cwd_mapping_tests {
             assert!(reject_forbidden_preview_fields(&with_worktree).is_err());
         }
 
-        // The shared option validator runs at the daemon boundary too: a
-        // hand-built plan carrying a free-form string option is refused before any
-        // dispatch, while declared enum/boolean selectors are admitted.
         {
             use crate::config_engine::OptionValue;
             let home = crate::machine::TempStateHome::new();
@@ -1907,8 +1816,6 @@ mod spawn_cwd_mapping_tests {
                 "schema: 1\ngrants:\n  - action: session.spawn\n    scope: network\n",
             )
             .unwrap();
-            // codex encodes model/effort; model is a free-form string option, the
-            // exact shape that must never enter the preview request.
             std::fs::write(
             home.path().join("config/runners/free-codex.yaml"),
             "schema: 1\nadapter: codex\ncommand: [codex]\nmode: control\ncapture_provider_raw: true\noptions:\n  model:\n    type: string\n    label: Model\n  effort:\n    type: enum\n    label: Effort\n    values:\n      - value: high\n        label: High\npresentation:\n  label: Codex\n",
@@ -1950,10 +1857,8 @@ mod spawn_cwd_mapping_tests {
             );
         }
 
-        // A read-only preview must refuse a configured `!command` environment
-        // indirection before it runs (no write), while the real resolution may run
-        // it. A marker file is the witness: absent after preview, present after the
-        // real control.
+        // a read-only preview must refuse a configured `!command` environment indirection before it
+        // runs; the real resolution may run it. a marker file is the witness.
         {
             let home = crate::machine::TempStateHome::new();
             std::fs::create_dir_all(home.path().join("config/permissions")).unwrap();
@@ -1993,7 +1898,6 @@ mod spawn_cwd_mapping_tests {
                 "a read-only preview must not execute a configured ! command"
             );
 
-            // Real-resolution control: the same configured command is allowed.
             let mut real = super::spawn_request_from_spec(&spec);
             real.cwd = Some(repo.path().to_path_buf());
             real.dry_run = false;
@@ -2049,8 +1953,6 @@ mod spawn_cwd_mapping_tests {
                 Default::default(),
             );
 
-            // Bare operator launch: a signed-out explicit account is the interactive
-            // login path, so the preview admits it.
             crate::test_loopback::serve_idle_fleet();
             let bare = preview_spawn_spec(&spec, false);
             assert!(
@@ -2059,7 +1961,6 @@ mod spawn_cwd_mapping_tests {
                 bare.refusal
             );
             assert_eq!(bare.runner.as_deref(), Some("free-codex"));
-            // the preview reports the model and effort the peer would launch
             assert_eq!(bare.model.as_deref(), Some("gpt-6.1-sol"));
             assert_eq!(bare.effort.as_deref(), Some("medium"));
 
@@ -2102,10 +2003,9 @@ mod spawn_cwd_mapping_tests {
             "schema: 1\nadapter: agy\ncommand: [agy]\nmode: terminal\ncapture_provider_raw: false\npresentation:\n  label: Agy\n",
         )
         .unwrap();
-            // AGY_HOME is the provider's local login probe input: onboarding done,
-            // but no oauth token -> "not signed in". No provider request is made.
-            // `TempStateHome` already holds the process env lock, so mutate directly
-            // and restore on drop (EnvGuard would try to re-lock and deadlock).
+            // AGY_HOME is the provider's local login probe input: onboarding done but no oauth
+            // token means "not signed in". `TempStateHome` already holds the process env lock, so
+            // mutate directly (EnvGuard would deadlock).
             let agy_home = tempfile::tempdir().unwrap();
             let prior_agy = std::env::var_os("AGY_HOME");
             unsafe {
@@ -2186,7 +2086,6 @@ mod spawn_cwd_mapping_tests {
                 "refusal must name the signed-out provider: {refusal}"
             );
 
-            // Control: a present credential resolves the same group.
             std::fs::write(
                 agy_home.path().join("antigravity-oauth-token"),
                 r#"{"token":{"refresh_token":"fixture"}}"#,
@@ -2295,8 +2194,6 @@ mod spawn_cwd_mapping_tests {
 pub(super) fn spawn_request_from_spec(
     spec: &federation::SpawnSpec,
 ) -> crate::commands::spawn::SpawnRequest {
-    // The origin actor rode along in the spec; name it in the assignment
-    // frame the same way a local spawn names its spawner.
     let spawner_id = spec.spawner_id.clone().or_else(|| {
         matches!(
             spec.actor.kind,
@@ -2340,8 +2237,8 @@ pub(super) fn spawn_request_from_spec(
         wait: false,
         wait_timeout: None,
         launch_account: None,
-        // attested by the routing daemon over the authenticated peer link;
-        // resolution stamps it into the spawned env past any caller value.
+        // attested by the routing daemon over the authenticated peer link; resolution stamps it
+        // past any caller value.
         privilege_origin: spec.privilege_origin.clone(),
         launch_token: spec.launch_token.clone(),
     }
@@ -2358,7 +2255,6 @@ pub(super) fn stop_successor_authority(
     move |source, owner, machine| owner_authority(&state, &runtime, source, owner, machine)
 }
 
-/// Apply a coordinator `Lifecycle` action against a local session.
 pub(super) fn apply_local_lifecycle(
     session_id: &str,
     action: federation::LifecycleAction,
@@ -2369,11 +2265,9 @@ pub(super) fn apply_local_lifecycle(
     let target = Target::Session(session_id.to_string());
     let action_actor = crate::events::ActionActor::from(actor);
     match action {
-        // a plain federated stop carries no intent, so the owner enforces
-        // the ordinary-stop guard with empty intent: agent stops of task
-        // owners and parents refuse loudly here instead of orphaning them
-        // (t-mvf65550-fnq0). `StopWithIntent` carries the caller's
-        // --successor/--orphan-ok.
+        // a plain federated stop carries no intent, so the owner enforces the ordinary-stop guard:
+        // agent stops of task owners and parents refuse loudly instead of orphaning them.
+        // `StopWithIntent` carries --successor/--orphan-ok.
         federation::LifecycleAction::Stop => control_verbs::stop_session_ordinary(
             session_id,
             control_verbs::Cascade::Descendants,
@@ -2426,10 +2320,9 @@ pub(super) fn apply_local_lifecycle(
             crate::events::ActionCause::ORIGIN_FEDERATED_INTERRUPT,
         )
         .map(|_| RequestAck::default()),
-        // the ack carries the owner's own receipt: only a confirmed
-        // submission answers continued, parked composer text answers queued
-        // with the owner's reason (still a success ack, so the coordinator
-        // does not resubmit), and a refusal errors the ack instead.
+        // the ack carries the owner's receipt: only a confirmed submission answers continued;
+        // parked composer text answers queued (still a success ack, so no resubmit); a refusal
+        // errors the ack.
         federation::LifecycleAction::Continue { text } => {
             control_verbs::resume_single_receipt(session_id, text.as_deref())
                 .map(|receipt| RequestAck {
@@ -2645,8 +2538,6 @@ pub(super) fn apply_local_machine_action(
             })
         }
         federation::MachineAction::CodexRefresh { request } => {
-            // two machines that each think they are the writer would each
-            // refresh the same head upstream.
             let writer = crate::global_context::credential_writer()?;
             if writer != crate::machine::Machine::load_or_init()?.id() {
                 bail!("codex refreshes go to the context writer {writer}");
@@ -2762,8 +2653,8 @@ pub(super) fn authorize_local_machine_action(
     let required = match action {
         federation::MachineAction::RestartDaemon
         | federation::MachineAction::InstallBinaryUpdate { .. }
-        // writes routing state on the target machine, so it needs the same
-        // admin rights as a restart rather than mere fleet observation.
+        // writes routing state on the target machine, so it needs the same admin rights as a
+        // restart.
         | federation::MachineAction::SetAccountStatus { .. }
         | federation::MachineAction::RecordQuotaRefusal { .. }
         | federation::MachineAction::SyncRunnerBalance { .. }
@@ -2789,7 +2680,6 @@ pub(super) fn authorize_local_machine_action(
         federation::MachineAction::TaskSlotPreview { .. } => {
             bail!("slot previews require their task's project")
         }
-        // stopping a session here and relaunching it elsewhere is a spawn.
         federation::MachineAction::SessionMove { .. } => {
             crate::authorization::Action::SessionSpawn
         }
@@ -2803,10 +2693,8 @@ pub(super) fn authorize_local_machine_action(
     .map_err(|decision| anyhow::anyhow!(decision.reason))
 }
 
-/// This machine's configured project + worktree inventory. The participant
-/// answer to `MachineAction::Inventory` uses the same configured paths as
-/// the coordinator, so session history and temporary worktrees never become
-/// project rows on either machine.
+/// uses the same configured paths as the coordinator, so session history and temporary worktrees
+/// never become project rows.
 fn build_local_inventory() -> Result<MachineInventoryPayload> {
     let machine = crate::machine::Machine::load_or_init()?;
     let machine_id = machine.id().to_string();
@@ -2825,8 +2713,6 @@ fn build_local_inventory() -> Result<MachineInventoryPayload> {
 
     let projects = crate::projects::configured_projects(Some(&machine_id));
     let mut worktrees = Vec::new();
-    // placement matches a literal cwd against these paths, so an idle task
-    // tree stays launchable in place; list readers drop it again.
     for project in &projects {
         worktrees.extend(crate::worktrees::list_for_project_projection(
             project, &sessions, true,
@@ -2859,15 +2745,11 @@ fn build_local_inventory() -> Result<MachineInventoryPayload> {
     })
 }
 
-/// A built inventory answers requests for this long before a rebuild starts.
 const LOCAL_INVENTORY_FRESH: Duration = Duration::from_secs(10);
-/// A snapshot older than this is refused with a verdict instead of served.
 const LOCAL_INVENTORY_MAX_AGE: Duration = Duration::from_secs(300);
-/// How long a request without a usable snapshot waits for the rebuild before
-/// refusing. Under the coordinator's 15s inventory timeout, so the refusal
-/// arrives as a verdict rather than a timeout.
+/// under the coordinator's 15s inventory timeout, so the refusal arrives as a verdict rather than a
+/// timeout.
 const LOCAL_INVENTORY_BUILD_WAIT: Duration = Duration::from_secs(8);
-/// A rebuild slower than this is logged: a starved host otherwise looks idle.
 const LOCAL_INVENTORY_SLOW_BUILD: Duration = Duration::from_secs(5);
 
 struct LocalInventoryCache {
@@ -2883,20 +2765,15 @@ static LOCAL_INVENTORY: StdMutex<LocalInventoryCache> = StdMutex::new(LocalInven
 });
 static LOCAL_INVENTORY_BUILT: std::sync::Condvar = std::sync::Condvar::new();
 
-/// The inventory answer from the last build, never from a build on the request
-/// path. Session records, `git worktree list` and the agent catalogs all read
-/// disk and spawn processes, which took up to 107s on a saturated host while
-/// the coordinator gave up after 15s and the abandoned build kept running. A
-/// background build refreshes the snapshot; requests copy it. A request with
-/// no snapshot or only an expired one waits once for the rebuild, and refuses
-/// with a verdict if it is not done in time.
+/// never built on the request path: session records, `git worktree list` and catalogs read disk and
+/// spawn processes, which took up to 107s on a saturated host against the coordinator's 15s. a
+/// background build refreshes the snapshot; a request with no usable snapshot waits once for the
+/// rebuild, then refuses with a verdict.
 fn local_inventory_answer(known_catalogs_digest: Option<&str>) -> Result<Json> {
     inventory_answer(local_inventory_snapshot()?, known_catalogs_digest)
 }
 
-/// This machine's inventory as of the last background build, shared by the
-/// federation answer and the placement read so neither rebuilds it on a
-/// request.
+/// shared by the federation answer and the placement read so neither rebuilds on a request.
 pub(super) fn local_inventory_snapshot() -> Result<MachineInventoryPayload> {
     let mut cache = LOCAL_INVENTORY.lock().unwrap_or_else(|e| e.into_inner());
     let stale = cache
@@ -2904,18 +2781,15 @@ pub(super) fn local_inventory_snapshot() -> Result<MachineInventoryPayload> {
         .as_ref()
         .is_none_or(|(built_at, _)| built_at.elapsed() > LOCAL_INVENTORY_FRESH);
     if stale && !cache.refreshing {
-        // marked only once the build thread exists; it cannot clear the mark
-        // before this returns, since it takes this lock to publish.
+        // marked only once the build thread exists; it cannot clear the mark before this returns,
+        // since it takes this lock to publish.
         std::thread::Builder::new()
             .name("local-inventory".into())
             .spawn(refresh_local_inventory)
             .context("start machine inventory build")?;
         cache.refreshing = true;
     }
-    // an expired snapshot waits once for its rebuild like a missing one. it
-    // previously refused immediately here even as it started a build that
-    // usually finishes well under the wait, so the first request after expiry
-    // always failed and a retry seconds later succeeded.
+    // an expired snapshot waits once for its rebuild like a missing one.
     let unusable = cache
         .snapshot
         .as_ref()
@@ -2958,8 +2832,8 @@ pub(super) fn local_inventory_snapshot() -> Result<MachineInventoryPayload> {
 
 fn refresh_local_inventory() {
     let started = Instant::now();
-    // a panicking build still has to clear `refreshing`, or every later pull
-    // is refused once the snapshot ages out.
+    // a panicking build must still clear `refreshing`, or every later pull is refused once the
+    // snapshot ages out.
     let built = std::panic::catch_unwind(build_local_inventory)
         .unwrap_or_else(|_| Err(anyhow::anyhow!("machine inventory build panicked")));
     if started.elapsed() >= LOCAL_INVENTORY_SLOW_BUILD {
@@ -2988,8 +2862,6 @@ pub(super) fn catalogs_digest(catalogs: &[crate::agents::AgentCatalogContext]) -
     Ok(crate::crypto::sha256_hex(&bytes))
 }
 
-/// The inventory with its catalogs' digest, leaving the catalogs out when the
-/// coordinator already holds exactly these.
 pub(super) fn inventory_answer(
     mut payload: MachineInventoryPayload,
     known_catalogs_digest: Option<&str>,
@@ -3122,7 +2994,6 @@ pub(super) async fn combined_machine_agent_projections(
                     projection
                 }));
             }
-            // a peer that answered without a catalog keeps the one it had.
             None => missing_catalogs.push(machine_id.clone()),
         }
     }
@@ -3130,14 +3001,10 @@ pub(super) async fn combined_machine_agent_projections(
     (projections, catalog_projections, complete, missing_catalogs)
 }
 
-/// Paired peers whose mirrored rows a coordinator must keep while pruning:
-/// those it has no successful inventory from since it started. Its project,
-/// worktree and catalog tables carry its peers' rows, and each tick prunes
-/// them to what it derived. Right after a restart no peer has reported, so
-/// that prune emptied every peer's rows from this daemon's store, which the
-/// daemon-paired app reads (the edge refuses deletes of rows another machine
-/// owns). Silence is not an empty inventory. A participant derives no peer
-/// rows, so it preserves none.
+/// paired peers whose mirrored rows a coordinator must keep while pruning: those with no successful
+/// inventory since it started. right after a restart no peer has reported, and pruning emptied
+/// every peer's rows from the store the daemon-paired app reads. silence is not an empty inventory;
+/// a participant preserves none.
 pub(super) async fn unreported_peers(state: &AppState) -> Vec<String> {
     if !state.coordinator {
         return Vec::new();
@@ -3199,9 +3066,8 @@ fn spawn_delayed_daemon_restart() -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // launchd terminates descendants in the daemon's process group when it
-    // exits. this helper must survive that exit long enough to ask launchd for
-    // the replacement daemon.
+    // launchd terminates descendants in the daemon's process group; this helper must survive long
+    // enough to ask launchd for the replacement daemon.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -3241,8 +3107,8 @@ pub(super) fn apply_local_data_request(
         }
         DataRequestKind::SessionView => {
             let mut record = session::load_record(session_id)?;
-            // match local views: decode only complete appended rows and reuse
-            // the immutable event snapshot, never an actor's projected view.
+            // match local views: decode only complete appended rows and reuse the immutable event
+            // snapshot.
             let events = crate::events::read_all_shared(&record.events_path)?;
             let receipts = crate::events::read_receipts(&record.events_path)?;
             let last_state_event = events
@@ -3255,8 +3121,8 @@ pub(super) fn apply_local_data_request(
             let live = session::is_record_live(&record);
             normalize_local_record_identity(&mut record, state);
             session::enrich_session_detail(&mut record, &events);
-            // rendered as a local view because this daemon owns the session;
-            // the coordinator marks it remote for its own caller.
+            // rendered as a local view because this daemon owns the session; the coordinator marks
+            // it remote.
             let mut views = vec![session_view(record, live, true, last_state_event)];
             if let Some(view) = views.first_mut() {
                 view.inbox_task = crate::tasks::board::inbox_task(&view.record)?;
@@ -3436,8 +3302,8 @@ pub(super) fn apply_local_data_request(
             serde_json::to_value(result).context("serialize reparent response")
         }
         DataRequestKind::MailSend => {
-            // internal durable-write: `handoff`'s remote path records the
-            // canonical handoff copy on the peer owning the recipient.
+            // internal durable-write: `handoff`'s remote path records the canonical copy on the
+            // peer owning the recipient.
             let record = session::load_record(session_id)?;
             let from = params.get("from").and_then(Json::as_str).unwrap_or("cli");
             crate::service_sender::validate_source(from, actor)?;
@@ -3659,9 +3525,8 @@ pub(super) fn apply_local_data_request(
             serde_json::to_value(outcome).context("serialize spawn preview")
         }
         DataRequestKind::WaitsOpen => {
-            // the subject session need not live here: a wait runs where its
-            // command runs, addressed at whatever session sleeps through it.
-            // this is the one boolean the finish backstop fans out for.
+            // a wait runs where its command runs, addressed at whatever session sleeps through it;
+            // the finish backstop fans out this boolean.
             let now = crate::session::now_ms();
             let open = crate::commands::wait::waiting_on_purpose(session_id, now);
             let jobs = crate::commands::wait::open_waits_shown(session_id, now);
@@ -3670,8 +3535,6 @@ pub(super) fn apply_local_data_request(
     }
 }
 
-/// Execute one federation `command` against a local session via the
-/// per-session control socket.
 fn apply_local_command(session_id: &str, command: FedCommand) -> Result<()> {
     let socket = session::live_socket_path(session_id)?;
     match command {
@@ -3734,8 +3597,6 @@ fn apply_local_command(session_id: &str, command: FedCommand) -> Result<()> {
     Ok(())
 }
 
-/// What a coordinator takes from a `SessionSync`: which sessions are live and
-/// their identity fields. A snapshot is due again only when this moves.
 pub(super) fn session_sync_key(records: &[SessionRecord]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut identities: Vec<_> = records

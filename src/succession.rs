@@ -1,19 +1,12 @@
 //! committed agent succession: one durable link from a retired run to the run
-//! that replaced it.
-//!
-//! A respawn keeps the agent's slug and hands its children, tasks, worktrees,
-//! waits and mail to a successor with a new canonical id. The predecessor's
-//! record keeps that link, so the original id remains the durable identity of
-//! the one agent while the newest incarnation is what every operational
-//! command reaches. Exact access is deliberately separate: logs, transcripts,
-//! attribution, exit cleanup and source custody keep reading the physical run.
+//! that replaced it. exact access (logs, transcripts, attribution, exit cleanup,
+//! source custody) deliberately keeps reading the physical run.
 
 use anyhow::{Result, bail};
 
 use crate::session::{self, SessionRecord};
 
-/// A chain longer than this is corrupt; ordinary agents succeed two or three
-/// times over a long life.
+/// a longer chain is corrupt.
 const MAX_HOPS: usize = 64;
 
 fn committed_link(record: &SessionRecord) -> Option<&str> {
@@ -24,13 +17,9 @@ fn committed_link(record: &SessionRecord) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// The current incarnation an operational reference names.
-///
-/// Follows committed successor links from `id` to the newest run. A link is
-/// committed only after custody settled, so its presence is proof of the
-/// transition; a link whose target has ended stays the current run and never
-/// falls back to an earlier one. A cycle or an overlong chain refuses control
-/// instead of guessing.
+/// a link is committed only after custody settled, so its presence proves the
+/// transition; a link whose target has ended stays current. a cycle or an
+/// overlong chain refuses control instead of guessing.
 pub fn current(id: &str) -> Result<String> {
     let mut current = id.to_string();
     let mut seen = std::collections::BTreeSet::new();
@@ -40,9 +29,8 @@ pub fn current(id: &str) -> Result<String> {
                 "succession links for `{id}` form a cycle at `{current}`; refusing to resolve a current run"
             );
         }
-        // A missing record is not a link: the id may belong to another machine
-        // or to an archive this host cannot read, and the caller's own lookup
-        // reports that.
+        // a missing record is not a link: the id may belong to another machine or an
+        // unreadable archive, and the caller's own lookup reports that.
         let Ok(record) = session::load_record(&current) else {
             return Ok(current);
         };
@@ -56,14 +44,10 @@ pub fn current(id: &str) -> Result<String> {
     )
 }
 
-/// [`current`] for callers whose failure mode is reporting, not refusing.
 pub fn current_or_self(id: &str) -> String {
     current(id).unwrap_or_else(|_| id.to_string())
 }
 
-/// Whether `predecessor`'s committed transition names `successor`, so a caller
-/// that still holds the launch result can skip repeating custody and
-/// retirement the daemon executor already finished.
 pub fn is_committed(predecessor: &str, successor: &str) -> bool {
     crate::session::load_record(predecessor)
         .ok()
@@ -71,15 +55,10 @@ pub fn is_committed(predecessor: &str, successor: &str) -> bool {
         .is_some_and(|committed| committed == successor)
 }
 
-/// Refuse an explicit resume that would revive a superseded run beside the one
-/// that replaced it. The current run is named so the caller resumes that.
-///
-/// A committed link is the transition even after its successor exits, and a
+/// a committed link is the transition even after its successor exits, and a
 /// custody-confirmed respawn receipt is the same transition before the link
-/// exists, so the walk follows both through exited direct successors to the
-/// current run. A live unended replacement refuses the same way; an unreadable
-/// receipt refuses too, since it may hide one. This is the old-id resume
-/// regression (`t-mvt7jvko-mvd0`): resuming the superseded run created a
+/// exists, so the walk follows both. a live unended replacement or an
+/// unreadable receipt refuses too. resuming a superseded run would create a
 /// second live copy of the same agent.
 pub fn refuse_resume_of_superseded(record: &SessionRecord) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
@@ -101,8 +80,7 @@ pub fn refuse_resume_of_superseded(record: &SessionRecord) -> Result<()> {
                     current = next;
                     continue;
                 }
-                // A remote or cross-host successor has no local record on this
-                // machine; stop the walk here so the refusal still names it.
+                // a remote successor has no local record; stop so the refusal still names it.
                 Err(error) if error.is::<session::SessionNotFound>() => break,
                 Err(error) => bail!(
                     "session `{}` handed off to successor `{successor}`, which is unreadable ({error:#}); refusing to resume it beside a possible second copy",

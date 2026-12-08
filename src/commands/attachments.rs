@@ -1,17 +1,5 @@
-//! Attach local files to a `send`, stored on the machine that owns the target.
-//!
-//! An attachment is only useful to the agent that has to open it, and that agent
-//! runs on the session's owner machine. So a path is never handed across the
-//! fleet: the bytes are staged through `/api/attachments`, which the daemon
-//! already routes to the owning peer, and the owner's own path comes back. Before
-//! this existed, `send` had no attachment flag at all, so an agent asked to
-//! deliver an image to another machine could only paste its own local path, which
-//! means nothing over there.
-//!
-//! The rendered text matches what the mobile composer sends
-//! (`gui/interface/tm/composerModel.ts`): `[image N] <path>` markers, reusing a
-//! marker already present in the text or prepended ahead of it. One wire format,
-//! so every harness sees attachments the same way whatever sent them.
+//! stages attachments through `/api/attachments` so the owning machine gets its own local path, never the sender's.
+//! renders `[image N] <path>` markers matching the mobile composer (`gui/interface/tm/composerModel.ts`): one wire format for every harness.
 
 use std::path::{Path, PathBuf};
 
@@ -20,9 +8,7 @@ use serde::Deserialize;
 
 use crate::commands::federated::DaemonClient;
 
-/// The daemon's own per-image ceiling (`MAX_IMAGE_ATTACHMENT_BYTES`). Checked
-/// here too so an oversized file is named locally instead of surfacing as a
-/// generic rejection after the whole body has been uploaded.
+/// the daemon's per-image ceiling (`MAX_IMAGE_ATTACHMENT_BYTES`), checked here so an oversized file fails before the upload.
 const MAX_IMAGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -30,7 +16,6 @@ struct AttachmentUploadResponse {
     path: String,
 }
 
-/// One staged attachment and the marker that refers to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedAttachment {
     pub marker: String,
@@ -41,9 +26,7 @@ pub struct StagedAttachment {
 pub struct StagedAttachments(Vec<StagedAttachment>);
 
 impl StagedAttachments {
-    /// Resolve markers into the message body. A marker the author already wrote
-    /// is replaced in place, so `send --attach shot.png "look at [image 1]"`
-    /// reads naturally; anything unreferenced is prepended on its own line.
+    /// a marker the author already wrote is replaced in place; unreferenced attachments are prepended.
     pub fn into_message(self, text: &str) -> String {
         let mut resolved = text.to_string();
         let mut unreferenced = Vec::new();
@@ -71,7 +54,6 @@ impl StagedAttachments {
     }
 }
 
-/// Upload each file for `session` and return its owner-local path.
 pub fn stage_for_send(
     client: &DaemonClient,
     session: &str,
@@ -114,8 +96,7 @@ pub fn stage_for_send(
     Ok(StagedAttachments(staged))
 }
 
-/// the daemon recognizes images and UTF-8 plain text from the bytes and keeps
-/// anything else as an opaque file, so this is only the part header's hint.
+/// only a header hint: the daemon sniffs images and UTF-8 text from the bytes.
 fn content_type_for(path: &Path) -> &'static str {
     let ext = path
         .extension()

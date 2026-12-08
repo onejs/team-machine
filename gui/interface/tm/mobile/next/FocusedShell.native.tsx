@@ -610,8 +610,9 @@ function useDashboardMachines(active: boolean) {
   const observe = active || !held
   const sessions = useDashboardMachineSessions(observe)
   const machineRows = useTeamMachineMachineRows(observe)
+  const hasRealMachines = Boolean(machineRows && machineRows.length > 0)
   const machines = useHeldValue((previous: ReturnType<typeof overviewMachines> | undefined) => {
-    if (!machineRows) return previous ?? []
+    if (!machineRows || machineRows.length === 0) return previous ?? []
     const byId = new Map(previous?.map((machine) => [machine.machineId, machine]))
     const next = overviewMachines(sessions, machineRows).map((machine) => {
       const before = byId.get(machine.machineId)
@@ -630,8 +631,8 @@ function useDashboardMachines(active: boolean) {
     })
     return previous?.length === next.length && next.every((machine, index) => machine === previous[index])
       ? previous : next
-  }, [machineRows, sessions])
-  if (machines !== held && (active || (!held && machines.length > 0))) setHeld(machines)
+  }, [hasRealMachines, machineRows, sessions])
+  if (machines !== held && (active || (!held && hasRealMachines && machines.length > 0))) setHeld(machines)
   return held ?? machines
 }
 

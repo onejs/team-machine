@@ -63,10 +63,7 @@ pub(crate) fn launch_is_human(kind: Option<&str>) -> Result<bool> {
     Ok(kind.is_some_and(ActorKind::is_human))
 }
 
-/// The verified kind of the actor behind a wrapper launch. A verified agent
-/// session in the wrapper's own credentials wins, since an agent shell can
-/// set any environment; otherwise the kind the resolving caller attested in
-/// [`LAUNCH_ACTOR_KIND_ENV`], else the wrapper's own principal.
+/// a verified agent session in the wrapper's own credentials wins, since an agent shell can set any environment; otherwise the kind attested in [`LAUNCH_ACTOR_KIND_ENV`], else the wrapper's own principal.
 pub(crate) fn wrapper_launch_actor_kind(
     launch_actor: &Actor,
     attested: Option<&str>,
@@ -80,15 +77,9 @@ pub(crate) fn wrapper_launch_actor_kind(
         .context("decode authenticated launch actor kind")?
         .unwrap_or(launch_actor.kind))
 }
-/// How long a minted agent-session claim lives when the engine file says
-/// nothing. Configuration owns this policy; see `AuthorizationSettings`.
+/// configuration owns this policy; see `AuthorizationSettings`.
 pub const DEFAULT_SESSION_ACTOR_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
-/// The longest lifetime any claim may assert, whatever configuration says.
-///
-/// This is a bound on a claim we did not mint, so it stays compiled: a claim
-/// arriving with a lifetime beyond this is rejected without consulting
-/// configuration, which means a bad or hostile engine file cannot widen it.
-/// Configuration chooses the issued TTL anywhere at or below it.
+/// bound on a claim we did not mint, so it stays compiled: a claim beyond it is rejected without consulting configuration, and a bad engine file cannot widen it.
 pub const MAX_SESSION_ACTOR_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const TRANSIENT_ACTOR_TTL_MS: u64 = 5 * 60 * 1_000;
 const ACTOR_CLOCK_SKEW_MS: u64 = 60_000;
@@ -150,8 +141,7 @@ pub struct Actor {
 
 impl Actor {
     pub(crate) fn launch_kind(&self) -> ActorKind {
-        // the signed cli origin travels with the actor. keep its configured
-        // local cli grants while applying service launch policy.
+        // keep the signed cli origin's configured local cli grants while applying service launch policy.
         if self.kind == ActorKind::LocalCli
             && self
                 .id
@@ -199,9 +189,7 @@ impl Actor {
         Self::resolved(kind, id.into(), &[], now_ms, TRANSIENT_ACTOR_TTL_MS)
     }
 
-    /// tier choice belongs to verified people and the authenticated local
-    /// operator channel used by the direct app. this does not prove human
-    /// presence or grant any permission or blocked-model exemption.
+    /// tier choice belongs to verified people and the authenticated local operator channel; this proves no human presence and grants no exemption.
     pub(crate) fn has_operator_tier_authority(&self) -> bool {
         self.launch_kind().is_human()
             || (self.kind == ActorKind::Service
@@ -846,8 +834,7 @@ fn audit(
     now_ms: u64,
 ) -> std::result::Result<(), AuthorizationDecision> {
     let audit = decision.audit_record(now_ms);
-    // grants are every fleet read, about 97% of daemon.out.log, and rotated
-    // it every few minutes; denials stay visible at the default level.
+    // grants are every fleet read (about 97% of daemon.out.log); denials stay visible at the default level.
     macro_rules! record {
         ($level:ident) => {
             tracing::$level!(
@@ -872,10 +859,7 @@ fn audit(
     }
 }
 
-/// An unmanaged session a human principal started or resumed is theirs: an agent's
-/// relationship grant (network, machine, project, team, children) does not
-/// reach it. Only the session itself or a grant naming that exact session
-/// does, so a human who wants an agent to stop it says so in policy.
+/// an unmanaged session a human started or resumed is theirs: an agent's relationship grant does not reach it, only the session itself or a grant naming it.
 fn protects_human_launch(actor: &Actor, action: Action, resource: &Resource) -> bool {
     action == Action::SessionStop
         && actor.kind == ActorKind::AgentSession
@@ -897,9 +881,7 @@ pub(crate) fn large_session(record: &crate::session::SessionRecord) -> bool {
 }
 
 pub fn human_launched(record: &crate::session::SessionRecord) -> bool {
-    // starting a standing agent by hand does not take its lifecycle away from
-    // its configured managers. a binding alone is insufficient: ordinary
-    // human sessions can also select an agent without opting into management.
+    // starting a standing agent by hand does not take its lifecycle from its configured managers; a binding alone is insufficient.
     record.launch_actor_kind.is_some_and(ActorKind::is_human)
         && !(record.lifecycle_managed && record.agent.is_some())
 }
@@ -1045,10 +1027,7 @@ pub(crate) fn verify_send_process_identity(unverified: bool) -> Result<()> {
     Ok(())
 }
 
-/// the session's bearer may be fine while its authority cannot be resolved
-/// because the configuration is mid-edit or mid-apply. that is a transient
-/// server condition, not a credential verdict: callers answer it as
-/// retryable and never tell a holder of a good bearer that it is invalid.
+/// the bearer may be fine while authority cannot be resolved because configuration is mid-edit: a transient server condition, answered as retryable, never as an invalid credential.
 #[derive(Debug)]
 pub struct AuthorityUnavailable(pub String);
 
@@ -1060,8 +1039,7 @@ impl std::fmt::Display for AuthorityUnavailable {
 
 impl std::error::Error for AuthorityUnavailable {}
 
-/// the reply a daemon gives while it cannot resolve session authority. waiters
-/// match this prefix to resume the same read instead of failing the command.
+/// waiters match this prefix to resume the same read instead of failing.
 pub const AUTHORITY_UNAVAILABLE_REPLY: &str =
     "session authority temporarily unavailable (configuration could not be loaded); retry";
 
@@ -1126,9 +1104,7 @@ pub fn refresh_verified_session_actor(actor: &Actor, now_ms: u64) -> Result<Acto
     Ok(refreshed)
 }
 
-// the caller supplies this identity only after verifying a local bearer or
-// an addressed cloud envelope. ownership and revocation are read here at use
-// time; no bearer or cached grant crosses to the source worktree machine.
+// ownership and revocation are read at use time; no bearer or cached grant crosses to the source worktree machine.
 pub(crate) fn current_owned_session_actor(
     session_id: &str,
     owner_machine_id: &str,
@@ -1165,13 +1141,10 @@ fn verified_session_actor_inner(
     let (Err(error), Some(job_id), Some(secret)) = (&direct, parts.next(), parts.next()) else {
         return direct;
     };
-    // only a wait job's own secret, with a transfer receipt, acts as the
-    // job's new owner; the revoked bearer alone never does.
+    // only a wait job's own secret with a transfer receipt acts as the new owner; the revoked bearer alone never does.
     let Some(owner) = crate::commands::wait::transferred_job_owner(job_id, secret, session_id)
     else {
-        // the receipt lands when the replacement is ready. while a respawn
-        // replaces the armer, a stale session credential pending transfer is mid-handover,
-        // not a credential failure, so the waiter retries instead of dying.
+        // while a respawn replaces the armer, a stale credential pending transfer is mid-handover, so the waiter retries.
         if crate::commands::wait::transfer_receipt_pending(job_id, secret, session_id)
             && crate::commands::respawn::successor_handover_in_flight(session_id)
         {
@@ -1211,9 +1184,7 @@ fn verified_own_session_actor(
         crate::session::is_record_live(&record)
     };
     if !live {
-        // the session credential still verifies and only the socket is down while a respawn executor
-        // replaces this session: the grant is mid-handover, not revoked, so
-        // waiters retry instead of failing the command.
+        // during a respawn the credential verifies and only the socket is down: mid-handover, not revoked, so waiters retry.
         if crate::commands::respawn::successor_handover_in_flight(session_id) {
             return Err(anyhow::Error::new(AuthorityUnavailable(format!(
                 "respawn handover in flight for `{session_id}`; retry"
@@ -1221,9 +1192,7 @@ fn verified_own_session_actor(
         }
         bail!("actor grant is revoked");
     }
-    // actor construction is the use-time revocation boundary. Refresh here so
-    // an agent or permission edit applies to this request, then downstream
-    // resolution reuses the published snapshot through the registry debounce.
+    // actor construction is the use-time revocation boundary: refresh so an agent or permission edit applies to this request.
     let snapshot = session_authority_snapshot(&record)?;
     let permissions = resolve_record_permissions(&snapshot, &record);
     let mut actor = Actor::resolved(
@@ -1291,16 +1260,12 @@ pub fn principal_actor(
     cwd: &Path,
     now_ms: u64,
 ) -> Result<Actor> {
-    // principal bindings are authorization state, so each authenticated
-    // request explicitly publishes the current candidate before resolving it.
-    // other consumers in the same request reuse this registry entry.
+    // principal bindings are authorization state, so each authenticated request publishes the current candidate before resolving it.
     let snapshot = crate::config_engine::refresh_runtime_snapshot(cwd)?;
     actor_from_snapshot(&snapshot, kind, subject, cwd, now_ms)
 }
 
-/// `principal_actor` for the global configuration root. The root names no
-/// project, so the snapshot comes from the global context and each request skips
-/// the cwd canonicalize and `.git` ancestor walk that project discovery costs.
+/// the global root names no project, so the snapshot comes from the global context and skips cwd canonicalize and `.git` ancestor walk.
 pub fn global_principal_actor(
     kind: PrincipalKind,
     subject: Option<&str>,
@@ -1352,9 +1317,7 @@ fn actor_from_snapshot(
     Ok(actor)
 }
 
-/// the bearer a client presents: `TM_TOKEN`, plus the wait job's own secret
-/// (`~job~secret`) inside a watcher, which lets the job outlive the arming
-/// session once a transfer hands it to a new owner.
+/// inside a watcher the wait job's own secret (`~job~secret`) lets the job outlive the arming session after a transfer.
 pub fn actor_token_from_env() -> Option<String> {
     let token = std::env::var("TM_TOKEN").ok().filter(|t| !t.is_empty())?;
     match std::env::var("TM_WAIT_JOB_TOKEN") {
@@ -1929,7 +1892,7 @@ mod tests {
             write(
                 home,
                 "config/fleet/permissions/session.yaml",
-                "schema: 1\ngrants:\n  - action: session.stop\n    scope: network\n",
+                "grants:\n  - action: session.stop\n    scope: network\n",
             );
             std::thread::sleep(std::time::Duration::from_millis(300));
             let rebound = verified_session_actor("actor", "secret", 1_100).expect("rebound bearer");
@@ -1952,7 +1915,6 @@ mod tests {
                 .allowed
             );
 
-            // after migration the grant lives in the tree's copy
             std::fs::write(
                 home.join("config/fleet/permissions/session.yaml"),
                 "grants: []\n",
@@ -1965,33 +1927,27 @@ mod tests {
         });
     }
 
-    /// a resume stops the old run before the successor binds its socket. a
-    /// A matching session credential in that gap is mid-handover, not revoked: only a real
-    /// credential failure may stay a 401, the gap answers retryable.
+    /// a resume stops the old run before the successor binds its socket; a matching credential in that gap is retryable, only a real credential failure is a 401.
     #[cfg(unix)]
     #[test]
     fn respawn_handover_bridges_bearer_liveness_gap() {
         with_temp_team_machine_home(|home| {
             std::fs::create_dir_all(home.join("sessions")).expect("sessions dir");
-            // old wrapper exited, successor not bound yet: no listener answers.
             let socket = home.join("sessions/handover.sock");
             let mut handover = record("handover", &socket);
             handover.authorization_token_hash = Some(crate::federation::sha256_hex(b"secret"));
             crate::session::write_record(&handover).expect("handover record");
             let refresh_actor = actor(ActorKind::AgentSession, "handover", Vec::new());
 
-            // a wrong session credential stays a credential failure even mid-handover.
             let err = verified_session_actor("handover", "wrong", 1_000).expect_err("wrong bearer");
             assert_eq!(format!("{err:#}"), "invalid actor bearer");
 
-            // no respawn in flight: a dead socket stays revoked.
             let err = verified_session_actor("handover", "secret", 1_100).expect_err("dead socket");
             assert_eq!(format!("{err:#}"), "actor grant is revoked");
             let err = refresh_verified_session_actor(&refresh_actor, 1_500)
                 .expect_err("dead socket refresh");
             assert_eq!(format!("{err:#}"), "actor grant is revoked");
 
-            // unsettled operation receipt for this predecessor.
             let ops = crate::paths::state_dir()
                 .expect("state dir")
                 .join("respawn-operations");
@@ -2018,12 +1974,10 @@ mod tests {
             let identity = crate::federation::sha256_hex("handover".as_bytes());
             let lock_path = ops.join(format!("predecessor-{identity}.lock"));
 
-            // receipt without a live executor (lock free): still revoked.
             let err =
                 verified_session_actor("handover", "secret", 1_200).expect_err("executor gone");
             assert_eq!(format!("{err:#}"), "actor grant is revoked");
 
-            // live executor holding the predecessor lock: retryable, never invalid.
             let _executor = crate::session_id::FileLock::acquire(&lock_path).expect("lock");
             let err =
                 verified_session_actor("handover", "secret", 1_300).expect_err("handover gap");
@@ -2038,22 +1992,17 @@ mod tests {
                 "handover refresh must be retryable, got {err:#}"
             );
 
-            // errored operation: no successor is coming, back to revoked.
             write_receipt(Some("launch failed"));
             let err =
                 verified_session_actor("handover", "secret", 1_400).expect_err("errored respawn");
             assert_eq!(format!("{err:#}"), "actor grant is revoked");
 
-            // a same-id resume minted a new session credential while the watcher's
-            // transfer receipt is still pending: its polls carry the stale
-            // credential plus the job's own secret. retryable mid-handover,
-            // invalid after.
+            // a same-id resume minted a new credential while the transfer receipt is pending: polls carry the stale credential plus the job secret, retryable mid-handover, invalid after.
             let rotated_socket = home.join("sessions/rotated.sock");
             let mut rotated = record("rotated", &rotated_socket);
             rotated.authorization_token_hash =
                 Some(crate::federation::sha256_hex(b"rotated-bearer"));
             crate::session::write_record(&rotated).expect("rotated record");
-            // live pids keep the load-time orphan reconcile from failing the job.
             let live = std::process::id();
             let live_start = crate::windows::process_started_ms(live);
             let running = crate::commands::wait::WaitJob {
@@ -2215,7 +2164,6 @@ mod tests {
                     "human_launched_target"
                 );
             }
-            // after migration the grant lives in the tree's copy
             std::fs::write(
                 home.join("config/fleet/permissions/session.yaml"),
                 "grants: []\n",

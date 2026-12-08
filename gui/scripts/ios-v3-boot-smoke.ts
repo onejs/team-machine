@@ -35,10 +35,17 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       mkdirSync(dirname(app), { recursive: true })
       run('ditto', [candidate.simulatorApp, app])
     } else if (!compiled) {
-      execFileSync('tm', [
-        'run', '--here', '--window', 'heavy', '--cores', '4', '--wait', '--wait-timeout', '12m', '--',
+      const buildArgs = [
         process.execPath, '--no-env-file', 'scripts/ios-v3.ts', 'ios-simulator', '--dev', '--out', out,
-      ], { cwd: gui, stdio: 'inherit' })
+      ]
+      if (process.env.TM_BOOT_SMOKE_NO_WINDOW === '1') {
+        execFileSync(buildArgs[0]!, buildArgs.slice(1), { cwd: gui, stdio: 'inherit' })
+      } else {
+        execFileSync('tm', [
+          'run', '--here', '--window', 'heavy', '--cores', '4', '--wait', '--wait-timeout', '12m', '--',
+          ...buildArgs,
+        ], { cwd: gui, stdio: 'inherit' })
+      }
     }
     const plist = join(app, 'Info.plist')
     if (candidate) {
@@ -87,19 +94,34 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
         failed: {},
       }))
     }
-    run('xcrun', ['simctl', 'launch', sim, bundle], 30_000, {
+    const launched = run('xcrun', ['simctl', 'launch', sim, bundle], 30_000, {
       ...process.env, SIMCTL_CHILD_TM_FIXTURE_ONLY: '1',
     })
+    const pid = Number(launched.match(/:\s*(\d+)\s*$/)?.[1])
     const journal = Bun.file(join(data, 'Documents/team-machine-diagnostics.jsonl'))
     const axe = join(framework, 'scripts/lib/axe-input.sh')
+    const axeEnv = {
+      ...process.env,
+      PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}`,
+      AXE_DESCRIBE_SECONDS: '8',
+    }
     const describe = () =>
       spawnSync(axe, ['describe-ui', '--udid', sim!], {
         encoding: 'utf8',
-        env: { ...process.env, AXE_DESCRIBE_SECONDS: '8' },
+        env: axeEnv,
         maxBuffer: 16 * 1024 * 1024,
         timeout: 10_000,
       })
     const assertHealthy = async (stdout: string | undefined) => {
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+            throw new Error(`Phone boot smoke app process ${pid} exited unexpectedly`)
+          }
+        }
+      }
       if (await journal.exists()) {
         const text = await journal.text()
         if (text.includes('"name":"react.render_error"')) {
@@ -176,7 +198,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
         sim,
       ],
       // axe-input bounds its own session setup and input; a first tap starts DTUHID.
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: axeEnv },
     )
     if (tap.status !== 0) {
       throw new Error(`Phone boot smoke failed to tap Dashboard tab: status ${tap.status} signal ${tap.signal} ${tap.error?.message ?? ''} ${tap.stderr}`)
@@ -194,6 +216,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     throw new Error('Phone boot smoke did not reach Dashboard after tab switch')
   } finally {
     if (sim && bundle && installed) {
+      spawnSync('xcrun', ['simctl', 'terminate', sim, bundle], { stdio: 'ignore', timeout: 10_000 })
       spawnSync('xcrun', ['simctl', 'uninstall', sim, bundle], { stdio: 'ignore', timeout: 15_000 })
     }
     if (sim) spawnSync(claim, ['release', sim, ...owner], { stdio: 'inherit', timeout: 40_000 })

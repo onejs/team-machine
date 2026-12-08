@@ -7,9 +7,6 @@ const shareHeader = style(row, {
   alignItems: 'center',
   gap: 'var(--c-space-2-5)',
   padding: 'var(--c-space-2) var(--c-space-3)',
-  borderBottomWidth: 1,
-  borderColor: 'var(--color4)',
-  borderStyle: 'solid',
 })
 
 const shareHeaderDetails = style(column, fill, { minWidth: 0, gap: 'var(--c-space-0-5)' })

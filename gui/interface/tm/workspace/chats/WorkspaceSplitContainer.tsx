@@ -90,7 +90,6 @@ const secondaryHeader = style(row, {
   alignItems: 'center',
   gap: 8,
   paddingInline: 16,
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
   backgroundColor: IS_NON_MAC_DESKTOP ? HEADER_BACKGROUND : undefined,
 })
 
@@ -101,7 +100,6 @@ const dockHeader = style(row, {
   justifyContent: 'space-between',
   gap: 8,
   paddingInline: 16,
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.06))',
   backgroundColor: 'light-dark(rgba(0, 0, 0, 0.025), rgba(255, 255, 255, 0.025))',
 })
 
@@ -151,10 +149,11 @@ const sessionMenuBtn = style(row, {
   gap: 6,
   paddingInline: 9,
   borderRadius: 6,
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.10), rgba(255, 255, 255, 0.12))',
-  backgroundColor: { default: 'transparent', hover: 'light-dark(rgba(0, 0, 0, 0.04), rgba(255, 255, 255, 0.06))' },
+  borderWidth: 0,
+  backgroundColor: {
+    default: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.08))',
+    hover: 'light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.12))',
+  },
   color: 'var(--color12)',
 })
 const sessionMenuLabel = style(textSize[2], singleLine, {
@@ -169,10 +168,8 @@ const textInput = style({
   height: 34,
   paddingInline: 10,
   borderRadius: 8,
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14))',
-  backgroundColor: 'transparent',
+  borderWidth: 0,
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06))',
   color: 'var(--color12)',
   fontSize: 13,
   fontFamily: 'var(--f-family)',
@@ -181,10 +178,8 @@ const textArea = style({
   minHeight: 110,
   padding: 10,
   borderRadius: 8,
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14))',
-  backgroundColor: 'transparent',
+  borderWidth: 0,
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06))',
   color: 'var(--color12)',
   fontSize: 12.5,
   fontFamily: 'var(--f-mono, monospace)',
@@ -383,7 +378,7 @@ function SecondaryPaneHeader({
                 }}
               >
                 {pickerCards.map((card) => (
-                  <UI.Menu.RadioItem key={card.sessionId} value={card.sessionId} className="tm-menu-item">
+                  <UI.Menu.RadioItem key={card.sessionId} value={card.sessionId} className="tm-menu-item" closeOnClick>
                     {card.session.slug || card.session.title || card.sessionId}
                   </UI.Menu.RadioItem>
                 ))}

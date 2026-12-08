@@ -1,23 +1,5 @@
-//! codex live activity transport.
-//!
-//! [`CodexNativeAdapter`] (in `codex_native.rs`) is the pure decoder.
-//! This module combines the durable session-log decoder with an app-server
-//! relay that exposes live assistant deltas while leaving the PTY-wrapped TUI
-//! unchanged.
-//!
-//! ## current topology
-//!
-//! The PTY-wrapped TUI connects through Team Machine's app-server relay. The relay
-//! coalesces `item/agentMessage/delta` notifications into `stream.jsonl` for
-//! transient WebSocket frames and records the provider's turn boundaries and
-//! failures. The Codex session JSONL supplies exact user, assistant and tool
-//! activities, with the same native turn ids. It omits provider errors and
-//! cannot own turn outcomes.
-//!
-//! Per the spike, Team Machine is *the* app-server — not a second client —
-//! so it observes every JSON-RPC frame by construction:
-//!
-//! ```text
+//! codex live activity transport: the durable session-log decoder ([`CodexNativeAdapter`], `codex_native.rs`) combined with an app-server relay that exposes live assistant deltas while leaving the PTY-wrapped TUI unchanged.
+//! Team Machine is the app-server, not a second client, so it observes every JSON-RPC frame: the relay coalesces `item/agentMessage/delta` into `stream.jsonl` and records the provider's turn boundaries and failures. the session JSONL supplies exact user, assistant and tool activity with the same native turn ids, but omits provider errors and cannot own turn outcomes.
 //!   codex --remote unix://<relay>   (PTY-wrapped TUI, the terminal lens)
 //!            │  websocket over a unix socket
 //!            ▼
@@ -27,16 +9,7 @@
 //!   codex app-server      (the real codex backend, a Team Machine child)
 //! ```
 //!
-//! Team Machine binds the relay unix socket, spawns `codex app-server` as a
-//! stdio child, and relays frames in both directions. Every frame flowing
-//! app-server → TUI is also parsed: server notifications are decoded by
-//! [`CodexNativeAdapter`] and emitted into the session's [`ActivitySink`].
-//! The TUI is unaware of the relay — the terminal lens is untouched.
-//!
-//! stdio (not `--listen unix://`/`ws://`) is used for the child because
-//! the listener transports make the app-server apply its own sandbox,
-//! which fails inside Team Machine's own sandbox; stdio has no such issue and
-//! is the recommended transport anyway.
+//! the relay binds the unix socket, spawns `codex app-server` as a stdio child and relays frames both ways, decoding server notifications into the session's [`ActivitySink`]; the TUI never sees it. stdio rather than `--listen unix://`/`ws://` because the listener transports make the app-server apply its own sandbox, which fails inside ours.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader as StdBufReader, Seek, SeekFrom};
@@ -67,11 +40,7 @@ pub const MODEL_API_DYNAMIC_TOOLS_ENV: &str = "TM_MODEL_API_CODEX_TOOLS";
 pub const MODEL_API_INSTRUCTIONS_ENV: &str = "TM_MODEL_API_CODEX_INSTRUCTIONS";
 const CODEX_DYNAMIC_TOOL_SOURCE: &str = "codex_app_server_dynamic_tool";
 
-/// Exact caller-catalog names from the authoritative launch input
-/// (`TM_MODEL_API_CODEX_TOOLS`). The relay owns projection for these names;
-/// the session-log journal suppresses the same native mirror so one caller
-/// call projects exactly once. Matching is exact and case-sensitive: never
-/// by timestamp, argument text, or substring.
+/// exact caller-catalog names from the launch input (`TM_MODEL_API_CODEX_TOOLS`). the relay projects these and the session-log journal suppresses the same native mirror so a call projects once; matching is exact and case-sensitive, never by timestamp, argument text or substring.
 pub(crate) fn model_api_tool_names(tools: &[serde_json::Value]) -> HashSet<String> {
     tools
         .iter()
@@ -81,7 +50,6 @@ pub(crate) fn model_api_tool_names(tools: &[serde_json::Value]) -> HashSet<Strin
         .collect()
 }
 
-/// W1a row-level `source` for every current Codex session-log row.
 const CODEX_SESSION_LOG_SOURCE: &str = "codex_session_log";
 const CODEX_APP_SERVER_SOURCE: &str = "codex_app_server";
 
@@ -109,7 +77,6 @@ fn emit_codex_turn_failure(sink: &ActivitySink, turn_id: &str, error: Option<&se
     sink.emit_turn_failed(turn_id, message, CODEX_APP_SERVER_SOURCE);
 }
 
-/// one decoded session-log row to emit.
 #[derive(Debug, PartialEq)]
 enum CodexEmit {
     TurnStart {
@@ -130,8 +97,7 @@ enum CodexEmit {
 impl CodexEmit {
     fn send_journal_activity(self, sink: &ActivitySink, source: &str) {
         match self {
-            // journal boundaries maintain decoder attribution only. the relay
-            // owns outcomes, including errors absent from the journal.
+            // journal boundaries maintain decoder attribution only; the relay owns outcomes, including errors absent from the journal.
             CodexEmit::TurnStart { .. } | CodexEmit::TurnEnd { .. } => {}
             CodexEmit::Activity { activity, turn_id } => sink.emit_with(
                 activity,
@@ -271,44 +237,25 @@ struct CodexSessionLogState {
     tool_calls: HashMap<String, (String, String)>,
     question_calls: HashSet<String>,
     has_model_api_tools: bool,
-    /// Exact caller-catalog tool names owned by the relay. The journal
-    /// suppresses only these names (open and close halves by call id);
-    /// every other native tool stays visible.
+    /// exact caller-catalog tool names owned by the relay; the journal suppresses only these (open and close by call id).
     model_api_tools: HashSet<String>,
     dynamic_wrapper_calls: HashSet<String>,
-    /// apply_patch file changes parsed at the call, keyed by `call_id`, held
-    /// until the matching output closes the call so the `file_change` rows
-    /// are emitted only once the edit actually applied (mirrors claude's
-    /// PostToolUse semantics — see `claude_native.rs`).
+    /// apply_patch file changes parsed at the call, keyed by `call_id`, emitted only once the output shows the edit applied (as claude's PostToolUse, see `claude_native.rs`).
     pending_patch_changes: HashMap<String, Vec<CodexPatchChange>>,
-    /// Latest model id seen in a `turn_context` row, stamped onto the
-    /// assistant messages of that turn so the session's model surfaces.
+    /// latest model id from a `turn_context` row, stamped onto that turn's assistant messages.
     model: Option<String>,
-    /// Effective reasoning effort from the same turn context.
     effort: Option<String>,
-    /// Shared witness (stamped by the state machine when a downgrade PROMPT
-    /// appears) used to tell an INVOLUNTARY model tier drop from a deliberate
-    /// `/model` switch. Defaults to a never-stamped `0` so unit tests don't
-    /// alert; the live tailer wires in the real one.
+    /// stamped by the state machine when a downgrade prompt appears, to tell an involuntary tier drop from a deliberate `/model` switch; `0` in unit tests, wired by the live tailer.
     downgrade_witness: Arc<AtomicU64>,
-    /// Detected involuntary model downgrades the tailer should raise a loud user
-    /// alert for, drained after each batch of rows. A queue (not one slot) so two
-    /// genuinely-separate drops in the same batch each alert rather than the
-    /// second clobbering the first.
+    /// involuntary downgrades to alert on, drained after each batch; a queue so two separate drops in one batch each alert.
     pending_alerts: Vec<crate::codex_modal::ModelDowngrade>,
-    /// Consecutive short-yield polls of code-mode cells.
     short_polls: HashMap<String, u32>,
-    /// Exec polls persist across unrelated tool calls in the same turn.
     exec_polls: HashMap<u64, u32>,
-    /// Native `sleep` calls in the current turn. A sleep-then-check loop
-    /// alternates with other calls, so it never grows `short_polls`.
+    /// native `sleep` calls this turn; a sleep-then-check loop alternates with other calls and never grows `short_polls`.
     turn_sleeps: u32,
-    /// Short-yield polls this session has made in all, loop or not. Most are
-    /// one read right after a command started with a short yield, which the
-    /// loop steer never sees; one hint covers them.
+    /// short-yield polls made in all; most are one read after a short-yield command, which the loop steer never sees, so one hint covers them.
     short_reads: u32,
-    /// Steers the tailer should deliver into the running turn, drained after
-    /// each batch of rows like `pending_alerts`.
+    /// steers to deliver into the running turn, drained after each batch like `pending_alerts`.
     pending_poll_steers: Vec<String>,
     log_row_index: u64,
     recent_messages: VecDeque<RecentCodexMessage>,
@@ -337,7 +284,6 @@ struct RecentCodexMessage {
 
 const CODEX_MESSAGE_DEDUP_ROW_WINDOW: u64 = 32;
 
-/// One file affected by a codex `apply_patch` envelope hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CodexPatchChange {
     path: String,
@@ -544,11 +490,7 @@ impl CodexSessionLogState {
         out
     }
 
-    /// Close the open turn. A terminal row names the turn it ended, so a row
-    /// for any other turn is stale and closes nothing: taking the open turn on
-    /// a stale row would end the turn that is actually running. Closing an
-    /// already-closed turn emits nothing, which is what makes a second
-    /// terminal report harmless.
+    /// a terminal row names the turn it ended, so a row for any other turn is stale and closes nothing (taking the open turn would end the running one); closing an already-closed turn emits nothing.
     fn close_turn(&mut self, turn_id: Option<String>, status: TurnStatus) -> Vec<CodexEmit> {
         let Some(open_turn) = self.current_turn.as_deref() else {
             return Vec::new();
@@ -588,10 +530,7 @@ fn collect_codex_session_files_into(root: &Path, out: &mut HashSet<PathBuf>) {
     }
 }
 
-/// Raise the loud "your codex model was silently downgraded" alert for a
-/// detected involuntary tier drop, once. Fired off-thread so the alert's
-/// subprocess/HTTP work never stalls the tailer loop. This is the safety net's
-/// only side effect — detection + alert, never auto-revert.
+/// raise the "codex model was silently downgraded" alert once, off-thread so alert IO never stalls the tailer; detection and alert only, never auto-revert.
 fn fire_pending_downgrade_alert(session_id: &str, state: &mut CodexSessionLogState) {
     for downgrade in std::mem::take(&mut state.pending_alerts) {
         crate::note!(
@@ -610,7 +549,6 @@ fn fire_pending_downgrade_alert(session_id: &str, state: &mut CodexSessionLogSta
                     downgrade.from, downgrade.to
                 ),
                 tier: crate::commands::alert::AlertTier::Strong,
-                // `severity()` derives `warn` from Strong.
                 severity: None,
                 reference: None,
                 session_id: Some(session_id.clone()),
@@ -623,18 +561,14 @@ fn fire_pending_downgrade_alert(session_id: &str, state: &mut CodexSessionLogSta
     }
 }
 
-/// Longest a single wait or empty `write_stdin` poll can block (codex's
-/// `background_terminal_max_timeout`); a loop of anything shorter is the
-/// pattern the steer interrupts.
+/// longest a single wait or empty `write_stdin` poll can block (codex's `background_terminal_max_timeout`); shorter loops are what the steer interrupts.
 const CODEX_LONG_POLL_YIELD_MS: u64 = 300_000;
-/// a quick look followed by one bounded wait is the normal way to read a
-/// build, so the steer starts at the third short poll of the same target.
+/// a quick look then one bounded wait is the normal way to read a build, so the steer starts at the third short poll of the same target.
 const CODEX_POLL_STEER_AT: u32 = 3;
 const CODEX_POLL_STEER_EVERY: u32 = 5;
 const CODEX_SHORT_READ_HINT_AT: u32 = 10;
 
-/// Recover literal polls from code-mode source. Dynamic IDs and yields are
-/// opaque to the rollout, except for literal ID lists mapped over a poll.
+/// literal polls from code-mode source; dynamic ids and yields are opaque to the rollout except literal id lists mapped over a poll.
 fn code_mode_stdin_polls(code: &str) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
     static POLL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -655,8 +589,7 @@ fn code_mode_stdin_polls(code: &str) -> impl Iterator<Item = (u64, Option<u64>)>
     })
 }
 
-/// Steer a session out of a short-yield poll loop. Off-thread, like the
-/// downgrade alert, so delivery never stalls the tailer.
+/// steer a session out of a short-yield poll loop, off-thread like the downgrade alert.
 fn fire_pending_poll_steers(session_id: &str, state: &mut CodexSessionLogState) {
     for message in std::mem::take(&mut state.pending_poll_steers) {
         let session_id = session_id.to_string();
@@ -892,26 +825,14 @@ fn codex_process_session_log_row(
             Vec::new()
         }
         "turn_context" => {
-            // the turn context carries the model driving this turn — keep it
-            // so the turn's assistant messages can be stamped with it.
             if let Some(model) = value
                 .pointer("/payload/model")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
             {
-                // Safety net: an INVOLUNTARY tier drop from the previous turn's
-                // model (one correlated with a recently-seen downgrade prompt —
-                // the "slipped past prevention" case) arms a loud user alert. A
-                // deliberate `/model` switch, an upgrade, or an unrankable model
-                // does not. Reads codex's authoritative turn_context.model, not
-                // the rendered footer.
-                //
-                // Consume the witness one-shot (swap to 0): the FIRST
-                // post-prompt turn_context reveals whether prevention held. If it
-                // did (same model), the witness is now spent, so a LATER
-                // deliberate downward /model switch never sees a stale witness and
-                // never cries wolf.
+                // safety net: an involuntary tier drop from the previous turn's model (correlated with a recent downgrade prompt) arms a loud alert; a deliberate `/model` switch, an upgrade or an unrankable model does not. reads codex's `turn_context.model`, not the footer.
+                // the witness is consumed one-shot (swap to 0): the first post-prompt turn_context shows whether prevention held, so a later deliberate downward switch never sees a stale witness.
                 let downgrade_seen = state.downgrade_witness.swap(0, Ordering::Relaxed);
                 if let Some(previous) = state.model.as_deref()
                     && previous != model
@@ -1069,11 +990,7 @@ fn codex_process_session_event_msg(
                 .map(str::to_string);
             let native_session_id = state.native_session_id.clone();
             let (mut out, turn_id) = state.ensure_turn();
-            // serde_json's object ordering is a property of the BUILD, not of
-            // the value: any dependency turning on its `preserve_order` feature
-            // switches every map in the graph from sorted to insertion order.
-            // emit by source path so the file-change order a user sees never
-            // depends on that.
+            // serde_json's object ordering depends on the build (any dependency enabling `preserve_order` flips maps to insertion order), so emit by source path for a stable file-change order.
             let mut changes: Vec<_> = changes.iter().collect();
             changes.sort_by(|left, right| left.0.cmp(right.0));
             for (source_path, details) in changes {
@@ -1127,12 +1044,7 @@ fn codex_process_session_event_msg(
                 .map(str::to_string);
             state.close_turn(turn_id, TurnStatus::Completed)
         }
-        // codex writes this row when a turn ends without completing. it is the
-        // provider's own record that the turn stopped, so it is the only thing
-        // that may close a turn after an interrupt — an accepted interrupt is
-        // not termination. `reason` is only trusted where it is observed:
-        // "interrupted" is what a cancel produces, anything else stays Unknown
-        // rather than being guessed into Errored.
+        // codex writes this when a turn ends without completing; it is the provider's own record that the turn stopped, so it alone may close a turn after an interrupt (an accepted interrupt is not termination). `reason` "interrupted" is what a cancel produces; anything else stays Unknown rather than guessed Errored.
         "turn_aborted" => {
             let turn_id = value
                 .pointer("/payload/turn_id")
@@ -1175,8 +1087,7 @@ fn codex_process_session_response_item(
     match item_type {
         "message" => {
             let Some(turn_id) = state.current_turn.clone() else {
-                // codex records injected startup context before turn_context;
-                // it is model input, not a human chat message.
+                // injected startup context precedes turn_context; it is model input, not a human message.
                 return Vec::new();
             };
             let role = item
@@ -1208,9 +1119,7 @@ fn codex_process_session_response_item(
             } else {
                 CodexMessageRole::Assistant
             };
-            // codex hot-reloads AGENTS.md and internal world-state snapshots
-            // mid-turn as synthetic user response_items without an event_msg;
-            // keep model-input injections out of the chat timeline.
+            // codex hot-reloads AGENTS.md and world-state snapshots mid-turn as synthetic user items; keep model-input injections out of the chat timeline.
             if role == CodexMessageRole::User && is_codex_injected_context_item(text) {
                 return Vec::new();
             }
@@ -1239,10 +1148,7 @@ fn codex_process_session_response_item(
                 turn_id: Some(turn_id),
             }]
         }
-        // a freeform `apply_patch` arrives as a `custom_tool_call` whose
-        // `input` is the raw patch envelope (no JSON wrap) — codex's
-        // apply_patch tool is declared freeform. Treat it like a tool call
-        // and parse the patch into `file_change` rows held until the close.
+        // a freeform `apply_patch` arrives as a `custom_tool_call` whose `input` is the raw patch envelope; parse it into `file_change` rows held until the close.
         "custom_tool_call" => {
             let tool = item
                 .get("name")
@@ -1257,13 +1163,7 @@ fn codex_process_session_response_item(
             {
                 state.note_exec_polls(code_mode_stdin_polls(code));
             }
-            // codex records model-api relay functions internally as a
-            // code-mode `exec` item. The relay has the exact public function
-            // name and arguments and emits that event directly, so keeping
-            // this internal wrapper too would create a duplicate, mislabeled
-            // tool event.
-            // native code tools also use exec/wait and can declare codex_tui.
-            // only the launch's model-api relay owns replacement activities.
+            // codex records model-api relay functions as a code-mode `exec` item; the relay already emits the exact public name and arguments, so this wrapper would duplicate it. native code tools also use exec/wait, so only the launch's model-api relay owns replacements.
             if state.has_model_api_tools && is_codex_dynamic_wrapper_tool(&tool) {
                 if let Some(call_id) = item.get("call_id").and_then(serde_json::Value::as_str) {
                     state.dynamic_wrapper_calls.insert(call_id.to_string());
@@ -1316,14 +1216,11 @@ fn codex_process_session_response_item(
                 }
                 return out;
             }
-            // a JSON-shaped `apply_patch` function call carries the patch
-            // envelope as a string in its `arguments` (`{"input": "*** Begin
-            // Patch …"}`). Extract it so the edit surfaces as file changes.
+            // a JSON-shaped `apply_patch` call carries the envelope as a string in `arguments`; extract it so the edit surfaces as file changes.
             let patch = codex_apply_patch_text_from_function_args(&tool, &args);
             codex_open_tool_call(state, item, tool, args, patch.as_deref())
         }
         "function_call_output" => codex_close_tool_call(state, item),
-        // the close half of a freeform tool call (apply_patch's output).
         "custom_tool_call_output" => codex_close_tool_call(state, item),
         _ => Vec::new(),
     }
@@ -1333,15 +1230,12 @@ fn is_codex_dynamic_wrapper_tool(tool: &str) -> bool {
     matches!(tool, "exec" | "wait")
 }
 
-/// Whether the journal must stay silent for this exact tool name because the
-/// relay owns its projection. Exact caller-catalog match only: never a
-/// substring, argument, or timestamp comparison.
+/// the journal stays silent for a tool whose projection the relay owns; exact caller-catalog match only.
 fn is_relay_owned_tool(state: &CodexSessionLogState, tool: &str) -> bool {
     state.has_model_api_tools && state.model_api_tools.contains(tool)
 }
 
-/// Suppress the open half of a relay-owned caller call. Records the call id
-/// so the matching close half is suppressed too; returns true when suppressed.
+/// suppress the open half of a relay-owned call, recording the call id so the close is suppressed too; true when suppressed.
 fn suppress_relay_owned_open(
     state: &mut CodexSessionLogState,
     item: &serde_json::Value,
@@ -1356,9 +1250,7 @@ fn suppress_relay_owned_open(
     true
 }
 
-/// Open half of a codex tool call (`function_call` or `custom_tool_call`).
-/// Records the call for pairing with its output, parses an `apply_patch`
-/// envelope into pending `file_change` rows, and emits the running tool call.
+/// records the call for pairing with its output, parses an `apply_patch` envelope into pending `file_change` rows and emits the running tool call.
 fn codex_open_tool_call(
     state: &mut CodexSessionLogState,
     item: &serde_json::Value,
@@ -1388,7 +1280,6 @@ fn codex_open_tool_call(
             }
         }
     }
-    // keep the bounded preview for completion, including freeform code input.
     let (mut out, turn_id) = state.ensure_turn();
     out.push(CodexEmit::Activity {
         activity: Activity::ToolCall {
@@ -1403,10 +1294,7 @@ fn codex_open_tool_call(
     out
 }
 
-/// Close half of a codex tool call (`function_call_output` or
-/// `custom_tool_call_output`). Emits the answer for a question call, the
-/// `done` tool call for a normal call, and one `file_change` per file an
-/// `apply_patch` touched — unless the output reports failure.
+/// emits the answer for a question call, the `done` tool call otherwise, and one `file_change` per file an `apply_patch` touched unless the output reports failure.
 fn codex_close_tool_call(
     state: &mut CodexSessionLogState,
     item: &serde_json::Value,
@@ -1447,8 +1335,7 @@ fn codex_close_tool_call(
         },
         turn_id: Some(turn_id.clone()),
     });
-    // the edit only landed if the call succeeded; codex reports failure via
-    // `output.success == false`. Skip the file_change rows on failure.
+    // the edit only landed if the call succeeded; codex reports failure via `output.success == false`.
     if !codex_tool_output_failed(item) {
         for change in pending_changes {
             out.push(CodexEmit::Activity {
@@ -1468,9 +1355,7 @@ fn codex_close_tool_call(
     out
 }
 
-/// Whether a tool-output item reports failure. Codex carries this as
-/// `output.success` (a bool, or `{ "success": false, ... }`). Absent ⇒
-/// treated as success (fail-open: a missing flag never drops a real edit).
+/// codex carries failure as `output.success` (a bool, or `{ "success": false, ... }`); absent is success, so a missing flag never drops a real edit.
 fn codex_tool_output_failed(item: &serde_json::Value) -> bool {
     item.pointer("/output/success")
         .or_else(|| item.get("success"))
@@ -1487,9 +1372,7 @@ fn is_apply_patch_tool(tool: &str) -> bool {
     normalized == "apply_patch" || normalized.ends_with("_apply_patch")
 }
 
-/// Extract the patch envelope from a JSON-shaped `apply_patch` function call.
-/// The model passes the patch as a string in `arguments`, e.g.
-/// `{"input": "*** Begin Patch …"}` (codex also accepts a `patch` key).
+/// the model passes the patch as a string in `arguments`, e.g. `{"input": "*** Begin Patch …"}` (codex also accepts a `patch` key).
 fn codex_apply_patch_text_from_function_args(tool: &str, args: &str) -> Option<String> {
     if !is_apply_patch_tool(tool) {
         return None;
@@ -1502,9 +1385,7 @@ fn codex_apply_patch_text_from_function_args(tool: &str, args: &str) -> Option<S
         .map(str::to_string)
 }
 
-/// Parse a codex `apply_patch` envelope into the files it touches. The
-/// format is the OpenAI apply_patch grammar (codex-rs `apply-patch/parser`):
-///
+/// parse a codex `apply_patch` envelope (OpenAI apply_patch grammar, codex-rs `apply-patch/parser`) into the files it touches:
 /// ```text
 /// *** Begin Patch
 /// *** Add File: <path>          (+ lines follow)
@@ -1512,10 +1393,7 @@ fn codex_apply_patch_text_from_function_args(tool: &str, args: &str) -> Option<S
 /// *** Update File: <path>       (optional *** Move to: <path>, then @@/-/+ chunks)
 /// *** End Patch
 /// ```
-///
-/// Total and panic-free: a malformed envelope yields whatever hunks parsed
-/// cleanly (possibly none). Counts are `+`/`-` body lines per hunk; a rename
-/// reports the destination path (where the file ends up).
+/// total and panic-free: a malformed envelope yields whatever hunks parsed (possibly none). counts are `+`/`-` body lines per hunk; a rename reports the destination path.
 fn parse_apply_patch_envelope(patch: &str) -> Vec<CodexPatchChange> {
     const ADD: &str = "*** Add File: ";
     const DELETE: &str = "*** Delete File: ";
@@ -1559,15 +1437,13 @@ fn parse_apply_patch_envelope(patch: &str) -> Vec<CodexPatchChange> {
                 deletions: 0,
             });
         } else if let Some(dest) = line.strip_prefix(MOVE) {
-            // a rename inside an update hunk — report the destination path.
             if let Some(change) = current.as_mut() {
                 change.path = dest.trim().to_string();
             }
         } else if line == END {
             flush(&mut current, &mut out);
         } else if let Some(change) = current.as_mut() {
-            // body lines: `+` added, `-` removed. context (` `) and the `@@`
-            // chunk markers don't count. an `Add File` hunk is all `+` lines.
+            // body lines: `+` added, `-` removed; context and `@@` markers don't count, and an `Add File` hunk is all `+`.
             match line.as_bytes().first() {
                 Some(b'+') => change.additions += 1,
                 Some(b'-') => change.deletions += 1,
@@ -1667,9 +1543,7 @@ fn decode_question_args(args: &serde_json::Value) -> Vec<Activity> {
     out
 }
 
-/// A running codex app-server relay bound to one session. Holds the relay
-/// socket path so `tm _session` can advertise it as the `--remote`
-/// endpoint, plus the worker thread running the tokio relay.
+/// a running codex app-server relay bound to one session: the relay socket path `tm _session` advertises as `--remote`, plus the worker thread running the tokio relay.
 #[derive(Clone)]
 pub struct CodexDeliveryControl {
     tx: tokio::sync::mpsc::UnboundedSender<CodexDeliveryRequest>,
@@ -1686,8 +1560,7 @@ pub struct CodexDynamicToolCall {
     pub arguments: serde_json::Value,
 }
 
-/// one atomic wrapper snapshot for the current API segment. native totals
-/// are thread cumulative; the baseline advances only when a caller resumes.
+/// one atomic wrapper snapshot for the current API segment; native totals are thread cumulative and the baseline advances only when a caller resumes.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CodexModelApiSnapshot {
     pub turn_id: Option<String>,
@@ -1707,33 +1580,20 @@ struct CodexModelApiState {
     receipt: Option<serde_json::Value>,
     raw_ids: HashSet<String>,
     raw_usage: ModelUsage,
-    /// usage already handed out through a snapshot while sibling calls are
-    /// still outstanding. snapshots expose only the unreported remainder, so
-    /// one sealed receipt is never charged twice.
+    /// usage already handed out through a snapshot while sibling calls are outstanding; snapshots expose only the unreported remainder so one sealed receipt is never charged twice.
     reported: ModelUsage,
-    /// upstream-declared function calls not yet sealed by their
-    /// `rawResponse/completed`. a `rawResponseItem/completed` frame carries
-    /// no response id, so entries accumulate until the seal binds them to
-    /// that response's exact usage.
+    /// upstream-declared function calls not yet sealed by their `rawResponse/completed`; a `rawResponseItem/completed` frame carries no response id, so entries accumulate until the seal binds them to that response's usage.
     declaring: Vec<DeclaredCodexCall>,
-    /// declared calls from sealed responses whose results have not arrived
-    /// yet. native declares the whole batch before sealing, then dispatches
-    /// one `item/tool/call` at a time, sending the next only after the
-    /// previous result; the segment closes only once every sealed call is
-    /// answered, so an early delivery can never close it or recharge it.
+    /// declared calls from sealed responses whose results have not arrived: native declares the whole batch before sealing and dispatches one `item/tool/call` at a time, so the segment closes only once every sealed call is answered.
     sealed_pending: Vec<DeclaredCodexCall>,
 }
 
-/// one upstream-declared response call: the exact call id native will later
-/// dispatch as `item/tool/call`. names and arguments ride the authoritative
-/// capture and result frames unmodified; the declaration only marks batch
-/// membership so the segment outlives early deliveries.
+/// one upstream-declared call: the call id native will later dispatch as `item/tool/call`; it only marks batch membership so the segment outlives early deliveries.
 #[derive(Debug, Clone)]
 struct DeclaredCodexCall {
     call_id: String,
 }
 
-/// add two usage totals without overflow.
 fn add_usage(left: ModelUsage, right: ModelUsage) -> ModelUsage {
     ModelUsage {
         input_tokens: left.input_tokens.saturating_add(right.input_tokens),
@@ -1747,8 +1607,7 @@ fn add_usage(left: ModelUsage, right: ModelUsage) -> ModelUsage {
     }
 }
 
-/// the sealed usage not yet handed out through a snapshot. per-field
-/// saturation keeps a stale or reordered receipt from underflowing.
+/// per-field saturation keeps a stale or reordered receipt from underflowing.
 fn unreported_usage(sealed: ModelUsage, handed: ModelUsage) -> ModelUsage {
     ModelUsage {
         input_tokens: sealed.input_tokens.saturating_sub(handed.input_tokens),
@@ -1777,12 +1636,7 @@ impl CodexModelApiState {
     }
 
     fn resume_segment(&mut self) {
-        // every usage total handed out through a snapshot must stay covered
-        // by the next baseline, even when the cumulative native total has
-        // not arrived yet. otherwise a late cumulative receipt would charge
-        // the closed segment again. a batch answered while sibling calls
-        // were still outstanding already moved its share into `reported`,
-        // so the baseline covers that plus the exposed remainder.
+        // every usage total handed out through a snapshot must stay covered by the next baseline even before the cumulative native total arrives, or a late cumulative receipt would charge the closed segment again.
         if let Some(current) = self.usage {
             let handed = add_usage(self.reported, current);
             self.baseline.input_tokens = self
@@ -1813,9 +1667,7 @@ impl CodexModelApiState {
         self.reported = ModelUsage::default();
         self.declaring.clear();
         self.sealed_pending.clear();
-        // the per-segment raw sum resets, but seen upstream response ids
-        // stay for the turn: ids are unique per response, so a repeated id
-        // after the boundary is a stale duplicate, never a new receipt.
+        // the per-segment raw sum resets but seen response ids stay for the turn: ids are unique per response, so a repeat after the boundary is a stale duplicate.
         self.raw_usage = ModelUsage::default();
     }
 
@@ -1870,7 +1722,6 @@ impl CodexModelApiState {
                     output_tokens,
                     reasoning_output_tokens,
                 };
-                // stale cumulative receipts cannot move accounting backwards.
                 if total.input_tokens < self.total.input_tokens
                     || total.cached_input_tokens < self.total.cached_input_tokens
                     || total.output_tokens < self.total.output_tokens
@@ -1884,16 +1735,11 @@ impl CodexModelApiState {
                 }
                 self.receipt = Some(receipt);
                 self.total = total;
-                // per-response raw receipts own a segment once seen; a late
-                // cumulative total for the same responses must not replace or
-                // double them.
+                // per-response raw receipts own a segment once seen; a late cumulative total must not replace or double them.
                 if !self.raw_ids.is_empty() {
                     return;
                 }
-                // snapshots expose only usage not already handed out: a batch
-                // answered while sibling calls were outstanding moved its
-                // share into `reported`, so a later cumulative for the same
-                // thread total must not recharge it.
+                // snapshots expose only usage not already handed out, so a later cumulative total must not recharge a batch answered while siblings were outstanding.
                 let delta = ModelUsage {
                     input_tokens: total
                         .input_tokens
@@ -1911,10 +1757,7 @@ impl CodexModelApiState {
                 self.usage = Some(unreported_usage(delta, self.reported));
             }
             Some("rawResponse/completed") => {
-                // exact per-response usage arrives before the item/tool/call
-                // it authorizes. only the current generation counts: the
-                // response id dedups repeats, and the turn filter drops stale
-                // receipts from an earlier generation.
+                // exact per-response usage arrives before the `item/tool/call` it authorizes; only the current generation counts (response id dedups repeats, the turn filter drops stale receipts).
                 if self.completed
                     || value
                         .pointer("/params/turnId")
@@ -1960,18 +1803,13 @@ impl CodexModelApiState {
                     reasoning_output_tokens,
                 };
                 self.raw_usage = add_usage(self.raw_usage, sealed);
-                // the seal binds every call declared since the previous seal
-                // to this exact usage. native declares the whole batch before
-                // sealing, then dispatches one call at a time.
+                // the seal binds every call declared since the previous seal to this usage.
                 self.sealed_pending
                     .extend(std::mem::take(&mut self.declaring));
                 self.usage = Some(unreported_usage(self.raw_usage, self.reported));
             }
             Some("rawResponseItem/completed") => {
-                // upstream declares each response call before sealing it. the
-                // declaration carries no response id, so it waits for the
-                // sealing `rawResponse/completed`. only the current turn
-                // counts, and only function calls can become tool calls.
+                // the declaration carries no response id, so it waits for the sealing `rawResponse/completed`; only the current turn's function calls count.
                 if self.completed
                     || value
                         .pointer("/params/turnId")
@@ -2093,13 +1931,7 @@ impl CodexDeliveryControl {
         match received.recv_timeout(timeout) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // the backend answered the thread handshake and then went
-                // silent: it holds the relay connection but acks nothing, so
-                // every later delivery would funnel into the same dead native
-                // path while the session sits idle. stop advertising
-                // readiness: the next observed backend frame re-arms it, and
-                // until then delivery rides the startup path instead of
-                // failing here.
+                // the backend answered the thread handshake then went silent, so every later delivery would hit the same dead native path. stop advertising readiness: the next observed backend frame re-arms it, and until then delivery rides the startup path.
                 self.ready.store(false, Ordering::Release);
                 Err(format!(
                     "codex app-server did not acknowledge delivery within {timeout:?}"
@@ -2111,13 +1943,7 @@ impl CodexDeliveryControl {
         }
     }
 
-    /// Cancel the active turn with the provider's own `turn/interrupt`. This is
-    /// the only cancellation path for an app-server session: it never falls
-    /// back to a PTY escape, and it never starts a turn.
-    ///
-    /// A successful reply means codex ACCEPTED the interrupt. It is not
-    /// evidence the turn stopped; the caller confirms that from the provider's
-    /// own terminal record.
+    /// the only cancellation path for an app-server session: `turn/interrupt`, never a PTY escape, never starting a turn. success means codex accepted the interrupt, not that the turn stopped; the caller confirms from the provider's terminal record.
     pub fn interrupt_turn(&self) -> Result<(), String> {
         if !self.is_ready() {
             return Err("codex app-server is still starting".to_string());
@@ -2242,9 +2068,7 @@ impl CodexDeliveryControl {
         }
     }
 
-    /// Test double that accepts every delivery. It reports `urgent` alongside
-    /// the text so a caller that drops the flag on the way in is visible to a
-    /// test rather than silently equivalent to a normal send.
+    /// test double that accepts every delivery and reports `urgent` so a dropped flag is visible.
     #[cfg(test)]
     pub(crate) fn test_accepting(
         observed: std::sync::mpsc::SyncSender<(String, Option<String>, bool)>,
@@ -2290,13 +2114,10 @@ struct CodexDeliveryRequest {
     text: String,
     client_message_id: Option<String>,
     reply: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
-    /// Disruptive delivery: stop the active turn before submitting rather than
-    /// joining it. Without this the native path silently steered.
+    /// disruptive delivery: stop the active turn before submitting instead of steering it.
     urgent: bool,
     settings: Option<CodexSettingsUpdate>,
-    /// Cancellation: stop the active turn and stop there. An interrupt-only
-    /// request never becomes a `turn/start`, so a cancel that arrives late
-    /// cannot resurrect a conversation.
+    /// cancellation only: an interrupt-only request never becomes a `turn/start`, so a late cancel cannot resurrect a conversation.
     interrupt_only: bool,
     idle_only: bool,
     recover_wake: bool,
@@ -2324,27 +2145,11 @@ struct CodexRelayControl {
     tui_mail: CodexTuiMail,
 }
 
-/// Held mailbox rows that ride submitted Codex turns.
-///
-/// A person typing into the Codex TUI never passes through `tm send`, so the
-/// held mail queued for the session (a context-change notice, throttled agent
-/// mail) had no way to reach that turn. The relay sees the `turn/start` or
-/// `turn/steer` the composer has already accepted, so it appends the mail as one
-/// more text item: the TUI's own item is untouched (its `text_elements` byte
-/// ranges index into it), and drafts and dialogs never reach this frame.
-///
-/// The app composer also sends through this relay, as a native request with a
-/// client message id. Its own text remains a separate item for row matching.
-/// The claim is the one `serve.rs` takes for every other submitted prompt
-/// ([`mailbox::claim_ride_along`]): only an entirely held queue rides, so due
-/// mail, its order and the idle nudge stay as they are, and the rows are
-/// consumed under the recipient's lock so no other consumer can deliver them
-/// twice. They go back to the queue when the app-server rejects the request or
-/// the relay ends before answering.
+/// held mailbox rows that ride submitted Codex turns. a person typing into the TUI never passes through `tm send`, so held mail (context-change notice, throttled agent mail) could not reach that turn; the relay appends it as one more text item to the accepted `turn/start`/`turn/steer`, leaving the TUI's own item untouched (its `text_elements` byte ranges index into it).
+/// the app composer also sends through this relay with a client message id; its own text stays a separate item for row matching. the claim is `serve.rs`'s ([`mailbox::claim_ride_along`]): only an entirely held queue rides, so due mail, order and the idle nudge are unchanged, and rows are consumed under the recipient's lock. they return to the queue if the app-server rejects the request or the relay ends before answering.
 struct CodexTuiMail {
     scope: String,
     session_id: String,
-    /// rows riding each in-flight TUI request, keyed by its json-rpc id.
     claimed: HashMap<String, Vec<mailbox::Message>>,
 }
 
@@ -2357,8 +2162,7 @@ impl CodexTuiMail {
         }
     }
 
-    /// Append the session's held mail to a TUI `turn/start` or `turn/steer` for
-    /// its own thread, or return the frame unchanged when there is none.
+    /// append the session's held mail to a TUI `turn/start` or `turn/steer` for its own thread, else return the frame unchanged.
     fn attach(&mut self, frame: String, thread_id: Option<&str>, mail_first: bool) -> String {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&frame) else {
             return frame;
@@ -2404,8 +2208,7 @@ impl CodexTuiMail {
             "text_elements": [],
         });
         if mail_first {
-            // the native activity matcher recognizes the submitted words at
-            // the end of the observed prompt and retains the app's row id.
+            // the native activity matcher recognizes the submitted words at the end of the prompt and retains the app's row id.
             input.insert(0, mail);
         } else {
             input.push(mail);
@@ -2431,9 +2234,7 @@ impl CodexTuiMail {
         }
     }
 
-    /// Settle the rows riding a TUI request when its response arrives. Only a
-    /// response can: the app-server numbers its own requests separately, so a
-    /// server-initiated request routinely carries an id that collides.
+    /// only a response settles: the app-server numbers its own requests separately, so a server-initiated request routinely collides on id.
     fn settle(&mut self, frame: &serde_json::Value) {
         if frame.get("method").is_some() {
             return;
@@ -2460,9 +2261,7 @@ impl CodexTuiMail {
 }
 
 impl Drop for CodexTuiMail {
-    /// the relay ending leaves its in-flight requests unanswered, and the
-    /// mail riding them unconfirmed: restore it, and a turn that did land is
-    /// at worst read twice.
+    /// the relay ending leaves in-flight requests unanswered and their mail unconfirmed: restore it (a landed turn is at worst read twice).
     fn drop(&mut self) {
         for rows in std::mem::take(&mut self.claimed).into_values() {
             self.restore(&rows);
@@ -2475,10 +2274,7 @@ enum CodexDeliveryMethod {
     Start,
     Steer,
     Settings,
-    /// `turn/interrupt`, issued only for an urgent send that found an active
-    /// turn. It carries no text: on success the same pending delivery is
-    /// re-issued as a `Start`, so the message opens a fresh turn instead of
-    /// riding the one it just stopped.
+    /// `turn/interrupt` for an urgent send that found an active turn; on success the same delivery is re-issued as a `Start` so the message opens a fresh turn.
     Interrupt,
 }
 
@@ -2505,13 +2301,9 @@ struct CodexDeliveryState {
     initialized: bool,
     v2_capable: bool,
     thread_id: Option<String>,
-    /// json-rpc id of the request that opens this tui connection's thread.
-    /// other threads can be created over the same app-server connection, but
-    /// they belong to model-managed work and must never replace the tui's
-    /// delivery target.
+    /// json-rpc id of the request opening this tui connection's thread; model-managed threads on the same connection must never replace the tui's delivery target.
     primary_thread_request: Option<String>,
     active_turn_id: Option<String>,
-    // request acknowledgements update delivery before native turn edges arrive.
     event_turn_id: Option<String>,
     activity_sink: Option<ActivitySink>,
     model_api: Arc<Mutex<CodexModelApiState>>,
@@ -2579,27 +2371,17 @@ impl CodexDeliveryState {
         {
             self.primary_thread_request = Some(request_id.to_string());
         }
-        // Only a startup capability transition can complete readiness from the
-        // client side; once an unacked delivery clears `ready`, a TUI client
-        // frame must not re-arm it before the backend answers.
+        // only a startup capability transition can complete readiness from the client side; once an unacked delivery clears `ready`, a TUI client frame must not re-arm it before the backend answers.
         if (!was_initialized && self.initialized) || (!was_v2 && self.v2_capable) {
             self.publish_ready();
         }
     }
 
     fn observe_server_frame(&mut self, value: &serde_json::Value) {
-        // the session's thread comes only from the response to the first
-        // thread/start|resume|fork. a codex session running multi-agent v2
-        // streams its sub-agent threads' notifications over this same
-        // connection, and the app-server refuses direct input to a sub-agent
-        // thread, so adopting a thread id from any passing frame pointed
-        // delivery at a thread that can never accept it.
-        // only a response may consume the tracked id. the app-server numbers
-        // its own requests from a separate counter (`next_server_request_id`,
-        // an AtomicI64 from 0), so a server-initiated request collides with a
-        // client request id as a matter of course. Matching on the id alone
-        // let such a request eat the pending thread/start, and the real
-        // response then found nothing to satisfy and never set the thread.
+        // the session's thread comes only from the response to the first thread/start
+        // resume
+        // fork: multi-agent v2 streams sub-agent notifications over this connection and the app-server refuses direct input to them, so adopting a thread id from any frame pointed delivery at a thread that can never accept it.
+        // only a response may consume the tracked id: the app-server numbers its own requests from a separate counter (`next_server_request_id`), so matching on id alone let a server request eat the pending thread/start.
         if value.get("method").is_none()
             && (value.get("result").is_some() || value.get("error").is_some())
             && let Some(request_id) = value.get("id").map(serde_json::Value::to_string)
@@ -2613,8 +2395,7 @@ impl CodexDeliveryState {
                 self.thread_id = Some(thread_id.to_string());
             }
         }
-        // Turn tracking is per thread for the same reason: a sub-agent's turn
-        // is not this session's turn, and steering or interrupting it is wrong.
+        // turn tracking is per thread: a sub-agent's turn is not this session's, and steering or interrupting it is wrong.
         if self.frame_is_for_session_thread(value) {
             if let Ok(mut state) = self.model_api.lock() {
                 state.observe(value);
@@ -2735,8 +2516,7 @@ impl CodexDeliveryState {
         }
 
         self.wake_recovery.cancel();
-        // Cancellation stops a turn or fails. With no turn running there is
-        // nothing to cancel, and starting one would be the opposite of the ask.
+        // with no turn running there is nothing to cancel, and starting one would be the opposite of the ask.
         if request.interrupt_only && self.active_turn_id.is_none() {
             let _ = request
                 .reply
@@ -2744,9 +2524,7 @@ impl CodexDeliveryState {
             return None;
         }
 
-        // An urgent send must STOP the active turn, not join it. Steering
-        // appends to the turn that is already running, which is the opposite of
-        // what `send --urgent` means and is why the PTY path interrupts first.
+        // an urgent send must stop the active turn, not join it: steering appends to the running turn, the opposite of `send --urgent` (the PTY path interrupts first).
         let method = match (
             request.settings.is_some(),
             self.active_turn_id.is_some(),
@@ -2788,9 +2566,7 @@ impl CodexDeliveryState {
             self.wake_recovery.track(&request_id, client_id);
         }
         let thread_id = self.thread_id.as_deref().expect("delivery thread checked");
-        // Borrow `pending.text` rather than moving it: an Interrupt re-issues
-        // this same pending delivery as a Start once the turn stops, so the
-        // text has to survive building this frame.
+        // borrow `pending.text`: an Interrupt re-issues this delivery as a Start once the turn stops, so the text must survive building this frame.
         let (method, params) = match pending.method {
             CodexDeliveryMethod::Settings => {
                 let settings = pending
@@ -2815,7 +2591,6 @@ impl CodexDeliveryState {
                     serde_json::Value::Object(params.clone()),
                 )
             }
-            // turn/interrupt carries {threadId, turnId} and no input at all.
             CodexDeliveryMethod::Interrupt => (
                 "turn/interrupt",
                 serde_json::json!({
@@ -2878,10 +2653,7 @@ impl CodexDeliveryState {
         self.publish_ready();
 
         if value.get("result").is_some() {
-            // A successful interrupt has stopped the turn but delivered
-            // nothing. Re-issue the same pending delivery as a Start so the
-            // urgent message opens a fresh turn; the caller is not told the
-            // send succeeded until that Start comes back.
+            // a successful interrupt delivered nothing; re-issue the same delivery as a Start so the urgent message opens a fresh turn, and report success only when that Start returns.
             if pending.method == CodexDeliveryMethod::Interrupt {
                 self.active_turn_id = None;
                 if pending.interrupt_only {
@@ -2911,10 +2683,7 @@ impl CodexDeliveryState {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("codex app-server rejected the message")
             .to_string();
-        // The turn can end between choosing Interrupt and the server handling
-        // it. There is then nothing to stop and the right move is simply to
-        // start a turn: the urgent message still gets delivered, and it is not
-        // riding an active turn, which is the property urgency cares about.
+        // the turn can end between choosing Interrupt and the server handling it; then just start a turn, which still delivers the urgent message without riding an active turn.
         if pending.method == CodexDeliveryMethod::Interrupt && pending.interrupt_only {
             self.active_turn_id = None;
             let _ = pending.reply.send(Err(message));
@@ -2981,7 +2750,6 @@ impl Default for CodexDeliveryState {
 }
 
 pub struct CodexAppServer {
-    /// `unix://<path>` — the value to pass as `codex --remote`.
     remote_url: String,
     socket_path: std::path::PathBuf,
     shutdown: Arc<AtomicBool>,
@@ -2991,10 +2759,7 @@ pub struct CodexAppServer {
 }
 
 impl CodexAppServer {
-    /// Start the relay for `session_id`: bind the relay unix socket and
-    /// spawn the app-server + relay loop on a dedicated tokio runtime in
-    /// its own thread. Returns once the socket is bound so the caller can
-    /// safely launch `codex --remote <remote_url()>`.
+    /// bind the relay unix socket and spawn the app-server and relay loop on a dedicated tokio runtime in its own thread; returns once the socket is bound so the caller can launch `codex --remote <remote_url()>`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         session_id: &str,
@@ -3007,7 +2772,7 @@ impl CodexAppServer {
         activity_sink: Option<ActivitySink>,
     ) -> Result<Self> {
         let socket_path = crate::paths::codex_relay_socket_path(session_id)?;
-        // a stale socket from a crashed prior run would block the bind.
+        // a stale socket from a crashed run would block the bind.
         let _ = std::fs::remove_file(&socket_path);
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3029,9 +2794,7 @@ impl CodexAppServer {
         let thread_authorization_env = authorization_env.to_vec();
         let thread_app_server_config_args = app_server_config_args;
         let thread_app_server_permission_profile = app_server_permission_profile;
-        // `child_cwd` is the session's own directory, so this resolves to the
-        // same scope `run` records. Do not reach for the session record here:
-        // the transport starts before `create_record` writes it.
+        // `child_cwd` is the session's own directory, so this resolves to the scope `run` records; the session record is not read because the transport starts before `create_record`.
         let scope = crate::scope::resolve(child_cwd);
         let streaming_path = crate::paths::streaming_text_path(&scope, session_id)?;
         let app_server_log_path = crate::paths::codex_app_server_log_path(&scope, session_id)?;
@@ -3075,7 +2838,6 @@ impl CodexAppServer {
             })
             .context("failed to spawn codex relay thread")?;
 
-        // wait for the socket to bind (or fail) before returning.
         match ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
@@ -3099,7 +2861,6 @@ impl CodexAppServer {
         })
     }
 
-    /// The `--remote` endpoint to hand the PTY-wrapped codex TUI.
     pub fn remote_url(&self) -> &str {
         &self.remote_url
     }
@@ -3112,7 +2873,6 @@ impl CodexAppServer {
         self.delivery.clone()
     }
 
-    /// Signal the relay to stop and wait briefly for the worker thread.
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_file(&self.socket_path);
@@ -3129,9 +2889,6 @@ impl Drop for CodexAppServer {
     }
 }
 
-/// The relay's tokio entry point. Binds the relay socket, signals ready,
-/// then accepts the single TUI connection and runs the bidirectional
-/// pump.
 #[allow(clippy::too_many_arguments)]
 async fn relay_main(
     socket_path: std::path::PathBuf,
@@ -3163,12 +2920,9 @@ async fn relay_main(
             return;
         }
     };
-    // socket is bound, so `tm _session` may now launch the codex TUI.
     let _ = ready_tx.send(Ok(()));
 
-    // accept the single TUI connection (the codex --remote process).
-    // poll with a short timeout so a never-connecting TUI doesn't pin the
-    // thread past shutdown.
+    // accept the single TUI connection; poll with a short timeout so a never-connecting TUI doesn't pin the thread past shutdown.
     let tui = loop {
         if shutdown.load(Ordering::SeqCst) {
             return;
@@ -3207,8 +2961,7 @@ async fn relay_main(
     }
 }
 
-/// Publishes the first Codex delta as it arrives, then coalesces subsequent
-/// deltas at a 200 ms cadence.
+/// publishes the first Codex delta as it arrives, then coalesces later deltas at a 200 ms cadence.
 struct CodexStreamingText {
     path: PathBuf,
     item_id: Option<String>,
@@ -3271,8 +3024,7 @@ impl CodexStreamingText {
                     self.clear();
                 }
             }
-            // a subsequent tool start ends the draft. tool completions may
-            // still arrive for calls started before the assistant message.
+            // a subsequent tool start ends the draft; completions may still arrive for calls started before the assistant message.
             Some("item/started")
                 if value
                     .pointer("/params/item/type")
@@ -3330,8 +3082,7 @@ impl CodexStreamingText {
     }
 }
 
-// the first turn must wait for native history acceptance. this request belongs
-// to the relay, so its acknowledgement never reaches the tui delivery state.
+// the first turn waits for native history acceptance; this request belongs to the relay, so its acknowledgement never reaches the tui delivery state.
 #[derive(Default)]
 struct CodexHistorySeed {
     items: Vec<serde_json::Value>,
@@ -3418,13 +3169,9 @@ fn inject_model_api_dynamic_tools(line: &str, dynamic_tools: &[serde_json::Value
                 return line.to_string();
             }
             value["params"]["dynamicTools"] = serde_json::Value::Array(dynamic_tools.to_vec());
-            // per-response raw receipts carry this thread's exact usage
-            // before the client tool call. opt isolated model-api threads in
-            // so an API segment never waits for the post-tool cumulative.
+            // per-response raw receipts carry this thread's exact usage before the client tool call; opt isolated model-api threads in so an API segment never waits for the post-tool cumulative.
             value["params"]["experimentalRawEvents"] = serde_json::Value::Bool(true);
-            // positive receipt: without this line in the session log, a model
-            // turn that ran with caller-declared API tools cannot be told apart
-            // from one whose thread/start never carried them.
+            // positive receipt: without this log line a turn with caller-declared API tools cannot be told from one whose thread/start never carried them.
             crate::note!(
                 "codex thread/start frame injected {} provider API tool(s)",
                 dynamic_tools.len()
@@ -3494,8 +3241,7 @@ fn enforce_model_api_codex_config(
         frame["params"]["config"] = serde_json::json!({});
     }
     let target = frame["params"]["config"].as_object_mut().unwrap();
-    // codex thread/start config replaces backend cli overrides. flatten the
-    // incoming feature table so dotted launch keys have one authoritative value.
+    // codex thread/start config replaces backend cli overrides; flatten the feature table so dotted launch keys have one authoritative value.
     if let Some(serde_json::Value::Object(features)) = target.remove("features") {
         for (key, value) in features {
             target.insert(format!("features.{key}"), value);
@@ -3572,16 +3318,11 @@ fn capture_model_api_dynamic_tool_call(
             .map(str::to_string),
         call: call.clone(),
     });
-    // a raw per-response receipt may already authorize this generation: it
-    // arrives before the item/tool/call. keep it.
+    // a raw per-response receipt may already authorize this generation, arriving before the item/tool/call; keep it.
     Some((call, true))
 }
 
-/// Drop the dynamic tool calls belonging to a turn the provider has reported
-/// finished. Entries are otherwise removed only when a result is delivered, so
-/// a turn that ended with a call still parked would leave that call listed
-/// forever and an OpenAI client would keep being handed a call whose turn is
-/// gone. Only the finished turn's entries go; another turn's stay.
+/// drop the dynamic tool calls of a turn the provider reported finished: entries otherwise leave only when a result is delivered, so a call still parked at turn end would be listed forever and an OpenAI client handed a call whose turn is gone. other turns' entries stay.
 fn expire_model_api_dynamic_tool_calls(
     value: &serde_json::Value,
     calls: &Arc<Mutex<CodexModelApiState>>,
@@ -3626,11 +3367,7 @@ fn model_api_dynamic_tool_result(
     state
         .sealed_pending
         .retain(|declared| declared.call_id != request.call_id);
-    // the segment closes only once every captured call is answered and every
-    // sealed declaration with it. native dispatches one call at a time, so
-    // an early delivery must spend its batch's usage without closing: the
-    // next batch then exposes only new receipts, as an explicit zero when
-    // none arrived, instead of charging this receipt twice.
+    // the segment closes only once every captured call and sealed declaration is answered; native dispatches one call at a time, so an early delivery spends its batch's usage without closing, and the next batch exposes only new receipts (an explicit zero when none) instead of charging this one twice.
     if state.calls.is_empty() && state.sealed_pending.is_empty() {
         state.resume_segment();
     } else if let Some(current) = state.usage {
@@ -3648,17 +3385,13 @@ fn model_api_dynamic_tool_result(
     Ok((line, call, turn_id))
 }
 
-/// Run the bidirectional relay between the TUI websocket and the
-/// app-server stdio child, parsing every server frame for activity.
 fn codex_app_server_command(
     child_cwd: &std::path::Path,
     provider_env: &std::collections::BTreeMap<String, String>,
     authorization_env: &[(String, std::ffi::OsString)],
     app_server_config_args: &[std::ffi::OsString],
 ) -> TokioCommand {
-    // the session PATH below carries mise's shims first for tool shells, and
-    // `codex` has a shim too: resolve the backend binary past the shims, or
-    // the relay would run the shim instead of the provider binary.
+    // the session PATH carries mise's shims first and `codex` has a shim: resolve the backend binary past the shims.
     let exe = authorization_env
         .iter()
         .rfind(|(key, _)| key == "PATH")
@@ -3674,27 +3407,18 @@ fn codex_app_server_command(
         .unwrap_or_else(|| std::ffi::OsString::from("codex"));
     let mut command = TokioCommand::new(exe);
     command
-        // config overrides are global Codex options. Put them before the
-        // subcommand so the remote backend applies the same process policy as
-        // the TUI.
+        // config overrides are global Codex options; put them before the subcommand so the backend applies the same process policy as the TUI.
         .args(app_server_config_args)
         .arg("app-server")
         .arg("--listen")
         .arg("stdio://")
         .current_dir(child_cwd)
-        // the relay owns this backend process. A normal terminal invocation of
-        // `tm session resume` still has the setup-shell Codex shim on PATH; without
-        // the sentinel, `codex app-server` re-enters `tm _session`, whose
-        // headless PTY never forwards the relay's stdio requests. The remote TUI
-        // then reports that it cannot connect even though the Unix socket bound.
+        // the relay owns this backend. a normal `tm session resume` has the setup-shell Codex shim on PATH; without the sentinel `codex app-server` re-enters `tm _session`, whose headless PTY never forwards the relay's stdio, and the remote TUI reports it cannot connect though the socket bound.
         .env(crate::headless_cli::NO_WRAP_ENV, "1")
         .envs(provider_env)
-        // session authorization is authoritative and must replace stale
-        // provider defaults.
+        // session authorization is authoritative and replaces stale provider defaults.
         .envs(authorization_env.iter().map(|(key, value)| (key, value)))
-        // `tm run` makes its short-lived wrapper independent from the caller.
-        // the backend belongs to the session the wrapper created, just like
-        // the pty child, so it must not inherit that exemption from cleanup.
+        // `tm run`'s wrapper is made independent from the caller; the backend belongs to the session, like the pty child, so it must not inherit that exemption from cleanup.
         .env_remove(crate::process_env::PROCESS_LIFETIME_ENV);
     command.kill_on_drop(true);
     command
@@ -3723,17 +3447,13 @@ async fn run_relay(
         delivery_ready,
         mut tui_mail,
     } = control;
-    // websocket-accept the codex TUI. `codex --remote unix://` opens with
-    // a `GET /rpc HTTP/1.1` upgrade — `accept_async` completes the
-    // handshake regardless of path.
+    // `codex --remote unix://` opens with a `GET /rpc` upgrade; `accept_async` completes the handshake regardless of path.
     let ws = tokio_tungstenite::accept_async(tui_stream)
         .await
         .context("websocket handshake with codex TUI failed")?;
     let (mut ws_tx, mut ws_rx) = ws.split();
 
-    // spawn the real codex backend as a stdio child. its stderr does not flow
-    // through the remote tui, so persist it beside the session logs. otherwise
-    // an expired login looks like a transport timeout with no causal evidence.
+    // the backend's stderr does not flow through the remote tui, so persist it beside the session logs; otherwise an expired login looks like a transport timeout with no evidence.
     let app_server_stderr = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -3754,8 +3474,7 @@ async fn run_relay(
         &authorization_env,
         &app_server_config_args,
     );
-    // the backend runs Codex's tools, so it gets the session's computer-use
-    // decision exactly as the TUI does in `_session-child` (src/tcc.rs).
+    // the backend runs Codex's tools, so it gets the session's computer-use decision as the TUI does in `_session-child` (src/tcc.rs).
     let credential = |name: &str| {
         authorization_env
             .iter()
@@ -3800,7 +3519,6 @@ async fn run_relay(
             break;
         }
         tokio::select! {
-            // TUI → app-server: forward client frames into child stdin.
             msg = ws_rx.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
@@ -3849,8 +3567,6 @@ async fn run_relay(
                     Some(Err(_)) => break,
                 }
             }
-            // app-server → TUI: forward server frames, and tee them to
-            // the activity decoder.
             line = child_lines.next_line() => {
                 match line {
                     Ok(Some(line)) => {
@@ -3880,9 +3596,7 @@ async fn run_relay(
                                     expire_model_api_dynamic_tool_calls(&value, &dynamic_tool_calls);
                                 }
                             }
-                            // the relay owns exactly the caller-catalog names. any
-                            // other native tool rides its original path so the
-                            // journal projects it once with arguments intact.
+                            // the relay owns exactly the caller-catalog names; other native tools ride the original path so the journal projects them once with arguments intact.
                             if !dynamic_tools.is_empty()
                                 && delivery.frame_is_for_session_thread(&value)
                                 && value.pointer("/params/turnId").and_then(serde_json::Value::as_str) == delivery.active_turn_id.as_deref()
@@ -4255,9 +3969,7 @@ for line in sys.stdin:
         relay.shutdown();
     }
 
-    /// the person's own turns carry the mail held for the session: the relay
-    /// appends it to the submitted `turn/start`, consumes it once the
-    /// app-server accepts, and gives it back when the app-server refuses.
+    /// a person's own turns carry the held mail: the relay appends it to the submitted `turn/start`, consumes it when the app-server accepts and returns it when refused.
     #[cfg(unix)]
     #[tokio::test]
     async fn app_composer_and_tui_relay_held_mail_and_restore_it_on_refusal() {
@@ -4381,13 +4093,11 @@ for line in sys.stdin:
         assert_eq!(reply["result"]["input"].as_array().unwrap().len(), 2);
         assert_eq!(unread(), 0);
 
-        // nothing held: the frame goes through as the person sent it.
+        // nothing held: the frame goes through as sent.
         let reply = call(&mut ws, turn(5, "primary", false)).await;
         assert_eq!(reply["result"]["input"].as_array().unwrap().len(), 1);
 
-        // app sends use the native delivery control, not the TUI websocket.
-        // refusal returns the claim and an accepted send consumes it, while
-        // the first item and client id remain the user's optimistic row.
+        // app sends use the native delivery control, not the TUI websocket: refusal returns the claim, acceptance consumes it, and the first item and client id remain the user's optimistic row.
         hold("app context changed", Some(mailbox::NEXT_WAKE));
         hold("ordinary held mail", Some(mailbox::NEXT_WAKE));
         let control = relay.delivery_control();
@@ -4456,7 +4166,7 @@ for line in sys.stdin:
                 ))
         );
 
-        // a due message in the queue leaves all of it to the idle nudge.
+        // a due message leaves the whole queue to the idle nudge.
         hold("due", None);
         hold("context changed", Some(mailbox::NEXT_WAKE));
         let reply = call(&mut ws, turn(6, "primary", false)).await;
@@ -4780,8 +4490,7 @@ for line in sys.stdin:
         }
     }
 
-    /// the envelope parser is the load-bearing piece: it must pull the right
-    /// path + kind out of every hunk kind, and count `+`/`-` body lines.
+    /// the envelope parser must pull the right path and kind from every hunk kind and count `+`/`-` body lines.
     #[test]
     fn apply_patch_envelope_parses_add_update_delete_and_rename() {
         let patch = "*** Begin Patch\n\
@@ -4820,7 +4529,6 @@ for line in sys.stdin:
             ]
         );
 
-        // a rename hunk reports the move destination as the affected path.
         let renamed = parse_apply_patch_envelope(
             "*** Begin Patch\n\
 *** Update File: old/name.rs\n\
@@ -4907,19 +4615,8 @@ for line in sys.stdin:
             assert_eq!(value["params"]["input"][0]["text"], "steer message");
         }
 
-        // P1-1: an urgent send to a Codex session with an ACTIVE turn must stop
-        // that turn, not join it.
-        //
-        // This is the discriminating test for the native-delivery half of the
-        // urgent fix. Before it, `prepare_delivery` chose purely on
-        // `active_turn_id.is_some()`, so an urgent send produced `turn/steer` and
-        // the message rode the very turn it was supposed to interrupt. Restoring
-        // that choice fails this test at the first assert.
-        //
-        // The non-urgent half is asserted in the same test as a positive control:
-        // identical state, identical text, only `urgent` differs, and it must
-        // still steer. Without that half the test would also pass if urgent were
-        // ignored and everything interrupted.
+        // an urgent send to a Codex session with an active turn must stop that turn, not join it (`prepare_delivery` once chose on `active_turn_id.is_some()` alone, so it steered).
+        // the non-urgent half is a positive control: identical state and text, only `urgent` differs, and it must still steer; otherwise the test passes if everything interrupts.
         {
             let active_state = || {
                 let mut state = ready_delivery_state();
@@ -4943,14 +4640,12 @@ for line in sys.stdin:
             );
             assert_eq!(value["params"]["threadId"], "thread-1");
             assert_eq!(value["params"]["turnId"], "turn-1");
-            // turn/interrupt carries no payload; the text rides the follow-up start.
             assert!(
                 value["params"]["input"].is_null(),
                 "turn/interrupt must not carry input, got {}",
                 value["params"]
             );
 
-            // POSITIVE CONTROL: same active turn, same text, urgent=false steers.
             let mut ordinary = active_state();
             let (request, _received) = delivery_request("urgent message", false);
             let line = ordinary.prepare_delivery(request).expect("steer delivery");

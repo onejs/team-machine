@@ -1,10 +1,4 @@
-//! opencode native activity adapter — local plugin JSONL capture.
-//!
-//! OpenCode exposes first-party plugin hooks for user messages, tool
-//! execution, and the global event bus. Team Machine injects a small local
-//! plugin at launch time; that plugin appends one JSON row per hook to a
-//! per-session capture file. This module is the pure decode half: it maps
-//! those JSON rows into normalized [`Activity`] events.
+//! opencode native activity adapter: decodes the JSON rows a Team Machine-injected local plugin appends per hook to a per-session capture file into [`Activity`] events.
 
 use std::collections::HashMap;
 
@@ -25,11 +19,7 @@ struct PendingFileChange {
     session_id: Option<String>,
 }
 
-/// Assistant text accumulates per message because OpenCode streams a text
-/// part through repeated `message.part.updated` rows and only marks the
-/// message complete on a later `message.updated`. Emitting at completion
-/// gives one exact `AssistantMessage` per model reply instead of a delta
-/// stream.
+/// opencode streams a text part through repeated `message.part.updated` rows and marks the message complete on a later `message.updated`; emitting at completion gives one `AssistantMessage` per reply.
 #[derive(Debug, Default)]
 struct AssistantMessageBuffer {
     completed: bool,
@@ -57,14 +47,7 @@ impl AssistantMessageBuffer {
     }
 }
 
-/// Stateful decoder for OpenCode plugin capture rows.
-///
-/// The state is intentionally small: OpenCode's `write` tool exposes the
-/// unified diff on the permission request, while the successful
-/// `tool.execute.after` row exposes the path but not the diff. We cache
-/// permission diffs by `(sessionID, callID)` and only emit a
-/// `file_change` when the tool completes, so rejected edits are not
-/// recorded as applied changes.
+/// `write` exposes its unified diff on the permission request but not on the `tool.execute.after` row, so diffs are cached by `(sessionID, callID)` and emitted as `file_change` only on completion; rejected edits are never recorded.
 pub struct OpenCodeNativeAdapter {
     pending_file_changes: HashMap<String, PendingFileChange>,
     assistant_messages: HashMap<String, AssistantMessageBuffer>,
@@ -80,7 +63,6 @@ impl OpenCodeNativeAdapter {
         }
     }
 
-    /// Decode one plugin-capture JSON row into zero or more activities.
     pub fn decode_capture(&mut self, value: &Json) -> Vec<Activity> {
         match value.get("kind").and_then(Json::as_str).unwrap_or("") {
             "chat.message" => decode_user_message(value).into_iter().collect(),
@@ -107,9 +89,7 @@ impl OpenCodeNativeAdapter {
             }
             "message.updated" => self.decode_message_updated(event),
             "message.part.updated" => self.decode_message_part_updated(event),
-            // the session went idle or errored: flush any assistant text
-            // whose completion row never arrived. v2 names its execution
-            // boundaries; the v1 names still flush for old servers.
+            // flush assistant text whose completion row never arrived; v2 names its execution boundaries, v1 names still flush for old servers.
             "session.idle"
             | "session.error"
             | "session.execution.succeeded"
@@ -188,8 +168,6 @@ impl OpenCodeNativeAdapter {
         ) else {
             return Vec::new();
         };
-        // role rows arrive before their parts; a text part for a message we
-        // have not seen as assistant is a user or unknown message.
         let Some(buffer) = self.assistant_messages.get_mut(message_id) else {
             return Vec::new();
         };
@@ -747,7 +725,6 @@ mod tests {
 
         {
             let mut adapter = OpenCodeNativeAdapter::new();
-            // role + in-flight updates: nothing yet
             assert!(
                 adapter
                     .decode_capture(&assistant_message_updated("msg-a", false))
@@ -763,7 +740,6 @@ mod tests {
                     .decode_capture(&text_part("msg-a", "prt-1", "working"))
                     .is_empty()
             );
-            // completion emits the final text and exact usage, once
             let acts = adapter.decode_capture(&assistant_message_updated("msg-a", true));
             assert_eq!(acts.len(), 2);
             assert_eq!(

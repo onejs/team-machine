@@ -18,13 +18,10 @@ const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
 /// One compiled tree, exactly as `packages/team-machine/src/compile.ts` writes it.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Document {
-    /// changes whenever a file the document came from does
     #[serde(skip)]
     pub stamp: String,
-    /// the original files and folders this revision was built from
     #[serde(skip)]
     pub inputs: Vec<PathBuf>,
-    /// the original roots, in the order of `roots` (which are their staged copies)
     #[serde(skip)]
     pub origin: Vec<PathBuf>,
     #[serde(skip)]
@@ -52,7 +49,6 @@ pub(crate) struct Document {
 }
 
 impl Document {
-    /// the file a person edits for a staged `path`
     pub(crate) fn original(&self, path: &Path) -> PathBuf {
         self.roots
             .iter()
@@ -61,7 +57,6 @@ impl Document {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
-    /// the user's `fleet.ts` (or the shipped one when the tree has none)
     pub(crate) fn fleet_file(&self) -> PathBuf {
         self.origin
             .last()
@@ -128,7 +123,6 @@ pub(crate) fn automations() -> Result<BTreeMap<String, Automation>> {
         .collect())
 }
 
-/// what Settings lists for a model: shipped or the user's own, and whether it is on
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct ModelListing {
     provider: String,
@@ -218,24 +212,14 @@ pub(crate) fn local_settings_path() -> Result<PathBuf> {
 }
 
 pub(crate) fn read_local_settings() -> Result<Value> {
-    let path = local_settings_path()?;
-    match fs::read(&path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(Value::Object(Default::default()))
-        }
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
+    Ok(crate::paths::read_json_opt(&local_settings_path()?)?
+        .unwrap_or_else(|| Value::Object(Default::default())))
 }
 
-/// The one lock every writer of `settings.json` holds.
 pub(crate) fn settings_lock() -> Result<tm_machine::session_id::FileLock> {
     tm_machine::session_id::FileLock::acquire(&local_settings_path()?.with_extension("lock"))
 }
 
-/// Apply `update` to this machine's settings and write them back atomically.
 pub(crate) fn update_local_settings<T>(
     update: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<T>,
 ) -> Result<T> {
@@ -288,7 +272,6 @@ pub(crate) fn merge(base: &mut Value, over: Value) {
     }
 }
 
-/// The merge patch that turns `before` into `after`.
 pub(crate) fn diff(before: &Value, after: &Value) -> Option<Value> {
     match (before, after) {
         (Value::Object(before), Value::Object(after)) => {
@@ -314,48 +297,18 @@ pub(crate) fn diff(before: &Value, after: &Value) -> Option<Value> {
     }
 }
 
-/// The user's tree, merged over the shipped defaults and this machine's settings.
 pub(crate) fn global() -> Result<Arc<Document>> {
     load_tree(&crate::paths::config_dir()?, FRESH)
 }
 
-/// The tree at `root` merged over the shipped defaults and this machine's settings.
 pub(crate) fn load_tree(root: &Path, max_age: Duration) -> Result<Arc<Document>> {
     load(
-        &[
-            crate::scripts::defaults_dir()?,
-            crate::home_layout::readable_tree(root)?,
-        ],
+        &[crate::scripts::defaults_dir()?, root.to_path_buf()],
         Kind::Fleet { local: true },
         max_age,
     )
 }
 
-/// Compile the tree at `root` without touching any cache and validate it as
-/// the engine would, to prove it loads.
-pub(crate) fn check_tree(root: &Path) -> Result<()> {
-    let roots = [crate::scripts::defaults_dir()?, root.to_path_buf()];
-    let package = crate::scripts::package_dir()?;
-    let machine = crate::machine::Machine::load_or_init()?;
-    fs::create_dir_all(root.join(REVISIONS))?;
-    let stage = tempfile::Builder::new()
-        .prefix("check-")
-        .tempdir_in(root.join(REVISIONS))?;
-    let target = stage.path().join("stage");
-    let staged = Inputs::collect(&roots, &package).stage(&target, &package)?;
-    let mut document = compile(
-        &staged,
-        &target,
-        machine.id(),
-        machine.label(),
-        Kind::Fleet { local: false },
-    )?;
-    document.origin = roots.to_vec();
-    crate::config_engine::validate_tree(root, &document)
-}
-
-/// The fleet tree without this machine's `settings.json`: the base a local
-/// change is diffed against.
 pub(crate) fn fleet_base() -> Result<Arc<Document>> {
     load(
         &[crate::scripts::defaults_dir()?, crate::paths::config_dir()?],
@@ -371,7 +324,6 @@ pub(crate) fn project(root: &Path, max_age: Duration) -> Result<Arc<Document>> {
     load(&[root.to_path_buf()], Kind::Project, max_age)
 }
 
-/// The repository tree governing `cwd`, found as the engine finds project config.
 pub(crate) fn project_root_for(cwd: &Path) -> Option<PathBuf> {
     crate::config_engine::project_config_bundle(cwd)
         .ok()
@@ -423,7 +375,6 @@ pub(crate) fn rule(name: &str) -> Result<PathBuf> {
         .with_context(|| format!("no rules/{name}.ts in the tree"))
 }
 
-/// Ask the tree's `rules/<name>.ts` for a decision.
 pub(crate) fn decide<O: serde::de::DeserializeOwned>(
     name: &str,
     state: &impl Serialize,
@@ -449,8 +400,7 @@ enum Kind {
 type Cached = (String, Arc<Document>, Instant);
 type CacheKey = (Vec<PathBuf>, Kind);
 type CacheEntry = Arc<Mutex<Option<Cached>>>;
-/// how long a loaded tree answers without statting its files again. the daemon
-/// reads policy for every session update, and each read walked the whole tree.
+/// how long a loaded tree answers without statting its files again: the daemon reads policy on every session update.
 const FRESH: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
@@ -460,7 +410,6 @@ static CACHE: LazyLock<Mutex<HashMap<CacheKey, CacheEntry>>> = LazyLock::new(Def
 static LAST_GOOD: LazyLock<Mutex<HashMap<Vec<PathBuf>, Arc<Document>>>> =
     LazyLock::new(Default::default);
 
-/// Drop every in-process compiled tree, so the next read stats the files again.
 pub(crate) fn forget() {
     CACHE
         .lock()
@@ -485,6 +434,13 @@ pub(crate) fn inputs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document>> {
+    #[cfg(test)]
+    if matches!(kind, Kind::Fleet { .. }) {
+        let package = crate::scripts::package_dir()?;
+        for root in roots.iter().filter(|root| !root.starts_with(&package)) {
+            crate::test_env::tree_fixture::convert_if_legacy(root);
+        }
+    }
     let entry = CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -554,8 +510,6 @@ fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document
     Ok(document)
 }
 
-/// Every file and folder a tree is built from: the compile reads a copy of
-/// exactly these, and a change to any of them is a new revision.
 struct Inputs {
     roots: Vec<PathBuf>,
     files: Vec<(usize, PathBuf, fs::Metadata)>,
@@ -666,7 +620,6 @@ impl Inputs {
         Ok(roots)
     }
 
-    /// what the engine watches to notice a new revision
     fn watched(&self) -> Vec<PathBuf> {
         self.files
             .iter()
@@ -676,7 +629,6 @@ impl Inputs {
     }
 }
 
-/// what a tree may hold besides folders
 const TREE_EXTENSIONS: &[&str] = &[
     ".ts", ".js", ".mjs", ".md", ".yaml", ".yml", ".json", ".sh", ".pl", ".toml", ".txt",
 ];
@@ -697,7 +649,6 @@ fn stage_path(roots: &[PathBuf], kind: Kind, stamp: &str) -> Result<PathBuf> {
     Ok(parent.join(&key[..20]).join(&stamp[..20]))
 }
 
-/// where a fleet tree's compiled revisions live, inside the tree's own folder
 pub(crate) const REVISIONS: &str = ".revisions";
 
 fn read_staged(stage: &Path) -> Option<Document> {

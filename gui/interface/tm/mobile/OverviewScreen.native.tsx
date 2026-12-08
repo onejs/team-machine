@@ -1556,6 +1556,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   ])
 
   const openSelectedChat = useStableCallback((id: string) => {
+    if (One.platform === 'ios') void One.Haptics.selection()
     if (isFocusedShellWide()) setStoreSelectedSessionId(id)
     selectFocusedChat(id)
   })
@@ -2153,13 +2154,14 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
               onPress={openOwnerStatus}
             />
             <Swift.Button label="Saved" systemImage="bookmark" onPress={openSaved} />
+            <Swift.Button testID="overview-settings-button" label="Settings" systemImage="gearshape" onPress={openSettings} />
             <Swift.Slot width={TOOLBAR_SLOT_SIZE} height={TOOLBAR_SLOT_SIZE}>{workspaceFilter}</Swift.Slot>
             {listMoreMenu}
           </Swift.ToolbarItemGroup>
         </Swift.Toolbar.Content>
       </Swift.Toolbar>
     ) : null,
-    [detailShown, handleCreateSessionShortcut, listMoreMenu, logoMenu, openOwnerStatus, openSaved, statusLabel, statusSymbol, wide, workspaceFilter],
+    [detailShown, handleCreateSessionShortcut, listMoreMenu, logoMenu, openOwnerStatus, openSaved, openSettings, statusLabel, statusSymbol, wide, workspaceFilter],
   )
   // held on the board's inputs: the bars drive the insets, and the board and
   // pill only rebuild when their own props move, not on each tick.

@@ -64,7 +64,7 @@ if (command === 'build' || command === 'export') {
       { default: config },
     ] = await Promise.all([
       import(pathToFileURL(resolve(framework, 'packages/one-native-engine/src/server.ts')).href),
-      import(pathToFileURL(resolve(framework, 'packages/peach-engine/core-abi/ios/compiler.ts')).href),
+      import(pathToFileURL(resolve(framework, 'packages/one-native-engine/src/nativeCompiler.ts')).href),
       import(pathToFileURL(resolve(framework, 'packages/peach-engine/core-abi/macos/compiler.ts')).href),
       import(pathToFileURL(resolve(framework, 'packages/one-bundler/src/projectOptions.ts')).href),
       import('../macos/v3.config'),

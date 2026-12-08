@@ -5,6 +5,7 @@ import { usePipHidden } from '~/interface/tm/FloatingPip'
 import type { SettingsChromeProps, SettingsPaneProps } from './SettingsPresentationTypes'
 
 export const isMacSettings = false
+export const settingsGround = 'var(--color2)'
 
 const scroll = style(scrollY, quietScroll)
 const content = style(column, {

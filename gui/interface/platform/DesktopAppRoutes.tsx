@@ -1,0 +1,54 @@
+import { Stack, usePathname, useSegments } from 'one'
+import * as UI from 'one/ui'
+import { FeedProvider } from '~/features/tm/feed/useFeed'
+import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
+import { IS_MACOS } from '~/features/tm/platform'
+import { TeamMachineProvider } from '~/features/tm/store'
+import { FloatingPipProvider } from '~/interface/tm/FloatingPip'
+import { SessionMetaHintHost } from '~/interface/tm/SessionMetaHint'
+import { MacShellLifecycle } from './MacShellLifecycle'
+
+const DESKTOP_SESSION_PATH = /^\/(?:session|window\/chat|window\/terminal)\/([^/]+)(?:\/|$)/
+
+function desktopSessionIdFromPath(pathname: string): string | undefined {
+  const match = DESKTOP_SESSION_PATH.exec(pathname)
+  if (!match) return undefined
+  try {
+    return decodeURIComponent(match[1]!)
+  } catch {
+    return match[1]
+  }
+}
+
+function DesktopRootStack() {
+  return (
+    <Stack initialRouteName="(tabs)" screenOptions={{ headerShown: false }}>
+      <Stack.Screen name="(tabs)" />
+      <Stack.Screen name="settings" options={{ title: 'Team Machine Settings' }} />
+      <Stack.Screen name="help" options={{ title: 'Team Machine Help' }} />
+    </Stack>
+  )
+}
+
+export function DesktopAppRoutes() {
+  const pathname = usePathname()
+  const segments = useSegments()
+  const selectedId = desktopSessionIdFromPath(pathname)
+  const pending = usePendingSessionLaunch(selectedId)
+  const stack = <DesktopRootStack />
+  return (
+    <TeamMachineProvider selectedSessionId={pending?.sessionId ?? selectedId}>
+      <MacShellLifecycle />
+      <FeedProvider>
+        <FloatingPipProvider>
+          {IS_MACOS ? (
+            <UI.SafeArea.View edges={segments.includes('(tabs)') || pathname.startsWith('/settings') ? [] : ['top']} style={{ flex: 1 }}>
+              {stack}
+            </UI.SafeArea.View>
+          ) : stack}
+          <SessionMetaHintHost />
+        </FloatingPipProvider>
+      </FeedProvider>
+    </TeamMachineProvider>
+  )
+}

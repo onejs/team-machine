@@ -15,7 +15,7 @@ import { useTeamMachineConnection } from '~/features/tm/store'
 import { useAgentCatalog } from '~/features/tm/useAgentCatalog'
 import { useMachines } from '~/features/workspace/useWorkspace'
 import { SettingsTextField } from '~/interface/tm/mobile/ConnectForm'
-import { SettingsScreenChrome, isMacSettings } from './SettingsScreenChrome'
+import { SettingsScreenChrome, settingsGround } from './SettingsScreenChrome'
 import { ChoiceRow, PressRow, Row, Section } from './SettingsScreenRows'
 import { MOBILE_CONNECTION_DOT_SIZE } from '~/interface/tm/mobile/mobileVisualTokens'
 import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext'
@@ -31,7 +31,7 @@ const connectedAccountDot = style(accountDot, { backgroundColor: 'var(--green10)
 const errorAccountDot = style(accountDot, { backgroundColor: 'var(--red10)' })
 const startingAccountDot = style(accountDot, { backgroundColor: 'var(--yellow10)' })
 
-const telegramSettingsScreen = style(column, fill, { backgroundColor: isMacSettings ? 'transparent' : 'var(--color1)' })
+const telegramSettingsScreen = style(column, fill, { backgroundColor: settingsGround })
 
 const settingsSubtitle = style(textSize[4], { color: 'var(--color10)' })
 

@@ -1,9 +1,6 @@
-// every test here rebuilds a real SQLite store from real durable state: a temp
-// `TM_HOME` holding session records and event logs, and real Git
-// checkouts holding canonical task refs plus `git worktree list`. Nothing
-// inspects source text, and nothing stubs the durable read path — what slice 4
-// can get wrong is *which* durable state it enumerates, so a test that handed
-// the enumeration in would prove nothing.
+// tests rebuild a real SQLite store from real durable state (temp `TM_HOME` records and
+// event logs, real git checkouts); the enumeration is never handed in, since which durable
+// state it enumerates is what can go wrong.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,13 +22,7 @@ use crate::state::State;
 
 const SCOPE: &str = "demo";
 
-/// A temp `TM_HOME`, a temp directory of Git checkouts, and an empty
-/// SQLite store — the three things a cutover has: durable state, Git, and a
-/// store with nothing in it.
-///
-/// The store lives outside `TM_HOME` deliberately, so [`durable_snapshot`]
-/// can assert over the durable tree without the derived store's own files in
-/// the way.
+/// a temp `TM_HOME`, temp git checkouts and an empty SQLite store, kept outside `TM_HOME` so [`durable_snapshot`] sees only durable files.
 struct Durable {
     home: TempDir,
     checkouts: TempDir,
@@ -44,16 +35,12 @@ struct Durable {
 }
 
 impl Durable {
-    /// `machine_id` must be unique per test: `projects::configured_projects`
-    /// caches its scan process-wide for five minutes keyed by machine id, so a
-    /// shared id would serve one test another's checkouts.
+    /// `machine_id` must be unique per test: `projects::configured_projects` caches its scan process-wide by machine id.
     fn open(machine_id: &str) -> Self {
         Self::open_inner(machine_id, false)
     }
 
-    /// The same durable fixture with a real cloud outbox behind the writer, so
-    /// a test can measure exactly which rows a boot ships to the cloud rather
-    /// than only what the local store ends up holding.
+    /// same fixture with a real cloud outbox, to measure which rows a boot ships.
     fn open_with_cloud(machine_id: &str) -> Self {
         Self::open_inner(machine_id, true)
     }
@@ -64,8 +51,7 @@ impl Durable {
         guard.set_var("TM_HOME", home.path());
         std::fs::create_dir(home.path().join("config")).unwrap();
         let checkouts = TempDir::new().unwrap();
-        // list only this test's checkouts. production inventory is explicit,
-        // and the fixture must remain independent of developer configuration.
+        // list only this test's checkouts, independent of developer configuration.
         std::fs::write(
             home.path().join("config/engine.yaml"),
             serde_yaml::to_string(&crate::config_engine::EngineFile::default()).unwrap(),
@@ -102,14 +88,7 @@ impl Durable {
         }
     }
 
-    /// Every row enqueued since the last drain, in the order the writer would
-    /// ship them.
-    ///
-    /// It acknowledges as it pages because that is the only way to read past
-    /// the first batch: a batch must start at the cursor the daemon has already
-    /// acked. Draining per phase is what the test wants anyway — "what did the
-    /// boot enqueue" and "what did the first reconcile enqueue" are the two
-    /// numbers, and they must not be summed together.
+    /// every row enqueued since the last drain, in ship order. acknowledges while paging because a batch must start at the daemon's acked cursor; per-phase draining keeps boot and first-reconcile counts apart.
     async fn drain_cloud_rows(&self) -> Vec<crate::cloud_outbox::CloudBatchRow> {
         let mut outbox = self
             .outbox
@@ -130,7 +109,6 @@ impl Durable {
         }
     }
 
-    /// Session routing rows in first-enqueued order.
     fn cloud_session_ids(rows: &[crate::cloud_outbox::CloudBatchRow]) -> Vec<String> {
         let mut sessions = Vec::new();
         for row in rows {
@@ -150,9 +128,7 @@ impl Durable {
         sessions
     }
 
-    /// Bytes the outbox occupies on disk. The 159MB production failure was a
-    /// byte problem before it was a row problem: the live session everyone was
-    /// waiting on sat behind history nobody had open.
+    /// bytes the outbox occupies on disk; the production failure was a byte problem before a row problem.
     fn cloud_bytes(&self) -> u64 {
         fn walk(dir: &Path) -> u64 {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -175,8 +151,7 @@ impl Durable {
         rebuild(&self.writer, &self.machine_id).await
     }
 
-    /// Write an exited session's durable record and event log, the way an
-    /// archived session sits on disk after its agent has gone.
+    /// an archived exited session's record and event log.
     fn exited_session(&self, id: &str, exchanges: usize, exited_at_ms: u64) {
         self.exited_session_in(id, exchanges, exited_at_ms, "/Users/alex/team-machine");
     }
@@ -193,9 +168,7 @@ impl Durable {
         std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     }
 
-    /// A record in the LIVE directory, the shape a session whose agent is still
-    /// running sits on disk as. Returns it so a test can drive the reconcile
-    /// pass over the same record the daemon's tick would.
+    /// a record in the live directory; returned so tests can drive the reconcile pass over it.
     fn live_session(&self, id: &str, exchanges: usize) -> SessionRecord {
         let events_path = crate::paths::events_path(SCOPE, id).unwrap();
         write_event_log(&events_path, exchanges, 1_000);
@@ -206,15 +179,12 @@ impl Durable {
         record
     }
 
-    /// A record in the LIVE directory whose control socket does not exist and
-    /// whose pid cannot be running — the exact shape `list_records` reacts to
-    /// by archiving the file. Returns the path it must still be at afterwards.
+    /// a live record with no control socket and no running pid, which `list_records` archives; returns the path it must still be at.
     fn unreachable_live_session(&self, id: &str, exchanges: usize) -> PathBuf {
         let events_path = crate::paths::events_path(SCOPE, id).unwrap();
         write_event_log(&events_path, exchanges, 1_000);
         let mut record = session_record(id, &self.machine_id, events_path);
-        // beyond any pid the kernel can hand out, so the liveness probe cannot
-        // accidentally find a real process and make this fixture inert.
+        // beyond any pid the kernel hands out, so the liveness probe cannot find a real process.
         record.pid = 4_000_000;
         record.socket_path = self.home.path().join("no-such.sock");
         let path = crate::paths::record_path(id).unwrap();
@@ -223,8 +193,6 @@ impl Durable {
         path
     }
 
-    /// Write a summarizer chunk, the durable source behind a session row's
-    /// `latest_summary_*` columns.
     fn summary_chunk(&self, id: &str, headline: &str, body: &str) {
         let path = crate::chunks::chunks_path_read_only(SCOPE, id).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -245,7 +213,6 @@ impl Durable {
         .unwrap();
     }
 
-    /// Initialize a Git checkout and add its exact path to the project config.
     fn checkout(&self, name: &str) -> PathBuf {
         let path = self.checkouts.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
@@ -257,11 +224,21 @@ impl Durable {
         git(&path, &["add", "README.md"]);
         git(&path, &["commit", "-q", "-m", "root"]);
 
-        let config_path = self.home.path().join("config/engine.yaml");
-        let mut config: crate::config_engine::EngineFile =
-            serde_yaml::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-        config.projects.roots.push(path.clone());
-        std::fs::write(config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        crate::tree::update_local_settings(|settings| {
+            settings
+                .entry("projects")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .unwrap()
+                .entry("roots")
+                .or_insert_with(|| serde_json::json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(path));
+            Ok(())
+        })
+        .unwrap();
+        crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
         path
     }
 
@@ -278,7 +255,6 @@ impl Durable {
             .expect("count is a number")
     }
 
-    /// Every chat message body the store holds for a session, in durable order.
     async fn chat_bodies(&self, session_id: &str) -> Vec<String> {
         self.rows(
             "SELECT \"body\" FROM \"message\" WHERE \"session_id\" = ? \
@@ -292,21 +268,8 @@ impl Durable {
     }
 }
 
-/// Every file under `root`, keyed by its path relative to `root`, valued by a
-/// digest of its contents so a failure names the file that moved instead of
-/// dumping two byte arrays.
-///
-/// Files, not directories: a rebuild may touch a directory into existence
-/// (`global_tasks_dir` does), which destroys nothing. Losing or rewriting a
-/// file is what must never happen.
-///
-/// `startup.progress` is excluded because it is not a durable source. It holds
-/// one booting process's phase and step counter, nothing reads it as truth
-/// about a session, task, or project, and the next boot overwrites it whole
-/// (`src/startup_progress.rs`). It lives beside `serve.info` and `serve.pid`,
-/// which are process-lifetime state for the same reason. Nothing else belongs
-/// on this list: every file that any read path treats as authoritative — the
-/// session records, summaries, chunks, and task refs — must stay covered.
+/// path-relative file digests under `root`. files, not directories: a rebuild may create a directory, but must never lose or rewrite a file.
+/// `startup.progress` is excluded: it is per-boot process state that nothing reads as truth and the next boot overwrites, like `serve.info` and `serve.pid`. every file a read path treats as authoritative must stay covered.
 fn durable_snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
     use std::hash::{Hash, Hasher};
 
@@ -460,11 +423,7 @@ fn session_record(id: &str, machine_id: &str, events_path: PathBuf) -> SessionRe
     }
 }
 
-/// A durable event log of `exchanges` complete chat exchanges: a turn opening,
-/// a user message, a tool call opening and closing, an assistant reply, the
-/// turn closing. Every text is unique, because the user-message dedup drops a
-/// repeat of the same text inside a ten-minute window and would silently shrink
-/// the durable set these assertions count against.
+/// an event log of `exchanges` complete chat exchanges. every text is unique, since user-message dedup drops a repeat inside ten minutes and would shrink the durable set.
 fn write_event_log(path: &Path, exchanges: usize, start_ms: u64) {
     let mut lines = Vec::new();
     let mut push = |event: Event| {
@@ -553,21 +512,10 @@ fn expected_chat(exchanges: usize) -> Vec<String> {
         .collect()
 }
 
-// ── the rebuild ─────────────────────────────────────────────────────────────
-
 #[tokio::test(flavor = "current_thread")]
 async fn bootstrap_sync_validates_grants_and_preserves_authority() {
-    // The acceptance the whole slice turns on: at cutover the store comes up empty
-    // and this is the only path that fills it, so a rebuild that reproduces a
-    // recent tail is indistinguishable from one that works until someone scrolls
-    // up.
-    //
-    // The three sessions differ only in how long ago they exited. The 45-day-old
-    // one is the control: the reconcile tick that runs today mirrors exited
-    // sessions only back to `EXITED_HISTORY_RETENTION_MS`, and only when the cloud
-    // outbox is configured, so a rebuild that reused that filter — or that
-    // enumerated live sessions only — loses it while still looking healthy for
-    // everything a test written against recent data would check.
+    // the acceptance the slice turns on: the store comes up empty at cutover and only this path fills it.
+    // the 45-day-old session is the control: the reconcile tick mirrors exited sessions only back to `EXITED_HISTORY_RETENTION_MS` and only with the cloud outbox configured, so a rebuild reusing that filter would lose it.
     {
         const EXCHANGES: usize = 40;
         let durable = Durable::open("mc-bootstrap-complete");
@@ -601,15 +549,13 @@ async fn bootstrap_sync_validates_grants_and_preserves_authority() {
                 1,
                 "{id} lost its identity row"
             );
-            // content and order over the WHOLE log. "some rows came back" is
-            // exactly what the recent-tail failure also produces.
+            // content and order over the whole log; a recent-tail failure also returns some rows.
             assert_eq!(
                 durable.chat_bodies(id).await,
                 expected,
                 "{id} did not rebuild its whole durable conversation"
             );
-            // the tool activity between the messages survives as one bounded group
-            // per burst, so the rebuild does not quietly drop the tool history.
+            // tool activity between messages survives as one bounded group per burst.
             assert_eq!(
                 durable
                     .count(&format!(
@@ -633,13 +579,9 @@ async fn bootstrap_sync_validates_grants_and_preserves_authority() {
 
         let report = durable.rebuild().await;
 
-        // the hole is reported…
         assert!(!report.complete);
-        // …the corrupt record is left exactly as found…
         assert_eq!(std::fs::read(&bad).unwrap(), bytes);
-        // …and the readable session beside it is still rebuilt. One unparseable
-        // file used to abort the whole enumeration, so a single 0-byte record cost
-        // every session AND every timeline on the machine.
+        // …and the readable session beside it is still rebuilt.
         assert_eq!(report.sessions, 1);
         assert_eq!(
             durable
@@ -651,27 +593,8 @@ async fn bootstrap_sync_validates_grants_and_preserves_authority() {
     }
 }
 
-/// What a cold boot hands the cloud, in both directions at once.
-///
-/// The local store still refolds the complete archive — that is the test above
-/// and it does not change. What changes is the cloud lane: a boot enqueues
-/// nothing, and the reconcile pass that follows seeds the cloud from the live
-/// set alone.
-///
-/// Both halves are the acceptance and they fail in opposite directions, which
-/// is why one test asserts both. Measured on alpha-24: 2929 durable sessions and
-/// one live one produced a 159MB outbox in a single boot, and the live session
-/// its owner was reading on their phone was queued behind history for 2928
-/// sessions nobody had open.
-///
-/// The second half is the half that fails silently. The cursor is shared by the
-/// local and cloud lanes, so a boot that folds every session with the cloud off
-/// leaves each cursor saying "done" and every later tick runs incrementally
-/// against a cloud that has nothing. The session is then locally complete and
-/// remotely absent with no error anywhere: healthy daemon, running writer,
-/// small quiet outbox, empty session on the phone. That is the state alpha-24 was
-/// actually in, and an outbox that is small because nothing was projected would
-/// pass a byte assertion while being the worse bug.
+/// what a cold boot hands the cloud: a boot enqueues nothing and the following reconcile seeds the cloud from the live set alone, while the local store still refolds the complete archive.
+/// both halves fail in opposite directions. the second fails silently: the cursor is shared by the local and cloud lanes, so a boot that folds with the cloud off leaves each cursor saying done and the session locally complete but remotely absent, with no error. a small outbox alone would pass a byte assertion.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_boot_seeds_the_cloud_from_live_sessions_and_still_seeds_them() {
     const EXCHANGES: usize = 20;
@@ -690,8 +613,7 @@ async fn a_cold_boot_seeds_the_cloud_from_live_sessions_and_still_seeds_them() {
     );
     assert_eq!(report.sessions, ARCHIVED + 1);
 
-    // the local store is untouched by any of this: complete history, both for
-    // the archive and for the live session.
+    // the local store is untouched: complete history for the archive and the live session.
     assert_eq!(
         durable.chat_bodies("ab-archived-00").await,
         expected_chat(EXCHANGES),
@@ -716,9 +638,7 @@ async fn a_cold_boot_seeds_the_cloud_from_live_sessions_and_still_seeds_them() {
         booted.len()
     );
 
-    // the first reconcile tick's live pass, exactly as `reconcile_fanouts` runs
-    // it — incremental, because the cursor the boot advanced already says this
-    // session is folded.
+    // the first reconcile tick's live pass, incremental because the boot's cursor says the session is folded.
     durable.writer.write_session_upsert(&live).await;
     assert!(durable.writer.mirror_session_timeline(&live, false).await);
 
@@ -740,15 +660,7 @@ async fn a_cold_boot_seeds_the_cloud_from_live_sessions_and_still_seeds_them() {
     );
 }
 
-/// A rebuild has to be safe to run again over a store it has already filled.
-/// The cutover starts one, and a crash, a failed transaction, or a store that
-/// lost rows under a running daemon all leave it half-filled — which is a
-/// harder case than an empty store, because "there are already rows here" is
-/// exactly the reading that makes a rebuild skip the work that is owed.
-///
-/// The second rebuild must restore the amputated rows, duplicate nothing, and
-/// land on byte-identical state, because a recovery that changed what the user
-/// sees would itself be a data-loss event.
+/// a rebuild must be safe to rerun over a half-filled store, where "rows already here" is the reading that skips owed work. the second rebuild must restore the amputated rows, duplicate nothing and land byte-identical.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rebuild_over_a_half_filled_store_converges_and_duplicates_nothing() {
     let durable = Durable::open("mc-bootstrap-resume");
@@ -760,9 +672,7 @@ async fn a_rebuild_over_a_half_filled_store_converges_and_duplicates_nothing() {
         assert!(!rows.is_empty(), "{table} rebuilt empty");
     }
 
-    // the tail of the history disappears while the session row stays — the
-    // shape of a store that lost rows under a daemon that thinks it is caught
-    // up.
+    // the history tail disappears while the session row stays.
     durable
         .rows("DELETE FROM \"message\" WHERE \"seq\" > 30", &[])
         .await;
@@ -781,7 +691,6 @@ async fn a_rebuild_over_a_half_filled_store_converges_and_duplicates_nothing() {
     );
 }
 
-/// Every projected row of the classes a session's history lives in.
 async fn snapshot(durable: &Durable) -> BTreeMap<String, Vec<Value>> {
     let mut out = BTreeMap::new();
     for table in ["session", "message"] {
@@ -795,19 +704,13 @@ async fn snapshot(durable: &Durable) -> BTreeMap<String, Vec<Value>> {
     out
 }
 
-/// The cutover must cost nothing durable. The derived store is disposable; the
-/// session records, event logs and task refs it is rebuilt from are not.
-///
-/// Byte-identical, and no new files either — a rebuild that starts writing
-/// durable state, however incidentally, is a rebuild that can damage the only
-/// copy of the history it exists to restore.
+/// the cutover must cost nothing durable: byte-identical state and no new files.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rebuild_never_writes_to_the_durable_sources() {
     let durable = Durable::open("mc-bootstrap-readonly");
     durable.exited_session("ab-untouched", 8, crate::events::now_ms());
     durable.summary_chunk("ab-untouched", "still here", "nothing moved");
-    // the record `list_records` would archive, and the derived identity the
-    // enrichments would have claimed a slug for.
+    // the record `list_records` would archive.
     durable.unreachable_live_session("ab-also-untouched", 4);
     let mut live = durable.live_session("ab-owner-update", 0);
     live.set_chat_controls(crate::session::ChatControls {
@@ -828,8 +731,7 @@ async fn a_rebuild_never_writes_to_the_durable_sources() {
         },
     )
     .expect("task created");
-    // a machine that rebuilds already holds its identity; minting it here keeps
-    // an identity lookup anywhere in the process from reading as a rebuild write.
+    // mint identity here so an identity lookup elsewhere cannot read as a rebuild write.
     crate::machine::Machine::load_or_init().expect("fixture identity");
 
     let home_before = durable_snapshot(durable.home.path());
@@ -886,12 +788,7 @@ async fn a_rebuild_never_writes_to_the_durable_sources() {
     assert_eq!(items[0].body, "assistant answers 0");
 }
 
-// ── the Git-sourced classes ─────────────────────────────────────────────────
-
-/// `refs/team-machine/tasks/<id>` is the durable task store; the cache directory
-/// under the Git common dir is derived, and a fresh clone does not have one. So
-/// the rebuild is judged with that cache deleted: reading it instead would be
-/// reading a cache of the thing we are supposed to be rebuilding from.
+/// `refs/team-machine/tasks/<id>` is the durable task store; the derived cache under the git common dir is deleted so the rebuild cannot read it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_rebuild_projects_the_tasks_the_git_refs_hold_after_the_cache_is_gone() {
     let durable = Durable::open("mc-bootstrap-tasks");
@@ -915,8 +812,7 @@ async fn a_cold_rebuild_projects_the_tasks_the_git_refs_hold_after_the_cache_is_
         );
     }
 
-    // the refs really hold them, and the cache really is gone: a check that
-    // cannot fail is not a check.
+    // the refs hold them and the cache is gone.
     let refs = git(
         &repo,
         &[
@@ -947,14 +843,7 @@ async fn a_cold_rebuild_projects_the_tasks_the_git_refs_hold_after_the_cache_is_
     assert_eq!(projected, titles);
 }
 
-/// Projects and worktrees come from Git, not from session history: the picker
-/// reads the configured project paths, and each checkout `git worktree list`
-/// reports with session activity behind it is a row.
-///
-/// The linked worktree carries a session, because a task worktree nobody has
-/// worked in is deliberately excluded from `list_for_project` — a rebuild has
-/// to reproduce that rule, not a more generous one, or the trees sidebar fills
-/// with branches after every cutover.
+/// projects and worktrees come from git: a linked worktree with session activity is a row, while one nobody worked in stays excluded from `list_for_project`, a rule the rebuild must reproduce.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_rebuild_projects_the_checkout_and_every_worktree_git_reports() {
     let durable = Durable::open("mc-bootstrap-trees");
@@ -989,8 +878,6 @@ async fn a_cold_rebuild_projects_the_checkout_and_every_worktree_git_reports() {
     assert_eq!(project.len(), 1);
     assert_eq!(project[0]["machine_id"], json!(durable.machine_id));
 
-    // both the primary checkout and the linked worktree, which is what
-    // `git worktree list` reports and therefore what the trees sidebar shows.
     let paths: Vec<String> = durable
         .rows("SELECT \"path\" FROM \"worktree\" ORDER BY \"path\"", &[])
         .await
@@ -1104,14 +991,17 @@ async fn a_cold_rebuild_under_zero_store_uses_zero_authority_and_ignores_stale_g
         "initialize empty local task store before enabling zero mode"
     );
 
-    // the first load moved the old file aside; a rewritten one converts again
-    let config_path = durable.home.path().join("config/engine.yaml");
-    let mut config: crate::config_engine::EngineFile = serde_yaml::from_slice(
-        &std::fs::read(durable.home.path().join("config/.pre-tree/engine.yaml")).unwrap(),
-    )
+    crate::tree::update_local_settings(|settings| {
+        settings
+            .entry("tasks")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .unwrap()
+            .insert("store".into(), serde_json::json!("zero"));
+        Ok(())
+    })
     .unwrap();
-    config.tasks.store = Some(crate::config_engine::TaskStoreKind::Zero);
-    std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
 
     updated_git.status = crate::tasks::TaskStatus::Done;
     updated_git.updated_at += 5_000;

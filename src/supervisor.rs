@@ -13,14 +13,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const CRASH_BUDGET_EXITS: usize = 5;
 pub(crate) const CRASH_BUDGET_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// How long exits are absorbed while a dependency is down, before the crash
-/// budget governs again.
-///
-/// Bounded rather than indefinite so a supervisor cannot go permanently quiet:
-/// if the reachability probe is ever wrong about a network (a firewall that
-/// blocks it, say), a genuinely crashing service still escalates, just later.
-/// Long enough to cover the outages that actually happen -- a closed lid, a
-/// flight, an ISP.
+/// bounded so a supervisor cannot go permanently quiet: if the reachability probe is wrong about a network, a genuinely crashing service still escalates, just later. long enough to cover a closed lid, a flight, an ISP.
 pub(crate) const DEPENDENCY_OUTAGE_PATIENCE: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub(crate) struct CrashBudget {
@@ -36,26 +29,8 @@ impl CrashBudget {
         }
     }
 
-    /// Record a child exit; `true` once the budget is spent.
-    ///
-    /// `dependency_available` is whether the things the child needs in order to
-    /// run at all were up when it died. An exit taken while they were not is
-    /// that outage rather than a crash, and does not count.
-    ///
-    /// Five exits inside five minutes is nothing for a service whose dependency
-    /// just vanished -- cloudflared burns that in seconds -- so without this a
-    /// brief outage stops a healthy service and pages someone for something
-    /// they did not cause. On 2026-08-19 that took the tunnel down on two
-    /// machines at once and left every remote route dead until a human noticed
-    /// and restarted them by hand. The caller's normal backoff still runs, so
-    /// the child keeps retrying throughout and comes back on its own when the
-    /// dependency does.
-    ///
-    /// This generalizes the rule the cloud writer already applied to the local
-    /// daemon. Classifying after the exit rather than before the spawn is
-    /// deliberate, and matches that note: one rule then covers a child that
-    /// never got off the ground and one killed mid-flight, for any number of
-    /// restarts.
+    /// `dependency_available` is whether what the child needs to run was up when it died. an exit during that outage is not a crash and does not count: cloudflared burns five exits in five minutes in seconds when its dependency vanishes, and without this a brief outage stops a healthy service. the caller's backoff still runs, so the child comes back on its own.
+    /// classifying after the exit rather than before the spawn covers a child that never got off the ground and one killed mid-flight, for any number of restarts.
     pub(crate) fn record_exit(
         &mut self,
         now: Instant,
@@ -109,9 +84,7 @@ struct FailureMarker {
     #[serde(default)]
     runtime: Option<PathBuf>,
     last_failure: String,
-    /// The exits that spent the budget were caused by a dependency this service
-    /// does not own being down, not by the service itself. Such a marker clears
-    /// itself on the next start attempt — see [`require_no_failure`].
+    /// the exits that spent the budget came from a dependency this service does not own being down; such a marker clears on the next start attempt ([`require_no_failure`]).
     #[serde(default)]
     dependency_outage: bool,
 }
@@ -166,13 +139,7 @@ pub(crate) fn require_no_failure_for_runtime(
         );
         return Ok(());
     }
-    // A service stopped by someone else's outage must not need a human to start
-    // again once that outage is over. Holding those markers is what left this
-    // machine with no fleet projection for twelve hours after a daemon restart
-    // took the cloud writer down with it: the writer never caused the failure,
-    // the daemon came back minutes later, and nothing retried. Retrying is
-    // self-limiting — if the dependency is still down the budget re-escalates
-    // within seconds, and the alert fires again.
+    // a service stopped by someone else's outage must not need a human to start again. retrying is self-limiting: if the dependency is still down the budget re-escalates within seconds.
     if marker.dependency_outage {
         clear_failure(state_dir, service)?;
         eprintln!(
@@ -187,37 +154,15 @@ pub(crate) fn require_no_failure_for_runtime(
     );
 }
 
-/// How long one connectivity probe may block.
 const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Anycast resolvers probed by literal IP, so proving the machine has a route
-/// off itself never depends on the name resolution being tested separately.
+/// probed by literal IP so proving a route never depends on the name resolution tested separately.
 const NETWORK_PROBE_ADDRS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
-/// A name every probed resolver serves, used to prove resolution works at all.
 const NETWORK_PROBE_NAME: &str = "one.one.one.one:443";
 
-/// Whether this machine can currently reach the network its supervised
-/// services need.
-///
-/// Two independent things must hold before a network-dependent child has any
-/// chance of starting, and from the supervisor's side an outage of either is
-/// indistinguishable from the child being broken: the machine needs a route off
-/// itself, and it needs working name resolution.
-///
-/// Both are checked because the outage this exists for showed up as the second.
-/// On 2026-08-19 cloudflared on two machines failed every edge SRV lookup
-/// against `[::1]:53`, which is where Go's resolver goes when
-/// `/etc/resolv.conf` names no nameserver. Whether the interfaces were also
-/// down at that moment was never established, so this deliberately does not
-/// depend on knowing: checking reachability alone would miss a resolver-only
-/// failure, and checking resolution alone would miss a machine with no route,
-/// and either miss ends in the same wrong answer -- calling the machine healthy
-/// and stopping the service.
-///
-/// Neither probe is authoritative about the wider internet, and it does not
-/// need to be. A false "unreachable" delays an alert; `DEPENDENCY_OUTAGE_PATIENCE`
-/// bounds that. A false "reachable" costs only the pre-existing behaviour.
+/// whether this machine can reach the network its services need. two independent things must hold, and an outage of either looks like a broken child: a route off the machine, and working name resolution. both are checked because the resolver-only failure (cloudflared SRV lookups against `[::1]:53` when `/etc/resolv.conf` names no nameserver) would pass a reachability-only check.
+/// neither probe is authoritative about the wider internet: a false "unreachable" delays an alert, bounded by `DEPENDENCY_OUTAGE_PATIENCE`; a false "reachable" costs only the old behavior.
 pub(crate) fn network_is_reachable() -> bool {
     NETWORK_PROBE_ADDRS.iter().any(|addr| {
         TcpStream::connect_timeout(
@@ -230,12 +175,7 @@ pub(crate) fn network_is_reachable() -> bool {
         .is_ok_and(|mut resolved| resolved.next().is_some())
 }
 
-/// The lane a supervised service belongs to. Every service under this
-/// supervisor is Team Machine's own (`cloud-writer`, `tunnel`), so the project
-/// that owns the crash is the checkout the running binary was deployed from,
-/// which is also where a fix for it has to land. `None` when the binary runs
-/// outside a checkout. An alert with no lane is addressed to the coordinator
-/// rather than guessed into somebody else's.
+/// every supervised service is Team Machine's own, so the project that owns the crash is the checkout the binary was deployed from, where a fix must land. `None` outside a checkout; an alert with no lane goes to the coordinator.
 fn supervised_service_project() -> Option<String> {
     let executable = std::env::current_exe().ok()?;
     let root = crate::git::toplevel(executable.parent()?)?;
@@ -248,15 +188,7 @@ pub(crate) fn escalate(
     last_failure: &str,
     dependency_outage: bool,
 ) -> Result<PathBuf> {
-    // The supervisor used to resolve the lane manager itself and send to it on
-    // every crash escalation. That was a second copy of the addressing rule and
-    // an unconditional claim on an agent's attention.
-    //
-    // Both are gone: `deliver` posts the alert through the daemon, which turns
-    // it into an inbox item and hands it to an agent only if the user's own
-    // `inbox.rules` say a crashed service should wake somebody. A supervisor
-    // crash is exactly the case a user WOULD write that rule for, but it is
-    // their call to make and it lives in one place now.
+    // `deliver` posts the alert through the daemon, which hands it to an agent only if the user's own `inbox.rules` say so.
     escalate_for_runtime(state_dir, service, last_failure, dependency_outage, None)
 }
 
@@ -335,7 +267,6 @@ where
         title: "Team Machine crash loop stopped".to_string(),
         message,
         tier: crate::commands::alert::AlertTier::Strong,
-        // `severity()` derives `warn` from Strong.
         severity: None,
         reference: None,
         session_id: None,
@@ -544,9 +475,6 @@ mod tests {
             assert!(!marker.exists());
         }
 
-        // A service the crash budget stopped because a dependency it does not own
-        // was down must start again on its own once something tries, rather than
-        // waiting for a human to notice hours later.
         {
             let state = tempfile::tempdir().unwrap();
             let marker = failure_path(state.path(), "probe");
@@ -563,9 +491,7 @@ mod tests {
                 }
             };
 
-            // Control: the service's own crash, under the current build, still
-            // holds. Without this the test would pass even if the marker were
-            // simply never enforced.
+            // control: the service's own crash under the current build still holds; without it the test passes even if the marker is never enforced.
             escalate_with(
                 state.path(),
                 "probe",

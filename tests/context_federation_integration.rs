@@ -1,5 +1,7 @@
 //! isolated context deployment over the authenticated federation channel.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -75,20 +77,21 @@ const FIXTURE_BEARER: &str = "context-fixture-bearer";
 impl Daemon {
     fn spawn(home: &Path) -> Self {
         let id = machine_id(home);
-        fs::create_dir_all(home.join("permissions")).unwrap();
-        fs::create_dir_all(home.join("principals")).unwrap();
+        fs::create_dir_all(home.join("config/permissions")).unwrap();
+        fs::create_dir_all(home.join("config/principals")).unwrap();
         fs::write(
-            home.join("permissions/context-federation.yaml"),
+            home.join("config/permissions/context-federation.yaml"),
             "schema: 1\ngrants:\n  - action: network.admin\n    scope: network\n  - action: fleet.observe\n    scope: network\n  - action: policy.write\n    scope: network\n",
         )
         .unwrap();
         fs::write(
-            home.join("principals/daemon-client.yaml"),
+            home.join("config/principals/daemon-client.yaml"),
             format!(
                 "schema: 1\nkind: service\nsubject: daemon-client@{id}\npermissions: global:context-federation\n"
             ),
         )
         .unwrap();
+        support::tree_fixture::convert(&home.join("config"));
         let child = Command::new(tm_exe())
             .args([
                 "daemon",
@@ -247,16 +250,9 @@ fn write_context(coordinator: &Path, home: &Path) {
     let repo = coordinator.join("context");
     fs::create_dir_all(home.join("claude")).unwrap();
     fs::create_dir_all(home.join("codex")).unwrap();
-    fs::create_dir_all(repo.join("prompts")).unwrap();
     fs::create_dir_all(repo.join("skills/team-machine")).unwrap();
-    fs::create_dir_all(repo.join("sets")).unwrap();
-    fs::write(repo.join("prompts/global.md"), b"fleet global\n").unwrap();
+    fs::write(repo.join("instructions.md"), b"fleet global\n").unwrap();
     fs::write(repo.join("skills/team-machine/SKILL.md"), b"fleet skill\n").unwrap();
-    fs::write(
-        repo.join("sets/base.toml"),
-        b"prompts = [\"global\"]\nskills = [\"team-machine\"]\n",
-    )
-    .unwrap();
     fs::write(
         repo.join("context.toml"),
         b"version = 1\n[[targets]]\nid = \"claude-global\"\nharness = \"claude\"\nrequired = true\n\n[[targets]]\nid = \"codex-global\"\nharness = \"codex\"\nrequired = true\n",
@@ -273,13 +269,6 @@ fn write_context(coordinator: &Path, home: &Path) {
     )
     .unwrap();
     tm(coordinator, &["machine", "show", "--json"]);
-    let id = machine_id(coordinator);
-    fs::create_dir_all(repo.join("machines")).unwrap();
-    fs::write(
-        repo.join(format!("machines/{id}.toml")),
-        b"label = \"test\"\nsets = [\"base\"]\n",
-    )
-    .unwrap();
     git(&repo, &["init", "-q"]);
     git(&repo, &["config", "user.email", "context@test"]);
     git(&repo, &["config", "user.name", "context test"]);
@@ -350,16 +339,6 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
     pair(&coordinator, &participant);
     let _participant_daemon = Daemon::spawn(&participant);
     let participant_id = machine_id(&participant);
-    fs::write(
-        coordinator.join(format!("context/machines/{participant_id}.toml")),
-        b"label = \"peer\"\nsets = [\"base\"]\n",
-    )
-    .unwrap();
-    git(&coordinator.join("context"), &["add", "machines"]);
-    git(
-        &coordinator.join("context"),
-        &["commit", "-qm", "add peer selection"],
-    );
     let initial_commit = git(&coordinator.join("context"), &["rev-parse", "HEAD"])
         .trim()
         .to_string();
@@ -367,8 +346,6 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
 
     let plan = tm(&coordinator, &["context", "plan", "--all"]);
     assert!(plan.contains(&format!("deploy\t{participant_id}")));
-    // these peer files have never been managed. the preliminary unreviewed
-    // request must refuse, then forward all exact reviews to the same peer.
     let unowned = [
         ("claude-global/CLAUDE.md", "claude/CLAUDE.md"),
         ("codex-global/AGENTS.md", "codex/AGENTS.md"),
@@ -500,10 +477,10 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
         ],
     );
     assert_eq!(
-        fs::read(coordinator.join("context/prompts/global.md")).unwrap(),
+        fs::read(coordinator.join("context/instructions.md")).unwrap(),
         b"adopted peer edit\n"
     );
-    git(&coordinator.join("context"), &["add", "prompts/global.md"]);
+    git(&coordinator.join("context"), &["add", "instructions.md"]);
     git(
         &coordinator.join("context"),
         &["commit", "-qm", "adopt peer edit"],
@@ -513,7 +490,6 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
         &["context", "deploy", "--machine", &participant_id],
     );
 
-    // Re-drifting after approval must cause deploy to refuse again
     fs::write(&peer_prompt, b"re-drift\n").unwrap();
     let redrift_refused = Command::new(tm_exe())
         .args([
@@ -535,7 +511,6 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
     assert!(!redrift_refused.status.success());
     assert_eq!(fs::read(&peer_prompt).unwrap(), b"re-drift\n");
 
-    // Quoted target string is accepted and overwrites exact reviewed bytes
     let redrift_hash = sha256_hex(b"re-drift\n");
     tm(
         &coordinator,
@@ -552,7 +527,6 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
     );
     assert_eq!(fs::read(&peer_prompt).unwrap(), b"adopted peer edit\n");
 
-    // Peer edit with secret is rejected and leaves coordinator context unmodified
     fs::write(
         &peer_prompt,
         b"OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456\n",
@@ -576,18 +550,17 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
     let stderr = String::from_utf8_lossy(&adopt_secret.stderr);
     assert!(stderr.contains("secret material"), "{stderr}");
     assert_eq!(
-        fs::read(coordinator.join("context/prompts/global.md")).unwrap(),
+        fs::read(coordinator.join("context/instructions.md")).unwrap(),
         b"adopted peer edit\n"
     );
-    // Restore clean prompt
     fs::write(&peer_prompt, b"adopted peer edit\n").unwrap();
 
     fs::write(
-        coordinator.join("context/prompts/global.md"),
+        coordinator.join("context/instructions.md"),
         b"fleet global v2\n",
     )
     .unwrap();
-    git(&coordinator.join("context"), &["add", "prompts/global.md"]);
+    git(&coordinator.join("context"), &["add", "instructions.md"]);
     git(
         &coordinator.join("context"),
         &["commit", "-qm", "update context"],
@@ -621,10 +594,7 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
     assert_eq!(rolled_back_status[0]["desired"], initial_commit);
     assert_eq!(rolled_back_status[0]["applied"], initial_commit);
 
-    // the bundles dir also holds the coordinator's own apply bundle, so pick
-    // the participant's bundle explicitly. an arbitrary pick hits the
-    // coordinator bundle on some filesystems and the deploy is refused as a
-    // machine mismatch (400) before the peer is ever asked.
+    // the bundles dir also holds the coordinator's apply bundle: pick the participant's explicitly, or the deploy is refused as a machine mismatch before the peer is asked.
     let mut bundle_paths: Vec<_> = fs::read_dir(coordinator.join("context-state/bundles"))
         .unwrap()
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -675,8 +645,6 @@ fn signed_context_bundle_deploys_over_federation_and_tamper_is_rejected() {
         ])
         .output()
         .unwrap();
-    // the peer rejects the tampered bytes, which the coordinator surfaces as
-    // a gateway failure; the participant's file stays untouched.
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "502");
     assert_eq!(
         fs::read(participant.join("claude/CLAUDE.md")).unwrap(),
@@ -694,16 +662,6 @@ fn offline_peer_applies_pending_bundle_after_reconnect() {
     pair(&coordinator, &participant);
     let participant_daemon = Daemon::spawn(&participant);
     let participant_id = machine_id(&participant);
-    fs::write(
-        coordinator.join(format!("context/machines/{participant_id}.toml")),
-        b"label = \"offline-peer\"\nsets = [\"base\"]\n",
-    )
-    .unwrap();
-    git(&coordinator.join("context"), &["add", "machines"]);
-    git(
-        &coordinator.join("context"),
-        &["commit", "-qm", "add offline peer selection"],
-    );
     wait_peer_online(&coordinator_daemon, &participant_id);
     tm(
         &coordinator,
@@ -712,11 +670,11 @@ fn offline_peer_applies_pending_bundle_after_reconnect() {
 
     drop(participant_daemon);
     fs::write(
-        coordinator.join("context/prompts/global.md"),
+        coordinator.join("context/instructions.md"),
         b"offline desired\n",
     )
     .unwrap();
-    git(&coordinator.join("context"), &["add", "prompts/global.md"]);
+    git(&coordinator.join("context"), &["add", "instructions.md"]);
     git(
         &coordinator.join("context"),
         &["commit", "-qm", "publish offline desired context"],
@@ -737,9 +695,7 @@ fn offline_peer_applies_pending_bundle_after_reconnect() {
         String::from_utf8_lossy(&deploy.stdout),
         String::from_utf8_lossy(&deploy.stderr)
     );
-    // an unreviewed bundle for a peer that never answered lags, it does not
-    // fail the fleet deploy, whether the fleet view still lists the peer online
-    // (the daemon answers 504) or already offline (skipped).
+    // an unreviewed bundle for a peer that never answered lags and does not fail the fleet deploy, whether the peer still lists online (504) or is offline (skipped).
     assert!(
         deploy.status.success()
             && (deploy_text.contains("skipped offline machine")
@@ -793,7 +749,7 @@ fn context_proposal_route_rejects_unsafe_fields_and_accepts_valid_proposal() {
     let valid = serde_json::json!({
         "id": valid_id,
         "peer_machine_id": writer_machine,
-        "source_path": "prompts/global.md",
+        "source_path": "instructions.md",
         "applied_commit": applied_commit,
         "bytes": BASE64.encode(proposed_bytes),
         "sha256": proposed_hash,
@@ -813,7 +769,6 @@ fn context_proposal_route_rejects_unsafe_fields_and_accepts_valid_proposal() {
     let mut unowned_path = valid.clone();
     unowned_path["id"] = Value::String("bad-unowned-source".to_string());
     unowned_path["source_path"] = Value::String("prompts/unowned.md".to_string());
-    // ownership is what the writer deploys to the proposing machine.
     let mut undeployed_peer = valid.clone();
     undeployed_peer["id"] = Value::String("bad-undeployed-peer".to_string());
     undeployed_peer["peer_machine_id"] = Value::String("mc-test-peer".to_string());
@@ -860,7 +815,7 @@ fn context_proposal_route_rejects_unsafe_fields_and_accepts_valid_proposal() {
     assert!(tm(&coordinator, &["context", "proposals"]).contains(&valid_id));
     tm(&coordinator, &["context", "accept", &valid_id]);
     assert_eq!(
-        fs::read(coordinator.join("context/prompts/global.md")).unwrap(),
+        fs::read(coordinator.join("context/instructions.md")).unwrap(),
         proposed_bytes
     );
     assert!(

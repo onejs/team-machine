@@ -29,6 +29,9 @@ const tileRow = style(row, {
   marginRight: 'auto',
 })
 
+// the lead above the grid lines up with the banner and the tiles
+const folderLead = style(column, { '--share-lead-width': `${FOLDER_MAX_WIDTH - GAP}px`, paddingBottom: 12 })
+
 const folderBannerWrap = style(column, {
   width: '100%',
   maxWidth: FOLDER_MAX_WIDTH,
@@ -44,10 +47,7 @@ const folderBanner = style(row, {
   gap: 8,
   padding: '9px 12px',
   borderRadius: 10,
-  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.032), rgba(255, 255, 255, 0.045))',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.07), rgba(255, 255, 255, 0.08))',
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.04), rgba(255, 255, 255, 0.05))',
 })
 
 const folderBannerTitle = style(singleLine, fill, {
@@ -72,14 +72,8 @@ const tileCard = style(column, {
   borderRadius: TILE_RADIUS,
   overflow: 'hidden',
   backgroundColor: {
-    default: 'light-dark(#ffffff, #1b1b1f)',
-    hover: 'light-dark(#ffffff, #222227)',
-  },
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: {
-    default: 'light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.09))',
-    hover: 'light-dark(rgba(0, 0, 0, 0.17), rgba(255, 255, 255, 0.17))',
+    default: 'light-dark(#f2f2f4, #1b1b1f)',
+    hover: 'light-dark(#ebebee, #222227)',
   },
   boxShadow: 'light-dark(0 1px 4px rgba(0, 0, 0, 0.05), 0 2px 8px rgba(0, 0, 0, 0.28))',
 })
@@ -89,7 +83,6 @@ const tileLabel = style(column, {
   justifyContent: 'center',
   paddingLeft: 10,
   paddingRight: 10,
-  borderTop: '1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07))',
 })
 
 const imageTile = style(column, { width: `${100 / COLUMNS}%`, padding: GAP / 2 })
@@ -192,7 +185,7 @@ export const ShareFolderGrid = memo(function ShareFolderGrid({
     if (!header && !banner) return undefined
     return (
       <>
-        {header}
+        {header ? <div {...folderLead}>{header}</div> : null}
         {banner}
       </>
     )

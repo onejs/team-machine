@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { useIsFocused, useRouter, type VirtualListHandle } from 'one'
+import { useCommand, useIsFocused, useRouter, type VirtualListHandle } from 'one'
 import { IS_MACOS } from '~/features/tm/platform'
 import { setTaskStatus, TIME_SENSITIVE_LABEL, timeSensitiveChange, updateTask } from '~/features/tasks/taskActions'
 import { useBoardTasks, useTask, useTasks, useTasksByStatus } from '~/features/tasks/useTasks'
@@ -50,6 +50,7 @@ import { style } from 'one'
 import * as UI from 'one/ui'
 import { clearingTabBar, column, fill, lines, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { useMountAsScrolled } from '~/interface/useMountAsScrolled'
+import { ink } from '~/interface/ink'
 
 const taskRowTitle = style(textSize[3], lines[2], { fontWeight: '500' })
 const taskDetailLabel = style(textSize[3], lines[2])
@@ -58,10 +59,8 @@ const taskField = style({
   width: '100%',
   fontFamily: 'var(--f-family)',
   color: 'var(--color12)',
-  backgroundColor: 'var(--color2)',
-  borderColor: 'var(--color6)',
-  borderWidth: 1,
-  borderStyle: 'solid',
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06))',
+  borderWidth: 0,
   borderRadius: 8,
   padding: '8px 10px',
 })
@@ -106,36 +105,32 @@ const emptyTaskListText = style(textSize[3], {
 
 const taskDetailScrollContent = style(column, { alignItems: 'center' })
 
+const taskGroupSurface = 'light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.055))'
 const taskGroupSingle = style(column, {
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderColor: 'var(--color4)',
+  backgroundColor: taskGroupSurface,
   overflow: 'hidden',
-  borderStyle: 'solid',
 })
 
 const taskGroupClip = style(column, { overflow: 'hidden' })
 
-// uniform 1px border + radius clipped past the continuous-corner zone so macOS
-// paints smooth top/bottom corners without falling back to unrounded partial borders.
-const taskGroupFirst = style(taskGroupSingle, {
-  paddingBottom: 15,
-  marginBottom: -16,
+const taskGroupFirst = style(column, {
+  borderTopLeftRadius: 'var(--c-radius-4)',
+  borderTopRightRadius: 'var(--c-radius-4)',
+  backgroundColor: taskGroupSurface,
+  overflow: 'hidden',
 })
 
-const taskGroupLast = style(taskGroupSingle, {
-  paddingTop: 15,
-  marginTop: -16,
+const taskGroupLast = style(column, {
+  borderBottomLeftRadius: 'var(--c-radius-4)',
+  borderBottomRightRadius: 'var(--c-radius-4)',
+  backgroundColor: taskGroupSurface,
+  overflow: 'hidden',
 })
 
 const taskGroupMiddle = style(column, {
-  borderLeftWidth: 1,
-  borderRightWidth: 1,
-  borderTopWidth: 0,
-  borderBottomWidth: 0,
-  borderColor: 'var(--color4)',
+  backgroundColor: taskGroupSurface,
   overflow: 'hidden',
-  borderStyle: 'solid',
 })
 
 const taskGroupGap = style(column, { paddingBottom: 10 })
@@ -152,7 +147,7 @@ const sidebarSummaryLine = style(textSize[1], singleLine, {
   paddingRight: SIDEBAR_TEXT_INSET,
   paddingBottom: 6,
   fontSize: 11,
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color10)',
+  color: ink.secondary,
 })
 const sidebarTaskGroupGap = style(column, { paddingBottom: 6 })
 
@@ -164,11 +159,7 @@ const tasksLayout = style(row, fill, { minHeight: 0 })
 
 const taskListPane = style(column, {
   flexShrink: 0,
-  borderWidth: 0,
-  borderRightWidth: 1,
-  borderColor: 'var(--color4)',
   backgroundColor: IS_MACOS ? 'transparent' : 'var(--color1)',
-  borderStyle: 'solid',
 })
 
 const taskRowDetails = style(column, fill, { minWidth: 0 })
@@ -218,12 +209,7 @@ const choiceRow = style(row, {
   alignItems: 'center',
   gap: 'var(--c-space-3)',
   padding: 'var(--c-space-2-5) var(--c-space-3)',
-  borderColor: 'var(--color3)',
   flexWrap: 'wrap',
-  borderRightWidth: 0,
-  borderBottomWidth: 0,
-  borderLeftWidth: 0,
-  borderStyle: 'solid',
 })
 
 const choiceLabel = style(textSize[3], singleLine, { width: 108, flexShrink: 0 })
@@ -242,11 +228,6 @@ const taskRow = style(row, {
   alignItems: 'center',
   gap: 'var(--c-space-2-5)',
   paddingRight: 'var(--c-space-3)',
-  borderColor: 'var(--color3)',
-  borderRightWidth: 0,
-  borderBottomWidth: 0,
-  borderLeftWidth: 0,
-  borderStyle: 'solid',
   backgroundColor: { default: 'transparent', hover: 'var(--color3)', active: 'var(--color4)' },
 })
 const taskRowOpen = style(row, fill, {
@@ -272,11 +253,6 @@ const detailRow = style(row, {
   alignItems: 'center',
   gap: 'var(--c-space-2-5)',
   padding: 'var(--c-space-2-5) var(--c-space-3)',
-  borderColor: 'var(--color3)',
-  borderRightWidth: 0,
-  borderBottomWidth: 0,
-  borderLeftWidth: 0,
-  borderStyle: 'solid',
   backgroundColor: 'transparent',
 })
 const interactiveDetailRow = style(detailRow, {
@@ -403,19 +379,33 @@ function useTaskListRows(
   return { activeCounts, listRows, lanes }
 }
 
-function useTasksWorkspace(filter?: TaskFilter) {
-  const board = useBoardTasks(filter !== undefined, filter ?? 'active')
-  const full = useTasks(filter === undefined)
-  const tasks = filter !== undefined ? board.rows : full.rows
+function useTasksWorkspace(filter?: TaskFilter, enabled = true) {
+  const board = useBoardTasks(enabled && filter !== undefined, filter ?? 'active')
+  const full = useTasks(enabled && filter === undefined)
+  const liveTasks = filter !== undefined ? board.rows : full.rows
   const result = filter !== undefined ? board.result : full.result
-  const { rows: sessions } = useTeamMachineSessions()
+  const liveMatchingIds = filter !== undefined ? board.matchingIds : undefined
+  const liveLoaded = result?.type === 'complete'
+  const liveReady = enabled && (liveTasks.length > 0 || liveLoaded)
+  const [retained, setRetained] = useState<{
+    tasks: readonly CompactTaskRow[]
+    matchingIds: ReadonlySet<string> | undefined
+    loaded: boolean
+  }>(() => ({ tasks: liveTasks, matchingIds: liveMatchingIds, loaded: liveLoaded }))
+  if (liveReady && (liveTasks !== retained.tasks || liveMatchingIds !== retained.matchingIds || liveLoaded !== retained.loaded)) {
+    setRetained({ tasks: liveTasks, matchingIds: liveMatchingIds, loaded: liveLoaded })
+  }
+  const tasks = liveReady ? liveTasks : retained.tasks
+  const matchingIds = liveReady ? liveMatchingIds : retained.matchingIds
+  const loaded = liveReady ? liveLoaded : retained.loaded
+  const { rows: sessions } = useTeamMachineSessions(enabled)
   const sessionById = useMemo(() => new Map(sessions.map((row) => [row.id, row])), [sessions])
   return {
     tasks,
     sessions,
     sessionById,
-    loaded: result?.type === 'complete',
-    matchingIds: filter !== undefined ? board.matchingIds : undefined,
+    loaded,
+    matchingIds,
     loadMore: filter !== undefined ? board.loadMore : undefined,
   }
 }
@@ -459,9 +449,9 @@ function selectWorkspaceTask(id: string) {
 }
 
 export function TasksSidebar({ onOpenSession, selection }: SectionProps) {
-  const focused = useIsFocused()
+  const { active: focused = true } = useWorkspaceInsets()
   const filter = useDesktopTaskFilter()
-  const data = useTasksWorkspace(filter)
+  const data = useTasksWorkspace(filter, focused)
   const storedId = useDesktopSelectedTask()
   const selectedId = selection ? selection.id : storedId
   const openTask = selection?.select ?? selectWorkspaceTask
@@ -489,8 +479,9 @@ export function TasksSidebar({ onOpenSession, selection }: SectionProps) {
 }
 
 export function TasksDetail({ onOpenSession, selection }: SectionProps) {
+  const { active: focused = true } = useWorkspaceInsets()
   const filter = useDesktopTaskFilter()
-  const data = useTasksWorkspace(filter)
+  const data = useTasksWorkspace(filter, focused)
   const storedId = useDesktopSelectedTask()
   const selectedId = selection ? selection.id : storedId
   const openTask = selection?.select ?? selectWorkspaceTask
@@ -629,6 +620,7 @@ function TasksList({
   const renderSidebarRow = useCallback((item: TaskListRow) => {
     const content = item.kind === 'task' ? (
       <SidebarRow
+        testID={`task-sidebar-row:${item.task.id}`}
         icon={<StatusMark status={item.task.status} />}
         label={item.task.title}
         subtitle={taskSubtitle(item.task, sessionById)}
@@ -700,8 +692,8 @@ function TasksList({
     return item.gapAfter ? <div {...taskGroupGap}>{cardRow}</div> : cardRow
   }, [configureSlots, openTask, sessionById, shownId, split])
 
-  const sidebarList = (
-    <div {...taskList} data-testid="tasks-sidebar" style={topInset ? { paddingTop: topInset } : undefined}>
+  const sidebarHeader = (
+    <div style={topInset ? { paddingTop: topInset } : undefined}>
       <SidebarControlBand>
         <Segmented
           accessibilityLabel="Filter Tasks"
@@ -720,6 +712,62 @@ function TasksList({
           ].filter(Boolean).join(', ')}
         </span>
       ) : null}
+    </div>
+  )
+
+  const sidebarElRef = useRef<HTMLDivElement | null>(null)
+  const { active: sidebarActive } = useWorkspaceInsets()
+  const taskEntries = useMemo(
+    () => listRows.flatMap((row, index) => (row.kind === 'task' ? [{ index, id: row.task.id }] : [])),
+    [listRows],
+  )
+  const stepTask = useCallback((offset: number, focusRow = false) => {
+    if (!taskEntries.length) return
+    const currentPos = shownId ? taskEntries.findIndex((entry) => entry.id === shownId) : -1
+    const nextPos = currentPos < 0
+      ? (offset >= 0 ? 0 : taskEntries.length - 1)
+      : Math.max(0, Math.min(taskEntries.length - 1, currentPos + offset))
+    const next = taskEntries[nextPos]
+    if (!next) return
+    listRef.current?.scrollToIndex?.({ index: next.index, animated: false })
+    openTask(next.id)
+    if (focusRow) {
+      requestAnimationFrame(() => {
+        const rows = sidebarElRef.current?.querySelectorAll('[data-testid^="task-sidebar-row:"]')
+        if (!rows) return
+        const targetTestId = `task-sidebar-row:${next.id}`
+        for (const row of Array.from(rows)) {
+          if (row.getAttribute('data-testid') === targetTestId) {
+            ;(row as HTMLElement).focus?.()
+            break
+          }
+        }
+      })
+    }
+  }, [openTask, shownId, taskEntries])
+  useCommand('chat.previous', () => stepTask(-1), { enabled: workspaceSidebar && sidebarActive && taskEntries.length > 1 })
+  useCommand('chat.next', () => stepTask(1), { enabled: workspaceSidebar && sidebarActive && taskEntries.length > 1 })
+  const handleSidebarKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (target?.closest('[role="radiogroup"]')) return
+    const { key } = event
+    if (key === 'ArrowDown') {
+      event.preventDefault()
+      stepTask(1, true)
+    } else if (key === 'ArrowUp') {
+      event.preventDefault()
+      stepTask(-1, true)
+    } else if (key === 'Home') {
+      event.preventDefault()
+      stepTask(-taskEntries.length, true)
+    } else if (key === 'End') {
+      event.preventDefault()
+      stepTask(taskEntries.length, true)
+    }
+  }, [stepTask, taskEntries.length])
+
+  const sidebarList = (
+    <div {...taskList} ref={sidebarElRef} data-testid="tasks-sidebar" onKeyDown={handleSidebarKeyDown}>
       <UI.VirtualList
         data-testid="tasks-list"
         data-one-id="tasks-list"
@@ -732,6 +780,7 @@ function TasksList({
         overscan={overscan}
         style={TASK_LIST_STYLE}
         contentStyle={SIDEBAR_TASK_LIST_CONTENT_STYLE}
+        header={sidebarHeader}
         onEndReached={loadMore}
         empty={emptyList}
       />
@@ -834,7 +883,7 @@ const TaskTreeRow = memo(function TaskTreeRow({
 }) {
   const finished = isFinishedTask(task.status)
   return (
-    <div {...(selected ? selectedTaskRow : taskRow)} style={{ borderTopWidth: divider ? 1 : 0 }}>
+    <div {...(selected ? selectedTaskRow : taskRow)}>
       <UI.Button
         {...taskRowOpen}
         aria-label={task.title}
@@ -1010,7 +1059,7 @@ function TaskDetail({
             <Field value={draft.body} onChange={(body) => setDraft({ ...draft, body })} multiline />
           ) : task.body.trim() ? (
             <Group>
-              <MarkdownPreview source={task.body} transparent fitContent />
+              <MarkdownPreview source={task.body} transparent fitContent inset={12} />
             </Group>
           ) : null}
 
@@ -1088,9 +1137,9 @@ function StatusMark({ status, onAccent = false }: { status: string; onAccent?: b
   )
 }
 
-function ChoiceRow({ label, divider, children }: { label: string; divider?: boolean; children: ReactNode }) {
+function ChoiceRow({ label, children }: { label: string; divider?: boolean; children: ReactNode }) {
   return (
-    <div {...choiceRow} style={{ borderTopWidth: divider ? 1 : 0 }}>
+    <div {...choiceRow}>
       <span {...choiceLabel}>
         {label}
       </span>
@@ -1152,7 +1201,7 @@ function DetailRow({
       ) : null}
     </>
   )
-  const rowStyle = { borderTopWidth: divider ? 1 : 0, paddingLeft: 12 + indent }
+  const rowStyle = { paddingLeft: 12 + indent }
   return onPress ? (
     <UI.Button {...interactiveDetailRow} aria-label={label} onClick={onPress} style={rowStyle}>
       {content}

@@ -586,16 +586,11 @@ impl Monitor {
         anchored_current: &impl Fn(u32, u64) -> bool,
         elapsed_secs: f64,
     ) -> Vec<(u32, f64, String)> {
-        // init-rooted processes are usually resident services, not workload
-        // contention: launchd and systemd parent long-lived daemons directly
-        // (device, file, security and sync services, plus the tm daemon
-        // itself), while session and window work runs deeper in a process
-        // tree. baseline service CPU never blocks a grant, but a launchd
-        // child holding half a core is contention all the same: an indexing,
-        // syncing or wedged daemon, or a foreign GUI app, burns CPU a timing
-        // window cannot distinguish from workload. an active service's
-        // working children still count through their own parent at the lower
-        // floor.
+        // init-rooted processes are usually resident services (device, file,
+        // sync services, the tm daemon), so their baseline CPU never blocks a
+        // grant; a launchd child holding half a core is still contention. an
+        // active service's working children count through their own parent at
+        // the lower floor.
         let mut foreign: Vec<_> = rows
             .iter()
             .filter(|row| !row.zombie && !owned.contains(&row.pid))

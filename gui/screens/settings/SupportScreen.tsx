@@ -6,7 +6,7 @@ import { column, fill } from '~/interface/layout'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { appSkins, setAppSkinId, setPreviewSkin, useAppSkinId, type AppSkinId } from '~/interface/skins/skinPref'
 import stack from '~/assets/support/stack.webp?url'
-import { SettingsScreenChrome, isMacSettings } from './SettingsScreenChrome'
+import { SettingsScreenChrome, isMacSettings, settingsGround } from './SettingsScreenChrome'
 import {
   ChoiceRow,
   InfoRow,
@@ -154,7 +154,7 @@ const ios = process.env.VXRN_PLATFORM === 'ios'
 const label = ios || isMacSettings ? systemColor.label : 'var(--color12)'
 const secondary = ios || isMacSettings ? systemColor.secondaryLabel : 'var(--color10)'
 
-const screen = style(column, fill, { backgroundColor: isMacSettings ? 'transparent' : 'var(--color1)' })
+const screen = style(column, fill, { backgroundColor: settingsGround })
 const hero = style(column, { gap: 18, paddingTop: 4 })
 const heroImage = style({
   display: 'block',

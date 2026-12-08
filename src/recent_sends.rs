@@ -1,22 +1,7 @@
-//! Content-addressed duplicate suppression for `tm send`.
-//!
-//! Every send already carries a `client_message_id`, and both the wrapper
-//! (`control::handle_stream`) and the daemon (`serve::safe_send_inner`) refuse a
-//! message whose id they have already delivered. That identity is minted fresh
-//! per CLI invocation (`main.rs`), so it identifies one attempt, not one
-//! message: it dedupes a retry of a single in-flight request and nothing else.
-//!
-//! What actually reaches a recipient twice is the whole `tm send` command run
-//! again — a harness retrying the tool call, or a model re-issuing it because it
-//! could not tell a queued delivery from a failed one. Each run carries a new
-//! id, so every id-keyed check waves both copies through. On 2026-08-26 r1141
-//! put a byte-identical 1501-character report into r504 twice, 11.7s apart, and
-//! each copy cost r504 a full turn.
-//!
-//! The identity that survives a re-run is the message itself: who sent it, who
-//! it is for, and what it says. This module claims that identity for a short
-//! window so the second run is told the words are already in the recipient's
-//! input instead of putting them there again.
+//! content-addressed duplicate suppression for `tm send`. client message ids are minted per
+//! CLI invocation, so they dedupe only retries of one request; a harness or model re-running
+//! the whole command carries a new id. this claims (sender, recipient, body) for a short
+//! window so the re-run is told the words are already in the recipient's input.
 
 use std::fs;
 use std::io::Write;
@@ -25,51 +10,36 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-/// How long one (sender, recipient, body) stays claimed.
-///
-/// Covers the resend loops actually observed: 11.7s for a harness re-running
-/// the command, 35s for a model re-issuing it, and a few minutes for an agent
-/// that re-sends a shorter version of a report because it hid the first
-/// send's output (s937 to the coordinator, 16s apart; nags repeated minutes
-/// apart). A genuinely new instruction says something new, so it still lands.
+/// covers observed resend loops (seconds for a harness re-run, minutes for an agent
+/// re-sending a shorter report); a genuinely new instruction says something new.
 pub const WINDOW_MS: u64 = 10 * 60_000;
 
-/// A repeat that is not byte-identical is one that says nothing new: its
-/// words appear, in order, inside the sender's latest message. Only bodies of
-/// at least this many words are compared this way; short ones must match
-/// exactly, so "done" twice is not taken for a restated report.
+/// a non-identical repeat says nothing new when its words appear in order inside the sender's
+/// latest message. only bodies of at least this many words compare this way; short ones
+/// must match exactly.
 const NEAR_MIN_WORDS: usize = 8;
 
-/// Words whose removal flips a message's meaning, so a body that drops one
-/// from the latest message is new ("t" is what `don't` splits into).
+/// words whose removal flips a message's meaning ("t" is what `don't` splits into).
 const NEGATIONS: &[&str] = &[
     "not", "no", "never", "t", "dont", "cannot", "nor", "without",
 ];
 
-/// Claims older than this are swept on the next claim. [`WINDOW_MS`] alone
-/// decides what counts as a duplicate; this only keeps the directory small.
+/// only keeps the directory small; [`WINDOW_MS`] alone decides what is a duplicate.
 const SWEEP_AFTER_MS: u64 = 10 * WINDOW_MS;
 
-/// A claim this caller owns. Held for exactly as long as the system owns the
-/// message; [`Claim::release`] hands the identity back when it does not.
 pub struct Claim {
     path: PathBuf,
 }
 
 impl Claim {
-    /// Give the identity back so the sender can send the same words again
-    /// immediately. Called when the send was not accepted — the target was
-    /// offline, or its transport refused the write.
+    /// give the identity back when the send was not accepted (target offline or transport refused).
     pub fn release(self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
 pub enum ClaimOutcome {
-    /// This caller owns the delivery.
     Claimed(Claim),
-    /// The same sender's message with these words (or a longer message containing them) was
-    /// accepted this recently, and this one must not be delivered.
     Duplicate { age_ms: u64, exact: bool },
 }
 
@@ -80,9 +50,7 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Does `text` say nothing `earlier` did not: every word of it appears in
-/// `earlier` in the same order, and what it leaves out holds no negation. A
-/// changed number, an added word, or a dropped "not" is new information.
+/// every word of `text` appears in `earlier` in order and what it leaves out holds no negation.
 fn says_nothing_new(text: &str, earlier: &str) -> bool {
     let (text, earlier) = (words(text), words(earlier));
     if text.len() < NEAR_MIN_WORDS {
@@ -102,12 +70,10 @@ fn says_nothing_new(text: &str, earlier: &str) -> bool {
             }
         }
     }
-    // the words after the last match are left out too
     !remaining.any(|word| NEGATIONS.contains(&word.as_str()))
 }
 
-/// A claim file holds `<claimed at ms>\n<sender>\n<body>`; older claims hold
-/// only the stamp and take part in exact matching alone.
+/// a claim file holds `<claimed at ms>\n<sender>\n<body>`; older claims hold only the stamp.
 fn read_claim(path: &Path) -> Option<(u64, String, String)> {
     let raw = fs::read_to_string(path).ok()?;
     let mut parts = raw.splitn(3, '\n');
@@ -119,17 +85,12 @@ fn dir_for(events_path: &Path) -> PathBuf {
     events_path.with_extension("recent-sends")
 }
 
-/// Length-prefixed so a sender id that ends in the opening bytes of a body
-/// cannot collide with a different split of the same bytes.
+/// length-prefixed so a sender id ending in a body's opening bytes cannot collide.
 fn fingerprint(from: &str, text: &str) -> String {
     crate::federation::sha256_hex(format!("{}\n{from}\n{text}", from.len()).as_bytes())
 }
 
-/// Claim the right to deliver `(from, text)` into the session that owns
-/// `events_path`.
-///
-/// The claim is a create-exclusive file, so two identical sends racing each
-/// other cannot both win it.
+/// the claim is a create-exclusive file, so two identical racing sends cannot both win.
 pub fn claim(events_path: &Path, from: &str, text: &str, now_ms: u64) -> Result<ClaimOutcome> {
     let dir = dir_for(events_path);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -137,8 +98,7 @@ pub fn claim(events_path: &Path, from: &str, text: &str, now_ms: u64) -> Result<
     let name = fingerprint(from, text);
     let path = dir.join(&name);
     let stamp = format!("{now_ms}\n{from}\n{text}");
-    // only the sender's latest message counts: once they have said something
-    // else, repeating an earlier message (a correction reverted) is new again
+    // only the sender's latest message counts: repeating an earlier one after something else is new again.
     let latest = fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -176,8 +136,7 @@ pub fn claim(events_path: &Path, from: &str, text: &str, now_ms: u64) -> Result<
                 .ok()
                 .and_then(|raw| raw.lines().next()?.trim().parse::<u64>().ok());
             match claimed_at_ms {
-                // a racing identical send won the claim between the scan and
-                // the create
+                // a racing identical send won the claim between the scan and the create
                 Some(at_ms)
                     if latest.is_none_or(|(latest_ms, _, _)| at_ms > latest_ms)
                         && now_ms.saturating_sub(at_ms) < WINDOW_MS =>
@@ -187,9 +146,6 @@ pub fn claim(events_path: &Path, from: &str, text: &str, now_ms: u64) -> Result<
                         exact: true,
                     })
                 }
-                // The previous claim has aged out, is unreadable, or the sender
-                // has said something else since, so this send owns the
-                // identity now and takes the claim over.
                 _ => {
                     fs::write(&path, &stamp)
                         .with_context(|| format!("write {}", path.display()))?;
@@ -201,8 +157,7 @@ pub fn claim(events_path: &Path, from: &str, text: &str, now_ms: u64) -> Result<
     }
 }
 
-/// Drop long-dead claims. Reads no file contents: the claim write sets the
-/// entry's mtime, which is all this needs.
+/// reads no file contents: the claim write sets the entry's mtime.
 fn sweep(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -281,7 +236,6 @@ mod tests {
                 "do not push the release branch to origin or tag it v2",
                 6_000
             ));
-            // dropping the negation from the latest message reverses it
             assert!(sent(
                 "do not push the release branch to origin, tag it v2 later",
                 7_000
@@ -290,8 +244,6 @@ mod tests {
                 "push the release branch to origin, tag it v2 later",
                 8_000
             ));
-            // an exact repeat of an earlier message, after something else was
-            // said, is the sender changing their mind back
             assert!(sent(
                 "do not push the release branch to origin, tag it v2 later",
                 9_000
@@ -300,7 +252,6 @@ mod tests {
                 "do not push the release branch to origin, tag it v2 later",
                 9_500
             ));
-            // a negation dropped from the end
             assert!(sent(
                 "please ship the new build to pro today and do not delay",
                 10_000

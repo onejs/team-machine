@@ -1,25 +1,5 @@
-//! Muse Code session-log decoder.
-//!
-//! Interactive muse writes framed records to
-//! `~/.local/share/muse/sessions/YYYY/MM/DD/<uuid>/session.jsonl`: each
-//! line is either a transaction frame carrying `children[].record_json`
-//! payloads or a bare record. The transport unwraps frames; this module
-//! maps one inner record onto Team Machine turn and activity events.
-//!
-//! The records that carry conversation content:
-//!
-//! - `run.started` — the submitted user prompt (`event.prompt`). One per
-//!   user turn, so it opens the turn.
-//! - `inbox_item_drained` — a user message delivered into an active turn.
-//! - `assistant_message_committed` — a finished assistant prose block.
-//! - `assistant_tool_calls_committed` — tool calls with `name` + JSON
-//!   `args`.
-//! - `tool_result_batch_committed` — per-call results keyed by
-//!   `tool_call_id`. A failure prefixes the result text with `tool failed:`;
-//!   anything else is the tool's success output.
-//! - `model_completed` — per-invocation token usage plus the model id.
-//! - `run.terminal` — the turn's close edge.
-//! - `metadata` — the session's `model_id` and `workspace_root`.
+//! decodes muse session logs (`~/.local/share/muse/sessions/YYYY/MM/DD/<uuid>/session.jsonl`): each line is a transaction frame with `children[].record_json` or a bare record; the transport unwraps frames and this maps one inner record to turn and activity events.
+//! content records: `run.started` (opens the turn), `inbox_item_drained`, `assistant_message_committed`, `assistant_tool_calls_committed`, `tool_result_batch_committed` (failure prefixes the text with `tool failed:`), `model_completed` (token usage and model id), `run.terminal`, and `metadata` (`model_id`, `workspace_root`).
 
 use std::collections::HashMap;
 
@@ -32,9 +12,7 @@ use crate::events::{TurnStatus, TurnTrigger};
 
 pub(crate) const MUSE_SESSION_LOG_SOURCE: &str = "muse_session_log";
 
-/// muse tools that mutate a file. A successful result for one of these
-/// yields a `file_change` row in addition to the `tool_call`, so `tm show
-/// changes` sees muse edits.
+/// a successful result for one of these also yields a `file_change` row so `tm show changes` sees muse edits.
 const FILE_EDIT_TOOLS: &[&str] = &["edit_file", "write_file"];
 
 #[derive(Debug, PartialEq)]
@@ -47,7 +25,6 @@ pub(crate) enum MuseEmit {
     TurnEnd {
         turn_id: String,
         status: TurnStatus,
-        /// Muse's `reason` on a failed run (`model stream idle timeout ...`).
         error: Option<String>,
     },
     Activity {
@@ -92,8 +69,6 @@ pub(crate) struct MuseNativeState {
     model: Option<String>,
     tracker: TurnTracker,
     tool_names: HashMap<String, String>,
-    /// Edited path per open file-edit call, parsed from the call's JSON
-    /// args. Consumed when the call's result batch arrives.
     tool_paths: HashMap<String, String>,
 }
 
@@ -134,13 +109,7 @@ impl MuseNativeState {
     }
 }
 
-/// The subscription quota refusal the Meta API writes into a session record's
-/// `reason`, e.g. `API error 429 [...] Subscription quota exhausted. Your usage
-/// window resets at 2026-09-21T00:00:00Z. (rate_limit_error)`. The muse usage
-/// probe spends a subscription turn, so it never runs on the health timer and
-/// this banner is the freshest capacity fact between explicit refreshes; the
-/// transport records it against the launch account so routing skips the
-/// account until the reset it names.
+/// the subscription quota refusal the Meta API writes into a record's `reason` (`API error 429 [...] Subscription quota exhausted. Your usage window resets at <time>. (rate_limit_error)`). the usage probe spends a subscription turn, so this banner is the freshest capacity fact: the transport records it against the launch account so routing skips it until the reset.
 pub(crate) fn quota_refusal_reason(record: &Json) -> Option<&str> {
     fn find(value: &Json) -> Option<&str> {
         match value {
@@ -166,9 +135,7 @@ fn is_subscription_quota_reason(reason: &str) -> bool {
         || (lower.contains("usage window resets") && lower.contains("rate_limit"))
 }
 
-/// Map one unwrapped `session.jsonl` record onto emits. Non-`runtime.session`
-/// payloads (permission declarations, intake receipts, retained facts) carry
-/// no conversation content and are ignored.
+/// non-`runtime.session` payloads (permission declarations, intake receipts, retained facts) carry no conversation content.
 pub(crate) fn process_record(state: &mut MuseNativeState, record: &Json) -> Vec<MuseEmit> {
     if record.get("payload_type").and_then(Json::as_str) != Some("runtime.session") {
         return Vec::new();
@@ -467,23 +434,16 @@ fn process_run_event(state: &mut MuseNativeState, payload: &Json) -> Vec<MuseEmi
     out
 }
 
-/// Team Machine's own injected control text is already recorded as a `send`
-/// event by the wrapper — recording it again as the harness's user message
-/// would double-count it in the conversation feed.
+/// the wrapper already records injected control text as a `send` event; recording it again would double-count it in the feed.
 fn is_injected_text(text: &str) -> bool {
     text.trim_start().starts_with("<system-reminder>")
 }
 
-/// muse reports a failed tool call by prefixing the result text with `tool
-/// failed:` (e.g. `tool failed: no exact match found`); anything else is
-/// the tool's success output.
+/// failure prefixes the result text with `tool failed:`; anything else is success output.
 fn is_tool_failure(text: &str) -> bool {
     text.trim_start().starts_with("tool failed:")
 }
 
-/// The edited path from a file-edit call's JSON args. Both tools carry it
-/// under `path`: `edit_file` is `{find, path, replace}`, `write_file` is
-/// `{content, path}`.
 fn edit_path(args: &str) -> Option<String> {
     serde_json::from_str::<Json>(args)
         .ok()?
@@ -494,10 +454,7 @@ fn edit_path(args: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Classify a successful file edit by the tool's own contract: `edit_file`
-/// fails on a missing file or a missing match, so success always means the
-/// file existed and was modified. `write_file` is create-or-overwrite and
-/// stays `Unknown` without a before snapshot.
+/// `edit_file` fails on a missing file or match, so success means the file existed and changed; `write_file` creates or overwrites and stays `Unknown` without a before snapshot.
 fn file_change_kind_for_tool(tool: &str) -> FileChangeKind {
     match tool {
         "edit_file" => FileChangeKind::Modified,
@@ -505,10 +462,7 @@ fn file_change_kind_for_tool(tool: &str) -> FileChangeKind {
     }
 }
 
-/// Split a successful `edit_file` result into its unified diff and line
-/// counts. The result text is `edited` plus `changed lines:`, then a diff
-/// headed by `--- original` / `+++ updated` / `@@`. `write_file` results
-/// carry no diff, only `wrote N bytes to <path>`.
+/// `edit_file` results are `edited`, `changed lines:`, then a diff headed `--- original` / `+++ updated` / `@@`; `write_file` results carry no diff.
 fn edit_diff(tool: &str, text: &str) -> (Option<String>, Option<u64>, Option<u64>) {
     if tool != "edit_file" {
         return (None, None, None);
@@ -655,9 +609,7 @@ mod tests {
             ));
         }
 
-        // The exact shape a spent subscription writes into the session log. The
-        // reason sits under `payload.event`, but the walk is shape-tolerant so a
-        // record wrapped one level differently still matches.
+        // the reason sits under `payload.event`, but the walk is shape-tolerant so a record wrapped one level differently still matches.
         {
             let mut state = MuseNativeState::new("ab-test");
             open_run(&mut state);
@@ -746,8 +698,7 @@ mod tests {
 
     #[test]
     fn successful_edit_emits_a_file_change_with_diff() {
-        // call shape from cam 01a10ea0, result text from a real `edited`
-        // result, 2026-10-05.
+        // call shape and result text taken from a real `edited` result.
         let mut state = MuseNativeState::new("ab-test");
         open_run(&mut state);
         commit_call(

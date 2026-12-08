@@ -160,7 +160,7 @@ fn evaluate_rule(
             parent_id: record.parent_id.as_deref(),
             human_launched: crate::authorization::human_launched(record),
             chat_throttle_ms: record.chat_controls.throttle_ms,
-            throttle_interval_ms: record.throttle_interval_ms,
+            throttle_interval_ms: crate::delivery::policy_throttle_interval_ms(record)?,
             configured_inbox,
             any_turn_seen: crate::events::any_turn_seen(&record.events_path),
             queued,

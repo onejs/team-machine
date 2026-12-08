@@ -1,8 +1,5 @@
-//! Small blocking client for routing CLI commands through the local daemon.
-//!
-//! The daemon already owns the coordinator-side federation merge and request
-//! routing. CLI commands should use that surface when a session is not local,
-//! instead of reimplementing peer selection from disk.
+//! Small blocking client for routing CLI commands through the local daemon, which already owns the
+//! coordinator-side federation merge and request routing.
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -20,9 +17,8 @@ use crate::serve::loopback_reachable_addr;
 #[derive(Clone)]
 pub struct DaemonClient {
     base: String,
-    /// The loopback-reachable daemon address, kept so an unexpected response can
-    /// be diagnosed as a foreign process shadowing the port (vs. a real daemon
-    /// error) instead of surfacing the squatter's 404 as "session not found".
+    /// the loopback-reachable daemon address, kept so an unexpected response can be diagnosed as a foreign
+    /// process shadowing the port rather than surfacing the squatter's 404 as "session not found".
     addr: Option<SocketAddr>,
     token: Option<String>,
     actor_credentials: Option<(String, String)>,
@@ -59,8 +55,7 @@ impl DaemonClient {
         Self::from_serve_info(info)
     }
 
-    /// command output already has an absolute deadline. do not enter the
-    /// daemon's progress-based restart wait before making a bounded read.
+    /// command output already has an absolute deadline: skip the daemon's progress-based restart wait.
     pub(crate) fn load_without_waiting() -> Result<Self> {
         Self::from_serve_info(crate::serve::ServeInfo::load().context("no running daemon found")?)
     }
@@ -79,8 +74,6 @@ impl DaemonClient {
             _ => bail!("agent session has incomplete actor credentials"),
         };
         Ok(Self {
-            // Connect to the loopback-reachable address: `0.0.0.0` is a bind-only
-            // wildcard, not a connect target.
             base: format!("http://{addr}"),
             addr: Some(addr),
             token: info.token,
@@ -91,22 +84,17 @@ impl DaemonClient {
         })
     }
 
-    /// True when this client talks to the local daemon rather than the
-    /// coordinator's signed endpoint.
     pub(crate) fn is_local_daemon(&self) -> bool {
         self.addr.is_some()
     }
 
-    /// Use the paired coordinator when the target cannot resolve to a local
-    /// session. A short health probe chooses the route before any mutating
-    /// request, so an unreachable direct link can fall back to the local
-    /// daemon's cloud lane without risking two submissions.
+    /// use the paired coordinator when the target cannot resolve to a local session. a short health probe
+    /// chooses the route before any mutating request, so an unreachable direct link can fall back to the
+    /// local daemon's cloud lane without risking two submissions.
     pub fn load_for_session(session: &str) -> Result<Self> {
         Self::load_for_session_using(session, Self::load_fleet)
     }
 
-    /// Reads and route selection before a send or launch can wait for an
-    /// authenticated coordinator reconnect without repeating a mutation.
     pub(crate) fn load_for_session_with_reconnect(
         session: &str,
         timeout: Duration,
@@ -118,7 +106,6 @@ impl DaemonClient {
         session: &str,
         load_fleet: impl FnOnce() -> Result<Self>,
     ) -> Result<Self> {
-        // registered slugs need the fleet's live-holder lookup even with local history.
         if (crate::session_id::is_canonical(session)
             || crate::names::resolve_slug(session)?.is_none())
             && crate::session::resolve_local_id(session)
@@ -130,11 +117,9 @@ impl DaemonClient {
         load_fleet()
     }
 
-    /// Use the paired coordinator for fleet-wide reads on participant
-    /// machines. Coordinators have no `network.json` and stay on their local
-    /// daemon, which already owns every live peer socket. Route selection
-    /// already probed the coordinator, so an unreachable direct link can use
-    /// the local daemon's cloud lane when that transport is configured.
+    /// use the paired coordinator for fleet-wide reads on participant machines. coordinators have no
+    /// `network.json` and stay on their local daemon, which owns every live peer socket. an unreachable
+    /// direct link can use the local daemon's cloud lane when that transport is configured.
     pub fn load_fleet() -> Result<Self> {
         Self::load_fleet_with_timeout(None)
     }
@@ -162,18 +147,15 @@ impl DaemonClient {
         }
     }
 
-    /// Select the spawn route before submitting anything. When a participant's
-    /// coordinator link just dropped, give its authenticated reconnect the
-    /// same grace as a peer reconnect before using the local cloud route.
+    /// select the spawn route before submitting anything. when a participant's coordinator link just
+    /// dropped, give its authenticated reconnect the same grace as a peer reconnect.
     pub(crate) fn load_fleet_for_spawn(timeout: Option<Duration>) -> Result<Self> {
         Self::load_spawn_route(timeout, true)
     }
 
-    /// The coordinator itself for a prelaunch read that a participant's local
-    /// view cannot substitute (placement). A coordinator that is mid-restart
-    /// gets the same authenticated-reconnect grace as the spawn route, because
-    /// every main push restarts it for several seconds, but a coordinator that
-    /// stays unreachable is an error, never the local daemon's cloud lane.
+    /// the coordinator itself for a prelaunch read a participant's local view cannot substitute
+    /// (placement). a mid-restart coordinator gets the authenticated-reconnect grace, but one that stays
+    /// unreachable is an error, never the local daemon's cloud lane.
     pub(crate) fn load_coordinator_for_spawn(timeout: Option<Duration>) -> Result<Self> {
         Self::load_spawn_route(timeout, false)
     }
@@ -226,14 +208,13 @@ impl DaemonClient {
         }
     }
 
-    /// whether requests go to the paired coordinator rather than this machine's daemon.
     pub(crate) fn routes_through_coordinator(&self) -> bool {
         self.machine_credentials.is_some()
     }
 
-    /// Re-select only this client's paired coordinator route after a transport
-    /// loss. Keep its credentials and network authority; a local client stays
-    /// local, and a changed pairing cannot redirect an in-flight command.
+    /// re-select only this client's paired coordinator route after a transport loss, keeping its
+    /// credentials and network authority: a local client stays local and a changed pairing cannot redirect
+    /// an in-flight command.
     pub(crate) fn refresh_coordinator_route(&mut self, budget: Duration) -> Result<()> {
         let Some((_, network, _)) = self.machine_credentials.as_ref() else {
             return Ok(());
@@ -248,11 +229,9 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// Move a fleet read client that fell back to the local daemon onto the
-    /// paired coordinator once it answers. Only for reads, which repeat
-    /// safely: a fallback taken while the coordinator restarted kept a remote
-    /// exec asking a daemon that never held its session until the 40 minute
-    /// deadline (t-mvwgvyk6).
+    /// move a fleet read client that fell back to the local daemon onto the paired coordinator once it
+    /// answers. only for reads, which repeat safely: a fallback taken during a coordinator restart kept a
+    /// remote exec asking a daemon that never held its session.
     pub(crate) fn reselect_fallback_read_route(&mut self, budget: Duration) -> Result<()> {
         if self.machine_credentials.is_some() {
             return Ok(());
@@ -265,10 +244,9 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// use the one coordinator that serializes fleet graph mutations. unlike
-    /// [`Self::load_fleet`], this never falls back to the participant's local
-    /// daemon when the coordinator is unreachable: a local write could race a
-    /// move on another machine and create a cross-machine parent cycle.
+    /// use the one coordinator that serializes fleet graph mutations. unlike [`Self::load_fleet`], this
+    /// never falls back to the local daemon: a local write could race a move on another machine and
+    /// create a cross-machine parent cycle.
     pub fn load_coordinator() -> Result<Self> {
         let Some(network) = crate::federation::Network::load()? else {
             return Self::load();
@@ -300,10 +278,9 @@ impl DaemonClient {
         })
     }
 
-    /// Cache the coordinator's advertised LAN URLs from a paired
-    /// response. Only coordinator clients carry machine credentials, so a
-    /// local daemon's responses can never poison the cache. A cache
-    /// failure must never fail the op that carried the news.
+    /// cache the coordinator's advertised LAN URLs from a paired response. only coordinator clients carry
+    /// machine credentials, so a local daemon's responses can never poison the cache. a cache failure
+    /// must never fail the op that carried the news.
     fn note_coordinator_lan(&self, resp: &Response) {
         let Some((_, network, _)) = self.machine_credentials.as_ref() else {
             return;
@@ -325,11 +302,10 @@ impl DaemonClient {
         );
     }
 
-    /// send to the local daemon, riding out a supervised restart. A refused
-    /// connection sent nothing, so any request may wait for the daemon and go
-    /// again; a connection that dropped mid-request may have been handled, so
-    /// only reads and `idempotent` writes (the daemon dedupes those) repeat. A
-    /// daemon that is really down returns the original error at once.
+    /// send to the local daemon, riding out a supervised restart. a refused connection sent nothing, so
+    /// any request may wait and go again; a connection dropped mid-request may have been handled, so only
+    /// reads and `idempotent` writes (the daemon dedupes those) repeat. a daemon that is really down
+    /// returns the original error at once.
     fn send(
         &self,
         request: reqwest::blocking::RequestBuilder,
@@ -360,8 +336,7 @@ impl DaemonClient {
             Err(error) => error,
         };
         if self.addr.is_none() && error.is_connect() {
-            // a refused connection sent nothing, so any request may repeat;
-            // a deploy restart refuses for ~25s (measured 22:40:52 to 22:41:16Z)
+            // a refused connection sent nothing, so any request may repeat; a deploy restart refuses for ~25s.
             let deadline = started + request_timeout.min(Duration::from_secs(90));
             let mut last = error;
             while Instant::now() < deadline {
@@ -413,8 +388,6 @@ impl DaemonClient {
         decoded
     }
 
-    /// GET a binary body to `dest`. Used by `tm open` / `tm get` to hydrate a
-    /// peer-hosted file into the local library without buffering it twice.
     pub fn download_to_with_progress(
         &self,
         path: &str,
@@ -620,8 +593,8 @@ impl DaemonClient {
         self.decode_json(resp)
     }
 
-    /// [`Self::post_json`] for a write the daemon deduplicates, so a request
-    /// cut off by a restart may be sent again.
+    /// [`Self::post_json`] for a write the daemon deduplicates, so a request cut off by a restart may be
+    /// sent again.
     pub fn post_json_idempotent<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -658,9 +631,7 @@ impl DaemonClient {
         self.decode_json(resp)
     }
 
-    /// GET decoded JSON with a bounded wait. The daemon's backstop asks the
-    /// coordinator this way; the default 120s client timeout would stall a
-    /// sweep tick far past its usefulness.
+    /// GET decoded JSON with a bounded wait; the default 120s client timeout would stall a sweep tick.
     pub fn get_json_with_timeout<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -674,9 +645,8 @@ impl DaemonClient {
         self.decode_json(resp)
     }
 
-    /// The transcript waiter owns retries and can select another coordinator
-    /// route. Return a connection failure to it without spending its read
-    /// budget retrying the same address inside `send`.
+    /// the transcript waiter owns retries and can select another coordinator route: return a connection
+    /// failure to it without spending its read budget retrying the same address inside `send`.
     pub(crate) fn get_json_once_with_timeout<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -798,10 +768,9 @@ impl DaemonClient {
         })
     }
 
-    /// POST one named file as `multipart/form-data`, alongside plain text
-    /// fields. The body is assembled here rather than through reqwest's
-    /// `multipart` feature so the binary does not carry it for a single caller;
-    /// the boundary is random so it cannot collide with the file's bytes.
+    /// POST one named file as `multipart/form-data`, alongside plain text fields. assembled here rather
+    /// than through reqwest's `multipart` feature so the binary does not carry it for one caller; the
+    /// boundary is random so it cannot collide with the file's bytes.
     pub fn post_multipart_file<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -825,9 +794,7 @@ impl DaemonClient {
         );
         let mut body = Vec::with_capacity(bytes.len() + 512);
         for (name, value) in fields {
-            // a field name or value carrying CR/LF could inject extra parts.
-            // these are ours (a session id, a file name), so reject rather than
-            // silently rewrite.
+            // a field name or value carrying CR/LF could inject extra parts: reject rather than rewrite.
             if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
                 bail!("multipart field `{name}` contains a line break");
             }
@@ -892,9 +859,8 @@ impl DaemonClient {
             return anyhow::Error::new(error);
         }
         let message = daemon_plain_error(&body).unwrap_or(body);
-        // A non-success from the daemon port could be a genuine daemon error OR a
-        // foreign process shadowing the port. Check identity: if the port is held
-        // by a squatter, surface that (naming the holder) instead of its 404.
+        // a non-success from the daemon port could be a daemon error or a foreign process shadowing the port:
+        // if a squatter holds it, name the holder instead of surfacing its 404.
         if let Some(addr) = self.addr
             && let Some(diag) = crate::serve::shadow_diagnosis(addr)
         {
@@ -915,9 +881,8 @@ impl DaemonClient {
         format!("{}{}", self.base, path)
     }
 
-    /// This daemon's WebSocket URL for `path`, for the streaming surfaces that
-    /// are not REST. Only a local daemon is a sensible target: a paired
-    /// coordinator client authenticates per request rather than per socket.
+    /// this daemon's WebSocket URL for `path`, for streaming surfaces that are not REST. only a local
+    /// daemon is a sensible target: a paired coordinator client authenticates per request, not per socket.
     pub fn websocket_url(&self, path: &str) -> Result<String> {
         let mut url = reqwest::Url::parse(&self.base).context("parse daemon base URL")?;
         let scheme = match url.scheme() {
@@ -960,8 +925,6 @@ impl DaemonClient {
             );
         }
         if let Some((machine_id, pinned_network, keypair)) = &self.machine_credentials {
-            // fleet updates and artifact downloads can outlive a bearer rotation.
-            // reload its value without moving an existing client to another trust domain.
             let network = crate::federation::Network::load()?
                 .context("paired network was removed during this operation")?;
             if network.network_id != pinned_network.network_id
@@ -1003,8 +966,6 @@ pub(crate) fn coordinator_link_now() -> u64 {
         .as_nanos() as u64
 }
 
-/// The daemon answers API errors as `{"error": "..."}`; surface the message,
-/// not the JSON envelope.
 fn daemon_plain_error(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     let error = value.get("error")?;
@@ -1027,12 +988,10 @@ fn http_client() -> Result<Client> {
         .context("build daemon http client")
 }
 
-/// Process-wide client for the local daemon and the paired coordinator.
-/// Building a client walks the OS TLS trust store (about 250ms of CPU on a
-/// busy Mac), and the daemon itself loads a `DaemonClient` on request paths
-/// such as the messenger bridge's actor refresh, so every caller shares one
-/// instead of paying that per round trip. Timeouts stay per-request, and the
-/// client holds no other mutable state, so sharing is safe.
+/// process-wide client for the local daemon and the paired coordinator. building one walks the OS TLS
+/// trust store (about 250ms of CPU on a busy Mac) and the daemon loads a `DaemonClient` on request
+/// paths, so every caller shares one. timeouts stay per-request and the client holds no other mutable
+/// state.
 fn shared_http_client() -> Client {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     CLIENT
@@ -1040,11 +999,10 @@ fn shared_http_client() -> Client {
         .clone()
 }
 
-/// First reachable coordinator base URL: cached LAN URLs first (300ms
-/// each), then `coordinator_url` with the historical 2.5s budget. Shared
-/// by REST (`from_network`) and the attach WebSocket so every coordinator
-/// round trip uses one route decision per invocation. A malformed cached
-/// LAN entry is skipped; a malformed `coordinator_url` is a config error.
+/// first reachable coordinator base URL: cached LAN URLs first (300ms each), then `coordinator_url`
+/// with a 2.5s budget. shared by REST (`from_network`) and the attach WebSocket so every round trip
+/// uses one route decision. a malformed cached LAN entry is skipped; a malformed `coordinator_url` is
+/// a config error.
 pub fn coordinator_base(network: &crate::federation::Network) -> Result<String> {
     coordinator_base_with_timeout(network, None)
 }
@@ -1059,8 +1017,7 @@ fn coordinator_base_with_timeout(
     candidates.push(network.coordinator_url.clone());
     let tail = candidates.len().saturating_sub(1);
     let mut error = String::from("no coordinator route configured");
-    // a coordinator restart refuses connections for about 30s; keep probing
-    // through that window so callers never see it as an outage.
+    // a coordinator restart refuses connections for about 30s; keep probing through that window.
     let restart_grace = Duration::from_secs(if cfg!(test) { 0 } else { 45 });
     'attempt: loop {
         for (index, candidate) in candidates.iter().enumerate() {
@@ -1086,7 +1043,6 @@ fn coordinator_base_with_timeout(
             }
             match probe.get(format!("{base}/health")).timeout(budget).send() {
                 Ok(_) => return Ok(base),
-                // keep the transport cause (refusal, timeout, reset) for incident diagnosis.
                 Err(failed) => error = format!("{:#}", anyhow::Error::new(failed)),
             }
         }
@@ -1119,9 +1075,8 @@ fn normalize_coordinator_base(candidate: &str) -> Result<String> {
     Ok(base.as_str().trim_end_matches('/').to_string())
 }
 
-/// A plain 404 from a daemon. Right after a restart a daemon answers this for
-/// a peer's live session until peers project again, so a caller holding an id
-/// it just launched can treat it as not visible yet.
+/// a plain 404 from a daemon. right after a restart a daemon answers this for a peer's live session
+/// until peers project again, so a caller holding an id it just launched can treat it as not visible yet.
 #[derive(Debug)]
 pub struct DaemonNotFound(pub String);
 
@@ -1165,7 +1120,6 @@ pub(crate) fn daemon_rejected_before_write(error: &anyhow::Error) -> bool {
         && matches!(daemon_rejection_status(error), Some(401 | 403 | 422))
 }
 
-/// The daemon answered 503: a dependency such as the cloud sidecar is restarting.
 pub(crate) fn service_unavailable(error: &anyhow::Error) -> bool {
     use crate::fleet::FleetErrorCode as Code;
     error
@@ -1188,8 +1142,6 @@ pub(crate) fn missing_route_policy(error: &anyhow::Error, method: &str, path: &s
     })
 }
 
-/// HTTP status of a daemon rejection. 422 is the peer's settled answer.
-/// A gateway status leaves the launch unknown.
 pub(crate) fn daemon_rejection_status(error: &anyhow::Error) -> Option<u16> {
     if error.downcast_ref::<DaemonNotFound>().is_some() {
         return Some(StatusCode::NOT_FOUND.as_u16());
@@ -1327,11 +1279,9 @@ pub fn session_path(session: &str, suffix: &str) -> String {
     }
 }
 
-/// Post one message into a session through the daemon. The daemon is the
-/// single safe-send decision point (it is what knows whether human input is
-/// pending), so every caller that delivers text — `tm send`, and the wake a
-/// finished `tm wait` job delivers — goes through here rather than reaching
-/// for the control socket directly.
+/// post one message into a session through the daemon, the single safe-send decision point (it knows
+/// whether human input is pending). every caller that delivers text, including the wake a finished
+/// `tm wait` job delivers, goes through here rather than the control socket.
 #[allow(clippy::too_many_arguments)]
 pub fn post_send(
     session: &str,
@@ -1356,7 +1306,6 @@ pub fn post_send(
     )
 }
 
-// this marker proves that no mutating HTTP request was attempted.
 #[derive(Debug)]
 pub(crate) struct SendNotDispatched;
 
@@ -1368,8 +1317,8 @@ impl std::fmt::Display for SendNotDispatched {
 
 impl std::error::Error for SendNotDispatched {}
 
-/// The send request failed after it may have reached the recipient's daemon,
-/// so whether the words landed is unknown. Carries the whole receipt line.
+/// the send failed after it may have reached the recipient's daemon, so whether the words landed is
+/// unknown. carries the whole receipt line.
 #[derive(Debug)]
 pub(crate) struct SendUnconfirmed(String);
 
@@ -1396,7 +1345,6 @@ pub(crate) fn post_send_before_dispatch(
     let not_delivered = crate::delivery::SendOutcome::NotDelivered.label();
     ensure_local_session_machine(session, machine)
         .with_context(|| format!("{not_delivered} to {session}"))?;
-    // registration belongs to the sending host before the daemon relays to peers.
     let client = if source_session
         .and_then(crate::service_sender::registration_name)
         .is_some()
@@ -1410,7 +1358,6 @@ pub(crate) fn post_send_before_dispatch(
     before_dispatch()
         .context(SendNotDispatched)
         .with_context(|| format!("{not_delivered} to {session}"))?;
-    // only an agent's non-urgent send is deduplicated by the daemon
     let deduplicated =
         source_session.is_some() && priority != crate::delivery::SendPriority::Urgent;
     let post = if deduplicated {
@@ -1439,7 +1386,6 @@ pub(crate) fn post_send_before_dispatch(
                  a canonical session ID you already know instead of the slug"
             ));
         }
-        // a 4xx is the daemon's settled refusal; anything else may have landed.
         if daemon_rejection_status(&error)
             .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 408 | 429))
         {
@@ -1447,9 +1393,8 @@ pub(crate) fn post_send_before_dispatch(
                 "{not_delivered} to {session}: its daemon refused it"
             ));
         }
-        // the target daemon claims an agent's (sender, recipient, words)
-        // for recent_sends::WINDOW_MS and releases the claim when delivery
-        // fails, so re-running the same send is the safe retry.
+        // the target daemon claims an agent's (sender, recipient, words) for recent_sends::WINDOW_MS and
+        // releases the claim when delivery fails, so re-running the same send is the safe retry.
         let next = if deduplicated {
             format!(
                 "re-run the same tm send within {} minutes; a copy that already landed is \
@@ -1469,11 +1414,10 @@ pub(crate) fn post_send_before_dispatch(
     })
 }
 
-/// The cold-target rule for text that does not pass through the daemon's
-/// send path as the agent: `tm session answer` and `tm session command` (the wrapper socket)
-/// and a scheduled `tm session wake --in` (delivered later by a service). `delay_ms`
-/// is how long until the text lands. Only an agent session's own call is
-/// checked, the same split the daemon draws with `SendOrigin`.
+/// the cold-target rule for text that does not pass through the daemon's send path as the agent:
+/// `tm session answer`, `tm session command` and a scheduled `tm session wake --in`. `delay_ms` is how
+/// long until the text lands. only an agent session's own call is checked, as the daemon does with
+/// `SendOrigin`.
 pub fn ensure_warm_target(session: &str, delay_ms: u64, wake_cold: bool) -> Result<()> {
     if wake_cold || crate::authorization::current_session().is_none() {
         return Ok(());
@@ -1498,8 +1442,8 @@ pub fn get_session_view(session: &str, machine: Option<&str>) -> Result<Value> {
     get_session_view_with_client(&client, session, machine)
 }
 
-/// Resolve a session reference (id, prefix, alias, or slug) to a SessionRecord.
-/// An ended local record can still share a bare name with a live peer.
+/// resolve a session reference (id, prefix, alias, or slug) to a SessionRecord. an ended local record
+/// can still share a bare name with a live peer.
 pub fn resolve_session_record(session: &str) -> Result<crate::session::SessionRecord> {
     let resolved = crate::session::resolve_id(session)?;
     let client = match crate::session::load_record(&resolved) {
@@ -1531,11 +1475,9 @@ pub fn get_session_view_with_client(
     Ok(view)
 }
 
-/// Same read with a caller bound instead of the client's 120s default. Remote
-/// resume and its readiness wait use this: the coordinator retries a stalled
-/// SessionView through about 31s internally, so an unbounded read parks a
-/// caller silently past the point where the wait loop or the resume itself
-/// has already given up.
+/// same read with a caller bound instead of the 120s default. the coordinator retries a stalled
+/// SessionView for about 31s internally, so an unbounded read parks a caller past the point where its
+/// wait loop or resume has given up.
 pub fn get_session_view_with_client_and_timeout(
     client: &DaemonClient,
     session: &str,
@@ -1547,8 +1489,6 @@ pub fn get_session_view_with_client_and_timeout(
     Ok(view)
 }
 
-/// canonical controls resolve and authorize at the owner; unresolved names
-/// and explicit machine assertions still require their verified view.
 pub(crate) fn ensure_session_machine_with_client(
     client: &DaemonClient,
     session: &str,
@@ -1560,9 +1500,8 @@ pub(crate) fn ensure_session_machine_with_client(
     Ok(())
 }
 
-/// The daemon's typed error for one session read, when the failure carries a
-/// fleet envelope as opposed to a transport or config failure with no route
-/// decision in it.
+/// the daemon's typed error for one session read, when the failure carries a fleet envelope rather
+/// than a transport or config failure.
 pub fn fleet_error_code(error: &anyhow::Error) -> Option<crate::fleet::FleetErrorCode> {
     error
         .chain()
@@ -1570,8 +1509,8 @@ pub fn fleet_error_code(error: &anyhow::Error) -> Option<crate::fleet::FleetErro
         .map(|fleet| fleet.code)
 }
 
-/// add neutral context after a local lookup failed without obscuring a typed
-/// unavailable authority or claiming that a failed daemon operation proved absence.
+/// add neutral context after a local lookup failed, without obscuring a typed unavailable authority
+/// or claiming that a failed daemon operation proved absence.
 pub(crate) fn session_lookup_context<T>(
     result: Result<T>,
     session: &str,
@@ -1580,8 +1519,6 @@ pub(crate) fn session_lookup_context<T>(
     result.map_err(|error| session_lookup_error(error, session, local_error))
 }
 
-/// [`session_lookup_context`] for a daemon error a caller already holds, such
-/// as one it inspects before falling back to a native archive.
 pub(crate) fn session_lookup_error(
     error: anyhow::Error,
     session: &str,
@@ -1607,12 +1544,10 @@ pub(crate) fn session_lookup_error(
     error.context(context)
 }
 
-/// True when the daemon positively reports the session's remote authority is
-/// known but unavailable: no route, a down sidecar or writer, a missed
-/// deadline, or a cloud command still pending, failed, or expired. Only a
-/// confirmed `UnknownTarget` (or a transport error with no envelope at all)
-/// may fall back to requester-local state; anything else must surface the
-/// original error with its command id, outcome, and route detail intact.
+/// true when the daemon positively reports the session's remote authority is known but unavailable
+/// (no route, down sidecar or writer, missed deadline, cloud command pending, failed or expired).
+/// only a confirmed `UnknownTarget` (or a transport error with no envelope) may fall back to
+/// requester-local state; anything else surfaces the original error intact.
 pub fn remote_authority_unavailable(error: &anyhow::Error) -> bool {
     match fleet_error_code(error) {
         None => owner_busy_refusal(error),
@@ -1633,9 +1568,8 @@ pub(crate) fn remote_or_local_archive<T>(
     })
 }
 
-/// the owner answered 503 `owner busy` (view or in-flight admission cap). It
-/// is a live owner shedding load, not a miss: the requester must surface the
-/// busy reply instead of falling back to a stale or absent local copy.
+/// the owner answered 503 `owner busy`: a live owner shedding load, not a miss, so the requester must
+/// surface the busy reply instead of falling back to a stale or absent local copy.
 pub(crate) fn owner_busy_refusal(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<DaemonHttpError>().is_some_and(|http| {
@@ -1644,20 +1578,13 @@ pub(crate) fn owner_busy_refusal(error: &anyhow::Error) -> bool {
     })
 }
 
-/// true when a failed transcript page read is worth one more identical read
-/// from the same cursor: the owner may still be alive and the read has no
-/// side effects. covers a client-side read timeout with budget left, a typed
-/// cloud-lane deadline, the coordinator's federation-lane transport
-/// diagnostics after its own retries (`peer_data_request` /
-/// `route_remote_data_request` in `serve.rs`, surfaced as a plain 503
-/// `remote Transcript read failed: ...` because `ApiError` carries no fleet
-/// envelope), and an owner-side rotation in progress, which settles while the
-/// waiter resumes the same cursor. anything else (auth refusals, malformed
-/// bodies, protocol errors, truncation, a wrong owner) stays terminal, so a
-/// refusal never spins into a verdict it never earned.
+/// true when a failed transcript page read is worth one more identical read from the same cursor (the
+/// owner may be alive and the read has no side effects): a client-side timeout with budget left, a
+/// typed cloud-lane deadline, the coordinator's federation-lane transport diagnostics after its own
+/// retries (surfaced as a plain 503 `remote Transcript read failed: ...` since `ApiError` carries no
+/// fleet envelope), and an owner-side rotation in progress. anything else stays terminal, so a refusal
+/// never spins into a verdict it never earned.
 pub fn is_retryable_transcript_read_error(error: &anyhow::Error) -> bool {
-    // a live owner shedding load (in-flight or view cap) is not a lost route.
-    // the waited command is still running; resume the same cursor.
     if owner_busy_refusal(error) {
         return true;
     }
@@ -1668,8 +1595,8 @@ pub fn is_retryable_transcript_read_error(error: &anyhow::Error) -> bool {
         .chain()
         .find_map(|cause| cause.downcast_ref::<DaemonHttpError>())
     {
-        // the caller's own daemon could not resolve its authority for a moment
-        // (configuration mid-edit); the bearer is fine and the read resumes.
+        // the caller's own daemon could not resolve its authority for a moment (configuration mid-edit); the
+        // bearer is fine and the read resumes.
         if http.status == StatusCode::SERVICE_UNAVAILABLE
             && http.message == crate::authorization::AUTHORITY_UNAVAILABLE_REPLY
         {
@@ -1709,9 +1636,6 @@ pub(crate) fn stop_request_error(
     session_lookup_error(error, session, Some(local_error))
 }
 
-/// federation lifecycle errors use plain 502 replies. only link loss and a
-/// missed acknowledgement permit another idempotent stop; owner refusals stay
-/// terminal even when their text mentions a network failure.
 pub(crate) fn is_retryable_stop_transport_error(error: &anyhow::Error) -> bool {
     if let Some(code) = fleet_error_code(error) {
         return matches!(
@@ -1762,21 +1686,17 @@ pub fn ensure_machine(view: &Value, machine: Option<&str>) -> Result<()> {
     if actual == Some(expected) {
         return Ok(());
     }
-    // Resolve label/alias to a machine id so `--machine alpha-24` works even
-    // though the record stores `mc-demo00000004`.
     if let Ok(Some(id)) = resolve_machine_id(expected)
         && actual == Some(&id)
     {
         return Ok(());
     }
-    // Resolve the actual machine id to a label for a readable error.
     let actual_label = actual
         .and_then(label_for_machine_id)
         .unwrap_or_else(|| actual.unwrap_or("(unknown)").to_string());
     bail!("session belongs to machine {actual_label}, not {expected}",)
 }
 
-/// Look up the human label for a machine id (local or peer).
 pub(crate) fn label_for_machine_id(id: &str) -> Option<String> {
     if let Ok(m) = crate::machine::Machine::load_or_init()
         && m.id() == id
@@ -1791,9 +1711,8 @@ pub(crate) fn label_for_machine_id(id: &str) -> Option<String> {
     None
 }
 
-/// Resolve a human reference (label, hostname, alias, or machine id) to a
-/// concrete federated machine id. Checks the local machine first, then
-/// paired peers. Returns `Ok(None)` when nothing matches.
+/// resolve a human reference (label, hostname, alias, or machine id) to a federated machine id,
+/// checking the local machine first, then paired peers. `Ok(None)` when nothing matches.
 pub(crate) fn resolve_machine_id(query: &str) -> Result<Option<String>> {
     resolve_machine_id_with_timeout(query, None)
 }
@@ -1805,8 +1724,6 @@ pub(crate) fn resolve_machine_id_with_timeout(
     resolve_machine_id_using(query, timeout, DaemonClient::load_fleet_with_timeout, false)
 }
 
-/// machine-name resolution precedes launch admission, so it needs the same
-/// authenticated reconnect grace as the launch itself.
 pub(crate) fn resolve_machine_id_for_spawn(
     query: &str,
     timeout: Option<Duration>,
@@ -1827,12 +1744,10 @@ fn resolve_machine_id_using(
     }
     let ql = q.to_ascii_lowercase();
 
-    // 1. Exact machine id — already resolved.
     if q.starts_with("mc-") {
         return Ok(Some(q.to_string()));
     }
 
-    // 2. Local machine.
     if let Ok(m) = crate::machine::Machine::load_or_init() {
         if q == m.id()
             || ql == m.label().to_ascii_lowercase()
@@ -1845,10 +1760,9 @@ fn resolve_machine_id_using(
         }
     }
 
-    // 3. Paired peers, configured/learned labels, then coordinator-projected
-    // fleet machines (case-insensitive). A participant's local peer registry
-    // contains only its coordinator, so sibling labels used to require a live
-    // projection row. durable labels name a known member without that row.
+    // paired peers, configured/learned labels, then coordinator-projected fleet machines (case-insensitive).
+    // a participant's peer registry holds only its coordinator, so durable labels name a known member
+    // without a projection row.
     let mut hits: Vec<(String, String)> = Vec::new(); // (id, label)
     for peer in crate::federation::PeerRecord::load_all().unwrap_or_default() {
         if peer.label.to_ascii_lowercase() == ql || peer.machine_id == q {
@@ -1869,8 +1783,6 @@ fn resolve_machine_id_using(
                 crate::commands::list::known_machines_with_timeout(&client, timeout)
             }
         });
-        // bounded callers must not turn a failed read into an unresolved label
-        // and then submit a launch after its deadline.
         let machines = if timeout.is_some() {
             machines?
         } else {
@@ -1889,8 +1801,6 @@ fn resolve_machine_id_using(
         }
     }
     if hits.is_empty() {
-        // a short unique fragment is convenient in a shell, for example `64`
-        // for `primary-64`. never choose from an ambiguous fragment.
         if let Ok(machine) = crate::machine::Machine::load_or_init()
             && (machine.id().to_ascii_lowercase().contains(&ql)
                 || machine.label().to_ascii_lowercase().contains(&ql)
@@ -1931,9 +1841,8 @@ pub(crate) struct MachineSessionsQuery<'a> {
     pub machine_id: &'a str,
     pub ended: bool,
     pub recent_exited: usize,
-    /// Only fill `recent_exited` from sessions that stopped at or after this,
-    /// so the owner scans the archives inside the window instead of sorting
-    /// every archive it has ever written.
+    /// only fill `recent_exited` from sessions that stopped at or after this, so the owner scans the
+    /// archives inside the window instead of sorting every archive.
     pub recent_exited_since_ms: Option<u64>,
     pub kind: &'a str,
     pub since_ms: Option<u64>,
@@ -2103,8 +2012,6 @@ mod tests {
                 coordinator_lan_urls: Vec::new(),
             };
             network.persist().expect("persist original network");
-            // `from_base`, not `from_network`: this test signs requests, it
-            // must not probe the network.
             let client =
                 DaemonClient::from_base("http://127.0.0.1:7777", &network).expect("paired client");
             let machine = crate::machine::Machine::load_or_init().expect("machine");
@@ -2179,10 +2086,8 @@ mod tests {
             assert_eq!(response.status(), reqwest::StatusCode::FOUND);
             server.join().expect("server thread");
             thread::sleep(Duration::from_millis(50));
-            // Any process can connect to a listening loopback port, and something on
-            // this fleet and on the CI runner sweeps the ephemeral range, so "nobody
-            // connected" is not the property under test. What matters is that
-            // nothing asked for the redirect target.
+            // anything can connect to a listening loopback port (an ephemeral-port sweep), so "nobody connected"
+            // is not the property under test: nothing may ask for the redirect target.
             loop {
                 match target.accept() {
                     Ok((stream, _)) => {
@@ -2221,8 +2126,6 @@ mod tests {
                     super::remote_authority_unavailable(&error),
                     "{code:?} must not fall back to requester-local state"
                 );
-                // the outcome must survive one layer of context, which is how the
-                // CLI wraps daemon errors on the way out.
                 let wrapped = error.context("read peer session");
                 assert!(super::remote_authority_unavailable(&wrapped));
             }

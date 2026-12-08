@@ -51,7 +51,7 @@ type LiveZeroHostProps = {
 
 let loadedLive: LiveZeroModule | undefined
 let loadLivePromise: Promise<LiveZeroModule> | undefined
-let preparingIOSZero: Promise<void> | undefined
+let preparingNativeZero: Promise<void> | undefined
 const pendingMutationErrorListeners = new Map<(error: MutationError) => void, (() => void) | undefined>()
 
 function attachPendingListeners(mod: LiveZeroModule) {
@@ -82,8 +82,15 @@ export function prepareLiveZero() {
 }
 
 export function prepareIOSZero() {
-  if (preparingIOSZero || fixtureRowsEnabled()) return
-  preparingIOSZero = loadZeroLive().then((mod) => mod.prepareIOSZero()).catch((error) => {
+  if (preparingNativeZero || fixtureRowsEnabled()) return
+  preparingNativeZero = loadZeroLive().then((mod) => mod.prepareIOSZero()).catch((error) => {
+    console.error('[team-machine] Zero startup preparation failed', error)
+  })
+}
+
+export function prepareMacZero() {
+  if (preparingNativeZero || frozenDemo || demoFixtureEnabled() || fixtureRowsEnabled()) return
+  preparingNativeZero = loadZeroLive().then((mod) => mod.prepareMacZero()).catch((error) => {
     console.error('[team-machine] Zero startup preparation failed', error)
   })
 }
@@ -289,7 +296,7 @@ export const ProvideZero = memo(function ProvideZero({ children }: { children: R
   const [connectionState, setConnectionState] =
     useState<LiveModule.LiveConnectionState>(DISCONNECTED_STATE)
   const [launchSignal] = useState(launchSplashSignal)
-  const [starting, setStarting] = useState(() => !!(launchSignal || preparingIOSZero) && !inert && !liveRuntime)
+  const [starting, setStarting] = useState(() => !!(launchSignal || preparingNativeZero) && !inert && !liveRuntime)
   const onRuntime = useCallback((runtime: LiveModule.LiveZeroRuntime | null) => {
     setLiveRuntime(runtime)
     setStarting(false)
@@ -297,24 +304,28 @@ export const ProvideZero = memo(function ProvideZero({ children }: { children: R
 
   useEffect(() => {
     if (!starting) return
-    if (launchSignal) {
-      const release = () => setStarting(false)
-      if (launchSignal.aborted) release()
-      else launchSignal.addEventListener('abort', release, { once: true })
-      return () => launchSignal.removeEventListener('abort', release)
-    }
     let cancelled = false
-    const timer = setTimeout(() => setStarting(false), 200)
-    void preparingIOSZero?.then(() => {
+    const onAbort = () => setStarting(false)
+    if (launchSignal) {
+      if (launchSignal.aborted) {
+        setStarting(false)
+        return
+      }
+      launchSignal.addEventListener('abort', onAbort, { once: true })
+    }
+    const timer = launchSignal ? undefined : setTimeout(() => setStarting(false), 200)
+    void preparingNativeZero?.then(() => {
       if (cancelled) return
       const runtime = loadedLive?.readStartupRuntime()
       if (!runtime) return
       setLiveRuntime((current) => current ?? runtime)
       setStarting(false)
+      if (launchSignal) setTimeout(() => {}, 0)
     })
     return () => {
       cancelled = true
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
+      launchSignal?.removeEventListener('abort', onAbort)
     }
   }, [launchSignal, starting])
 

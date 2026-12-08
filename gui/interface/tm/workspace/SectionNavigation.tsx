@@ -1,5 +1,5 @@
-import { createElement } from 'react'
-import { style, useRouter, useTabs } from 'one'
+import { createElement, useLayoutEffect, useRef } from 'react'
+import { style, useReducedMotion, useRouter } from 'one'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
 import { useFeed } from '~/features/tm/feed/useFeed'
@@ -12,7 +12,8 @@ import { RETRO_BAR_TEXT, RETRO_TAB_ACTIVE, RETRO_TAB_IDLE } from '~/interface/sk
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { column, compactOnly, fill, row } from '~/interface/layout'
 import { feedNeedsYou } from '../feedPip'
-import { workspaceSections, workspaceTabRoutes, type ShellTab } from './sections'
+import { useShownSection, workspaceSections, type ShellTab } from './sections'
+import type { Animatable } from './sidebarGlide'
 
 const sectionStripWrap = style(column, {
   position: 'relative',
@@ -22,6 +23,7 @@ const sectionStripWrap = style(column, {
 })
 
 const sectionStripTrack = style(row, {
+  position: 'relative',
   height: 34,
   borderRadius: 999,
   padding: 3,
@@ -44,14 +46,49 @@ const sectionStripButton = style(row, fill, {
   },
 })
 
-const activeSectionStripButton = style(sectionStripButton, {
-  backgroundColor: {
-    default: 'light-dark(#ffffff, rgba(255, 255, 255, 0.16))',
-    hover: 'light-dark(#ffffff, rgba(255, 255, 255, 0.19))',
-    active: 'light-dark(rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.22))',
-  },
+// the chosen section sits on the pill, which glides beneath the buttons
+const activeSectionStripButton = style(sectionStripButton, { backgroundColor: 'transparent' })
+
+const SECTION_COUNT = workspaceSections.length
+const sectionPill = style({
+  position: 'absolute',
+  top: 4,
+  left: 3,
+  height: 26,
+  width: `calc((100% - ${6 + 2 * (SECTION_COUNT - 1)}px) / ${SECTION_COUNT})`,
+  borderRadius: 999,
+  backgroundColor: 'light-dark(#ffffff, rgba(255, 255, 255, 0.16))',
   boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
+  pointerEvents: 'none',
 })
+
+// every section's sidebar draws its own strip; they share the pill's travel, so the
+// strip a switch reveals carries the glide on from where the last one left it
+const PILL_GLIDE_MS = 220
+let pillGlide: { from: number; to: number; start: number } | null = null
+const pillAt = (now: number) => {
+  if (!pillGlide) return null
+  const t = Math.min(1, (now - pillGlide.start) / PILL_GLIDE_MS)
+  return pillGlide.from + (pillGlide.to - pillGlide.from) * (1 - (1 - t) ** 3)
+}
+const pillTransform = (index: number) => `translateX(calc(${index} * (100% + 2px)))`
+
+function SectionPill({ index }: { index: number }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const reducedMotion = useReducedMotion()
+  useLayoutEffect(() => {
+    const now = performance.now()
+    const from = pillAt(now) ?? index
+    pillGlide = { from, to: index, start: now }
+    if (reducedMotion || Math.abs(from - index) < 0.01 || !ref.current) return
+    const glide = (ref.current as Animatable).animate(
+      [{ transform: pillTransform(from) }, { transform: pillTransform(index) }],
+      { duration: PILL_GLIDE_MS, easing: 'cubic-bezier(0.33, 1, 0.68, 1)' },
+    )
+    return () => glide.cancel()
+  }, [index, reducedMotion])
+  return <div ref={ref} {...sectionPill} style={{ transform: pillTransform(index) }} />
+}
 
 const sectionStripDot = style(column, {
   position: 'absolute',
@@ -67,15 +104,18 @@ const sectionStripDot = style(column, {
 // the phone's floating tab bar, drawn by the app on the web where One draws plain
 // text tabs: icons on glass with the selected tab in a soft capsule, shown only
 // in a compact window, where the bar replaces the sidebar's section strip
-export function WebTabBar({ tab, onSelect }: { tab: ShellTab; onSelect(tab: ShellTab): void }) {
-  const { screens } = useTabs()
+export function WebTabBar({ tab: routeTab, onSelect }: { tab: ShellTab; onSelect(tab: ShellTab): void }) {
+  const tab = useShownSection(routeTab)
+  const { entries } = useFeed()
+  const cleared = useFeedCleared()
+  const feedBadge = feedNeedsYou(entries, cleared).length
   const router = useRouter()
   const skinId = useAppSkinId()
   const isChrome = skinId === 'chrome'
   const retro = skinId === 'retro'
   // retro and hardware sit their tabs on a solid strip, edge to edge, as on the iPhone
   const solidBar = retro || skinId === 'hardware'
-  const badgeOf = (id: ShellTab) => tabBadge(screens.find(({ name }) => name === workspaceTabRoutes[id].name)?.options.tabBarBadge)
+  const badgeOf = (id: ShellTab) => (id === 'feed' && feedBadge > 0 ? tabBadge(feedBadge) : '')
   const items = (
     <>
       {workspaceSections.map(({ id, label, icon: Icon }) => {
@@ -166,18 +206,19 @@ const webTabBadge = style({
   fontVariantNumeric: 'tabular-nums',
 })
 
-export function SectionStrip({ tab, compact = false, onSelect }: {
+export function SectionStrip({ tab: routeTab, compact = false, onSelect }: {
   tab: ShellTab
   compact?: boolean
   onSelect(tab: ShellTab): void
 }) {
+  const tab = useShownSection(routeTab)
   const { entries } = useFeed()
   const cleared = useFeedCleared()
   const needsYouCount = feedNeedsYou(entries, cleared).length
   const skinId = useAppSkinId()
   const isChrome = skinId === 'chrome'
   const retro = skinId === 'retro'
-  const buttons = workspaceSections.map(({ id: entry, label, icon: Icon }) => {
+  const buttons = workspaceSections.map(({ id: entry, label, icon: Icon }, index) => {
     const active = tab === entry
     const iconColor = retro ? (active ? '#8bccff' : RETRO_BAR_TEXT) : active ? (isChrome ? CHROME_ACID : 'color12') : 'color10'
     return (
@@ -195,9 +236,24 @@ export function SectionStrip({ tab, compact = false, onSelect }: {
         nativeButton={false}
         render={createElement('div', { title: label })}
         role="tab"
+        tabIndex={active ? 0 : -1}
         aria-label={label}
         aria-selected={active}
         data-testid={`shell-tab-${entry}`}
+        onKeyDown={(event) => {
+          let nextIndex = -1
+          if (event.key === 'ArrowRight') nextIndex = (index + 1) % workspaceSections.length
+          else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + workspaceSections.length) % workspaceSections.length
+          else if (event.key === 'Home') nextIndex = 0
+          else if (event.key === 'End') nextIndex = workspaceSections.length - 1
+          if (nextIndex < 0) return
+          event.preventDefault()
+          const next = workspaceSections[nextIndex]!
+          onSelect(next.id)
+          const container = event.currentTarget.parentElement
+          const target = container?.querySelector(`[data-testid="shell-tab-${next.id}"]`) as HTMLElement | null
+          target?.focus?.()
+        }}
         onClick={() => onSelect(entry)}
       >
         <Icon size={15} color={iconColor} />
@@ -222,6 +278,7 @@ export function SectionStrip({ tab, compact = false, onSelect }: {
         </ChromeDockShell>
       ) : (
         <Skinned skin="retro.tabs" {...sectionStripTrack} style={retro ? { borderRadius: 5 } : undefined} role="tablist" aria-label="Workspace sections">
+          {retro ? null : <SectionPill index={workspaceSections.findIndex(({ id }) => id === tab)} />}
           {buttons}
         </Skinned>
       )}

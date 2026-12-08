@@ -16,7 +16,6 @@ const card = style(column, {
   padding: '10px 12px',
   borderRadius: 'var(--c-radius-4)',
   backgroundColor: 'var(--color2)',
-  border: '1px solid var(--color4)',
 })
 const tightGroup = style(column, { gap: 'var(--c-space-1-5)' })
 const spread = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 'var(--c-space-2)' })
@@ -30,16 +29,14 @@ const input = style({
   padding: '0 8px',
   font: 'inherit',
   color: 'var(--color12)',
-  backgroundColor: 'transparent',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color5)',
+  backgroundColor: 'var(--color4)',
+  borderWidth: 0,
   borderRadius: 6,
 })
 const stepperBox = style(row, {
   alignItems: 'center',
   borderRadius: 8,
-  border: '1px solid var(--color5)',
+  backgroundColor: 'var(--color4)',
   overflow: 'hidden',
 })
 const stepperBtn = style(row, {
@@ -118,8 +115,8 @@ export function TaskSlotsSheet({ open, onOpenTask, onOpenSession, ...props }: Ta
                   <div {...row} style={{ alignItems: 'center', gap: 10 }}>
                     <span {...caption} style={{ fontVariantNumeric: 'tabular-nums' }}>{workers}</span>
                     <div {...stepperBox}>
-                      <div {...stepperBtn} role="button" aria-label="Decrease workers" onClick={() => setWorkers(Math.max(1, workers - 1))}>−</div>
-                      <div {...stepperBtn} role="button" aria-label="Increase workers" onClick={() => setWorkers(Math.min(16, workers + 1))}>+</div>
+                      <UI.Button {...stepperBtn} aria-label="Decrease workers" onClick={() => setWorkers(Math.max(1, workers - 1))}>−</UI.Button>
+                      <UI.Button {...stepperBtn} aria-label="Increase workers" onClick={() => setWorkers(Math.min(16, workers + 1))}>+</UI.Button>
                     </div>
                   </div>
                 </div>
@@ -140,7 +137,19 @@ export function TaskSlotsSheet({ open, onOpenTask, onOpenSession, ...props }: Ta
         </div>
 
         <div {...card}>
-          <div {...disclosureBtn} role="button" aria-expanded={machinesOpen} onClick={() => setMachinesOpen((v) => !v)}>
+          <div
+            {...disclosureBtn}
+            role="button"
+            tabIndex={0}
+            aria-expanded={machinesOpen}
+            onClick={() => setMachinesOpen((v) => !v)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                setMachinesOpen((v) => !v)
+              }
+            }}
+          >
             <span {...rowLabel}>Machines & scheduler</span>
             <div {...row} style={{ alignItems: 'center', gap: 4 }}>
               <span {...caption}>{onlineMachineCount} online</span>
@@ -170,7 +179,19 @@ export function TaskSlotsSheet({ open, onOpenTask, onOpenSession, ...props }: Ta
             </div>
           ) : null}
 
-          <div {...disclosureBtn} role="button" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((v) => !v)}>
+          <div
+            {...disclosureBtn}
+            role="button"
+            tabIndex={0}
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                setAdvancedOpen((v) => !v)
+              }
+            }}
+          >
             <span {...rowLabel}>Permissions & workflow</span>
             <div {...row} style={{ alignItems: 'center', gap: 4 }}>
               <span {...caption}>{permissionsSummary}</span>

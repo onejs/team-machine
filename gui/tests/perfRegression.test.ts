@@ -23,12 +23,17 @@ import { buildSessionChatSegments } from '~/interface/tm/mobile/sessionFeedModel
 // hard assertions enforce exact work/byte/render-stability ceilings that never
 // flake across hardware; a lightweight calibration loop normalizes timing.
 
+function cpuElapsedMs(start: NodeJS.CpuUsage): number {
+  const delta = process.cpuUsage(start)
+  return (delta.user + delta.system) / 1000
+}
+
 function calibrateCpuMs(): number {
-  const start = performance.now()
+  const start = process.cpuUsage()
   let acc = 0
   for (let i = 0; i < 120_000; i++) acc = (acc + ((i * 2654435761) >>> 0)) | 0
   if (acc === -1) console.log(acc)
-  return Math.max(0.25, performance.now() - start)
+  return Math.max(0.25, cpuElapsedMs(start))
 }
 
 function makeRealisticFleet(count = 120) {
@@ -116,11 +121,11 @@ test('perf guard: 120-session Chats board incremental updates stay localized and
   const cpuUnit = calibrateCpuMs()
   const { now, machines, projects, worktrees, sessions } = makeRealisticFleet(120)
 
-  const t0 = performance.now()
+  const t0 = process.cpuUsage()
   const cards = buildOverview(sessions, projects, worktrees, machines, 'created', [], {}, 'live')
   const { active: liveCards } = partitionOverviewCards(cards)
   const itemsBefore = groupedOverviewItems(liveCards, new Set())
-  const buildMs = performance.now() - t0
+  const buildMs = cpuElapsedMs(t0)
 
   expect(itemsBefore.length).toBeGreaterThan(80)
 
@@ -131,7 +136,7 @@ test('perf guard: 120-session Chats board incremental updates stay localized and
     last_agent_message_ts_ms: now + 5000,
     latest_summary_headline: 'Streaming next update on agent-5',
   }
-  const t1 = performance.now()
+  const t1 = process.cpuUsage()
   let changedCards = 0
   const nextCards: OverviewCard[] = liveCards.map((card) => {
     const row = card.sessionId === updatedSession.id ? updatedSession : card.session
@@ -140,7 +145,7 @@ test('perf guard: 120-session Chats board incremental updates stay localized and
     return refreshed
   })
   const itemsAfter = groupedOverviewItems(nextCards, new Set())
-  const incrementalMs = performance.now() - t1
+  const incrementalMs = cpuElapsedMs(t1)
 
   // hard deterministic work invariants
   expect(changedCards).toBe(1)
@@ -158,7 +163,7 @@ test('perf guard: 80+ item chat feed streaming preserves earlier rows and stays 
 
   let streamItems = baseItems
   let preservedCount = 0
-  const t0 = performance.now()
+  const t0 = process.cpuUsage()
   for (let chunk = 1; chunk <= 25; chunk++) {
     const last = streamItems[streamItems.length - 1]!
     streamItems = [
@@ -173,7 +178,7 @@ test('perf guard: 80+ item chat feed streaming preserves earlier rows and stays 
       .every((row, i) => next.timelineRows[i]?.id === row.id && next.timelineRows[i]?.type === row.type)
     if (allEarlierSame) preservedCount++
   }
-  const streamMs = performance.now() - t0
+  const streamMs = cpuElapsedMs(t0)
 
   expect(preservedCount).toBe(25)
   expect(streamMs / cpuUnit).toBeLessThan(150)

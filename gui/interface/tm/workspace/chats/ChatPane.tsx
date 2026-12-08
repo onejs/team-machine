@@ -1,6 +1,6 @@
 import { nowMs } from '~/features/tm/now'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { style } from 'one'
+import { style, useIsFocused } from 'one'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
 import { Android } from 'one/android'
@@ -8,6 +8,7 @@ import { selectSessionActivity } from '~/features/session/timelineModel'
 import { useSession } from '~/features/session/useSession'
 import { useRetainSessionDetail } from '~/features/session/sessionDetailWindow'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
+import { markMacChatPainted } from '~/features/tm/macLaunchState'
 import { IS_ANDROID, IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { isLive, SESSION_STOPPING, sessionStatus } from '~/features/tm/sessionView'
 import {
@@ -66,9 +67,10 @@ import { useWorkspaceChat } from './state'
 import { TerminalPane } from './TerminalPane'
 import { useChatOnScreen } from './visibleChat'
 import { anchorMiniToast } from '~/interface/tm/mobile/MiniToast'
+import { MAC_SHOWCASE } from '~/features/tm/env'
 
 const CHAT_MAX_WIDTH = CONVERSATION_MAX_WIDTH + CONVERSATION_GUTTER * 2
-const MAC_CHAT_WIDTH = 760
+const MAC_CHAT_WIDTH = MAC_SHOWCASE ? 960 : 760
 const MAC_CHAT_TOP_GAP = 8
 // the air between the transcript's last row and the floating composer
 const MAC_COMPOSER_CLEARANCE = 20
@@ -98,6 +100,14 @@ const composerDockOverlay = style(composerDock, { position: 'absolute', left: 0,
 const composerDockColumn = style(column, { width: '100%', maxWidth: CHAT_MAX_WIDTH, pointerEvents: 'auto' })
 
 const chatHeader = style(row, wideOnly, {
+  ...(IS_NON_MAC_DESKTOP ? {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 6,
+    backdropFilter: 'blur(16px)',
+  } : {}),
   height: 44,
   alignItems: 'center',
   gap: 'var(--c-space-3)',
@@ -105,7 +115,6 @@ const chatHeader = style(row, wideOnly, {
   // clear the window buttons a linux window floats over the top right
   paddingInlineEnd: 'max(var(--c-space-4), calc(var(--c-space-1) + 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)))',
   backgroundColor: IS_NON_MAC_DESKTOP ? HEADER_BACKGROUND : undefined,
-  borderBottom: IS_MACOS ? undefined : '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
 })
 
 const backButton = style(column, { padding: 'var(--c-space-1)' })
@@ -179,6 +188,7 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
   collapsed?: boolean
   hideHeader?: boolean
 }) {
+  const focused = useIsFocused()
   const { controls } = useWorkspaceChat()
   const { wide, top } = useWorkspaceInsets()
   const compactComposer = collapsed ?? (IS_ANDROID || (!IS_MACOS && !IS_NON_MAC_DESKTOP && !wide))
@@ -223,6 +233,7 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
     ? pendingProjectName
     : branch && (desktop ? shortWorktreeBranch(branch) : branch)
   const subtitle = [machineLabel || session.machine_id, detail].filter(Boolean).join(', ')
+  const webHeaderInset = IS_NON_MAC_DESKTOP && !hideHeader && wide ? 44 : 0
   if (surface === 'terminal') {
     const terminalComposerReserve = desktop ? (nativeComposerHeight ?? composerHeight) + 12 : 0
     return (
@@ -231,7 +242,7 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
         <TerminalPane
           key={session.id}
           sessionId={session.id}
-          topInset={IS_MACOS ? top : 0}
+          topInset={IS_MACOS ? top : webHeaderInset}
           bottomInset={terminalComposerReserve}
         />
         {(projected || starting) && nativeComposerHeight === undefined && (
@@ -246,11 +257,12 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
         <ChatHeader session={session} subtitle={subtitle} branch={branch} surface="chat" onBack={onBack} starting={starting} routedSurface={routedSurface} />
       )}
       <div {...chatFeedFrame}>
-        <div {...chatFeedColumn} ref={glide} style={{ maxWidth: IS_MACOS ? undefined : CHAT_MAX_WIDTH }}>
+        <div {...chatFeedColumn} ref={glide}>
           <ChatFeed
+            active={focused}
             session={session}
             loaded={loaded}
-            topInset={IS_MACOS ? top + MAC_CHAT_TOP_GAP : 0}
+            topInset={IS_MACOS ? top + MAC_CHAT_TOP_GAP : webHeaderInset}
             composerHeight={nativeComposerHeight ?? (desktop ? composerHeight : 16)}
           />
         </div>
@@ -341,6 +353,7 @@ function ChatHeader({ session, subtitle, branch, surface, onBack, starting = fal
   starting?: boolean
   routedSurface?: boolean
 }) {
+  const focused = useIsFocused()
   const { controls } = useWorkspaceChat()
   const skinId = useAppSkinId()
   const isChrome = skinId === 'chrome'
@@ -516,7 +529,8 @@ function useHeaderFit(title: string, subtitle: string) {
   return { titles: attachTitles, title: attachTitle, subtitle: attachSubtitle, surface: attachSurface, ...fit }
 }
 
-const ChatFeed = memo(function ChatFeed({ session, loaded, topInset, composerHeight }: {
+const ChatFeed = memo(function ChatFeed({ active, session, loaded, topInset, composerHeight }: {
+  active: boolean
   session: SessionRow
   loaded: boolean
   topInset: number
@@ -532,10 +546,18 @@ const ChatFeed = memo(function ChatFeed({ session, loaded, topInset, composerHei
     return rows && withoutRequestRow(rows, request)
   }, [conversation.immediateActivity, request, sameConversation, storedActivity])
   const effectiveLoaded = loaded || (sameConversation && !!conversation.immediateLoaded)
+  const hasItems = (activity?.length ?? 0) > 0
+  useEffect(() => {
+    if (IS_MACOS && (hasItems || effectiveLoaded)) markMacChatPainted()
+  }, [effectiveLoaded, hasItems])
   const commands = useTeamMachineCommands()
-  const onAnswer = (option: { label: string; index: number }) => void commands.answerSession(sessionId, option)
+  const onAnswer = useCallback(
+    (option: { label: string; index: number }) => { void commands.answerSession(sessionId, option) },
+    [commands, sessionId],
+  )
   return (
     <SessionFeed
+      active={active}
       sessionId={sessionId}
       activity={activity ?? EMPTY_ACTIVITY}
       awaiting={session.awaiting_answer && !request}
@@ -543,7 +565,7 @@ const ChatFeed = memo(function ChatFeed({ session, loaded, topInset, composerHei
       sessionWorking={sessionStatus(session) === 'working'}
       onAnswer={onAnswer}
       topInset={topInset}
-      contentMaxWidth={IS_MACOS ? MAC_CHAT_WIDTH : undefined}
+      contentMaxWidth={IS_MACOS ? MAC_CHAT_WIDTH : IS_NON_MAC_DESKTOP ? CHAT_MAX_WIDTH : undefined}
       groundColor={IS_MACOS || IS_NON_MAC_DESKTOP ? 'transparent' : undefined}
       composerHeight={composerHeight}
       composerClearance={IS_MACOS ? MAC_COMPOSER_CLEARANCE : 0}
@@ -642,10 +664,17 @@ function TerminalToggle({ session }: { session: SessionRow }) {
     <div
       {...(shown ? composerCornerButtonOn : composerCornerButton)}
       role="button"
+      tabIndex={0}
       aria-label={shown ? 'Show chat' : 'Show terminal'}
       aria-pressed={shown}
       data-testid="chat-terminal-toggle"
       onClick={terminal.toggle}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          terminal.toggle()
+        }
+      }}
     >
       <Terminal size={18} color={shown ? 'color1' : 'color12'} />
     </div>

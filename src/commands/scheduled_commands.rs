@@ -1,4 +1,4 @@
-//! `tm workflow schedules list` / `tm workflow schedules run`.
+//! `tm schedules list` / `tm schedules run`.
 
 use anyhow::{Context, Result};
 

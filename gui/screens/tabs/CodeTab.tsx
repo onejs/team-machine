@@ -1,7 +1,7 @@
 import { Loader } from '~/interface/Loader'
-import { One, useGlobalSearchParams, useParams, usePathname, useRouter, type Href } from 'one'
+import { One, useCommand, useGlobalSearchParams, useParams, usePathname, useRouter, type Href } from 'one'
 import { inferLanguageFromPath } from 'one/code'
-import { useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useCodeStore, useCodeWorkspace } from '~/interface/tm/workspace/codeStore'
 import { useWorkspaceInsets } from '~/interface/tm/workspace/insets'
 import type { SectionProps } from '~/interface/tm/workspace/sections'
@@ -72,10 +72,10 @@ import {
 } from '~/interface/tm/codeState'
 import { clamp, clearingTabBar, column, fill, quietScroll, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { useMountAsScrolled } from '~/interface/useMountAsScrolled'
+import { ink } from '~/interface/ink'
 
 const codeSidebar = style(column, {
   flexShrink: 0, height: '100%', minHeight: 0, overflow: 'hidden', backgroundColor: 'var(--color1)',
-  borderColor: 'var(--color4)', borderTopWidth: 0, borderBottomWidth: 0, borderLeftWidth: 0, borderStyle: 'solid',
 })
 const workspaceCodeSidebar = style(column, fill, {
   minHeight: 0, overflow: 'hidden', backgroundColor: 'transparent',
@@ -90,7 +90,7 @@ const codeCompactToolbar = style(row, {
 })
 const codeCompactTitle = style(textSize[2], fill, singleLine, {
   fontWeight: '600',
-  color: IS_MACOS ? '-apple-system-label' : 'var(--color12)',
+  color: ink.label,
 })
 const embeddedCodeFrame = { borderWidth: 0, borderRadius: 0 } as const
 const pressableRow = style(row, {
@@ -106,8 +106,8 @@ const pressableRow = style(row, {
   gap: 'var(--c-space-2)',
   backgroundColor: {
     default: 'transparent',
-    hover: IS_MACOS ? '-apple-system-quaternary-fill' : 'var(--color3)',
-    active: IS_MACOS ? '-apple-system-tertiary-fill' : 'var(--color4)',
+    hover: ink.hover,
+    active: ink.pressed,
   },
 })
 const selectedRow = style(pressableRow, {
@@ -121,8 +121,8 @@ const iconButton = style(column, {
   width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center',
   backgroundColor: {
     default: 'transparent',
-    hover: IS_MACOS ? '-apple-system-quaternary-fill' : 'var(--color4)',
-    active: IS_MACOS ? '-apple-system-tertiary-fill' : 'var(--color5)',
+    hover: ink.hover,
+    active: ink.pressed,
   },
 })
 const disabledIconButton = style(iconButton, {
@@ -137,12 +137,7 @@ const codeTab = style(row, fill, {
   backgroundColor: 'var(--background)',
 })
 
-const codeListColumn = style(column, {
-  borderWidth: 0,
-  borderBottomWidth: 1,
-  borderColor: 'var(--color4)',
-  borderStyle: 'solid',
-})
+const codeListColumn = style(column, {})
 
 const codeListRow = style(row, {
   paddingLeft: 'var(--c-space-4)',
@@ -178,7 +173,7 @@ const commitRowsText = style(textSize[2], {
   fontFamily: 'var(--f-family-mono)',
 })
 const selectedCommitRowsText = style(commitRowsText, {
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color11)',
+  color: ink.secondary,
 })
 
 const codeDetail = style(column, fill, {
@@ -195,10 +190,6 @@ const codeDetailRow = style(row, {
   minHeight: 56,
   alignItems: 'center',
   gap: 'var(--c-space-3)',
-  borderWidth: 0,
-  borderBottomWidth: 1,
-  borderColor: 'var(--color4)',
-  borderStyle: 'solid',
 })
 
 const codeDetailColumn = style(column, fill, {
@@ -223,12 +214,7 @@ const emptyDetailText = style(textSize[5], { fontWeight: '600' })
 
 const emptyDetailHint = style(textSize[3], { color: 'var(--color10)', textAlign: 'center' })
 
-const commitBodyColumn = style(column, {
-  borderWidth: 0,
-  borderTopWidth: 1,
-  borderColor: 'var(--color4)',
-  borderStyle: 'solid',
-})
+const commitBodyColumn = style(column, {})
 
 const fileChangeHeaderRow = style(row, {
   padding: 'var(--c-space-3) var(--c-space-4)',
@@ -271,8 +257,8 @@ const pressRowColumn = style(column, fill, { minWidth: 0 })
 const sectionLabelText = style(textSize[2], {
   fontWeight: '700',
   color: 'var(--color10)',
-  paddingLeft: 'var(--c-space-4)',
-  paddingRight: 'var(--c-space-4)',
+  paddingLeft: SIDEBAR_TEXT_INSET,
+  paddingRight: SIDEBAR_TEXT_INSET,
   paddingTop: 'var(--c-space-3)',
   paddingBottom: 'var(--c-space-1)',
 })
@@ -299,8 +285,7 @@ const paceCardBox = style(column, {
 const paceHeaderRow = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 'var(--c-space-2)' })
 const PACE_WINDOWS = [{ value: 'hour', label: '1h' }, { value: 'day', label: '24h' }] as const
 const paceSectionDivider = style(column, {
-  borderWidth: 0,
-  borderTopWidth: 1, borderStyle: 'solid', borderColor: 'var(--color4)', paddingTop: 'var(--c-space-2)', gap: 'var(--c-space-2)',
+  paddingTop: 'var(--c-space-2)', gap: 'var(--c-space-2)',
 })
 const paceQualityHeading = style(textSize[1], singleLine, { fontWeight: '600', color: 'var(--color10)' })
 const paceAgentsToggle = style(row, {
@@ -509,7 +494,7 @@ function useCodePaneState(wide: boolean, sharedMode: boolean, active = true, rou
 
 export type CodeWorkspace = ReturnType<typeof useCodePaneState>
 
-export function CodeWorkspaceState({ active, wide = true, routed = false }: { active: boolean; wide?: boolean; routed?: boolean }) {
+function ActiveCodeWorkspaceState({ wide, routed }: { wide: boolean; routed: boolean }) {
   const store = useCodeStore()
   const pathname = usePathname()
   const { projectId, path, sha, change } = useGlobalSearchParams<{ projectId?: string; path?: string; sha?: string; change?: string }>()
@@ -519,10 +504,15 @@ export function CodeWorkspaceState({ active, wide = true, routed = false }: { ac
       ? { kind: change === '1' ? 'change' : 'file', path }
       : null
   const folder = pathname === '/code/folder' ? path : selection?.kind === 'file' ? parentPath(selection.path) : undefined
-  const state = useCodePaneState(wide, true, active, routed ? { folder, selection, projectId } : undefined)
-  useLayoutEffect(() => { if (active) store.set(state) }, [active, state, store])
-  useLayoutEffect(() => () => store.set(undefined), [store])
+  const state = useCodePaneState(wide, true, true, routed ? { folder, selection, projectId } : undefined)
+  useLayoutEffect(() => { store.set(state) }, [state, store])
   return null
+}
+
+export function CodeWorkspaceState({ active, wide = true, routed = false }: { active: boolean; wide?: boolean; routed?: boolean }) {
+  const store = useCodeStore()
+  useLayoutEffect(() => () => store.set(undefined), [store])
+  return active ? <ActiveCodeWorkspaceState wide={wide} routed={routed} /> : null
 }
 
 export function CodeSidebar({ onOpenSession, routed }: SectionProps) {
@@ -751,22 +741,78 @@ function CodeList({
 }) {
   const line = overview ? branchLine(overview) : ''
   const canRefresh = !!repository && !gitLoading
-  return (
-    <div
-      {...(inWorkspaceSidebar ? workspaceCodeSidebar : codeSidebar)}
-      data-testid="code-list"
-      style={
-        inWorkspaceSidebar
-          ? { paddingTop: topInset || undefined }
-          : {
-              width: wide ? LIST_WIDTH : '100%',
-              flex: wide ? undefined : 1,
-              borderRightWidth: wide ? 1 : 0,
-              paddingTop: topInset || undefined,
-            }
-      }
-    >
-      <div {...codeListColumn}>
+  const sidebarElRef = useRef<HTMLDivElement | null>(null)
+  const { active: codeActive } = useWorkspaceInsets()
+  const commitSelections = useMemo<NonNullable<Selection>[]>(
+    () => mode === 'commits'
+      ? [
+          ...changedFiles.map((file): NonNullable<Selection> => ({ kind: 'change', path: file.path })),
+          ...(overview?.commits ?? []).map((commit): NonNullable<Selection> => ({ kind: 'commit', sha: commit.sha })),
+        ]
+      : [],
+    [changedFiles, mode, overview?.commits],
+  )
+  const stepCommitSelection = useCallback((offset: number) => {
+    if (!commitSelections.length) return
+    const currentIndex = commitSelections.findIndex((item) =>
+      selection?.kind === 'change' && item.kind === 'change'
+        ? item.path === selection.path
+        : selection?.kind === 'commit' && item.kind === 'commit'
+          ? item.sha === selection.sha
+          : false,
+    )
+    const nextIndex = currentIndex < 0
+      ? (offset >= 0 ? 0 : commitSelections.length - 1)
+      : Math.max(0, Math.min(commitSelections.length - 1, currentIndex + offset))
+    const next = commitSelections[nextIndex]
+    if (next) onSelect(next)
+  }, [commitSelections, onSelect, selection])
+  const stepCodeRow = useCallback((offset: number, focusRow = false) => {
+    if (typeof sidebarElRef.current?.querySelectorAll !== 'function') {
+      stepCommitSelection(offset)
+      return
+    }
+    const rows = Array.from(sidebarElRef.current.querySelectorAll('[data-code-row]')) as HTMLElement[]
+    if (!rows.length) {
+      stepCommitSelection(offset)
+      return
+    }
+    const selectedIndex = rows.findIndex((btn) => btn.getAttribute('aria-pressed') === 'true')
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const focusedIndex = activeEl ? rows.indexOf(activeEl) : -1
+    const base = focusedIndex >= 0 ? focusedIndex : selectedIndex
+    const nextIndex = base < 0
+      ? (offset >= 0 ? 0 : rows.length - 1)
+      : Math.max(0, Math.min(rows.length - 1, base + offset))
+    const next = rows[nextIndex]
+    if (!next) return
+    next.scrollIntoView?.({ block: 'nearest' })
+    next.click()
+    if (focusRow) next.focus?.()
+  }, [stepCommitSelection])
+  useCommand('chat.previous', () => stepCodeRow(-1), { enabled: inWorkspaceSidebar && codeActive })
+  useCommand('chat.next', () => stepCodeRow(1), { enabled: inWorkspaceSidebar && codeActive })
+  const handleCodeListKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (target?.matches('input, textarea, select, [contenteditable="true"]')) return
+    if (target?.closest('[role="radiogroup"]')) return
+    const { key } = event
+    if (key === 'ArrowDown') {
+      event.preventDefault()
+      stepCodeRow(1, true)
+    } else if (key === 'ArrowUp') {
+      event.preventDefault()
+      stepCodeRow(-1, true)
+    } else if (key === 'Home') {
+      event.preventDefault()
+      stepCodeRow(-10_000, true)
+    } else if (key === 'End') {
+      event.preventDefault()
+      stepCodeRow(10_000, true)
+    }
+  }, [stepCodeRow])
+  const listControls = (
+    <div {...codeListColumn} style={inWorkspaceSidebar && topInset ? { paddingTop: topInset } : undefined}>
         {inWorkspaceSidebar ? (
           <SidebarControlBand>
             <Segmented
@@ -853,8 +899,27 @@ function CodeList({
           </>
         )}
       </div>
+  )
+  return (
+    <div
+      {...(inWorkspaceSidebar ? workspaceCodeSidebar : codeSidebar)}
+      ref={sidebarElRef}
+      data-testid="code-list"
+      onKeyDown={handleCodeListKeyDown}
+      style={
+        inWorkspaceSidebar
+          ? undefined
+          : {
+              width: wide ? LIST_WIDTH : '100%',
+              flex: wide ? undefined : 1,
+              paddingTop: topInset || undefined,
+            }
+      }
+    >
+      {inWorkspaceSidebar ? null : listControls}
       <div {...codeListContent}>
         <div {...codeSidebarScroll}>
+          {inWorkspaceSidebar ? listControls : null}
           <div {...scrolledRows}>
           {!inWorkspaceSidebar && (overview?.pace?.length || overview?.remote) ? (
             <PaceCard points={overview.pace ?? []} onOpenSession={onOpenSession} />
@@ -1392,13 +1457,13 @@ function EmptyDiff({ reason }: { reason?: 'binary' | 'large' } = {}) {
 }
 
 const selectedPressRowLabel = style(pressRowLabel, {
-  color: IS_MACOS ? '-apple-system-label' : 'var(--color12)',
+  color: ink.label,
 })
 const selectedSingleLinePressRowLabel = style(singleLinePressRowLabel, {
-  color: IS_MACOS ? '-apple-system-label' : 'var(--color12)',
+  color: ink.label,
 })
 const selectedCodeDetailSubtitle = style(codeDetailSubtitle, {
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color11)',
+  color: ink.secondary,
 })
 
 function PressRow({
@@ -1421,6 +1486,7 @@ function PressRow({
   return (
     <UI.Button
       {...(selected ? selectedRow : pressableRow)}
+      data-code-row=""
       aria-label={detail ? `${label}, ${detail}` : label}
       aria-pressed={selected}
       onClick={onPress}

@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { style, useRouter, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { IS_LINUX, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
@@ -11,6 +12,7 @@ import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
 import { RetroBarTitle, retroBarButton, retroBarRow } from '~/interface/tm/RetroTimelineChrome'
 import { useShadowScheme } from '~/interface/tm/style'
 import { GlassIconButton } from '~/interface/tm/GlassIconButton'
+import { ActionButton } from '~/interface/tm/shellParts'
 import { useWorkspaceWide } from '~/interface/tm/useWorkspaceWindow'
 import { navigateBack } from '~/interface/tm/mobile/navBack'
 import { usePipHidden } from '~/interface/tm/FloatingPip'
@@ -56,31 +58,25 @@ const header = style(row, {
 const title = style(textSize[9], { fontWeight: '800', color: 'var(--color12)' })
 const actions = style(row, { marginLeft: 'auto' })
 
+// a grouped ground, so the compact rows' cards read in light mode as they do over the mac window
+export const settingsGround = 'light-dark(var(--color2), var(--color1))'
 const desktopShell = style(row, fill, {
   height: '100%',
   minHeight: 0,
   overflow: 'hidden',
-  backgroundColor: 'light-dark(#ffffff, #0b0c0e)',
+  backgroundColor: settingsGround,
 })
 const desktopSidebar = style(column, {
   width: 244,
   flexShrink: 0,
   minHeight: 0,
-  borderWidth: 0,
-  borderRightWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
-  backgroundColor: 'light-dark(#f6f6f7, #111215)',
+  backgroundColor: 'light-dark(#f3f3f5, #111215)',
 })
 const desktopSidebarTop = style(row, {
   height: 54,
   alignItems: 'center',
   gap: 8,
   paddingInline: 12,
-  borderWidth: 0,
-  borderBottomWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.06))',
 })
 const desktopBackButton = style(row, {
   alignItems: 'center',
@@ -125,11 +121,10 @@ const desktopIconBadge = style(row, {
 })
 const desktopNavLabel = style(singleLine, {
   fontSize: 13.5,
-  fontWeight: '400',
+  fontWeight: '500',
   color: 'var(--color11)',
 })
 const desktopNavLabelSelected = style(desktopNavLabel, {
-  fontWeight: '600',
   color: 'var(--color12)',
 })
 const desktopDetailScroll = style(scrollY, quietScroll, fill, {
@@ -167,6 +162,23 @@ export function SettingsScreenChrome({
   const wide = useWorkspaceWide(760)
   const activePane = useActiveSettingsPane()
   const isDesktopWeb = IS_NON_MAC_DESKTOP && wide
+  useEffect(() => {
+    if (!isDesktopWeb || IS_LINUX || typeof window === 'undefined') return
+    const onKeyDown = (raw: Event) => {
+      const event = raw as unknown as KeyboardEvent
+      if (event.defaultPrevented || event.key !== 'Escape' || event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target instanceof HTMLElement ? event.target : null
+      if (target?.matches('input, textarea, select, [contenteditable="true"]')) {
+        target.blur()
+        return
+      }
+      if (document.querySelector('[role="dialog"], [role="menu"]:popover-open, .tm-menu:popover-open, [data-testid$="-popover"]:popover-open, dialog[open]')) return
+      event.preventDefault()
+      navigateBack(router)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isDesktopWeb, router])
   const scheme = useShadowScheme()
   const dark = scheme === 'dark'
   const skinId = useAppSkinId()
@@ -318,15 +330,7 @@ export function SettingsScreenChrome({
                 <span {...desktopDetailTitle} style={chromeUiFont}>{detailTitle ?? current.label}</span>
                 {refresh ? (
                   <div {...actions}>
-                    <GlassIconButton
-                      testID="settings-refresh-connection-info"
-                      label="Refresh connection info"
-                      hint="Refresh LAN, tailnet, and tunnel routes, and check enrolled cloud credentials when direct is reachable"
-                      onPress={refresh}
-                      size={34}
-                    >
-                      <RefreshCw size={16} color="color11" opacity={refreshing ? 0.45 : 1} />
-                    </GlassIconButton>
+                    <ActionButton label="Refresh Routes" testID="settings-refresh-connection-info" disabled={refreshing} onPress={refresh} />
                   </div>
                 ) : null}
               </div>

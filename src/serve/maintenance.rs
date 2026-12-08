@@ -1,21 +1,12 @@
 use super::*;
 
-/// Why the daemon decided an agent session is reapable. Each reason has a
-/// different correct teardown (see [`reap_stale_sessions`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReapReason {
-    /// A live headless agent that finished its one-shot and now sits idle
-    /// forever with no terminal to close. Its recorded pid IS the live agent.
+    /// a finished headless one-shot idling forever with no terminal to close; its recorded pid is the live agent.
     IdleHeadless,
-    /// An orphan: the recorded agent process is defunct (zombie, or macOS
-    /// `P_WEXIT`/`ps E`), so the wrapper is wedged and never reaped it. The
-    /// control socket lingers and the session reports "live" forever. This is
-    /// the closed-lid / closed-terminal case the idle rule never caught.
+    /// the recorded agent process is defunct (zombie or macOS `P_WEXIT`), so the wedged wrapper never reaped it and the control socket lingers, reading "live" forever (closed-lid / closed-terminal case).
     DefunctAgent,
-    /// The recorded agent pid is gone (ESRCH), but an older `tm _session`
-    /// wrapper is still serving the control socket with no child left to wait
-    /// on. This is deliberately narrower than "pid gone": real shell/sandbox
-    /// handoffs keep some process alive with `TM_SESSION=<id>` in env.
+    /// the agent pid is gone but an older `tm _session` wrapper still serves the socket with no child to wait on. narrower than "pid gone": real shell/sandbox handoffs keep a process alive with `TM_SESSION=<id>` in env.
     WedgedWrapper { wrapper_pid: u32 },
 }
 
@@ -26,18 +17,12 @@ pub(super) enum AgentPidState {
     Defunct,
 }
 
-/// Grace after a session's last state change before a defunct-agent orphan is
-/// reaped — long enough for a just-exited session to finalize itself first, so
-/// the daemon only steps in for genuinely wedged wrappers.
+/// long enough for a just-exited session to finalize itself first, so the daemon only steps in for wedged wrappers.
 pub(super) const DEFUNCT_ORPHAN_GRACE_MS: u64 = 120_000;
 
-/// How often the orphan-socket backstop runs. Lifecycle paths unlink a
-/// session's own sockets promptly; this only mops up the ones a killed session
-/// left behind, so it can be lazy.
+/// lifecycle paths unlink their own sockets promptly; this only mops up killed sessions' leftovers, so it can be lazy.
 const ORPHAN_SOCKET_SWEEP_SECS: u64 = 300;
-/// Never unlink a socket younger than this — covers the startup race between a
-/// session binding its socket and writing its `<id>.json` record (mirrors
-/// `session::STARTUP_GRACE_MS`, with extra slack).
+/// never unlink a socket younger than this: covers the startup race between binding the socket and writing `<id>.json` (mirrors `session::STARTUP_GRACE_MS` with slack).
 const SCHEDULED_WORKFLOW_POLL_SECS: u64 = 10;
 
 pub(super) async fn scheduled_workflow_loop() {
@@ -138,8 +123,6 @@ pub(super) async fn process_hygiene_loop(
         let current = hygiene.take();
         let transitions = transitions.clone();
         let machine_label = machine_label.clone();
-        // a tick that panics starts the next one from fresh state rather than
-        // ending hygiene for the daemon's lifetime.
         hygiene = tokio::task::spawn_blocking(move || {
             let mut current =
                 current.unwrap_or_else(|| crate::process_hygiene::Hygiene::new(settings));
@@ -169,7 +152,6 @@ fn reap_orphaned_sockets() -> usize {
     let Ok(dir) = crate::paths::sessions_dir() else {
         return 0;
     };
-    move_legacy_session_sidecars(&dir);
     let sockets = reap_orphaned_sockets_in(&dir, Duration::from_secs(ORPHAN_SOCKET_GRACE_SECS))
         + crate::session::prune_dead_session_locks(&dir);
     let retention_days = crate::config::Config::load()
@@ -185,50 +167,7 @@ fn reap_orphaned_sockets() -> usize {
         )
 }
 
-/// One-time move of sidecars that older builds wrote beside the records: briefs
-/// (kept for respawn) go to `briefs/`, permanent hook locks to `locks/`. Left in
-/// `dir` they make every session listing walk thousands of entries.
-fn move_legacy_session_sidecars(dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.ends_with(".brief") {
-            if let Ok(target) = crate::paths::launch_briefs_dir() {
-                let _ = std::fs::rename(&path, target.join(name));
-            }
-        } else if name.ends_with(".hk.lock") {
-            // never rename over a lock a bridge may hold: a link keeps a held legacy
-            // inode reachable at the new path. when the destination already exists,
-            // unlinking a held legacy inode would orphan an older bridge's lock and
-            // let a newer one start beside it, so remove it only once nobody holds
-            // it; a held one is retried on the next sweep.
-            if let Ok(target) = crate::paths::session_locks_dir() {
-                match std::fs::hard_link(&path, target.join(name)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        match crate::session_id::FileLock::try_acquire(&path) {
-                            Ok(Some(_idle)) => {}
-                            _ => continue,
-                        }
-                    }
-                    Err(_) => continue,
-                }
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
-}
-
-/// Remove `<id>.spawn-delivery.log` files in `dir` whose
-/// session has no live `<id>.json` record and that were last written more
-/// than `retention` ago. Keep launch briefs: archived sessions still read them
-/// for fresh respawn and handoff, regardless of their age. Best-effort.
-/// Returns the count removed.
+/// keeps launch briefs: archived sessions still read them for respawn and handoff regardless of age. best-effort; returns the count removed.
 fn reap_ended_session_delivery_logs_in(dir: &std::path::Path, retention: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -266,15 +205,7 @@ fn reap_ended_session_delivery_logs_in(dir: &std::path::Path, retention: Duratio
     removed
 }
 
-/// Remove `*.sock` (control) and `*.hk.sock` (hook) files in `dir` that have no
-/// `<id>.json` record. A session that exits cleanly — or is reaped by
-/// `list_records` — unlinks its own sockets; this is the backstop for the ones
-/// a *killed* session never cleaned up. The keep-set is derived straight from
-/// the surviving record filenames (`<id>.json` → `socket_file_name(id)` +
-/// `hook_socket_file_name(id)`), so it reads no record bodies and runs no
-/// liveness probes. A socket younger than `grace` is left alone (startup race
-/// between binding the socket and writing the record). Best-effort: any fs
-/// error skips that entry. Returns the count removed.
+/// backstop for sockets a killed session never unlinked. the keep-set comes from surviving record filenames, so no record bodies are read and no liveness probes run. a socket younger than `grace` is left alone (startup race). best-effort; returns the count removed.
 pub(super) fn reap_orphaned_sockets_in(dir: &std::path::Path, grace: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -304,8 +235,6 @@ pub(super) fn reap_orphaned_sockets_in(dir: &std::path::Path, grace: Duration) -
         if keep.contains(&path) {
             continue;
         }
-        // age guard: never unlink a freshly-created socket (startup race).
-        // Unknown mtime → treat as fresh and skip.
         let recent = meta
             .modified()
             .ok()
@@ -347,9 +276,7 @@ pub(super) async fn reap_stale_sessions(
     }));
     let reap_after_ms = cfg.session.idle_reap_minutes.saturating_mul(60_000);
     let now = session::now_ms();
-    // ownership oracles for the finish lifecycle: which sessions are live
-    // (resource attribution) and which have live worker children (the
-    // backstop never finishes a parent out from under its children).
+    // ownership oracles for the finish lifecycle: live sessions (resource attribution) and those with live worker children (a parent is never finished out from under them).
     let live_ids: HashSet<String> = live.iter().map(|record| record.id.clone()).collect();
     let has_live_worker_child: HashSet<String> = live
         .iter()
@@ -394,10 +321,7 @@ pub(super) async fn reap_stale_sessions(
             retained.push(record);
             continue;
         };
-        // a LIVE agent with fresh unread mail should be nudged, not reaped.
-        // Stale unread mail is not a permanent pin; otherwise a detached
-        // agent that ignored a nudge would stay "active" for days. A defunct
-        // agent will never read its mail, so this guard doesn't apply there.
+        // a live agent with fresh unread mail is nudged, not reaped; stale unread mail is no permanent pin, or a detached agent that ignored a nudge would stay active for days. a defunct agent never reads mail, so the guard does not apply.
         if let Some(stale_after_ms) = mail_stale_after_ms(reason, reap_after_ms) {
             let scope = record.scope.clone();
             let id = record.id.clone();
@@ -412,8 +336,7 @@ pub(super) async fn reap_stale_sessions(
                 continue;
             }
         }
-        // preserve-first: snapshot any uncommitted work in the session's cwd so
-        // an automatic reap can never silently destroy work-in-progress.
+        // preserve-first: snapshot uncommitted work so an automatic reap never destroys work-in-progress.
         let preserve_record = record.clone();
         let preserved = tokio::task::spawn_blocking(move || {
             crate::recovery::preserve_worktree(
@@ -439,9 +362,7 @@ pub(super) async fn reap_stale_sessions(
             continue;
         }
 
-        // preservation can take seconds. reload every mutable decision input
-        // before signalling: the agent may have resumed, received mail, exited,
-        // or handed work to another owned process while the snapshot ran.
+        // preservation can take seconds: reload every mutable decision input before signalling, since the agent may have resumed, received mail or exited meanwhile.
         let reload_id = record.id.clone();
         let Ok(Ok(current_record)) =
             tokio::task::spawn_blocking(move || session::load_record(&reload_id)).await
@@ -522,8 +443,7 @@ pub(super) async fn reap_stale_sessions(
             continue;
         }
         match reason {
-            // live agent: hang it up so `run`'s `child.wait()` returns and the
-            // normal finalize path archives the session + removes the socket.
+            // hang up the live agent so `run`'s `child.wait()` returns and the normal finalize path archives the session.
             ReapReason::IdleHeadless => {
                 let pid = record.pid;
                 let id = record.id.clone();
@@ -532,14 +452,10 @@ pub(super) async fn reap_stale_sessions(
                     crate::pty::shutdown_live_session_leader(&id, pid, wrapper)
                 }));
             }
-            // revalidation proved the defunct leader has no live owned
-            // processes. unlink its control socket so `list_records` archives
-            // the stale record; never signal with the defunct numeric pid.
+            // the defunct leader has no live owned processes: unlink its control socket so `list_records` archives the record; never signal the defunct pid.
             ReapReason::DefunctAgent => {
                 let _ = std::fs::remove_file(&record.socket_path);
-                // no wrapper exit runs for these two reasons, so no exit hook
-                // frees their sims and browsers — do it here. (live-leader
-                // reaps hang up the leader, whose wrapper exit covers it.)
+                // no wrapper exit runs for these two reasons, so free their sims and browsers here (live-leader reaps are covered by the wrapper exit).
                 let cleanup_record = record.clone();
                 let cleanup_live = live_ids.clone();
                 drop(tokio::task::spawn_blocking(move || {
@@ -549,8 +465,7 @@ pub(super) async fn reap_stale_sessions(
                     )
                 }));
             }
-            // gone agent + empty wrapper: terminate the wrapper only while its
-            // command still proves the wrapper identity.
+            // terminate the wrapper only while its command still proves the wrapper identity.
             ReapReason::WedgedWrapper { wrapper_pid } => {
                 let started_at_ms = record.started_at_ms;
                 drop(tokio::task::spawn_blocking(move || {
@@ -576,11 +491,7 @@ pub(super) async fn reap_stale_sessions(
     retained
 }
 
-/// Decide whether — and why — the daemon should reap `record`. The process
-/// probes are threaded in by the caller so this stays a pure, unit-testable
-/// predicate.
-/// managed workers still reconcile dead processes when idle cleanup is disabled.
-/// idle cleanup requires its own consent and a detached/headless worker session.
+/// the process probes are threaded in so this stays a pure predicate. managed workers still reconcile dead processes when idle cleanup is disabled; idle cleanup needs its own consent and a detached/headless worker.
 pub(super) fn daemon_reap_reason(
     record: &SessionRecord,
     now_ms: u64,
@@ -590,9 +501,7 @@ pub(super) fn daemon_reap_reason(
 ) -> Option<ReapReason> {
     let idle_for = now_ms.saturating_sub(record.last_state_change_ms);
     if orphan_reap_eligible(record) {
-        // orphan: recorded agent is defunct and the wrapper never finalized.
-        // Applies regardless of headless — this is the interactive closed-lid
-        // case too.
+        // orphan: the recorded agent is defunct and the wrapper never finalized (also the interactive closed-lid case).
         if agent_pid_state == AgentPidState::Defunct && idle_for >= DEFUNCT_ORPHAN_GRACE_MS {
             return Some(ReapReason::DefunctAgent);
         }
@@ -603,7 +512,6 @@ pub(super) fn daemon_reap_reason(
             return Some(ReapReason::WedgedWrapper { wrapper_pid });
         }
     }
-    // live idle headless agent (the original spawn-worker reap).
     if reap_after_ms > 0
         && session::is_idle_headless_auto_reap_eligible(record)
         && matches!(record.state, crate::state::State::Idle)
@@ -616,9 +524,7 @@ pub(super) fn daemon_reap_reason(
     None
 }
 
-/// How stale unread mail must be before `reason` may reap. Fresh mail is work
-/// arriving, so the session is kept and nudged instead. `None` for reasons
-/// whose leader is already gone and will never read anything.
+/// fresh mail is work arriving, so the session is kept and nudged; `None` for reasons whose leader is gone and will never read anything.
 pub(super) fn mail_stale_after_ms(reason: ReapReason, reap_after_ms: u64) -> Option<u64> {
     match reason {
         ReapReason::IdleHeadless => Some(reap_after_ms),
@@ -626,22 +532,15 @@ pub(super) fn mail_stale_after_ms(reason: ReapReason, reap_after_ms: u64) -> Opt
     }
 }
 
-/// where the finish lifecycle leaves a record for this sweep tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FinishSweep {
-    /// still decided by the finish lifecycle (in grace, or just marked):
-    /// keep it and skip the reap reasons this tick.
+    /// still decided by the finish lifecycle (in grace, or just marked).
     Retain,
-    /// the grace closer ended it: drop it from the live set.
     Closed,
-    /// not finish-managed: run the reap reasons as usual.
     FallThrough,
 }
 
-/// one tick of the finish lifecycle for one live record: close finished
-/// sessions past their grace, and backstop-finish abandoned children that
-/// never called `tm finish`. runs before the reap reasons because a
-/// finished session is already decided — it only waits out its grace.
+/// close finished sessions past their grace and backstop-finish abandoned children that never called `tm finish`. runs before the reap reasons because a finished session only waits out its grace.
 async fn finish_sweep_step(
     state: &AppState,
     record: &SessionRecord,
@@ -665,8 +564,7 @@ async fn finish_sweep_step(
     if finish_settings.finish_grace_ms.is_none() {
         return FinishSweep::FallThrough;
     }
-    // an ignored delivered nudge finishes through the same backstop. the
-    // fleet and process probes run only after the cheap predicate is due.
+    // an ignored delivered nudge finishes through the same backstop; fleet and process probes run only once the cheap predicate is due.
     if let Some(finish) =
         ignored_nudge_ready(state, record, cfg, now_ms, has_live_worker_child).await
     {
@@ -688,12 +586,8 @@ async fn finish_sweep_step(
         return FinishSweep::FallThrough;
     }
     let ordinary_ms = finish_settings.finish_backstop_idle_ms;
-    // a child that sits idle while its processes burn CPU has delivered and
-    // is costing the machine: take it after the idle-burn window. a runner
-    // whose config sets `idle_finish` is taken that long after going idle,
-    // burning or not.
+    // a child idle while its processes burn CPU has delivered and costs the machine: take it after the idle-burn window; a runner with `idle_finish` is taken that long after going idle, burning or not.
     let burn_window = crate::process_hygiene::burned_while_idle(&record.id, now_ms);
-    // only an idle child can qualify; skip the config read for everyone else.
     let idle_child = matches!(record.kind, session::SessionKind::Worker)
         && record.parent_id.is_some()
         && matches!(
@@ -715,8 +609,7 @@ async fn finish_sweep_step(
     else {
         return FinishSweep::FallThrough;
     };
-    // configured deadlines use the completed-turn clock below, not a mutable
-    // state-change clock. record-only eligibility still applies.
+    // configured deadlines use the completed-turn clock below, not a mutable state-change clock.
     let candidate_window = if runner_idle_finish.is_some() {
         0
     } else {
@@ -735,13 +628,7 @@ async fn finish_sweep_step(
     if finish_has_daemon_presence(state, &record.id).await {
         return FinishSweep::FallThrough;
     }
-    // an early take (idle burn or the runner's idle_finish) also needs the
-    // agent to have spoken last and no job of its own still running: a quiet
-    // terminal alone can be a long tool call, a model request, or the agent
-    // waiting on a background script it started.
-    // The own-job presence gate protects short runner-specific takes. Once
-    // the ordinary window has elapsed, only recent CPU work keeps a helper
-    // alive; an idle language server cannot pin the session indefinitely.
+    // an early take also needs the agent to have spoken last and no job of its own running: a quiet terminal can be a long tool call, a model request or a background script. once the ordinary window elapses, only recent CPU work keeps a helper alive, so an idle language server cannot pin the session.
     let early = ordinary_ms.is_none_or(|ordinary_ms| {
         backstop_ms < ordinary_ms
             && now_ms.saturating_sub(record.last_state_change_ms) < ordinary_ms
@@ -769,8 +656,7 @@ async fn finish_sweep_step(
     if !quiet {
         return FinishSweep::FallThrough;
     }
-    // the local probes only see this machine's waits. a wait runs where its
-    // command runs, so ask the fleet before marking an otherwise-idle child.
+    // local probes only see this machine's waits; a wait runs where its command runs, so ask the fleet first.
     if session_has_fleet_open_wait(state, &record.id).await {
         return FinishSweep::FallThrough;
     }
@@ -785,8 +671,7 @@ async fn finish_sweep_step(
     FinishSweep::Retain
 }
 
-/// the ignored-nudge predicate plus the guards that touch the fleet or this
-/// machine's processes. `None` keeps the worker on its current path.
+/// the ignored-nudge predicate plus guards touching the fleet or this machine's processes; `None` keeps the worker on its current path.
 async fn ignored_nudge_ready(
     state: &AppState,
     record: &SessionRecord,
@@ -802,8 +687,7 @@ async fn ignored_nudge_ready(
     let cfg = cfg.clone();
     let due = tokio::task::spawn_blocking(move || {
         let rows = crate::events::read_all(&probe.events_path).ok()?;
-        // waits, owner questions and mail only veto a finish, and the wait scan
-        // reads every job on disk, so ask them only once the nudge is due.
+        // waits, owner questions and mail only veto a finish and the wait scan reads every job on disk, so ask only once the nudge is due.
         let due = crate::idle_sessions::ignored_nudge_finish(
             &probe, &cfg, now_ms, &rows, false, false, has_child,
         )?;
@@ -834,10 +718,7 @@ async fn ignored_nudge_ready(
     quiet.then_some(due)
 }
 
-/// whether the session's transcript ends with the agent speaking and no tool
-/// call still running. an open call is a command the harness backgrounded
-/// (agy replies while its run continues), so only the ordinary window may
-/// take it. blocking IO.
+/// the transcript ends with the agent speaking and no tool call running. an open call is a harness-backgrounded command (agy replies while it runs), so only the ordinary window may take it. blocking IO.
 fn session_turn_settled(record: &SessionRecord) -> bool {
     crate::events::read_all(&record.events_path).is_ok_and(|events| {
         let turns = crate::turns::build_turns(&events);
@@ -845,8 +726,7 @@ fn session_turn_settled(record: &SessionRecord) -> bool {
     })
 }
 
-/// completed substantive work is the shared turn-data predicate, excluding
-/// empty/setup-only turns and provider refusal. the latest turn must be settled.
+/// the shared turn-data predicate, excluding empty/setup-only turns and provider refusal; the latest turn must be settled.
 pub(super) fn session_completed_reply_at(record: &SessionRecord) -> Option<u64> {
     if session::startup_prompt_pending(&record.id).unwrap_or(true) {
         return None;
@@ -864,10 +744,7 @@ pub(super) fn session_completed_reply_at(record: &SessionRecord) -> Option<u64> 
     }
     let ended = match latest.status {
         Some(crate::events::TurnStatus::Completed) => latest.ended_ms,
-        // agy's log closes a turn only when the next prompt arrives, so its
-        // finished reply stays an open turn and idle_finish never fired
-        // (p67067 sat idle 29m). an open turn whose agent spoke last with no
-        // tool running, in an idle session, ended at that reply.
+        // agy closes a turn only when the next prompt arrives, so a finished reply stays open and idle_finish never fired: an open turn whose agent spoke last with no tool running, in an idle session, ended at that reply.
         None if record.state == crate::state::State::Idle => {
             latest.activities.iter().map(|row| row.ts_ms).max()
         }
@@ -876,21 +753,14 @@ pub(super) fn session_completed_reply_at(record: &SessionRecord) -> Option<u64> 
     ended.filter(|ended| *ended >= record.started_at_ms)
 }
 
-/// whether unattended cleanup may finish `record`: its agent opted in to
-/// reaping, or its runner sets
-/// `idle_finish` and its agent did not opt out. routers, the coordinator,
-/// standing owners and bare workers never consent. every backstop step asks
-/// again, so a mark made before consent changed is withdrawn. blocking IO.
+/// the agent opted in to reaping, or its runner sets `idle_finish` and the agent did not opt out. routers, the coordinator, standing owners and bare workers never consent. every step re-asks, so a mark made before consent changed is withdrawn. blocking IO.
 pub(super) fn finish_backstop_consented(record: &SessionRecord) -> bool {
     session::is_auto_reap_eligible(record)
         || (session::agent_auto_reap_optin(record) != Some(false)
             && runner_idle_finish_ms(record).is_some())
 }
 
-/// the `idle_finish` of the runner `record` launched with, from the cached
-/// config snapshot its launch resolved against. no runner, no setting, a
-/// renamed runner, or an unreadable config: none, and the backstop keeps its
-/// usual window. blocking IO.
+/// from the cached config snapshot its launch resolved against; no runner, setting, renamed runner or unreadable config means none. blocking IO.
 fn runner_idle_finish_ms(record: &SessionRecord) -> Option<u64> {
     let spec = record.runner.as_deref()?;
     let snapshot =
@@ -903,14 +773,7 @@ fn runner_idle_finish_ms(record: &SessionRecord) -> Option<u64> {
         .filter(|ms| *ms > 0)
 }
 
-/// Whether any machine in the fleet holds an open `tm wait` for this
-/// session. Two roles, both read-only: this daemon asks its own online peers
-/// directly (the coordinator role; a standalone daemon has no peers), and a
-/// daemon that joined a network also asks its coordinator over the paired
-/// route, whose answer covers the coordinator's local jobs plus all of its
-/// peers. Either yes vetoes. Unreachable means unvetoed (the local probes
-/// already ran): a peer whose daemon cannot report is noted in the answer,
-/// never treated as proof.
+/// this daemon asks its own online peers (coordinator role) and, when joined to a network, its coordinator over the paired route, whose answer covers its jobs and all its peers. either yes vetoes. unreachable means unvetoed (local probes already ran).
 async fn session_has_fleet_open_wait(state: &AppState, session_id: &str) -> bool {
     if direct_fleet_open_wait(state, session_id).await {
         return true;
@@ -918,8 +781,6 @@ async fn session_has_fleet_open_wait(state: &AppState, session_id: &str) -> bool
     coordinator_route_open_wait(session_id).await
 }
 
-/// Ask our own online peers. Runs under the daemon's own client identity;
-/// without it (or without peers) there is nothing to ask.
 async fn direct_fleet_open_wait(state: &AppState, session_id: &str) -> bool {
     let actor = configured_principal_actor_off_thread(
         crate::config_engine::PrincipalKind::Service,
@@ -933,9 +794,7 @@ async fn direct_fleet_open_wait(state: &AppState, session_id: &str) -> bool {
     fleet_waits_open(state, &actor, session_id).await.open
 }
 
-/// Ask our coordinator's `/api/fleet/waits-open`, which answers local jobs
-/// plus every peer it can reach. Daemons outside a network skip this: their
-/// local probes already ran and there is no coordinator to ask.
+/// daemons outside a network skip this: there is no coordinator to ask.
 async fn coordinator_route_open_wait(session_id: &str) -> bool {
     let session_id = session_id.to_string();
     tokio::task::spawn_blocking(move || {
@@ -959,9 +818,7 @@ async fn coordinator_route_open_wait(session_id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// cheap record-only gates for the finish backstop. a child session (it has a
-/// parent) idle past the window, with no children of its own and no pending
-/// question. top-level sessions — everything a human started — never qualify.
+/// a child session (has a parent) idle past the window with no children and no pending question; top-level sessions a human started never qualify.
 pub(super) fn is_finish_backstop_candidate(
     record: &SessionRecord,
     now_ms: u64,
@@ -971,8 +828,7 @@ pub(super) fn is_finish_backstop_candidate(
     matches!(record.kind, session::SessionKind::Worker)
         && record.parent_id.is_some()
         && record.finished_at_ms.is_none()
-        // an errored worker is parked at its prompt just like an idle one;
-        // leaving it out meant a failed model call never reached the parent.
+        // an errored worker is parked at its prompt like an idle one; leaving it out meant a failed model call never reached the parent.
         && matches!(
             record.state,
             crate::state::State::Idle | crate::state::State::Errored
@@ -983,16 +839,11 @@ pub(super) fn is_finish_backstop_candidate(
         && !has_live_worker_child.contains(&record.id)
 }
 
-/// the expensive half of the backstop: no recent CPU work in its descendant
-/// process tree, human attachment, fresh mail, or owned listening service.
-/// blocking
-/// IO, runs on the blocking pool. any unreadable answer pins the session —
-/// the backstop may only fire on proven-idle.
+/// the expensive half of the backstop, on the blocking pool: no recent descendant CPU work, human attachment, fresh mail or owned listening service. any unreadable answer pins the session; it may only fire on proven-idle.
 fn finish_backstop_probes_quiet(record: &SessionRecord, now_ms: u64, backstop_ms: u64) -> bool {
     if crate::windows::quiet_active() {
         return false;
     }
-    // an open `tm wait` is the session waiting on slow work, not abandoned.
     if !crate::process_hygiene::descendants_quiet_now(record, now_ms, backstop_ms) {
         return false;
     }
@@ -1018,16 +869,11 @@ fn finish_backstop_activity_quiet(record: &SessionRecord, now_ms: u64, backstop_
 
 #[derive(Debug, Clone)]
 pub(super) enum BackstopKind {
-    /// ordinary backstop: auto-reap consent or a runner `idle_finish`.
     Consented,
-    /// the worker ignored a delivered idle nudge. bare workers qualify.
     IgnoredNudge { handoff: Option<String> },
 }
 
-/// mark an abandoned child finished: the durable mark and its Finish action.
-/// the grace closer confirms it on a later tick (`confirm_backstop_finish`:
-/// waits cancelled, resources freed, one parent notice) or activity inside
-/// the grace withdraws it with nothing destroyed.
+/// the durable mark and its Finish action. the grace closer confirms on a later tick (`confirm_backstop_finish`) or activity inside the grace withdraws it with nothing destroyed.
 pub(super) async fn backstop_finish_session(
     record: &SessionRecord,
     now_ms: u64,
@@ -1038,11 +884,7 @@ pub(super) async fn backstop_finish_session(
     let candidate_state = record.state;
     let candidate_change = record.last_state_change_ms;
     let kind_for_mark = kind.clone();
-    // the durable mark, not this tick's snapshot: it keys the parent notice,
-    // and the retry sweep reads the same mark from a fresh record. when the
-    // mark already exists this tick's snapshot was stale (a concurrent CLI
-    // finish or retry won): bow out, their notify path owns the notice, so a
-    // stale tick can never record a second mark or send a second notice.
+    // the durable mark keys the parent notice and the retry sweep reads it from a fresh record: when it already exists this tick's snapshot was stale, so bow out and let their notify path own the notice (never a second mark or notice).
     let marked = tokio::task::spawn_blocking(move || {
         session::mutate_record(&id, |current| {
             let allowed = match &kind_for_mark {
@@ -1091,11 +933,7 @@ pub(super) async fn backstop_finish_session(
             detail
         }
     };
-    // only the mark and its action here. the parent notice, cancelled waits
-    // and freed resources wait for the grace to close quietly: a backstop
-    // mark on a turn that was only waiting on a background command is
-    // withdrawn when it resumes, and a parent that acted on an early notice
-    // had already removed the child's worktree.
+    // only the mark and its action here: a mark on a turn that was waiting on a background command is withdrawn on resume, and a parent acting on an early notice would already have removed the child's worktree.
     let _ = crate::events::record_action(
         &record.id,
         &record.scope,
@@ -1113,11 +951,7 @@ pub(super) async fn backstop_finish_session(
     );
 }
 
-/// Whether the daemon owes this finished session a parent notice: the CLI
-/// never reported one, the mark is old enough that its notify is not still
-/// in flight (the CLI cleans up sims and browsers between marking and
-/// notifying), and a fresh read — the tick's snapshot may predate the CLI's
-/// notify by a whole sweep — still shows this same mark un-notified.
+/// the CLI never reported one, the mark is old enough that its notify is not in flight (the CLI cleans up sims and browsers between marking and notifying), and a fresh read still shows the same un-notified mark.
 async fn finish_notify_retry_due(
     record: &SessionRecord,
     now_ms: u64,
@@ -1153,8 +987,7 @@ pub(super) fn finish_notify_retry_due_ms(
     !notified && now_ms.saturating_sub(finished_at_ms) >= delay_ms
 }
 
-/// harness idle burn is never descendant work. configured deadlines use an
-/// on-demand own-job scan during grace; real descendant work still withdraws it.
+/// harness idle burn is never descendant work; configured deadlines use an on-demand own-job scan during grace.
 async fn finish_descendant_evidence(
     record: &SessionRecord,
     finished_at: u64,
@@ -1184,10 +1017,7 @@ async fn finish_descendant_evidence(
     .flatten()
 }
 
-/// `true` when this tick must keep the finish mark where it is, or has just
-/// withdrawn it. an ignored-nudge mark skips ordinary auto-reap consent and
-/// withdraws when the worker starts another turn or the session stops being
-/// one the nudge may finish.
+/// `true` when this tick must keep the finish mark or has just withdrawn it. an ignored-nudge mark skips ordinary consent and withdraws when the worker starts another turn or the nudge may no longer finish it.
 async fn idle_nudge_grace_blocks(record: &SessionRecord, finished_at: u64) -> bool {
     if !record.finish_backstop {
         return false;
@@ -1236,9 +1066,6 @@ async fn idle_nudge_grace_blocks(record: &SessionRecord, finished_at: u64) -> bo
     }
 }
 
-/// one tick for a finished session: complete a pending parent notice, cancel
-/// the close on any human activity inside the grace window, and close past
-/// the grace with the same preserve-first + revalidation the reaps use.
 pub(super) async fn finish_grace_step(
     state: &AppState,
     record: &SessionRecord,
@@ -1265,14 +1092,12 @@ pub(super) async fn finish_grace_step(
             Some(false) => {}
         }
     }
-    // a backstop mark notifies only once its grace closes quietly, below.
     if !record.finish_backstop
         && record.finish_notified_at_ms.is_none()
         && let Some(delay_ms) = finish_settings.finish_notify_retry_ms
         && finish_notify_retry_due(record, now_ms, finished_at, delay_ms).await
     {
-        // the CLI died between marking and notifying. a failed notify retries
-        // next tick; it never blocks the close.
+        // the CLI died between marking and notifying; a failed notify retries next tick and never blocks the close.
         let notify_record = record.clone();
         let notified = tokio::task::spawn_blocking(move || {
             crate::commands::finish::daemon_complete_finish_notify(&notify_record).is_ok()
@@ -1289,8 +1114,7 @@ pub(super) async fn finish_grace_step(
             .await;
         }
     }
-    // a human watching or typing through the daemon cancels the close the
-    // same way a terminal attach does: the session stays open.
+    // a human watching or typing through the daemon cancels the close like a terminal attach.
     if finish_has_daemon_presence(state, &record.id).await {
         unfinish_session(
             &record.id,
@@ -1309,9 +1133,7 @@ pub(super) async fn finish_grace_step(
             return FinishSweep::Retain;
         }
         Ok(Some(FinishActivity::Quiet)) => {}
-        // unreadable: neither provably quiet (no close, no un-finish) nor a
-        // reason to hold the record back. fall through so the reap reasons
-        // still see it; the next tick retries the grace check.
+        // unreadable is neither provably quiet nor a reason to hold the record back: fall through so the reap reasons still see it.
         Ok(None) | Err(_) => return FinishSweep::FallThrough,
     }
     let Some(grace_ms) = record.finish_grace_ms.or(finish_settings.finish_grace_ms) else {
@@ -1320,9 +1142,7 @@ pub(super) async fn finish_grace_step(
     if now_ms.saturating_sub(finished_at) < grace_ms {
         return FinishSweep::Retain;
     }
-    // a backstop close waits for its notice: a failed delivery retries next
-    // tick, and after twice the grace it closes anyway with an error logged so
-    // a broken mailbox cannot pin the session open.
+    // a backstop close waits for its notice; after twice the grace it closes anyway with an error logged, so a broken mailbox cannot pin the session open.
     if record.finish_backstop
         && record.finish_notified_at_ms.is_none()
         && !confirm_backstop_finish(record, finished_at, live_ids, now_ms).await
@@ -1338,10 +1158,7 @@ pub(super) async fn finish_grace_step(
     finish_close_session(state, record, finished_at).await
 }
 
-/// the side effects a backstop mark defers until its grace closed with no
-/// activity: tell the parent once, then cancel the session's waits and free
-/// its resources. `false` when the notice was not delivered; nothing else has
-/// run then, so the caller can retry on a later tick.
+/// tell the parent once, then cancel waits and free resources. `false` when the notice was not delivered; nothing else has run, so the caller retries.
 async fn confirm_backstop_finish(
     record: &SessionRecord,
     finished_at_ms: u64,
@@ -1384,12 +1201,7 @@ async fn confirm_backstop_finish(
     true
 }
 
-/// daemon-side human presence for the finish lifecycle: a real viewer on the
-/// session fanout, an attached terminal lens, or unsubmitted/pending human
-/// input. unlike `session_has_daemon_presence`, this excludes the board
-/// bridge's permanent subscription (`fanout_real_subscribers`) — the raw
-/// receiver count reads true for every fanned-out session, which would veto
-/// every backstop and cancel every grace.
+/// unlike `session_has_daemon_presence` this excludes the board bridge's permanent subscription (`fanout_real_subscribers`): the raw receiver count reads true for every fanned-out session and would veto every backstop.
 async fn finish_has_daemon_presence(state: &AppState, session_id: &str) -> bool {
     let fanouts = state.fanouts.read().await;
     if let Some(fanout) = fanouts.get(session_id) {
@@ -1406,9 +1218,7 @@ async fn finish_has_daemon_presence(state: &AppState, session_id: &str) -> bool 
     false
 }
 
-/// clear a finish mark: a human attached or a message landed inside the grace
-/// window, so the session stays open. the backstop re-marks after the next
-/// idle window if this is still an abandoned child.
+/// a human attached or a message landed inside the grace window; the backstop re-marks after the next idle window if still abandoned.
 async fn unfinish_session(session_id: &str, finished_at: u64, trigger: &str) {
     let id = session_id.to_string();
     let cleared = tokio::task::spawn_blocking(move || {
@@ -1416,8 +1226,6 @@ async fn unfinish_session(session_id: &str, finished_at: u64, trigger: &str) {
             if current.finished_at_ms != Some(finished_at) {
                 return None;
             }
-            // a backstop mark notifies only when its grace closes, so there is
-            // nothing to withdraw unless that notice already went out.
             let withdraw_notice =
                 current.finish_backstop && current.finish_notified_at_ms.is_some();
             current.finished_at_ms = None;
@@ -1464,24 +1272,13 @@ pub(super) enum FinishActivity {
     Quiet,
 }
 
-/// inbound activity since the finish mark: live-delivered human or operator
-/// input (an app, terminal, or device send, or any command or answer — each
-/// durably logged beside the PTY bytes by [`crate::control::record_injection`]),
-/// an attached terminal or unsubmitted input, or unread mail newer than the
-/// mark (a held send that has not run yet). agent mail and daemon automation
-/// are NOT activity: they must not cancel an explicit finish's close.
-/// the session's own state churn after the mark is NOT activity: the
-/// turn that called `tm finish` always completes after the mark, so treating
-/// any state change as activity unmarked every self-finishing worker on the
-/// next sweep and the session stayed live (and listed) until someone ran
-/// `tm stop`. `None` when a probe is unreadable — the caller retries next
-/// tick rather than deciding on it.
+/// inbound activity since the mark: live-delivered human/operator input (durably logged by [`crate::control::record_injection`]), an attached terminal or unsubmitted input, or unread mail newer than the mark. agent mail and daemon automation are not activity.
+/// the session's own state churn after the mark is not activity: the turn that called `tm finish` always completes after it, so counting it unmarked every self-finishing worker. `None` when a probe is unreadable; the caller retries.
 pub(super) fn finish_grace_activity(
     record: &SessionRecord,
     finished_at: u64,
 ) -> Option<FinishActivity> {
-    // an explicit finish acknowledges earlier messages. the automatic
-    // backstop still preserves a recent human conversation.
+    // an explicit finish acknowledges earlier messages; the automatic backstop still preserves a recent human conversation.
     let conversation_since = finished_at.saturating_sub(crate::events::HUMAN_CONVERSATION_MS);
     if record.finish_backstop
         && crate::events::human_send_since(&record.events_path, conversation_since)
@@ -1517,29 +1314,13 @@ pub(super) fn finish_grace_activity(
     Some(FinishActivity::Quiet)
 }
 
-/// whether the session's event log holds live-delivered human or operator
-/// input newer than the finish mark — the durable proof that someone reached
-/// back into the session during the grace window. agent mail and daemon
-/// automation delivered after the mark are not input: they must not cancel
-/// an explicit finish's close (t-mv07kllo-tcq0, t-mv04ljjj-13xv0). reads
-/// leniently: a torn tail line
-/// (the harness appending mid-read) is skipped, not fatal, so an actively
-/// logging session cannot wedge its own close on a partial row. a missing
-/// file reads as no inbound. `None` only on an unreadable file, which the
-/// caller retries next tick.
-///
-/// the sweep asks this every tick of the grace window, so it reads the log
-/// backward in chunks and stops at the first row older than the mark (less
-/// [`FINISH_MARK_SKEW_MS`], since concurrent writers can append a few rows out
-/// of timestamp order). a long-lived coordinator log cost ~500 ms per tick
-/// when parsed whole.
+/// the durable proof that someone reached into the session during grace. agent mail and daemon automation are not input (t-mv07kllo-tcq0, t-mv04ljjj-13xv0). a torn tail line is skipped, a missing file reads as no inbound, `None` only on an unreadable file.
+/// the sweep asks every grace tick, so it reads backward in chunks and stops at the first row older than the mark (less [`FINISH_MARK_SKEW_MS`], since writers append slightly out of order); parsing a coordinator log whole cost ~500 ms per tick.
 pub(super) fn inbound_injection_since(
     events_path: &std::path::Path,
     finished_at: u64,
 ) -> Option<bool> {
-    // turns the harness opened for its own `<task-notification>` (a background
-    // command the worker started finishing after it called `tm finish`). the
-    // newest-first scan meets a turn's user message before its turn start.
+    // turns the harness opened for its own `<task-notification>`; the newest-first scan meets a turn's user message before its turn start.
     let mut notification_turns = HashSet::new();
     let mut ended_turns = HashMap::new();
     let mut turn_messages: HashMap<String, HashSet<(String, Option<String>)>> = HashMap::new();
@@ -1622,10 +1403,7 @@ pub(super) fn inbound_injection_since(
     let mut used_sends = HashSet::new();
     for (turn, turn_started, source) in turns {
         let Some(messages) = turn_messages.get(&turn) else {
-            // a hook may report the turn before its prompt is logged.
-            // muse can synthesize a turn for trailing assistant activity after
-            // finish; its ordinary started event emits a prompt alongside the
-            // turn start. keep unknown, interrupted and other harness turns.
+            // a hook may report the turn before its prompt is logged. muse can synthesize a turn for trailing assistant activity after finish; keep unknown, interrupted and other harness turns.
             if source == crate::activity::MUSE_SESSION_LOG_SOURCE
                 && matches!(
                     ended_turns.get(&turn),
@@ -1649,8 +1427,7 @@ pub(super) fn inbound_injection_since(
             })
             .max_by_key(|(_, (at, _, _, _))| *at)
         else {
-            // A held notice can record its turn before delivery is
-            // acknowledged. Wait for that acknowledgement to identify it.
+            // a held notice can record its turn before delivery is acknowledged.
             return if message_id
                 .as_deref()
                 .is_some_and(|id| id.starts_with("finish:"))
@@ -1666,12 +1443,10 @@ pub(super) fn inbound_injection_since(
         match ended_turns.get(&turn) {
             Some(crate::events::TurnStatus::Completed) => {}
             Some(_) => return Some(true),
-            // let the completion-notice turn finish before closing its parent.
             None => return None,
         }
     }
-    // Delivery can precede the harness hook that records the turn. Keep the
-    // finish mark until each delivered completion has an identified turn.
+    // delivery can precede the harness hook that records the turn; keep the mark until each delivered notice has an identified turn.
     if sends
         .iter()
         .enumerate()
@@ -1684,18 +1459,12 @@ pub(super) fn inbound_injection_since(
 
 const FINISH_MARK_SKEW_MS: u64 = 5_000;
 
-/// close a finished session past its grace: preserve WIP, revalidate the mark
-/// (a concurrent un-finish wins), then hang up the leader like an idle reap.
-/// the session stays resumable — this is a stop, not a delete.
-/// closing a session hangs up every descendant (`parent exited`), so a finished
-/// session with a live worker child stays open until that child ends or is
-/// reaped; the lane's workers are never killed by their lead finishing early.
-/// a human `tm stop` still cascades. the mark and its grace stay in place.
+/// preserve WIP, revalidate the mark (a concurrent un-finish wins), then hang up the leader like an idle reap; the session stays resumable.
+/// closing hangs up every descendant, so a finished session with a live worker child stays open until the child ends; a lead finishing early never kills its workers. a human `tm stop` still cascades.
 async fn finish_close_blocked_by_worker_child(id: &str) -> bool {
     let id = id.to_string();
     tokio::task::spawn_blocking(move || crate::commands::finish::has_live_worker_child(&id))
         .await
-        // an unread answer holds the close; the cascade it guards sees only local records
         .unwrap_or(true)
 }
 
@@ -1735,8 +1504,6 @@ pub(super) async fn finish_close_session(
         return FinishSweep::Closed;
     };
     if current.finished_at_ms != Some(finished_at) {
-        // un-finished (and maybe re-marked, restarting its own grace) while
-        // the snapshot ran.
         return FinishSweep::Retain;
     }
     if idle_nudge_grace_blocks(&current, finished_at).await {
@@ -1761,13 +1528,11 @@ pub(super) async fn finish_close_session(
     match tokio::task::spawn_blocking(move || finish_grace_activity(&probe_current, finished_at))
         .await
     {
-        // activity during the snapshot cancels the close and clears the mark.
         Ok(Some(FinishActivity::Active { trigger })) => {
             unfinish_session(&current.id, finished_at, trigger).await;
             return FinishSweep::Retain;
         }
         Ok(Some(FinishActivity::Quiet)) => {}
-        // unreadable: keep the mark and retry next tick.
         Ok(None) | Err(_) => return FinishSweep::Retain,
     }
     if finish_has_daemon_presence(state, &current.id).await {
@@ -1779,8 +1544,6 @@ pub(super) async fn finish_close_session(
         .await;
         return FinishSweep::Retain;
     }
-    // rechecked after the snapshot work above: a child started meanwhile still
-    // holds the close.
     if finish_close_blocked_by_worker_child(&current.id).await {
         return FinishSweep::Retain;
     }
@@ -1880,9 +1643,7 @@ fn agent_pid_state(record: &SessionRecord) -> AgentPidState {
     if session::pid_is_defunct(record.pid) {
         return AgentPidState::Defunct;
     }
-    // proven, not merely present: a recycled pid number reads Gone so the
-    // orphan rules archive the record instead of treating a stranger's
-    // daemon as the live agent (r32131's pid 598).
+    // proven, not merely present: a recycled pid reads Gone so the orphan rules archive the record instead of treating a stranger's process as the live agent.
     if session::record_session_leader_is_live(record) {
         AgentPidState::Live
     } else {
@@ -1942,37 +1703,18 @@ fn session_env_process_exists(record: &SessionRecord) -> bool {
     crate::process_env::session_has_live_process(&record.id)
 }
 
-/// How often the pty.log disk reaper runs. The scan + deletes are heavy and the
-/// retention window moves slowly, so a lazy cadence is plenty.
 const PTY_LOG_REAP_INTERVAL_SECS: u64 = 300;
-/// How often the daemon checks its own logs for oversize (see [`log_rotation_loop`]).
 const LOG_ROTATION_INTERVAL_SECS: u64 = 300;
 
-/// Background loop: continuously refresh the owner-computed plan. Deletion is
-/// disabled until one reviewed plan id has been applied; after that one-time
-/// arm, subsequent sweeps enforce the same deterministic policy automatically.
-/// Keep the daemon's append-forever logs bounded. The sweep is a stat per log
-/// and only copies when one is actually oversized, so it is cheap to run often;
-/// five minutes bounds how far past the cap a burst of logging can carry a file.
-/// Fires immediately at startup, which is also what recovers a log that grew
-/// while an older binary was running.
-pub(super) async fn log_rotation_loop(isolated: bool) {
+/// deletion stays disabled until one reviewed plan id has been applied; after that one-time arm, sweeps enforce the same policy automatically.
+/// keeps the daemon's append-forever logs bounded: a stat per log, copying only when oversized, so five minutes bounds how far a logging burst can pass the cap. fires at startup, which recovers a log that grew under an older binary.
+pub(super) async fn log_rotation_loop() {
     let mut interval = time::interval(Duration::from_secs(LOG_ROTATION_INTERVAL_SECS));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut orphan_lock_scan = None;
     loop {
         interval.tick().await;
-        if let Err(err) = tokio::task::spawn_blocking(move || {
-            crate::log_rotation::sweep();
-            if let Err(error) = crate::home_layout::retire_runtime_aliases(isolated) {
-                tracing::warn!(%error, "runtime layout retirement deferred");
-            }
-            if !isolated && let Err(error) = crate::home_layout::restart_for_live_layout() {
-                tracing::warn!(%error, "runtime layout restart deferred");
-            }
-        })
-        .await
-        {
+        if let Err(err) = tokio::task::spawn_blocking(crate::log_rotation::sweep).await {
             tracing::warn!("log rotation task failed: {err}");
         }
         match tokio::task::spawn_blocking(move || {
@@ -1997,18 +1739,13 @@ pub(super) async fn log_rotation_loop(isolated: bool) {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(super) async fn allocator_trim_loop() {
-    // large task/session scans leave free pages inside glibc's thread arenas.
-    // ordinary free cannot return those interior pages, so the daemon can
-    // retain a scan's peak in RAM or swap long after its objects are gone.
-    // trim releases them without evicting live cache or session data.
+    // large scans leave free pages inside glibc's thread arenas that ordinary free cannot return; trim releases them without evicting live cache or session data.
     let period = Duration::from_secs(60);
     let mut interval = time::interval_at(time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        // walking and locking every arena belongs off the async runtime.
         if let Err(error) = tokio::task::spawn_blocking(|| {
-            // safety: malloc_trim is thread-safe and accepts any pad size.
             unsafe { libc::malloc_trim(0) };
         })
         .await
@@ -2020,9 +1757,7 @@ pub(super) async fn allocator_trim_loop() {
 
 pub(super) async fn pty_log_reaper_loop() {
     let period = Duration::from_secs(PTY_LOG_REAP_INTERVAL_SECS);
-    // A cold daemon already performs durable rehydration before it listens.
-    // Delay the archive-wide retention scan so it cannot compete with the
-    // first session launch after a restart.
+    // a cold daemon rehydrates before it listens; delay the retention scan so it cannot compete with the first launch after a restart.
     loop {
         time::sleep(period).await;
         let result = tokio::task::spawn_blocking(crate::retention::apply_armed_plan).await;

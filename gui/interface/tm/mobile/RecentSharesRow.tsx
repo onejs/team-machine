@@ -44,6 +44,7 @@ import { CHIP_GLYPH, CHIP_OPACITY, CHIP_PAD_X, ChipBody } from '../footerChip'
 import { confirmSessionSpeed, SessionSpeedMark } from '../SessionSpeedMark'
 import { useSessionLaunchSelection } from './session/sessionLaunchSelection'
 import { useSessionShares } from '~/features/share/useShare'
+import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { column, row } from '~/interface/layout'
 
 // the status grid, the row's first chip, sits on the chat's shared leading line.
@@ -351,7 +352,8 @@ export type ChatBoardTarget = 'tasks' | 'family' | 'activity' | 'attachments'
 // the chat's attachments, newest first: the shares its transcript shows and
 // the share catalog's rows for the session, once each.
 export function useChatAttachments(sessionId: string | undefined, items: readonly ShareItem[]): readonly ShareItem[] {
-  const { items: shareCatalog } = useSessionShares(sessionId)
+  const startupSettled = useMacStartupSettled()
+  const { items: shareCatalog } = useSessionShares(startupSettled ? sessionId : undefined)
   return useMemo(() => {
     if (!sessionId || (items.length === 0 && shareCatalog.length === 0)) return EMPTY_SHARES
     const byId = new Map(items.map((item) => [item.id, item]))
@@ -421,7 +423,8 @@ export const RecentSharesRow = memo(function RecentSharesRow({
     },
     [sessionId],
   )
-  const { rows: taskRows } = useTaskAssignments(!!sessionId, sameSessionTasks)
+  const startupSettled = useMacStartupSettled()
+  const { rows: taskRows } = useTaskAssignments(!!sessionId && startupSettled, sameSessionTasks)
   const tasks = useStableValue(
     useMemo(
       () => (sessionId ? openTasksForSession(taskRows, sessionId) : EMPTY_TASKS),
@@ -432,7 +435,7 @@ export const RecentSharesRow = memo(function RecentSharesRow({
   // on any machine). read through targeted roster selectors so unrelated fleet
   // session ticks never re-render the open chat footer.
   const session = useTeamMachineRosterSession(sessionId)
-  const [waits] = useQuery(activeWaitsBySession, { sessionId: sessionId ?? '' }, { enabled: !!session && isLive(session) })
+  const [waits] = useQuery(activeWaitsBySession, { sessionId: sessionId ?? '' }, { enabled: !!session && isLive(session) && startupSettled })
   const selectLiveChildren = useCallback(
     (sessions: { readonly rows: readonly SessionRow[] }) => liveChildrenForSession(sessions.rows, sessionId),
     [sessionId],
@@ -541,12 +544,16 @@ const ChatStatusControl = memo(function ChatStatusControl({
 }) {
   const { interruptSession } = useTeamMachineCommands()
   const useCssTurn = One.platform === 'web'
+  // macos Liquid Glass recomposites the whole composer backdrop on the gpu
+  // whenever a sublayer animates, so a repeating spin while an agent works
+  // holds WindowServer near 50% gpu; stay still on macos like WorkingSpinner.
+  const spinEnabled = One.platform !== 'macos'
   const rotate = useValue(0)
   const glyphFrame = useRef<HTMLDivElement | null>(null)
   const [inViewport, setInViewport] = useState(inline || typeof IntersectionObserver === 'undefined')
   const isFocused = useIsFocused()
   const pipCovering = usePipOverlayModal()
-  const appActive = useAppActive(!useCssTurn)
+  const appActive = useAppActive(!useCssTurn && spinEnabled)
   const visible = isFocused && !pipCovering && inViewport && appActive
 
   useEffect(() => {
@@ -566,7 +573,7 @@ const ChatStatusControl = memo(function ChatStatusControl({
 
   const paused = Boolean(pause?.paused)
   useEffect(() => {
-    if (useCssTurn) return
+    if (useCssTurn || !spinEnabled) return
     const turns = rotate.get() / STATUS_TURN
     if (!visible) {
       // offscreen or backgrounded: rest square and release display link immediately.
@@ -586,10 +593,10 @@ const ChatStatusControl = memo(function ChatStatusControl({
     }
     turn()
     return () => clearTimeout(timer)
-  }, [paused, rotate, useCssTurn, visible, working])
+  }, [paused, rotate, spinEnabled, useCssTurn, visible, working])
   const now = useNowTick(30_000, visible)
   const elapsed = formatSessionDuration(session, now)
-  const motion = useMemo(() => (useCssTurn ? undefined : { rotate }), [rotate, useCssTurn])
+  const motion = useMemo(() => (useCssTurn || !spinEnabled ? undefined : { rotate }), [rotate, spinEnabled, useCssTurn])
   const status = paused ? 'incoming paused' : working ? 'working' : 'idle'
   const active = working && !paused
   const glyphOpacity = active ? 1 : paused ? CHIP_OPACITY : CHIP_OPACITY * 0.5

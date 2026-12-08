@@ -510,11 +510,24 @@ export const FeedMiniCard = memo(function FeedMiniCard({
       {...(selected ? cardSelected : cardOuter)}
       style={{ height: FEED_MINI_CARD_HEIGHT, opacity: done && !selected ? 0.62 : undefined }}
       role="button"
+      tabIndex={selected ? 0 : -1}
       aria-label={title}
       aria-pressed={selected}
       data-testid={`feed-card:${entry.key}`}
+      data-feed-key={entry.key}
       onClick={() => onSelect(entry)}
       onDoubleClick={onDoubleClick ? () => onDoubleClick(entry) : undefined}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          if (selected && onDoubleClick) onDoubleClick(entry)
+          else onSelect(entry)
+        } else if (event.key === ' ') {
+          event.preventDefault()
+          onSelect(entry)
+        }
+      }}
     >
       <div {...cardHeader}>
         <div {...cardHeaderRow}>

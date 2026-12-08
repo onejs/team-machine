@@ -1,27 +1,15 @@
-//! Unified delivery outcome for `tm send`.
-//!
-//! `send` is the single public delivery primitive. Every attempt resolves to a
-//! [`SendDelivery`], so the CLI, REST, and WS all speak one contract
-//! instead of a bare "ok"/error line. When a send is held back, the status says
-//! *why* and what to do next: it never injects behind unsubmitted human input,
-//! never answers a pending question by accident, and never claims success for a
-//! message it merely recorded.
+//! unified delivery outcome for `tm send` so callers never inject behind human drafts or unanswered questions.
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::{PendingQuestion, SessionRecord};
 
-/// The app composer stamps its rows `local:<session>:<ts>:<seq>`; CLI sends
-/// use `local:cli:` and do not have an optimistic app row.
+/// app composer stamps `local:<session>:<ts>:<seq>`; CLI sends use `local:cli:`
 pub(crate) fn is_app_composer_row(client_message_id: Option<&str>) -> bool {
     client_message_id.is_some_and(|id| id.starts_with("local:") && !id.starts_with("local:cli:"))
 }
 
-/// A person's choice to hold a send in the recipient's mailbox instead of
-/// delivering it now. `turn_end` is due at once, so the idle nudge submits it
-/// as its own prompt the moment the running turn ends. The others go in when
-/// anything next wakes the session (released to the idle nudge, so it lands
-/// after that turn); `deadline` also goes in by the clock if nothing wakes it.
+/// holds a person's send in the mailbox until `turn_end`, `next_wake`, or `deadline`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "until", rename_all = "snake_case")]
 pub enum SendHold {
@@ -58,10 +46,7 @@ impl SendHold {
 }
 
 impl SendDelivery {
-    /// The `message.status` the Zero row for this send settles to. `sent`
-    /// covers every outcome where the words are in the agent's input, `queued`
-    /// every one the daemon durably holds, and anything else is `failed`: the
-    /// row keeps its text so the sender can resend or discard it.
+    /// Zero `message.status` value (`sent`, `queued`, or `failed`)
     pub fn row_status(&self) -> &'static str {
         match self {
             SendDelivery::Delivered
@@ -90,152 +75,79 @@ pub enum SendDelivery {
     TaskNote {
         task: String,
     },
-    /// The text is in the target's composer and the harness has not been seen
-    /// to start a turn for it. The sender must not resend: the text is already
-    /// there, so a second paste doubles it. Two producers: an idle target that
-    /// did not start a turn after the Enter retry, and the rollout shim
-    /// (2026-07-21) for wrappers built from 94a090bc/96d0e476, which inserted
-    /// text without Enter whenever a terminal lens was attached. drop the shim
-    /// producer once the live session list has no pre-11a0ee25 wrappers;
-    /// tracked by t-mrul6ujx-l1g0.
+    /// Text is parked in the target's composer without a started turn; do not resend.
     Inserted {
         reason: String,
     },
-    /// Target is live but its harness has not reached an input-ready composer.
-    /// The message is durable pending mail and the idle nudge submits it once
-    /// startup finishes.
-    // the reason states what happens to the stored message, so a startup that
-    // will never finish does not inherit a promise that it will be submitted
+    /// Target is live but not yet input-ready; idle nudge delivers after startup finishes.
     PendingStartup {
         reason: String,
     },
-    /// Another submission was in flight on the target, so nothing was
-    /// written. The message is durable pending mail and the idle nudge submits
-    /// it when that turn ends. A detached wait's wake used to die here: the
-    /// refusal read as final and the sleeper slept to its own deadline.
+    /// Another submission is in flight; queued as durable mail until the current turn ends.
     PendingBusy {
         reason: String,
     },
-    /// Sender targeted its own session. Nothing was injected.
+    /// Sender targeted its own session; nothing was injected.
     RejectedSelf {
         reason: String,
     },
-    /// Target is asking a question / showing a selection dialog. Nothing was
-    /// injected — a send could answer it by accident (codex's rate-limit
-    /// dialog defaults to a model downgrade). The message is recorded as a
-    /// pending delivery instead and the idle mail nudge delivers it once the
-    /// question clears; to answer the question itself use `tm session answer`.
+    /// Target has an open question or dialog; queued until answered via `tm session answer`.
     PendingQuestion {
         question: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<String>,
         answer_hint: String,
     },
-    /// The text is in a BUSY target's composer and will be consumed when its
-    /// current turn ends. An agent TUI legitimately holds a pasted line while
-    /// it is mid-turn, so "no native user-message yet" is the expected state
-    /// there, not a parked composer. This used to be reported as a
-    /// `not_submitted` transport error, and roughly two thirds of sends to a
-    /// working agent hit it: the senders could not tell a delayed delivery from
-    /// a failed one and resent the same report two and three times, a full turn
-    /// on both sides each time.
-    ///
-    /// This says the write landed and names what it does not prove: the daemon
-    /// saw the bytes go out under the PTY writer lock, and did not see a turn
-    /// start within the confirm window because the target was already in one.
+    /// Text was written to a busy target's composer under the PTY lock and will submit on turn end.
     QueuedMidTurn {
         reason: String,
     },
-    /// a human has non-empty, unsubmitted terminal input in the target. nothing
-    /// was injected; the message is recorded as a visible pending delivery.
+    /// Human has unsubmitted terminal input; message held as a visible pending delivery.
     PendingHumanAttached {
         reason: String,
     },
-    /// the provider refused the target's latest turn because its account is
-    /// exhausted. the message is durable mail and will be submitted once a
-    /// later successful model invocation clears the wedge. agent traffic only:
-    /// a direct send from a person is never held this way, because it is the
-    /// thing that produces that invocation.
+    /// Provider exhausted quota on the target; agent mail waits until a successful invocation clears it.
     PendingProviderLimit {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reset_at_ms: Option<u64>,
     },
-    /// the recipient is paused. automated mail is held in its paused
-    /// directory and is delivered, or offered to the person, on resume. A
-    /// person's own message is never held this way.
+    /// Recipient is paused; automated mail queues until resume while human sends proceed.
     Paused {
         reason: String,
     },
-    /// The same sender put this exact message into this session moments ago, so
-    /// nothing was injected — the words are already in its input.
-    ///
-    /// `client_message_id` cannot catch this. It is minted per invocation, so a
-    /// command run twice carries two ids and looks like two unrelated messages
-    /// to every id-keyed check. The duplicate senders actually produce is a
-    /// re-run, not a retry of one request, and every delivery costs the
-    /// recipient a full turn. See [`crate::recent_sends`].
+    /// Same sender sent identical content moments ago across separate invocations.
     AlreadyDelivered {
         reason: String,
     },
-    /// The recipient coalesces inbound agent messages, and this one joined the
-    /// open window instead of waking it. It is durable mail with a delivery
-    /// deadline, and the idle nudge submits the whole window as one prompt.
-    ///
-    /// This exists because a busy fleet costs its coordinator one model turn
-    /// per inbound message, and every prompt-level instruction to stay quiet
-    /// has failed: each agent judges its own message worth sending, correctly
-    /// and in isolation, and the bill lands on the owner. So the limit is in
-    /// the transport. The sender is told the exact landing time and how many
-    /// messages it is batched with, because a sender that cannot tell a delayed
-    /// delivery from a failed one resends — which is the same cost again.
+    /// Coalesced into the recipient's open throttle window until `deliver_at_ms` or next wake.
     Throttled {
         reason: String,
-        /// clock deadline, or none when mail waits for the next wake.
         deliver_at_ms: Option<u64>,
-        /// How many messages are already queued in the same window, this one
-        /// included. `1` means it opened the window.
         window_size: usize,
     },
-    /// The target's owner is temporarily unreachable over the fleet (its cloud
-    /// lease lapsed, or it did not acknowledge within the wait). Nothing was
-    /// injected yet; the send is durably queued as a fleet command and the
-    /// owner applies it on reconnect, running its own safety checks then.
-    /// Distinct from [`SendDelivery::Offline`], which is a terminal refusal
-    /// for a target its owner reports dead or that no owner claims.
+    /// Owner is temporarily unreachable over the fleet; queued as a fleet command to apply on reconnect.
     PendingOffline {
         reason: String,
     },
-    /// Target is not live. Nothing was injected.
+    /// Target is not live.
     Offline {
         reason: String,
     },
-    /// An agent addressed a session idle past the configured cold-delivery window.
-    /// Nothing was injected or stored: waking it re-reads its whole context
-    /// at full price, so the sender must choose that with `--wake-cold`.
+    /// Agent addressed a session idle past the cold window without `--wake-cold`.
     ColdTarget {
         idle_ms: u64,
     },
-    /// An agent's message that only acknowledges, confirms or reports
-    /// progress. The global contract forbids that mail; each one costs the
-    /// recipient a full turn.
+    /// Agent message contained only acknowledgement/status filler.
     AckRefused,
 }
 
-/// What a send means for its sender. Every receipt line starts with its label
-/// and the exit code follows from it, so one line answers "do I resend?".
+/// Top-level delivery classification used for receipts and CLI exit codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
-    /// The words are in the recipient's input. Nothing more to do.
     Delivered,
-    /// Stored and submitted on its own when the recipient's current turn,
-    /// startup, open question or a person's unsent input clears.
     Queued,
-    /// Stored and delivered at a named later point: the mail throttle window,
-    /// the next wake, resume, a provider limit clearing, or its machine
-    /// reconnecting.
     Held,
-    /// Nothing was stored. The sender has to do something else.
     NotDelivered,
 }
 
@@ -249,7 +161,7 @@ impl SendOutcome {
         }
     }
 
-    /// 0 when the system holds the message (never resend), 1 when it does not.
+    /// 0 when the message is held/delivered (do not resend); 1 otherwise
     pub fn exit_code(self) -> i32 {
         match self {
             SendOutcome::NotDelivered => 1,
@@ -266,9 +178,7 @@ impl SendOutcome {
     }
 }
 
-/// Exit code for a send whose request failed after it may have reached the
-/// recipient's daemon (EX_TEMPFAIL). Distinct from not delivered: a resend
-/// could be a second copy.
+/// EX_TEMPFAIL for a send whose request failed after possibly reaching the recipient daemon
 pub const SEND_UNCONFIRMED_EXIT: i32 = 75;
 
 impl SendDelivery {
@@ -316,11 +226,9 @@ impl SendDelivery {
         }
     }
 
-    /// Human-readable one-liner for the CLI / WS notices: the outcome label,
-    /// the recipient, why, and what happens next.
     pub fn human_line(&self, session: &str) -> String {
         match self {
-            // the terminal already shows the person their own pending input.
+            // terminal already displays the user's own draft
             SendDelivery::PendingHumanAttached { .. } => String::new(),
             _ => self.receipt_line(session, ""),
         }
@@ -386,9 +294,7 @@ impl SendDelivery {
                 None => format!(
                     " until its next wake: {reason}. {window_size} queued message(s) go in with its next human or service wake; do not resend"
                 ),
-                // a deadline already past means earlier mail in this window is
-                // due but unread: the recipient is mid-turn and the idle nudge
-                // submits the whole queue at its next idle, not on the clock.
+                // past-deadline queues drain on the target's next idle transition via idle nudge
                 Some(at) if *at <= crate::events::now_ms() => format!(
                     " until its current turn ends: {reason}. its window closed at {} but it is mid-turn; {window_size} message(s) go in as one delivery when it is idle. do not resend",
                     crate::timeutil::format_timestamp_utc(*at)
@@ -421,8 +327,6 @@ impl SendDelivery {
         crate::tm_message!("{lead}{body}.")
     }
 
-    /// Build a [`SendDelivery::PendingQuestion`] from the actual pending
-    /// question that caused the hold.
     pub fn question_hold(session: &str, pending: &PendingQuestion) -> Option<SendDelivery> {
         let (question, options) = question_parts(pending);
         if question.is_empty() {
@@ -435,8 +339,6 @@ impl SendDelivery {
         })
     }
 
-    /// Build a self-send rejection. Sends are for other sessions; injecting
-    /// into the caller's own prompt is almost always a coordination mistake.
     pub fn self_rejection(session: &str) -> SendDelivery {
         SendDelivery::RejectedSelf {
             reason: format!("source_session matched target {session}"),
@@ -474,23 +376,12 @@ impl SendPriority {
     }
 }
 
-/// Who a send is from, as the daemon's authorization layer verified it.
-///
-/// This is the throttle's escape hatch, and the reason it is an enum derived
-/// from [`crate::authorization::ActorKind`] rather than a flag on the request:
-/// a sender cannot choose its own value. An agent session's send is stamped
-/// with its verified actor id and rejected if it claims any other source, so
-/// there is no way for an agent to present itself as a human.
-///
+/// derived from verified `ActorKind` so callers cannot spoof `Direct` to bypass throttling
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOrigin {
-    /// A human (the app, or a terminal outside any agent session), or a
-    /// machine-owned service acting on a human's behalf — a `tm wait` deadline
-    /// wake, a supervisor notice. Never throttled: a person asking a direct
-    /// question reaches the session now, and a wake that a deadline earned
-    /// cannot be five minutes late.
+    /// human or machine service acting for a human; never throttled
     Direct,
-    /// Another agent session. Subject to the recipient's throttle.
+    /// agent session; subject to recipient throttle
     Agent,
 }
 
@@ -505,39 +396,19 @@ impl SendOrigin {
     }
 }
 
-/// The decision a safe send reaches before touching the PTY. Kept pure (no
-/// I/O) so the routing rules are unit-testable; the daemon's executor gathers
-/// the inputs and carries out [`SendPlan::Inject`].
+/// pure pre-PTY send routing decision
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendPlan {
-    /// Safe to inject into the target's prompt.
     Inject,
-    /// Held back — the final delivery status to return without injecting.
     Held(SendDelivery),
 }
 
-/// whether the target can accept a submitted send right now.
-///
-/// a reachable control socket proves only that the wrapper is listening. the
-/// harness behind it becomes input-ready after its first idle state. the
-/// durable marker keeps later running turns send-ready, while the idle state
-/// itself preserves readiness for older records that predate the marker.
+/// true once a live session reached first idle (or for legacy records currently idle)
 pub fn is_send_ready(record: &SessionRecord, live: bool) -> bool {
     live && (record.input_ready_at_ms.is_some() || record.state == crate::state::State::Idle)
 }
 
-/// decide whether a send may be injected. only two conditions are genuinely
-/// unsafe: a pending question (a send could answer it) and non-empty,
-/// unsubmitted human terminal input (a send would land behind a draft). a
-/// not-live target is `Offline`.
-///
-/// a running model turn is deliberately NOT a hold. an agent TUI accepts a
-/// pasted line into its composer mid-turn and submits it when the turn ends —
-/// that is how every human send already works, and `--urgent` sends an ESC
-/// FIRST precisely because the paste alone does not interrupt. holding agent
-/// mail for the turn (5e96e59b, 2026-07-23) stranded it instead: a worker in a
-/// long turn reaches no boundary, so the message waited for the life of the
-/// session and was lost when it exited.
+/// plans send injection vs hold; running turns allow mid-turn composer injection
 pub fn plan_send(
     record: &SessionRecord,
     live: bool,
@@ -551,8 +422,7 @@ pub fn plan_send(
         return SendPlan::Held(SendDelivery::self_rejection(&record.id));
     }
     if !live {
-        // a person's stop is a decision, not an outage: say so, so no agent
-        // replaces the session or restaffs its work behind them
+        // distinguish human stop from outage so agents do not restaff stopped work
         let reason = crate::events::read_stop_attribution(&record.events_path)
             .ok()
             .flatten()
@@ -577,29 +447,13 @@ pub fn plan_send(
     if human_input_pending {
         return SendPlan::Held(SendDelivery::human_input_hold());
     }
-    // Detached workers bind the control socket before the harness composer is
-    // ready. A successful PTY write in that startup window is not delivery:
-    // Codex discards it. Idle is the conservative readiness signal already
-    // used by spawn-owned first prompts. Legacy records that are currently
-    // idle are ready even though they predate the durable marker.
+    // detached workers bind control sockets before the harness composer accepts input
     if record.headless && !is_send_ready(record, live) {
         return SendPlan::Held(SendDelivery::PendingStartup {
             reason: "the target harness is still starting; stored durably and submitted once it reaches its first prompt".to_string(),
         });
     }
-    // A provider-limit wedge holds AGENT traffic only. Injecting into a
-    // limit-wedged composer is safe (the harness takes the line and refuses the
-    // turn), so this is a cost hold like the throttle below rather than a safety
-    // one, and it sits below the safety checks that must decide first.
-    //
-    // It must never apply to a person. The wedge clears on the next successful
-    // model invocation and nothing but a submitted prompt produces one, so
-    // holding every send made the hold its own cause: the message waited for a
-    // recovery the waiting prevented (p40396, 2026-09-09, cleared only by hand-
-    // typing the same words into the terminal). A direct send is that probe
-    // instead: it either clears the wedge or re-renders the banner, and the
-    // person sees an answer rather than silence. The record still reports
-    // `limit_wedged`, so nothing about surfacing the wedge changes.
+    // hold only agent traffic on quota wedges; human prompts are what clear the wedge
     if origin == SendOrigin::Agent
         && let Some(wedge) = record.provider_limit_wedge.as_ref()
     {
@@ -608,26 +462,24 @@ pub fn plan_send(
             reset_at_ms: wedge.reset_at_ms,
         });
     }
-    // A cold target refuses after the safety holds, which still queue what
-    // they hold, and before the throttle, which would store the message and
-    // wake the session later at the same cost. The caller computes it only
-    // for agent traffic without `--wake-cold`.
+    // check cold target before throttle so cold refusals do not get deferred as batched
     if let Some(idle_ms) = cold_idle_ms
         && !window.is_some_and(|window| window.deliver_at_ms == crate::mailbox::NEXT_WAKE)
     {
         return SendPlan::Held(SendDelivery::ColdTarget { idle_ms });
     }
-    // Throttle is the LAST hold, deliberately. Every check above is about
-    // safety — answering a dialog by accident, landing behind a human's draft,
-    // writing into a composer that cannot accept it — and those must keep
-    // deciding first so a throttled message is never reported as merely
-    // batched when the real reason it is waiting is one of them.
-    if origin == SendOrigin::Agent
+    // apply throttle last so safety and readiness holds always take precedence
+    if (origin == SendOrigin::Agent || record.chat_controls.throttle_ms.is_some_and(|ms| ms > 0))
         && let Some(window) = window
     {
         return SendPlan::Held(SendDelivery::Throttled {
             reason: if window.deliver_at_ms == crate::mailbox::NEXT_WAKE {
                 "its configured inbox releases agent mail on the next wake".to_string()
+            } else if record.chat_controls.throttle_ms.is_some_and(|ms| ms > 0) {
+                format!(
+                    "it collects automated messages for {}",
+                    crate::commands::format_age(window.interval_ms)
+                )
             } else {
                 format!(
                     "it coalesces inbound agent messages to one delivery per {}",
@@ -642,19 +494,13 @@ pub fn plan_send(
     SendPlan::Inject
 }
 
-/// The recipient's open coalescing window, resolved by the daemon before it
-/// plans a send. `None` means the send is not held: the recipient does not
-/// throttle, or no agent mail reached it within the last interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThrottleWindow {
     pub interval_ms: u64,
-    /// When this window is submitted.
     pub deliver_at_ms: u64,
-    /// Messages already waiting in it.
     pub queued: usize,
 }
 
-// confirmed ordinary sends and automated nudges share one durable measurement.
 pub(crate) fn record_cold_wake(record: &SessionRecord, idle_ms: u64) -> anyhow::Result<()> {
     crate::events::record_action(
         &record.id,
@@ -670,26 +516,35 @@ pub(crate) fn record_cold_wake(record: &SessionRecord, idle_ms: u64) -> anyhow::
     )
 }
 
-/// Whether a send came from an agent session, for the cold-target rule. A
-/// cross-machine send arrives from its relay (a paired machine or the cloud
-/// writer), which the daemon verifies as a service, carrying the agent's
-/// session id as `source_session`. People send with no source, or
-/// `cli@<machine>` from a bare shell, so a bare session id is an agent's.
-/// Delivery policy must use the original sender, not the relay identity.
+/// uses original `source_session` when forwarded via a relay so agent vs human checks stay accurate
 pub fn is_agent_send(origin: SendOrigin, source_session: Option<&str>) -> bool {
     origin == SendOrigin::Agent || source_session.is_some_and(is_agent_mail_sender)
 }
 
-/// resolve the shared window for live sends and durable handoff/finish mail.
-/// a parent's direction and the first prompt are immediate; child reports wait.
+/// live `[mail] throttle_interval_ms` from policy; falls back to launch stamp when unset
+pub(crate) fn policy_throttle_interval_ms(record: &SessionRecord) -> anyhow::Result<Option<u64>> {
+    let cwd = std::path::Path::new(record.config_context.as_deref().unwrap_or(&record.cwd));
+    match crate::policy::load_mail_policy_for(cwd)?.throttle_interval_ms {
+        Some(ms) => Ok((ms > 0).then_some(ms)),
+        None => Ok(record.throttle_interval_ms.filter(|ms| *ms > 0)),
+    }
+}
+
+/// resolves coalescing window; downward parent sends and first prompts bypass it
 pub(crate) fn throttle_window(
     record: &SessionRecord,
     origin: SendOrigin,
     source: Option<&str>,
 ) -> anyhow::Result<Option<ThrottleWindow>> {
-    if record.chat_controls.throttle_ms.is_some() {
-        // chat overrides queue through the mailbox under the recipient lock.
+    if record.state == crate::state::State::Exited {
         return Ok(None);
+    }
+    if let Some(chat_ms) = record.chat_controls.throttle_ms {
+        if chat_ms == 0 {
+            return Ok(None);
+        }
+        let pending = crate::mailbox::read_unread(&record.scope, &record.id)?;
+        return compute_interval_window(record, chat_ms, &pending, true);
     }
     let inbox = configured_inbox(record)?;
     let next_wake = inbox
@@ -701,14 +556,11 @@ pub(crate) fn throttle_window(
     let Some(interval_ms) = inbox
         .as_ref()
         .map(|inbox| inbox.interval)
-        .or(record.throttle_interval_ms)
+        .or(policy_throttle_interval_ms(record)?)
         .filter(|interval| *interval > 0)
     else {
         return Ok(None);
     };
-    if record.state == crate::state::State::Exited {
-        return Ok(None);
-    }
     if !is_agent_send(origin, source)
         || from_ancestor
         || in_reply_window
@@ -724,7 +576,7 @@ pub(crate) fn throttle_window(
             queued: pending.len(),
         }));
     }
-    compute_interval_window(record, interval_ms, &pending)
+    compute_interval_window(record, interval_ms, &pending, false)
 }
 
 pub(crate) fn throttle_window_for_decision(
@@ -746,7 +598,7 @@ pub(crate) fn throttle_window_for_decision(
             let pending = crate::mailbox::read_unread(&record.scope, &record.id)?;
             let interval_ms = decision
                 .interval_ms
-                .or(record.throttle_interval_ms)
+                .or(policy_throttle_interval_ms(record)?)
                 .filter(|ms| *ms > 0)
                 .unwrap_or(1);
             Ok(Some(ThrottleWindow {
@@ -756,15 +608,17 @@ pub(crate) fn throttle_window_for_decision(
             }))
         }
         MailDeliveryAction::Throttle => {
+            let include_all_automated = record.chat_controls.throttle_ms.is_some_and(|ms| ms > 0);
             let Some(interval_ms) = decision
                 .interval_ms
-                .or(record.throttle_interval_ms)
+                .or(record.chat_controls.throttle_ms)
+                .or(policy_throttle_interval_ms(record)?)
                 .filter(|ms| *ms > 0)
             else {
                 return Ok(None);
             };
             let pending = crate::mailbox::read_unread(&record.scope, &record.id)?;
-            compute_interval_window(record, interval_ms, &pending)
+            compute_interval_window(record, interval_ms, &pending, include_all_automated)
         }
     }
 }
@@ -773,19 +627,20 @@ fn compute_interval_window(
     record: &SessionRecord,
     interval_ms: u64,
     pending: &[crate::mailbox::Message],
+    include_all_automated: bool,
 ) -> anyhow::Result<Option<ThrottleWindow>> {
     let now_ms = crate::events::now_ms();
-    let last_delivery_ms =
-        crate::mailbox::last_agent_delivery_ms(&record.scope, &record.id, now_ms, interval_ms)?;
+    let last_delivery_ms = if include_all_automated {
+        crate::mailbox::last_automated_delivery_ms(&record.scope, &record.id, now_ms, interval_ms)?
+    } else {
+        crate::mailbox::last_agent_delivery_ms(&record.scope, &record.id, now_ms, interval_ms)?
+    };
     let deadline = crate::mailbox::window_deadline(pending, now_ms, interval_ms, last_delivery_ms);
     let Some(deliver_at_ms) = deadline else {
-        // the new arrival injects live: leave next-wake rows held so they
-        // ride it via the ride-along claim instead of being released to due
-        // and costing a second wake. held sends release through their own path.
+        // leave next-wake rows held so they ride this live injection instead of waking twice
         return Ok(None);
     };
-    // a policy edit back to interval delivery gives existing next-wake mail
-    // the same deadline as new arrivals, preserving the queue's sequence order.
+    // align existing next-wake rows with interval policy to keep queue order
     if pending
         .iter()
         .any(|message| message.deliver_after_ms == Some(crate::mailbox::NEXT_WAKE))
@@ -806,9 +661,6 @@ fn compute_interval_window(
     }))
 }
 
-// resolve and apply policy in the session's captured configuration scope.
-// observing next-wake policy must hold previously scheduled rows as well as
-// new mail; already released rows remain due for their human or service wake.
 pub(crate) fn configured_inbox(
     record: &SessionRecord,
 ) -> anyhow::Result<Option<crate::config_engine::AgentInbox>> {
@@ -850,10 +702,7 @@ pub(crate) fn holds_routine_notices(record: &SessionRecord) -> anyhow::Result<bo
             })))
 }
 
-/// Whether `record` itself sent mail to `source` within the configured reply
-/// window, so `source`'s answer lands at once. The window is the policy
-/// `[mail] reply_window_ms`; unset, no sender earns an exception. The proof is
-/// the row `record`'s own send left in `source`'s mailbox.
+/// true when `record` mailed `source` within `[mail] reply_window_ms` so replies skip throttling
 pub(crate) fn is_reply_to_recent_send(
     record: &SessionRecord,
     source: &str,
@@ -874,15 +723,7 @@ pub(crate) fn is_reply_to_recent_send(
     )
 }
 
-/// Whether `source` sits above `record` on the session tree: its parent or
-/// spawner, any ancestor past that, or the configured inbox profile. Mail down the
-/// tree is the owner's direction and skips the coalescing window; reports up
-/// and chatter across queue.
-///
-/// The ancestor walk follows the live `parent_id` chain, the way the move
-/// cycle check does, and ends at a root, a cycle, or an ancestor this machine
-/// does not hold. Anything unverified queues, and `--priority` remains the
-/// explicit escape for it.
+/// true when `source` is an ancestor or configured downward profile; skips throttling
 pub(crate) fn is_downward_mail(record: &SessionRecord, source: &str) -> bool {
     let source = source.split('@').next().unwrap_or(source);
     if source.is_empty() {
@@ -910,24 +751,23 @@ pub(crate) fn is_downward_mail(record: &SessionRecord, source: &str) -> bool {
     agent.is_some() && crate::agents::inbox_profile().is_ok_and(|id| id == agent)
 }
 
-/// Whether a sender identifies an agent session.
 pub(crate) fn is_agent_mail_sender(from: &str) -> bool {
     !matches!(from, "" | "team-machine" | "user" | "cli")
         && !from.contains('@')
         && !is_messenger_source(from)
 }
 
-/// A route id stamped by verified messenger ingress (`messenger:<platform>:...`).
-/// Only ingress may claim one (generic senders are refused), and it carries a
-/// person's message from an external chat, so it is never agent traffic.
+/// automated mail senders (agents, unverified shell `cli@`, `team-machine`, service wakes)
+pub(crate) fn is_automated_mail_sender(from: &str) -> bool {
+    !matches!(from, "" | "user") && !is_messenger_source(from)
+}
+
+/// verified messenger ingress id (human external chat, never agent traffic)
 pub fn is_messenger_source(source: &str) -> bool {
     source.starts_with("messenger:")
 }
 
-/// True for an agent message made only of acknowledgement and status words
-/// ("done", "got it, thanks", "no ready work in lane, idle"). One word outside
-/// that vocabulary ("OK, use the existing cache") means the message carries an
-/// answer, and a question or a blocker/failure word always does.
+/// true for agent messages containing only ack/status filler and no actionable words
 pub fn is_ack_only(text: &str) -> bool {
     const ACK: &[&str] = &[
         "ack",
@@ -1005,8 +845,7 @@ pub fn is_ack_only(text: &str) -> bool {
     const CONTENT: &[&str] = &[
         "?", "block", "fail", "error", "cannot", "can't", "need", "wrong", "broken", "stuck",
     ];
-    // a message needs one of these to be an ack; "no", "sure" and "yes" alone
-    // are direct answers, so they only count as filler beside one of them.
+    // require a core ack token so standalone answers ("yes", "no", "sure") pass through
     const CORE: &[&str] = &[
         "ack",
         "acknowledged",
@@ -1042,7 +881,7 @@ pub fn is_ack_only(text: &str) -> bool {
         .split(|c: char| c.is_whitespace() || ",.;:!".contains(c))
         .filter(|word| !word.is_empty())
         .collect();
-    // "do", "on" and "good" are filler, so these only count as whole phrases.
+    // match multi-word phrases only as whole phrases since "do"/"on"/"good" are filler
     let joined = format!(" {} ", words.join(" "));
     let phrase = CORE_PHRASES
         .iter()
@@ -1052,8 +891,6 @@ pub fn is_ack_only(text: &str) -> bool {
         && words.iter().all(|word| ACK.contains(word))
 }
 
-/// The refusal every cold-target check prints, so `send`, `wake`, `answer`
-/// and `command` name the same flag.
 pub fn cold_target_refusal(session: &str, idle_ms: u64) -> String {
     format!(
         "{}: {}.",
@@ -1069,10 +906,7 @@ fn cold_target_reason(idle_ms: u64) -> String {
     )
 }
 
-/// How long `record` will have been idle at `at_ms` past the configured
-/// cold-delivery window. A working session counts as active at `now_ms`,
-/// so only a delayed delivery (`at_ms` later than now) can find it cold. An
-/// exited session is `None`: the delivery itself reports it offline.
+/// idle duration at `at_ms` past the cold-delivery window (None for exited sessions)
 pub fn cold_idle_ms(record: &SessionRecord, now_ms: u64, at_ms: u64) -> Option<u64> {
     use crate::state::State;
 
@@ -1100,14 +934,10 @@ pub fn cold_idle_ms(record: &SessionRecord, now_ms: u64, at_ms: u64) -> Option<u
     (idle_ms > idle_window_ms).then_some(idle_ms)
 }
 
-/// Collapse whitespace runs in `text` to single spaces.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The pending question prompt + labeled options for a session awaiting an
-/// answer. Shared by [`SendDelivery::question_hold`] and the control
-/// listener's backstop rejection so both render the question identically.
 pub fn question_parts(pending: &PendingQuestion) -> (String, Vec<String>) {
     let question = one_line(&pending.prompt);
     let options = pending
@@ -1128,7 +958,6 @@ pub fn question_parts(pending: &PendingQuestion) -> (String, Vec<String>) {
     (question, options)
 }
 
-/// The "how to answer" hint pointing at `tm session answer`.
 pub fn answer_hint(id: &str) -> String {
     format!(
         "inspect: tm show record {id}. answer: tm session answer {id} \"...\" or tm session answer {id} --option-index N"
@@ -1362,9 +1191,6 @@ pub(crate) mod tests {
         {
             let r = record("ab-coordinator");
 
-            // an agent joins the window and is told exactly when it lands and what
-            // it is batched with. anything vaguer and the sender resends, which is
-            // the turn this was set to save.
             match plan_send(
                 &r,
                 true,
@@ -1389,9 +1215,6 @@ pub(crate) mod tests {
                 other => panic!("expected Throttled, got {other:?}"),
             }
 
-            // the escape hatch. same recipient, same open window, same instant: a
-            // person's question is injected. this is the whole reason origin is
-            // read from the verified actor and not from a flag on the request.
             assert_eq!(
                 plan_send(
                     &r,
@@ -1407,10 +1230,6 @@ pub(crate) mod tests {
         }
 
         {
-            // a throttled recipient that is also mid-question must report the
-            // question. reporting "batched, lands in 5m" would be a lie about why
-            // the message is waiting, and would send the sender away for five
-            // minutes when the real fix is `tm session answer`.
             let mut r = record("ab-both");
             r.awaiting_answer = true;
             r.pending_question = Some(PendingQuestion {
@@ -1431,7 +1250,6 @@ pub(crate) mod tests {
                 SendPlan::Held(SendDelivery::PendingQuestion { .. })
             ));
 
-            // and an offline recipient is still offline, not "queued".
             assert!(matches!(
                 plan_send(
                     &r,
@@ -1445,6 +1263,50 @@ pub(crate) mod tests {
                 SendPlan::Held(SendDelivery::Offline { .. })
             ));
         }
+    }
+
+    #[test]
+    fn explicit_chat_throttle_is_leading_edge_and_policy_reads_live() {
+        let _home = crate::machine::TempStateHome::new();
+        let mut r = record("ab-leading");
+        r.chat_controls.throttle_ms = Some(60_000);
+        r.throttle_interval_ms = Some(60_000);
+
+        // No prior automated delivery -> first automated send goes through immediately.
+        assert_eq!(
+            throttle_window(&r, SendOrigin::Direct, Some("cli@builder")).unwrap(),
+            None
+        );
+
+        // Once a non-agent automated send lands in consumed/, the next automated
+        // send within the interval opens a leading-edge window.
+        crate::mailbox::deliver_consumed_with_sender_slug(
+            &r.scope,
+            "cli@builder",
+            &r.id,
+            "first automated wake",
+            None,
+            None,
+        )
+        .unwrap();
+        let window = throttle_window(&r, SendOrigin::Agent, Some("ab-worker"))
+            .unwrap()
+            .expect("second automated send must open a leading-edge window");
+        assert_eq!(window.interval_ms, 60_000);
+        assert_eq!(window.queued, 0);
+
+        // Live policy edit overrides a stale launch-stamped throttle_interval_ms.
+        let mut stamped = record("ab-policy-live");
+        stamped.cwd = _home.path().to_string_lossy().into_owned();
+        stamped.throttle_interval_ms = Some(120_000);
+        let rules_dir = _home.path().join("config/rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(
+            rules_dir.join("messages.ts"),
+            "import { defineRule } from 'team-machine'\nexport default defineRule({ mail: { throttle_interval_ms: 60000 } })\n",
+        )
+        .unwrap();
+        assert_eq!(policy_throttle_interval_ms(&stamped).unwrap(), Some(60_000));
     }
 
     fn window(queued: usize) -> ThrottleWindow {

@@ -49,9 +49,9 @@ export function demoMachineRows(now: number): Record<string, Partial<MachineRow>
   }
 }
 
-export function demoAccounts(now: number): ApiAccountProvider[] {
+export function demoAccounts(now: number, showcase = false): ApiAccountProvider[] {
   const checked = now - 3 * MINUTE
-  return [
+  const base: ApiAccountProvider[] = [
     {
       provider: 'claude',
       active_account: 'work',
@@ -71,6 +71,15 @@ export function demoAccounts(now: number): ApiAccountProvider[] {
           primary_reset_at_ms: now + 47 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR,
           last_checked_ms: checked, last_success_ms: checked,
         },
+        ...(showcase
+          ? [{
+              provider: 'claude', account: 'studio', status: 'active' as const, signed_in: true,
+              primary_used_percent: 28, secondary_used_percent: 19,
+              available_primary_percent: 72, available_secondary_percent: 81,
+              primary_reset_at_ms: now + 3 * HOUR + 35 * MINUTE, secondary_reset_at_ms: now + 4 * 24 * HOUR,
+              last_checked_ms: checked, last_success_ms: checked,
+            }]
+          : []),
       ],
     },
     {
@@ -83,6 +92,61 @@ export function demoAccounts(now: number): ApiAccountProvider[] {
           primary_used_percent: 23, secondary_used_percent: 11,
           available_primary_percent: 77, available_secondary_percent: 89,
           primary_reset_at_ms: now + 4 * HOUR, secondary_reset_at_ms: now + 6 * 24 * HOUR,
+          last_checked_ms: checked, last_success_ms: checked,
+        },
+        ...(showcase
+          ? [{
+              provider: 'codex', account: 'pro', status: 'active' as const, signed_in: true,
+              primary_used_percent: 44, secondary_used_percent: 32,
+              available_primary_percent: 56, available_secondary_percent: 68,
+              primary_reset_at_ms: now + 3 * HOUR + 12 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR,
+              last_checked_ms: checked, last_success_ms: checked,
+            }]
+          : []),
+      ],
+    },
+  ]
+  if (!showcase) return base
+  return [
+    ...base,
+    {
+      provider: 'agy',
+      active_account: 'neon',
+      default_account: 'neon',
+      accounts: [
+        {
+          provider: 'agy', account: 'neon', status: 'active', signed_in: true,
+          primary_used_percent: 34, secondary_used_percent: 24,
+          available_primary_percent: 66, available_secondary_percent: 76,
+          primary_reset_at_ms: now + 3 * HOUR + 50 * MINUTE, secondary_reset_at_ms: now + 4 * 24 * HOUR,
+          last_checked_ms: checked, last_success_ms: checked,
+        },
+        {
+          provider: 'agy', account: 'flash', status: 'active', signed_in: true,
+          primary_used_percent: 18, secondary_used_percent: 9,
+          available_primary_percent: 82, available_secondary_percent: 91,
+          primary_reset_at_ms: now + 4 * HOUR + 15 * MINUTE, secondary_reset_at_ms: now + 6 * 24 * HOUR,
+          last_checked_ms: checked, last_success_ms: checked,
+        },
+        {
+          provider: 'agy', account: 'research', status: 'active', signed_in: true,
+          primary_used_percent: 52, secondary_used_percent: 41,
+          available_primary_percent: 48, available_secondary_percent: 59,
+          primary_reset_at_ms: now + 1 * HOUR + 40 * MINUTE, secondary_reset_at_ms: now + 2 * 24 * HOUR,
+          last_checked_ms: checked, last_success_ms: checked,
+        },
+      ],
+    },
+    {
+      provider: 'grok',
+      active_account: 'build',
+      default_account: 'build',
+      accounts: [
+        {
+          provider: 'grok', account: 'build', status: 'active', signed_in: true,
+          primary_used_percent: 16, secondary_used_percent: 12,
+          available_primary_percent: 84, available_secondary_percent: 88,
+          primary_reset_at_ms: now + 4 * HOUR + 25 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR,
           last_checked_ms: checked, last_success_ms: checked,
         },
       ],

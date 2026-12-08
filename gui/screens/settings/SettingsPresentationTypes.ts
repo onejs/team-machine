@@ -29,7 +29,7 @@ export type ChoiceRowProps = {
   onPress: () => void
 }
 
-export type PreferenceChoicesProps = { label: string; options: ChoiceRowProps[]; showLabel?: boolean }
+export type PreferenceChoicesProps = { label: string; options: ChoiceRowProps[] }
 
 export type SplitAction = {
   testID?: string

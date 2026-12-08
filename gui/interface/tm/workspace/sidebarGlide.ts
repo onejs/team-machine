@@ -5,8 +5,8 @@ import { IS_WEB } from '~/features/tm/platform'
 // and glides to its new place by transform, so the toggle costs one layout. matches One's slide.
 const GLIDE = { duration: 240, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
 // one's element type leaves out the web animations api this web-only path uses
-type Animatable = HTMLElement & {
-  animate(frames: { transform: string }[], options: typeof GLIDE): { onfinish: (() => void) | null; oncancel: (() => void) | null }
+export type Animatable = HTMLElement & {
+  animate(frames: { transform: string }[], options: typeof GLIDE): { onfinish: (() => void) | null; oncancel: (() => void) | null; cancel(): void }
 }
 const followers = new Set<HTMLElement>()
 const before = new Map<HTMLElement, number>()

@@ -1,8 +1,6 @@
 use super::*;
 
-/// Trigger a lane sync without waiting for it. Skips the spawn when neither
-/// a fetch is due nor ids changed; the worker re-checks the throttle so
-/// concurrent triggers dedupe.
+/// trigger a lane sync without waiting; skipped when no fetch is due and no ids changed.
 pub(super) fn trigger_lane_sync(lane: &GitTaskLane, task_ids: &[String]) {
     if cloud_key(lane).is_some() {
         return;
@@ -53,13 +51,9 @@ pub struct LaneSyncRequest {
     pub ids: Vec<String>,
 }
 
-/// A CLI process never publishes: it asks its local daemon to queue the lane
-/// sync on the daemon's one per-lane queue. A write the daemon cannot be asked
-/// about stays in the outbox (its ref differs from the tracking ref) and goes
-/// out with the daemon's next mirror pass.
+/// a CLI process never publishes: it asks its daemon to queue the lane sync. a write the daemon cannot be asked about stays in the outbox for the next mirror pass.
 pub(super) fn request_daemon_lane_sync(lane: &GitTaskLane, task_ids: &[String]) -> Result<()> {
-    // test-only spawn log: unit tests assert read-only commands request no lane
-    // sync. when set, record the attempt; tests never reach a real daemon.
+    // test-only spawn log: unit tests assert read-only commands request no lane sync.
     #[cfg(test)]
     {
         if let Some(log) = std::env::var_os("TM_TEST_SYNC_SPAWN_LOG") {
@@ -81,8 +75,7 @@ pub(super) fn request_daemon_lane_sync(lane: &GitTaskLane, task_ids: &[String]) 
             dir: lane_cache_dir(lane),
             ids: task_ids.to_vec(),
         };
-        // a fetch-due trigger from a read has no write to protect: a daemon
-        // that is down or restarting is not worth a sync-log entry.
+        // a fetch-due trigger from a read has no write to protect; a down daemon is not worth a log entry.
         let client = match crate::commands::federated::DaemonClient::load_without_waiting() {
             Ok(client) => client,
             Err(_) if task_ids.is_empty() => return Ok(()),
@@ -97,8 +90,6 @@ pub(super) fn request_daemon_lane_sync(lane: &GitTaskLane, task_ids: &[String]) 
     }
 }
 
-/// Queue the sync for the lane cached at `dir` on the daemon's publisher.
-/// Daemon side of [`request_daemon_lane_sync`].
 pub fn enqueue_lane_sync(dir: &Path, task_ids: &[String]) -> Result<()> {
     let lane =
         git_lane(dir).with_context(|| format!("{} is not a task lane cache", dir.display()))?;
@@ -120,12 +111,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Holds this thread's lane sync triggers until the guard drops, then fires
-/// one trigger per lane carrying every written id. A multi-task update thus
-/// shares one publication per lane instead of starting a sync at its first
-/// write and a second at the rest. Triggers still fire when the batch stops
-/// on an error, so tasks it already saved publish. Nested holds join the
-/// outer one.
+/// holds this thread's lane sync triggers until drop, then fires one per lane with every written id, so a multi-task update shares one publication. triggers still fire on error; nested holds join the outer one.
 pub struct HeldLaneSyncs {
     pub(super) outermost: bool,
 }
@@ -154,21 +140,14 @@ impl Drop for HeldLaneSyncs {
     }
 }
 
-/// The daemon's own publisher. Set once at daemon start: a write made in this
-/// process queues its lane sync here. CLI processes never set it and ask the
-/// daemon to queue theirs ([`request_daemon_lane_sync`]).
+/// the daemon's own publisher, set once at daemon start; CLI processes ask the daemon instead.
 pub(super) static IN_PROCESS_PUBLISHER: OnceLock<LanePublisher> = OnceLock::new();
 
 pub fn publish_in_process() {
     IN_PROCESS_PUBLISHER.get_or_init(LanePublisher::default);
 }
 
-/// One queue per lane: a worker thread runs while its lane has ids waiting,
-/// and ids that arrive during a sync collect into the one sync that follows,
-/// the same one-running-one-waiting shape the lane lock gives separate
-/// processes. The queue holds no state the refs and cache do not: the lane
-/// sync derives what is unpublished from them. The 30-second mirror retries
-/// registered lanes, subject to successful registry persistence on restart.
+/// one queue per lane: ids arriving during a sync collect into the one sync that follows. holds no state the refs and cache do not; the 30-second mirror retries registered lanes.
 #[derive(Default)]
 pub(super) struct LanePublisher {
     pub(super) lanes: Mutex<BTreeMap<PathBuf, QueuedLane>>,
@@ -181,27 +160,21 @@ pub(super) struct QueuedLane {
     pub(super) wanted: bool,
 }
 
-/// Lanes the daemon accepted publish work or claims for, kept on disk so the
-/// mirror can reconcile a checkout outside the configured project inventory.
 pub(super) static PUBLISH_LANES: Mutex<Option<PublishLanes>> = Mutex::new(None);
-// Bumped under the registry lock on every enqueue, including existing lanes.
 pub(super) static PUBLISH_LANES_VERSION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 pub(super) struct PublishLanes {
     pub(super) path: PathBuf,
     pub(super) lanes: BTreeSet<PathBuf>,
-    // a failed initial read leaves unknown on-disk obligations intact. only a
-    // successful read can make the registry writable again.
+    // a failed initial read leaves unknown on-disk obligations intact; only a successful read makes the registry writable.
     pub(super) loaded: bool,
     pub(super) read_failed: bool,
     // false after a write failed: memory is ahead of the file until a later call saves it.
     pub(super) saved: bool,
 }
 
-/// Applies `change` even when the existing registry cannot be read. In that
-/// case known lanes remain available for recovery in memory, but the file is
-/// never replaced until its unknown obligations can be loaded and merged.
+/// applies `change` even when the registry file cannot be read; the file is not replaced until its unknown obligations load and merge.
 pub(super) fn update_publish_lanes(
     change: impl FnOnce(&mut BTreeSet<PathBuf>) -> bool,
 ) -> Result<()> {
@@ -264,8 +237,6 @@ pub(super) fn update_publish_lanes(
     Ok(())
 }
 
-/// Sync registered lanes outside the inventory and keep any with claims for
-/// the lease sweep. Forget lanes once publication and claim cleanup have settled.
 pub(crate) fn sync_registered_publish_lanes(
     covered: &std::collections::HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
@@ -282,23 +253,11 @@ pub(crate) fn sync_registered_publish_lanes(
     let mut done = Vec::new();
     let mut claim_lanes = Vec::new();
     for dir in registered {
-        // the inventory already syncs and sweeps this lane. keep its
-        // registration in case it leaves the inventory with work outstanding.
         if covered.contains(&dir) {
             continue;
         }
-        // for a lane outside the inventory, a failed pass can leave a
-        // write only in the cache (a quarantined ref lock, a merge error),
-        // which the ref-only pending check below cannot see: forgetting the
-        // lane then strands that write until the lane's next write.
-        //
-        // Ok alone does not mean a pass ran: lane_sync_full also returns Ok
-        // when it coalesces behind a waiting sync or a relocation hold keeps
-        // the lane, and a pass with a read gap returns Ok while recording no
-        // convergence. Only a recorded convergence over the lane's current
-        // inputs proves everything in the cache was merged and pushed. A
-        // clean pass records its pre-merge inputs, so a pass that changed
-        // something needs one more to converge.
+        // a failed pass for a lane outside the inventory can leave a write only in the cache, which the ref-only pending check cannot see.
+        // `Ok` alone does not prove a pass ran (coalesced or held passes return it too): only a recorded convergence over the lane's current inputs proves the cache was merged and pushed.
         let lane = git_lane(&dir);
         let cloud = lane.as_ref().and_then(cloud_key);
         if let Some(key) = cloud.as_deref() {
@@ -348,7 +307,6 @@ pub(crate) fn sync_registered_publish_lanes(
 impl LanePublisher {
     pub(super) fn enqueue(&'static self, lane: &GitTaskLane, task_ids: &[String]) -> Result<()> {
         let dir = lane_cache_dir(lane);
-        // an unreadable registry must not stop the publish it only backs up.
         if lane.remote.is_some()
             && let Err(error) = update_publish_lanes(|lanes| {
                 PUBLISH_LANES_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -362,8 +320,7 @@ impl LanePublisher {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(queued) = lanes.get_mut(&dir) {
-            // A later write can observe a changed remote while the previous
-            // pass is running. Its follow-up must use the current lane.
+            // a later write may see a changed remote mid-pass; the follow-up must use the current lane.
             queued.lane = lane.clone();
             for id in task_ids {
                 push_unique(&mut queued.ids, id.clone());
@@ -427,9 +384,6 @@ pub enum PublicationState {
 }
 
 pub fn task_publication_state(dir: &Path, task_id: &str) -> PublicationState {
-    // git_lane_for_write separates a plain file lane (Ok(None)) from a Git
-    // cache whose marker is missing, unreadable or malformed (Err): the latter
-    // is unknown, never "no remote", so it reads as queued.
     let lane = match git_lane_for_write(dir) {
         Ok(Some(lane)) => lane,
         Ok(None) => return PublicationState::LocalOnly,
@@ -438,7 +392,6 @@ pub fn task_publication_state(dir: &Path, task_id: &str) -> PublicationState {
     let Some(remote) = lane.remote.as_deref() else {
         return PublicationState::LocalOnly;
     };
-    // a cloud write returns only after the store accepted it.
     if cloud_key(&lane).is_some() {
         return PublicationState::MatchesTracking;
     }
@@ -446,7 +399,6 @@ pub fn task_publication_state(dir: &Path, task_id: &str) -> PublicationState {
         let cached = load_record(dir, task_id)?;
         let target = format!("{}{task_id}", lane.task_prefix());
         let tracking = format!("{}{task_id}", lane.tracking_tasks_prefix(remote));
-        // exact refs keep a single receipt independent of the lane's size.
         let refs = task_ref_snapshot(&lane, &[target.clone(), tracking.clone()])?;
         let Some(local) = refs.get(&target) else {
             return Ok(true);
@@ -454,11 +406,7 @@ pub fn task_publication_state(dir: &Path, task_id: &str) -> PublicationState {
         let Some(remote) = refs.get(&tracking) else {
             return Ok(true);
         };
-        // a leased publication behind a lock converges the cache with origin
-        // while the local ref stays stale: origin already holds this exact
-        // content, so nothing is pending. the per-ref lease keeps landed
-        // content merged into later remote states, and any newer cached edit
-        // or claim still differs and stays pending below.
+        // a leased publication behind a lock converges the cache with origin while the local ref stays stale: origin already holds this content, so nothing is pending.
         if records_converged(&cached, &read_task_blob(&lane, remote)?) {
             return Ok(false);
         }
@@ -475,18 +423,11 @@ pub fn task_publication_state(dir: &Path, task_id: &str) -> PublicationState {
     }
 }
 
-/// Whether `task_id`'s local ref is still unpublished: the outbox state
-/// behind an honest `Queued` report. A lane without a remote has nothing to
-/// publish, so it is not pending.
 pub fn task_publication_pending(dir: &Path, task_id: &str) -> bool {
     task_publication_state(dir, task_id) == PublicationState::Queued
 }
 
-/// Publication receipt for a CLI mutation: push the named task refs now, bounded
-/// by the git network timeout, and fail unless the origin takes them. Ordinary
-/// sync stays detached; this only answers "did my write reach origin". The
-/// local write is never rolled back, so a failure leaves the ref in the outbox
-/// for the detached sync to retry.
+/// publication receipt for a CLI mutation: push the named task refs now, bounded by the git network timeout, and fail unless origin takes them. the local write is never rolled back; a failure leaves the ref in the outbox.
 pub fn publish_acked(dir: &Path, task_ids: &[String]) -> Result<()> {
     let Some(lane) = git_lane_for_write(dir)?.filter(|lane| cloud_key(lane).is_none()) else {
         return Ok(());
@@ -503,15 +444,13 @@ pub(super) fn publish_refs_acked(
     remote: &str,
     task_ids: &[String],
 ) -> Result<()> {
-    // a prior foreground deadline may have left only the cache updated.
-    // a receipt must include that record, never merely push its older ref.
+    // a prior foreground deadline may have left only the cache updated; the receipt must include that record.
     let records = task_ids
         .iter()
         .map(|id| load_record_for_read(dir, id))
         .collect::<Result<Vec<_>>>()?;
     update_task_storage(lane, &records, false)?;
-    // lock-free: the converging push leases every ref, so a lane sync
-    // pushing the same ref fails one lease and retries instead of waiting.
+    // lock-free: the converging push leases every ref, so a concurrent lane sync fails one lease and retries.
     push_refs_converging(dir, lane, task_ids, false).with_context(|| {
         format!(
             "{} saved locally but not published to {remote}; the sync keeps retrying",
@@ -520,8 +459,6 @@ pub(super) fn publish_refs_acked(
     })
 }
 
-/// an explicit publication receipt requires a remote; local-only saves cannot
-/// establish that another machine can discover the task.
 pub fn publish(dir: &Path, task_id: &str) -> Result<String> {
     let lane = git_lane_for_write(dir)?
         .context("this task lane is machine-local and cannot publish to other machines")?;
@@ -550,10 +487,7 @@ pub(super) fn spawn_detached(mut command: Command, what: &str, stderr: Stdio) ->
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
-    // Independent lifetime: session teardown must not eat an in-flight sync
-    // whose whole purpose is outliving the command that triggered it, and
-    // `entrypoint()` detaches into its own session so `spawn()` can use
-    // `posix_spawn` instead of `fork` inside the daemon.
+    // session teardown must not kill an in-flight sync meant to outlive its trigger; `entrypoint()` detaches so `spawn()` can use `posix_spawn`.
     crate::process_env::mark_detached(&mut command);
     let child = command
         .spawn()
@@ -562,8 +496,6 @@ pub(super) fn spawn_detached(mut command: Command, what: &str, stderr: Stdio) ->
     Ok(())
 }
 
-/// Detached sync worker body (`tm _task-sync`): fetch + merge + push through
-/// the one engine, maintaining the log the next command surfaces. Exit 0/1.
 #[cfg(test)]
 pub fn task_sync_worker(git_dir: &Path, remote: Option<&str>, task_ids: &[String]) -> i32 {
     task_sync_worker_in(TaskLaneScope::Project, git_dir, remote, task_ids)
@@ -591,9 +523,6 @@ pub fn task_sync_worker_in(
     code
 }
 
-/// Maintain the sync log after a lane sync, shared by the worker and the
-/// mirror: success clears past errors only after publication is observed;
-/// failure appends.
 pub(super) fn finish_lane_sync(dir: &Path, result: Result<()>) {
     match result {
         Ok(()) => clear_sync_errors(dir),
@@ -601,12 +530,7 @@ pub(super) fn finish_lane_sync(dir: &Path, result: Result<()>) {
     }
 }
 
-/// Repository snapshot for sync-error bookkeeping, fenced by the relocation
-/// hold: no git runs while the hold exists, and the snapshot holds the lane
-/// lock across the hold re-check and the read, so the operator's
-/// hold-then-drain either lands before the re-check (seen here, no git) or
-/// waits out the read (never concurrent with the relocation). `None` means
-/// unknown: callers preserve error state.
+/// fenced by the relocation hold: no git runs while it exists, and the lane lock spans the hold re-check and the read. `None` means unknown; callers preserve error state.
 pub(super) fn hold_fenced_unpublished_refs(
     dir: &Path,
 ) -> Option<BTreeMap<String, (String, String)>> {
@@ -626,9 +550,7 @@ pub(super) fn clear_sync_errors(dir: &Path) {
     if log.as_ref().is_none_or(Vec::is_empty) && errors.is_none() {
         return;
     }
-    // a coalesced worker returns success without doing a sync. read gaps can
-    // also leave refs pending after a successful pass. neither proves that
-    // the earlier failed publication reached the remote. unknown stays pending.
+    // a coalesced worker returns success without syncing and read gaps can leave refs pending, so success alone does not prove the earlier failure reached the remote.
     let Some(pending) = hold_fenced_unpublished_refs(dir) else {
         return;
     };
@@ -638,8 +560,7 @@ pub(super) fn clear_sync_errors(dir: &Path) {
     let Ok(_lock) = lock_task_file(dir, "sync-errors") else {
         return;
     };
-    // git runs outside the log lock. preserve a failure recorded while the
-    // publication snapshot was being read, even if that snapshot was clean.
+    // git runs outside the log lock; preserve a failure recorded while the snapshot was read.
     if fs::read(dir.join(GIT_SYNC_ERROR_LOG)).ok() != log
         || fs::read(dir.join(GIT_SYNC_PENDING_ERRORS)).ok() != errors
     {
@@ -649,13 +570,9 @@ pub(super) fn clear_sync_errors(dir: &Path) {
     let _ = fs::remove_file(dir.join(GIT_SYNC_PENDING_ERRORS));
 }
 
-/// Lanes this process touched, waiting for their sync notices to be
-/// flushed after the command's own output. Capped: the daemon resolves lanes
-/// on request paths that never flush, and an unbounded set would grow with
-/// the lane count.
+/// lanes touched by this process, awaiting notice flush after the command's output. capped because the daemon resolves lanes on paths that never flush.
 pub(super) static PENDING_SYNC_DIRS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
     OnceLock::new();
-/// Local prepare failures (lane setup/merge), likewise deferred. Capped.
 pub(super) static PENDING_SYNC_LOCAL_ERRORS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 pub(super) const MAX_PENDING_SYNC_DIRS: usize = 64;
 pub(super) const MAX_PENDING_SYNC_LOCAL_ERRORS: usize = 8;
@@ -680,9 +597,7 @@ pub(super) fn note_sync_local_error(message: String) {
     }
 }
 
-/// warn only for task refs still unpublished across sync failures or for
-/// the configured age. old log entries alone cannot establish a stuck write.
-/// stderr keeps command json output parseable.
+/// warn only for refs unpublished across sync failures or the configured age; stderr keeps json output parseable.
 pub(super) fn sync_warning_for_dir(dir: &Path) -> Option<String> {
     let (count, latest) = sync_error_summary(dir)?;
     let errors = unpublished_task_errors(dir);
@@ -711,8 +626,7 @@ pub(super) fn sync_warning_for_dir(dir: &Path) -> Option<String> {
     if stuck.is_empty() {
         return None;
     }
-    // a lane whose tracking refs went missing lists every task here; name a
-    // few and count the rest so the warning stays one readable line.
+    // name a few lanes and count the rest so the warning stays one line.
     const NAMED: usize = 3;
     const LATEST_CHARS: usize = 300;
     let mut named = stuck
@@ -735,12 +649,7 @@ pub(super) fn sync_warning_for_dir(dir: &Path) -> Option<String> {
     ))
 }
 
-/// Flush every deferred sync notice — local prepare failures, then one
-/// warning per lane with errors. Commands call this AFTER printing their own
-/// result, so sync trouble about other tasks lands after (never ahead of)
-/// the command's output. Flushes stdout first: on a pipe stdout is
-/// block-buffered while stderr is not, so without the flush a warning could
-/// still overtake the result line in a merged stream.
+/// flush deferred notices after the command prints its result. stdout is flushed first because on a pipe it is block-buffered while stderr is not.
 pub fn flush_task_sync_notices() {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -778,11 +687,7 @@ pub fn flush_task_sync_notices() {
     }
 }
 
-/// How fresh the lane behind `dir` is: the age of the last fetch of remote
-/// task state, or that it was never fetched. `None` when the lane has no
-/// remote (plain-file lane or Git without one) — local data is all there is.
-/// Reads print this after their result so a list/show says what its data
-/// covers instead of silently serving last-fetched state.
+/// age of the last remote fetch, or never; `None` when the lane has no remote.
 pub fn sync_freshness_note(dir: &Path) -> Option<String> {
     let lane = git_lane(dir)?;
     let remote = lane.remote.as_deref()?;
@@ -805,12 +710,7 @@ pub fn sync_freshness_note(dir: &Path) -> Option<String> {
     })
 }
 
-/// Queue a fetch for a read lane whose remote state is stale. CLI reads start
-/// no sync of their own (concurrent readers once contended on the lane's refs),
-/// and the mirror visits only inventory projects and lanes a write registered,
-/// so a lane that is only read, like a long-lived lander checkout, would never
-/// refresh. The daemon's per-lane publisher queue runs one fetch at a time and
-/// the fetch window dedupes the rest.
+/// queue a fetch for a stale read lane. CLI reads start no sync (concurrent readers contended on refs) and the mirror only visits inventory and written lanes, so a read-only lane would never refresh.
 pub fn refresh_stale_lane(dir: &Path) {
     let Some(lane) = git_lane(dir) else {
         return;
@@ -847,9 +747,6 @@ pub(super) fn humane_age(age: Duration) -> String {
     format!("{}d", hours / 24)
 }
 
-/// warn once per change for persistently unpublished refs in the daemon
-/// mirror. commands defer through [`flush_task_sync_notices`] so their own
-/// output prints first.
 pub(super) fn warn_sync_errors(dir: &Path) {
     if let Some(message) = sync_warning_for_dir(dir) {
         static WARNED: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
@@ -866,7 +763,6 @@ pub(super) fn warn_sync_errors(dir: &Path) {
     }
 }
 
-/// (error count, latest line) when the sync log is non-empty.
 pub(super) fn sync_error_summary(dir: &Path) -> Option<(usize, String)> {
     let content = fs::read_to_string(dir.join(GIT_SYNC_ERROR_LOG)).ok()?;
     let mut lines = content.lines().filter(|line| !line.trim().is_empty());
@@ -879,7 +775,6 @@ pub(super) fn sync_error_summary(dir: &Path) -> Option<(usize, String)> {
     Some((count, latest))
 }
 
-/// (mtime, length) fingerprint so each process warns once per log change.
 pub(super) fn sync_error_fingerprint(dir: &Path) -> (u64, u64) {
     fs::metadata(dir.join(GIT_SYNC_ERROR_LOG))
         .ok()
@@ -895,15 +790,11 @@ pub(super) fn sync_error_fingerprint(dir: &Path) -> (u64, u64) {
         .unwrap_or((0, 0))
 }
 
-/// Whether the lane's fetched remote state is stale. The marker lives in the
-/// lane so every process shares one throttle window.
 pub(super) fn fetch_due(lane: &GitTaskLane, remote: &str) -> bool {
     fetch_marker_age(lane, remote).is_none_or(|age| age >= TASK_FETCH_INTERVAL)
 }
 
-/// Age of the lane's last fetch marker, `None` when it was never written. A
-/// volume with coarse timestamps can date a just-written marker past the
-/// clock; that marker is fresh, not missing.
+/// `None` when never written; a coarse-timestamp volume can date a fresh marker past the clock.
 pub(super) fn fetch_marker_age(lane: &GitTaskLane, remote: &str) -> Option<Duration> {
     file_age(&fetch_marker_path(lane, remote))
 }
@@ -912,7 +803,6 @@ pub(super) fn full_fetch_marker_age(lane: &GitTaskLane, remote: &str) -> Option<
     file_age(&full_fetch_marker_path(lane, remote))
 }
 
-/// Age of `path`'s last write, `None` when it does not exist.
 pub(super) fn file_age(path: &Path) -> Option<Duration> {
     let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
     Some(
@@ -953,7 +843,6 @@ pub(super) fn fetch_marker_path(lane: &GitTaskLane, remote: &str) -> PathBuf {
     lane_cache_dir(lane).join(format!(".fetch-{safe}"))
 }
 
-/// current unpublished task refs, using one local ref snapshot and no network.
 pub(super) fn unpublished_task_refs(
     lane: &GitTaskLane,
 ) -> Result<BTreeMap<String, (String, String)>> {
@@ -989,11 +878,7 @@ pub(super) fn unpublished_task_refs(
             (oid != &expected).then(|| (target.clone(), (oid.clone(), expected)))
         })
         .collect();
-    // a closed task leaves its per-task tracking ref once the remote archive
-    // holds it, so the fetched archive is part of the remote observation, as
-    // in the sync engine's `remote_records`. only the tracking archive counts:
-    // the local archive is this lane's own claim. a missing or unreadable
-    // archive observes nothing and the ref stays pending.
+    // a closed task leaves its tracking ref once the remote archive holds it, so the fetched archive counts as remote observation; the local archive is this lane's own claim.
     let archived = if pending.is_empty() {
         BTreeMap::new()
     } else {
@@ -1021,8 +906,7 @@ pub(super) fn unpublished_task_refs(
         .into_iter()
         .map(|(id, record, oid)| ((id, oid), record))
         .collect();
-    // different serialized blobs can already agree under the sync engine's
-    // effective-clock and set equality. unreadable observations stay pending.
+    // differing blobs can agree under the sync engine's effective-clock and set equality; unreadable observations stay pending.
     pending.retain(|target, (local, tracked)| {
         let id = target.strip_prefix(lane.task_prefix()).unwrap();
         let remote = observed_remote(target, tracked);
@@ -1049,11 +933,7 @@ pub(super) fn unpublished_task_errors(dir: &Path) -> BTreeMap<String, Unpublishe
 }
 
 pub(super) fn append_sync_error(dir: &Path, line: &str) {
-    // snapshot the unpublished refs before the lock: the snapshot runs git,
-    // fenced by the relocation hold and the lane lock, and the lock guards
-    // the log files only. two appenders interleaving snapshot and write
-    // last-writer-win the advisory JSON (a failure count may lag by a tick);
-    // the appended log line is the durable record and is always written.
+    // snapshot before the lock: it runs git under the relocation hold and lane lock, while the lock guards only the log files. interleaved appenders may leave the advisory json count a tick behind; the log line is always written.
     let pending = hold_fenced_unpublished_refs(dir);
     let Ok(_lock) = lock_task_file(dir, "sync-errors") else {
         return;
@@ -1090,8 +970,6 @@ pub(super) fn append_sync_error(dir: &Path, line: &str) {
     }
 }
 
-/// The lane's sync log, append-mode with a size cap. Best effort throughout:
-/// logging must never fail a write.
 pub(super) fn sync_error_log_file(dir: &Path) -> Option<File> {
     let _ = fs::create_dir_all(dir);
     let path = dir.join(GIT_SYNC_ERROR_LOG);

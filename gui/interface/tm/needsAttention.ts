@@ -63,7 +63,9 @@ function cardSignals(card: OverviewCard, inbox: readonly AttentionSignal[] = [])
   else if (card.attentionStatus === 'done' && card.hasUnseenMessage) {
     out.push({ kind: 'finished', atMs: card.lastAgentMessageTsMs })
   }
-  return out
+  // a pending approval is also a pending question; the row asks for the approval
+  if (!session.pending_question?.approval) return out
+  return out.map((signal) => signal.kind === 'question' ? { ...signal, kind: 'approval' } : signal)
 }
 
 export function attentionKind(

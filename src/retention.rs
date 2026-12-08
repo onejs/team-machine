@@ -5,9 +5,7 @@
 //! not remove history. The reviewed plan fingerprints the complete storage
 //! snapshot so apply aborts if liveness, sizes, mtimes, or policy changed.
 
-use crate::home_layout::{
-    HomeFile, LivePaths, PENDING_PTY_LOGS, PENDING_SESSION_LOGS, RETENTION_INDEX,
-};
+use crate::home_layout::{HomeFile, PENDING_PTY_LOGS, PENDING_SESSION_LOGS, RETENTION_INDEX};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -307,12 +305,7 @@ fn plan_from_entries(
 
     let retention_ms = policy.retention_ms();
     let budget_bytes = policy.budget_bytes();
-    // Budget is enforced against the *ended* backlog, not the whole store.
-    // Live-session logs cannot be reaped while in use and their bytes change
-    // every sub-second, so counting them here would make the victim set (and
-    // thus the plan id) churn continuously and never apply. Ended-log bytes are
-    // stable, which keeps a reviewed/armed plan valid across live-session
-    // writes.
+    // budget is enforced against the ended backlog, not the whole store: live-session logs change every sub-second, so counting them would churn the victim set (and the plan id) and a reviewed plan would never apply.
     let over_budget_bytes = if budget_bytes == 0 {
         0
     } else {
@@ -370,13 +363,7 @@ fn plan_from_entries(
         .filter(|entry| !selected.contains_key(&entry.path))
         .map(|entry| entry.mtime_ms)
         .min();
-    // Fingerprint the policy AND the concrete victim set only. The victims are
-    // the ended, non-fresh logs we will actually delete; each carries its
-    // path/bytes/mtime, so any change to a file we intend to remove (or the set
-    // membership shifting across the 5m freshness / N-day age boundary) still
-    // invalidates a reviewed plan. Crucially, live sessions writing their logs
-    // no longer perturb the id, so a reviewed/armed plan stays applicable while
-    // the machine is busy — this is what lets sweeps actually run.
+    // fingerprint the policy and the concrete victim set only (path, bytes, mtime of each ended, non-fresh log we will delete), so any change to a file we intend to remove or to set membership invalidates a reviewed plan, while live sessions writing their logs do not perturb the id.
     let fingerprint = serde_json::to_vec(&PlanFingerprint {
         policy: &policy,
         victims: &victims,
@@ -800,12 +787,7 @@ impl QuietCheck {
 
 fn with_inventory<T>(read: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
     static INVENTORY: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
-    let layout = LivePaths::acquire()?;
-    let path = layout.path(RETENTION_INDEX)?;
-    if !layout.can_cache_database() {
-        return read(&mut open_inventory(&path)?)
-            .with_context(|| format!("PTY retention inventory {}", path.display()));
-    }
+    let path = RETENTION_INDEX.prepare()?;
     let mut inventory = INVENTORY.lock().unwrap_or_else(|error| error.into_inner());
     if inventory.as_ref().is_none_or(|(opened, _)| opened != &path) {
         let db = open_inventory(&path)?;
@@ -893,8 +875,7 @@ fn register_log(path: &Path, suffix: &str) -> Result<()> {
     } else {
         PENDING_SESSION_LOGS
     };
-    let layout = LivePaths::acquire()?;
-    let pending = layout.path(directory)?;
+    let pending = directory.prepare()?;
     let entry = pending.join(format!("{:032x}.json", rand::random::<u128>()));
     write_json_atomic(&entry, &path.to_string_lossy())
 }
@@ -916,8 +897,7 @@ fn import_pending_pty_logs(quiet_check: &mut QuietCheck) -> Result<bool> {
 }
 
 fn import_pending_logs(directory: HomeFile, quiet_check: &mut QuietCheck) -> Result<bool> {
-    let layout = LivePaths::acquire()?;
-    let pending = layout.path(directory)?;
+    let pending = directory.prepare()?;
     let entries = match fs::read_dir(&pending) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -1110,10 +1090,7 @@ fn import_pty_inventory(quiet_check: &mut QuietCheck) -> Result<bool> {
     })
 }
 
-/// Retention is armed either by a one-time reviewed `retention apply` (persisted
-/// `state.armed`) or by `terminal.auto_reap` in config. The report's armed flag
-/// must reflect this EFFECTIVE policy; otherwise an auto_reap machine reports
-/// UNARMED while it is actively sweeping.
+/// retention is armed by a one-time reviewed `retention apply` (persisted `state.armed`) or by `terminal.auto_reap` in config; the report's armed flag must reflect this effective policy.
 fn effective_armed(state_armed: bool) -> bool {
     state_armed
         || Config::load()
@@ -1200,17 +1177,12 @@ pub fn apply_reviewed_plan(expected_plan_id: &str) -> Result<RetentionPlan> {
 }
 
 pub fn apply_armed_plan() -> Result<Option<RetentionPlan>> {
-    // the daemon sweep scans every archive and backs victims up with rclone and
-    // gzip. a quiet measurement must not share the host with that, so the pass
-    // defers whole and the next tick retries; deferral is not a failure.
+    // the daemon sweep scans every archive and backs victims up with rclone and gzip, so a quiet measurement must not share the host with it: the pass defers whole and the next tick retries.
     if crate::windows::quiet_active() {
         return Ok(None);
     }
     let mut state = load_state()?;
-    // `auto_reap` in config arms the sweep with no reviewed-apply handshake, so
-    // fresh machines enforce the policy automatically. A one-time
-    // `retention apply <id>` still arms via persisted state for machines that
-    // prefer the reviewed path.
+    // `auto_reap` in config arms the sweep with no reviewed-apply handshake; a one-time `retention apply <id>` still arms via persisted state.
     let armed = effective_armed(state.armed);
     let Some(plan) = build_plan_inner(true)? else {
         return Ok(None);
@@ -1241,14 +1213,7 @@ pub fn apply_armed_plan() -> Result<Option<RetentionPlan>> {
 
 /// returns false when the remaining work must wait for another pass.
 fn apply_plan(plan: &RetentionPlan, yield_to_quiet: bool) -> Result<bool> {
-    // Do NOT re-fingerprint the whole store here. Live sessions rewrite their
-    // pty.log every sub-second, so a global re-derive raced forever and no
-    // sweep ever ran (last_sweep stayed `never` on a 20GB store). The real
-    // guarantee is per victim, below: each victim is re-checked as not-live and
-    // byte/mtime-identical to what was planned immediately before deletion,
-    // which is strictly stronger than a global fingerprint for the only files
-    // we actually touch. Preflight every victim before writing even one
-    // tombstone so a since-changed entry can't cause a partial apply.
+    // do not re-fingerprint the whole store here: live sessions rewrite pty.log every sub-second, so a global re-derive raced forever and no sweep ran. the guarantee is per victim below (re-checked as not-live and byte/mtime-identical to the plan immediately before deletion). preflight every victim before writing a tombstone so a changed entry cannot cause a partial apply.
     let mut quiet_check = QuietCheck::new(yield_to_quiet);
     for victim in &plan.victims {
         if quiet_check.deferred() {
@@ -1308,13 +1273,7 @@ fn apply_plan(plan: &RetentionPlan, yield_to_quiet: bool) -> Result<bool> {
                 continue;
             }
             let path = PathBuf::from(&victim.path);
-            // Re-validate THIS victim immediately before touching it: not-live AND
-            // byte/mtime-identical to the plan. The all-victim preflight above can
-            // go stale during a long sweep (thousands of unlinks over many
-            // seconds), so a log that changed — or whose session respawned — after
-            // preflight must not be unlinked. Checking liveness alone here would
-            // still delete a file that grew/rotated post-preflight; re-running the
-            // full validate_victim is what makes 453-455's guarantee true per file.
+            // re-validate this victim immediately before touching it: not-live and byte/mtime-identical to the plan. the all-victim preflight can go stale during a long sweep, so a log that changed or whose session respawned must not be unlinked; liveness alone would still delete a file that grew or rotated.
             validate_victim(victim)?;
             let mut marker = PtyReapedMarker {
                 state: ReapedMarkerState::Prepared,
@@ -1546,12 +1505,11 @@ pub fn read_reaped_marker(log_path: &Path) -> Option<PtyReapedMarker> {
             .checked_at
             .is_none_or(|at| at.elapsed() >= REAPED_STAMP_CHECK)
         {
-            let stamp = LivePaths::acquire().ok().and_then(|layout| {
-                let db = layout.path(RETENTION_INDEX).ok()?;
-                Some([
+            let stamp = RETENTION_INDEX.prepare().ok().map(|db| {
+                [
                     crate::session::file_fingerprint(&db),
                     crate::session::file_fingerprint(&db.with_extension("sqlite-wal")),
-                ])
+                ]
             });
             if stamp.is_none() || stamp != memo.stamp {
                 memo.markers.clear();
@@ -2054,9 +2012,7 @@ esac
                 blocking.execute_batch("BEGIN IMMEDIATE").unwrap();
                 let transcript = crate::transcript::Transcript::create(new.clone()).unwrap();
                 drop(transcript);
-                let pending = crate::paths::state_dir()
-                    .unwrap()
-                    .join("pty-retention-pending");
+                let pending = PENDING_PTY_LOGS.path().unwrap();
                 let entries: Vec<_> = fs::read_dir(pending)
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
@@ -2162,10 +2118,7 @@ esac
                 assert_eq!(first.len(), 1);
                 assert_eq!(first[0].session_id, old_id);
 
-                // Both rows now have their authoritative exited_at_ms cached in SQLite.
-                // Writing an already-expired timestamp directly to disk (bypassing
-                // write_record_at) proves the warm sweep does NOT re-read unexpired
-                // cached records (an old full scan would return fresh_id here).
+                // both rows have their authoritative exited_at_ms cached in SQLite; writing an already-expired timestamp directly to disk proves the warm sweep does not re-read unexpired cached records.
                 with_inventory(|db| {
                     db.execute(
                         "DELETE FROM session_logs WHERE path = ?1",

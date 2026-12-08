@@ -1,17 +1,7 @@
-//! `tm session handoff` bundles a session's summary and recent activity and
-//! deliver it to another agent as a model prompt so the recipient can
-//! resume the work without a stale-context dance.
-//!
-//! Two channels are used:
-//!   1. A durable handoff record (`mailbox::deliver`, the internal store) — the
-//!      canonical, never-lost copy.
-//!   2. Active injection (default) — submits the formatted prompt through the
-//!      daemon's safe-send (so it never answers the recipient's pending
-//!      question or overwrites unsubmitted human input). The recipient reads it as
-//!      its next turn and starts working immediately.
-//!
-//! `--passive` skips the injection — useful when the recipient is busy and you
-//! only want to leave the durable record.
+//! `tm session handoff` bundles a session's summary and recent activity and delivers it to another
+//! agent as a prompt, over two channels: a durable handoff record (`mailbox::deliver`, the canonical
+//! never-lost copy) and active injection (default) through the daemon's safe-send, so it never answers
+//! the recipient's pending question or overwrites unsubmitted human input. `--passive` skips injection.
 
 use std::io::{self, Write};
 
@@ -26,52 +16,72 @@ use crate::mailbox;
 use crate::session;
 use crate::terminal_engine as render;
 
-#[derive(Debug, Clone)]
+#[derive(clap::Args, Debug, Clone)]
 pub struct HandoffRequest {
-    /// Source session whose context is being handed off. Defaults to the
-    /// caller's own session when invoked from an agent (TM_SESSION).
-    pub from: Option<String>,
-    /// Recipient session that will receive the prompt. Required in brief mode
-    /// (the default); ignored in native-thread mode, which spawns a *fresh*
-    /// session rather than injecting into an existing one.
+    #[arg(
+        value_name = "TO",
+        help = "Recipient session id or alias that should resume the work (omit with --native)"
+    )]
     pub to: Option<String>,
-    /// Optional extra context to append to the bundled prompt.
+    #[arg(
+        long,
+        value_name = "FROM",
+        help = "Source session id (default: TM_SESSION when invoked by an agent)"
+    )]
+    pub from: Option<String>,
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "TEXT",
+        help = "Extra context appended to the handoff prompt"
+    )]
     pub message: Option<String>,
-    /// How many recent denoised lines to include from the source PTY.
-    /// Ignored in full mode, which carries the whole transcript.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 50,
+        help = "How many denoised recent lines to include from the source PTY"
+    )]
     pub lines: usize,
-    /// Full-fidelity mode: park the source's *complete* denoised transcript in
-    /// a durable file and point the recipient at it, instead of inlining only
-    /// the last `lines` rows. With no recipient this also spawns the fresh
-    /// session that receives it — the cross-harness counterpart of `--native`,
-    /// which can only re-enter the source harness's own thread.
+    #[arg(
+        long,
+        conflicts_with = "native",
+        help = "Full fidelity: park the source's whole transcript in a durable file and point the recipient at it. With no recipient, also spawns the fresh session that receives it."
+    )]
     pub full: bool,
-    /// Canonical agent definition for the session `--full` spawns when no
-    /// recipient is given. The source's recorded agent and runner binding is
-    /// preserved when omitted. Ignored when a recipient exists.
+    #[arg(
+        long = "profile",
+        value_name = "PROFILE",
+        requires = "full",
+        conflicts_with = "to",
+        help = "Profile for the session --full spawns (default: the source session's profile)"
+    )]
     pub agent: Option<String>,
-    /// Skip the live injection — deliver durable mail only. Brief mode only.
+    #[arg(
+        long,
+        conflicts_with = "native",
+        help = "Record the durable handoff only; don't inject as a prompt into the recipient"
+    )]
     pub passive: bool,
-    /// Native-thread mode: instead of injecting the summary into an existing
-    /// recipient, spawn a *fresh* session that re-enters the source harness's
-    /// own thread via its native resume (`claude --resume <harness_session_id>`,
-    /// `codex resume <id>`, …) so the model gets its real transcript — and
-    /// restore the source's `refs/recovery/<id>` WIP into the working tree, with
-    /// the rolling summary as a kicker. The high-fidelity end of the same
-    /// command's fidelity dial.
+    #[arg(
+        long,
+        help = "Spawn a fresh session that resumes the original provider session (claude --resume or codex resume) and restores its uncommitted work, with the summary as the first message. Needs no recipient."
+    )]
     pub native: bool,
-    /// Stop the source session once the handoff has been delivered. Off by
-    /// default: whether the old session is finished genuinely depends on why
-    /// you handed off, so the caller says. Stopping cascades to the source's
-    /// spawned descendants, same as `tm stop`.
+    #[arg(
+        long,
+        help = "Stop the source session after the handoff is delivered (cascades to its sub-agents). Skipped when the handoff could not be delivered."
+    )]
     pub stop_source: bool,
-    /// Inject even when the recipient is idle past the prompt-cache window.
+    #[arg(
+        long,
+        help = "Deliver even when the recipient has been idle over an hour and its prompt cache is cold"
+    )]
     pub wake_cold: bool,
 }
 
-/// Structured snapshot of a session's recent state, suitable for handing
-/// to another agent. Fields are optional because old/empty sessions may
-/// lack chunks, a clearly-anchored last turn, or a populated transcript.
+/// structured snapshot of a session's recent state for handing to another agent. fields are optional
+/// because old or empty sessions may lack chunks, an anchored last turn, or a transcript.
 #[derive(Debug, Clone)]
 pub struct HandoffPayload {
     pub from_id: String,
@@ -82,18 +92,15 @@ pub struct HandoffPayload {
     pub summary_body: Option<String>,
     pub last_turn: Vec<String>,
     pub tail: Vec<String>,
-    /// Oldest retained logical PTY offset when rotation removed earlier rows.
-    /// Rendered into the handoff so a partial tail never looks complete.
+    /// oldest retained logical PTY offset when rotation removed earlier rows, so a partial tail never
+    /// looks complete.
     pub pty_retained_start_offset: u64,
-    /// The source session's `refs/recovery/<id>` WIP snapshot ref, when one
-    /// exists in the source cwd's repo. Lets a recipient restore the code state
-    /// (uncommitted working-tree changes), not just the narrative. `None` when
-    /// the cwd isn't a git repo or carries no preserved WIP.
+    /// the source session's `refs/recovery/<id>` WIP snapshot ref, when one exists in the source cwd's repo,
+    /// so a recipient can restore the code state, not just the narrative.
     pub recovery_ref: Option<String>,
-    /// Full mode only: the file holding the source's complete denoised
-    /// transcript, and how many rows it carries. The prompt references the
-    /// path rather than inlining it, so a long session hands off without
-    /// burning the recipient's context window on arrival.
+    /// full mode only: the file holding the source's complete denoised transcript and its row count. the
+    /// prompt references the path rather than inlining it, so a long session does not burn the
+    /// recipient's context window.
     pub transcript: Option<TranscriptExport>,
 }
 
@@ -104,9 +111,6 @@ pub struct TranscriptExport {
 }
 
 impl HandoffPayload {
-    /// Render the payload as a single prompt-ready string for the recipient
-    /// model. Optional `message` is appended at the end as the human's
-    /// additional context for this handoff.
     pub fn render(&self, message: Option<&str>) -> String {
         let mut out = String::new();
         out.push_str(&format!(
@@ -195,8 +199,6 @@ impl HandoffPayload {
     }
 }
 
-/// Assemble the handoff payload from a source session. Pure (modulo
-/// filesystem reads): no mail is delivered and nothing is injected.
 pub fn build_payload(session_id: &str, lines: usize, full: bool) -> Result<HandoffPayload> {
     let record = session::load_record(session_id)?;
 
@@ -217,9 +219,8 @@ pub fn build_payload(session_id: &str, lines: usize, full: bool) -> Result<Hando
         let last_turn = extract_last_turn(&cleaned).unwrap_or_default();
         let start = cleaned.len().saturating_sub(lines);
         let tail: Vec<String> = cleaned[start..].to_vec();
-        // full mode exports the whole history to disk. the prompt still carries
-        // the tail inline so the recipient starts oriented without having to
-        // read the file first.
+        // full mode exports the whole history to disk; the prompt still carries the tail inline so the
+        // recipient starts oriented without reading the file first.
         let transcript = full
             .then(|| export_transcript(&record, &cleaned))
             .transpose()?;
@@ -246,17 +247,11 @@ pub fn build_payload(session_id: &str, lines: usize, full: bool) -> Result<Hando
     })
 }
 
-/// Write the source's whole history to a durable file under the scope's
-/// artifacts dir. One file per handoff (timestamped) so a later handoff from the
-/// same session never overwrites an earlier recipient's reading copy.
-///
-/// Two sources, because neither alone is the session's history:
-///   * every rolling-summary chunk, oldest first — the durable narrative. This
-///     is the part that survives PTY rotation, and for a repaint-heavy harness
-///     (codex redraws its whole screen every turn) it is the only readable
-///     record of what happened early on.
-///   * the denoised PTY rows still retained — verbatim recent detail the
-///     summary necessarily compressed away.
+/// write the source's whole history to a durable file under the scope's artifacts dir, one per
+/// handoff (timestamped) so a later handoff never overwrites an earlier reading copy. two sources,
+/// since neither alone is the history: every rolling-summary chunk (the durable narrative, and for a
+/// repaint-heavy harness like codex the only readable record of early work) and the denoised PTY rows
+/// still retained (verbatim recent detail the summary compressed away).
 fn export_transcript(record: &session::SessionRecord, rows: &[String]) -> Result<TranscriptExport> {
     let dir = crate::paths::scope_handoffs_dir(&record.scope)?;
     let stamp = session::now_ms();
@@ -318,11 +313,9 @@ fn export_transcript(record: &session::SessionRecord, rows: &[String]) -> Result
     })
 }
 
-/// The `refs/recovery/<id>` ref name *if it already exists* in `cwd`'s repo
-/// (the daemon snapshots one when it reaps a session). Returns `None` when the
-/// cwd isn't a git repo or no snapshot has been preserved yet. Native-thread
-/// handoff (`--native`) creates one on demand via [`crate::recovery::preserve_worktree`] when the
-/// source is still live and has uncommitted work.
+/// the `refs/recovery/<id>` ref name if it already exists in `cwd`'s repo (the daemon snapshots one
+/// when it reaps a session). native-thread handoff (`--native`) creates one on demand via
+/// [`crate::recovery::preserve_worktree`] when the source is live with uncommitted work.
 fn existing_recovery_ref(cwd: &str, id: &str) -> Result<Option<String>> {
     Ok(crate::recovery::existing_ref(cwd, id)?.map(|(refname, _)| refname))
 }
@@ -343,9 +336,8 @@ pub fn run(request: HandoffRequest) -> Result<i32> {
         return Ok(code);
     }
 
-    // `--full` with no recipient spawns the session that receives it. That is
-    // the "hand this whole session to a fresh agent" case — the one that
-    // matters when the current account is out of credits.
+    // `--full` with no recipient spawns the session that receives it: hand a whole session to a fresh
+    // agent, e.g. when the current account is out of credits.
     if request.full && request.to.is_none() {
         let code = run_full_spawn(&from_id, &request)?;
         stop_source_if_requested(&from_id, &request)?;
@@ -396,15 +388,11 @@ pub fn run(request: HandoffRequest) -> Result<i32> {
     }
     writeln!(stdout, "  payload:   {} bytes", rendered.len())?;
 
-    // The handoff becomes durable mail only when it is not submitted live. The
-    // idle mail nudge submits whatever mail is pending, and the daemon's send
-    // path already stores a held send as pending mail itself, so writing mail
-    // here as well delivered an injected handoff a second time.
-    //
-    // `--stop-source` must only fire when the work actually reached the
-    // recipient. Every branch below that falls back to "durable record only"
-    // leaves the handoff undelivered, and stopping the source then would kill
-    // the one session still holding the context.
+    // the handoff becomes durable mail only when it is not submitted live: the idle mail nudge submits
+    // pending mail and the daemon's send path already stores a held send as pending mail, so writing it
+    // here too delivered an injected handoff twice. `--stop-source` must fire only when the work
+    // reached the recipient: every branch falling back to "durable record only" leaves it undelivered,
+    // and stopping the source then would kill the one session holding the context.
     if request.passive {
         record_handoff_mail(&mut stdout, &recipient, &from_id, &rendered)?;
         writeln!(stdout, "  mode:      passive — durable handoff record only")?;
@@ -423,9 +411,8 @@ pub fn run(request: HandoffRequest) -> Result<i32> {
     }
 
     if payload_is_essentially_empty(&payload) {
-        // Active inject would just submit "Resume the work. Please continue."
-        // with no actual context — burns a model turn for nothing. Fall
-        // back to passive so a human can decide whether to retry.
+        // active inject would only submit "Resume the work. Please continue." with no context and burn a
+        // model turn: fall back to passive so a human can decide whether to retry.
         record_handoff_mail(&mut stdout, &recipient, &from_id, &rendered)?;
         writeln!(
             stdout,
@@ -448,8 +435,6 @@ pub fn run(request: HandoffRequest) -> Result<i32> {
             true
         }
         Ok(delivery @ SendDelivery::ColdTarget { .. }) => {
-            // no durable mail either: the idle nudge would submit it at once,
-            // which is the same cold wake.
             writeln!(stdout, "  mode:      {}", delivery.human_line(&to_id))?;
             warn_source_kept(&mut stdout, &request, "the recipient's cache is cold")?;
             return Ok(1);
@@ -460,8 +445,6 @@ pub fn run(request: HandoffRequest) -> Result<i32> {
             false
         }
         Ok(delivery) => {
-            // held back (recipient is mid-question / has unsubmitted human
-            // input / is starting up). the send path queued it as pending mail.
             writeln!(
                 stdout,
                 "  mode:      held — {}",
@@ -507,8 +490,6 @@ fn record_handoff_mail(
     Ok(())
 }
 
-/// End the source session once its work has been handed off. Cascades to the
-/// source's spawned descendants, exactly like `tm stop`.
 fn stop_source_if_requested(from_id: &str, request: &HandoffRequest) -> Result<()> {
     if !request.stop_source {
         return Ok(());
@@ -520,8 +501,6 @@ fn stop_source_if_requested(from_id: &str, request: &HandoffRequest) -> Result<(
     Ok(())
 }
 
-/// Explain that `--stop-source` was deliberately skipped. Silent when the flag
-/// wasn't passed, so an ordinary handoff prints nothing extra.
 fn warn_source_kept(
     stdout: &mut impl Write,
     request: &HandoffRequest,
@@ -536,29 +515,19 @@ fn warn_source_kept(
     )
 }
 
-/// Where a handoff's recipient runs: the source's own working tree.
-///
-/// Deliberately not `config_resolution_cwd`: the recipient inherits the source's
-/// uncommitted work (snapshotted from `record.cwd`), and a session's scope, its
-/// working tree, and its managed-worktree lock are all keyed to the directory
-/// the harness actually runs in. Launching in the config context dropped a
-/// handoff of a worktree-scoped session into the project checkout instead — the
-/// same wrong-cwd pattern `tm session resume` was fixed for in 1715c9299, which called
-/// out this file as the remaining site.
+/// where a handoff's recipient runs: the source's own working tree. deliberately not
+/// `config_resolution_cwd`: the recipient inherits the source's uncommitted work, and a session's
+/// scope, working tree and managed-worktree lock are keyed to the directory the harness runs in.
 fn handoff_cwd(record: &session::SessionRecord) -> Option<std::path::PathBuf> {
     Some(crate::session::relaunch_cwd(record).to_path_buf())
 }
 
-/// Full-fidelity handoff into a *fresh* session: export the source's whole
-/// transcript, snapshot its uncommitted work, and spawn a new agent whose first
-/// prompt is that handoff. Unlike `--native` this does not need the source
-/// harness's own resume, so it can hand a claude session to codex (or to a
-/// different account of the same harness when the current one is out of quota).
+/// full-fidelity handoff into a fresh session: export the whole transcript, snapshot uncommitted work,
+/// and spawn a new agent whose first prompt is that handoff. unlike `--native` it needs no harness
+/// resume, so it can hand a claude session to codex or to another account of the same harness.
 fn run_full_spawn(from_id: &str, request: &HandoffRequest) -> Result<i32> {
     let record = session::load_record(from_id)?;
 
-    // Snapshot uncommitted work now so the fresh session inherits the code
-    // state, not just the narrative — same contract as `--native`.
     let recovery_ref =
         match crate::recovery::preserve_worktree(&record.cwd, &record.id, "handoff --full", true) {
             crate::recovery::PreserveOutcome::Clean => None,
@@ -569,8 +538,6 @@ fn run_full_spawn(from_id: &str, request: &HandoffRequest) -> Result<i32> {
         };
 
     let mut payload = build_payload(from_id, request.lines, true)?;
-    // preserve_worktree just wrote a fresher snapshot than build_payload could
-    // have seen; prefer it so the recipient restores the current tree.
     if recovery_ref.is_some() {
         payload.recovery_ref = recovery_ref.clone();
     }
@@ -650,8 +617,7 @@ fn run_full_spawn(from_id: &str, request: &HandoffRequest) -> Result<i32> {
     if preserve_runner {
         crate::commands::respawn::upgrade_inherited_model(&mut spawn_request)?;
     }
-    // resolve first: that is what turns `agent: "codex"` into an actual command
-    // line and pins the routed launch account onto the request.
+    // resolve first: that turns `agent: "codex"` into a command line and pins the routed launch account.
     let mut spawn_request = crate::commands::spawn::resolved_spawn_request(&spawn_request)
         .context("resolve the full-handoff spawn")?;
     if preserve_runner {
@@ -695,11 +661,9 @@ fn run_full_spawn(from_id: &str, request: &HandoffRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// Native-thread mode: re-enter the source's own harness thread in a *fresh*
-/// session and restore its uncommitted work, with the rolling summary as a
-/// kicker. This is the high-fidelity end of `handoff`'s fidelity dial — the
-/// model gets its real transcript (via the harness's own `--resume`), not a
-/// reconstructed summary. Single-operator; no recipient is involved.
+/// native-thread mode: re-enter the source's own harness thread in a fresh session and restore its
+/// uncommitted work, with the rolling summary as a kicker. the model gets its real transcript via the
+/// harness's own `--resume`. single-operator; no recipient is involved.
 fn run_native(from_id: &str, request: &HandoffRequest) -> Result<i32> {
     let record = session::load_record(from_id)?;
     anyhow::ensure!(
@@ -729,16 +693,13 @@ fn run_native(from_id: &str, request: &HandoffRequest) -> Result<i32> {
             )
         },
     )?;
-    // spawn takes the command as plain strings (`tm run -- <command>`).
     let command: Vec<String> = argv
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
 
-    // Snapshot the source's uncommitted work *now* into refs/recovery/<id> so
-    // the resumed session can restore the exact code state, even if the source
-    // is still live (the daemon only snapshots on reap). Idempotent: a fresh
-    // ref over the current tree.
+    // snapshot the source's uncommitted work now into refs/recovery/<id>, even if the source is live
+    // (the daemon only snapshots on reap). idempotent.
     let recovery =
         crate::recovery::preserve_worktree(&record.cwd, &record.id, "handoff --native", true);
     let recovery_ref = match recovery {
@@ -749,9 +710,8 @@ fn run_native(from_id: &str, request: &HandoffRequest) -> Result<i32> {
         }
     };
 
-    // The kicker the resumed thread reads on its first turn: the rolling summary
-    // + a directive to restore the WIP. The native transcript already carries
-    // the full history, so this is a nudge, not the whole context.
+    // the kicker the resumed thread reads first: the rolling summary plus a directive to restore the WIP.
+    // the native transcript already carries the history.
     let payload = build_payload(from_id, request.lines, false)?;
     let kicker = render_native_kicker(
         &payload,
@@ -833,19 +793,15 @@ fn run_native(from_id: &str, request: &HandoffRequest) -> Result<i32> {
             .as_ref()
             .and_then(|receipt| receipt.effort_is_explicit),
     )?;
-    // muse holds its native session log under an exclusive pid-checked lock.
-    // handing off while any process still holds the source thread parks the
-    // replacement in the interactive resume picker instead of the
-    // conversation. stop the source first via the shared respawn pre-stop
-    // path, whatever tm's recorded state is — an errored or socket-dead
-    // source can still own a live holder.
+    // muse holds its native session log under an exclusive pid-checked lock; handing off while any
+    // process holds the source thread parks the replacement in the interactive resume picker. stop the
+    // source first through the shared respawn pre-stop path, whatever tm's recorded state: an errored or
+    // socket-dead source can still own a live holder.
     let pre_stopped_native =
         if crate::commands::respawn::resume_needs_pre_stop(record.harness, true) {
             crate::commands::control_verbs::stop(from_id)
                 .with_context(|| format!("stop handoff source {from_id}"))?;
             crate::commands::respawn::ensure_no_muse_holder(from_id, record.harness, true)?;
-            // the native resume can adopt the source id; do not let the old
-            // teardown coexist with the relaunch.
             crate::commands::respawn::wait_for_muse_teardown(from_id, record.harness, true)?;
             true
         } else {
@@ -879,9 +835,8 @@ fn run_native(from_id: &str, request: &HandoffRequest) -> Result<i32> {
     }
     writeln!(stdout, "  summary:   {}", summary_label(&payload))?;
 
-    // Restore the WIP into the working tree so the resumed agent picks up the
-    // exact uncommitted state. Done after the spawn launches; harmless/idempotent
-    // when the source shares the cwd (the tree already matches the snapshot).
+    // restore the WIP into the working tree after the spawn launches; idempotent when the source shares
+    // the cwd.
     if let Some(refname) = &recovery_ref
         && let Err(error) = restore_recovery_wip(&record.cwd, refname)
     {
@@ -894,11 +849,9 @@ fn run_native(from_id: &str, request: &HandoffRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// Restore a `refs/recovery/<id>` WIP snapshot into `cwd`'s working tree — the
-/// inverse of [`crate::recovery::preserve_worktree`]. `git checkout <ref> -- .` writes every path
-/// in the snapshot tree (tracked mods + previously-untracked files) into the
-/// working tree without moving HEAD or any branch. Returns an error with git's
-/// stderr on failure so the caller can surface a manual fallback.
+/// restore a `refs/recovery/<id>` WIP snapshot into `cwd`'s working tree, the inverse of
+/// [`crate::recovery::preserve_worktree`]: `git checkout <ref> -- .` writes every snapshot path without
+/// moving HEAD or any branch. the error carries git's stderr so the caller can surface a manual fallback.
 fn restore_recovery_wip(cwd: &str, recovery_ref: &str) -> Result<()> {
     if cwd.is_empty() {
         anyhow::bail!("no cwd to restore into");
@@ -916,9 +869,8 @@ fn restore_recovery_wip(cwd: &str, recovery_ref: &str) -> Result<()> {
     Ok(())
 }
 
-/// The kicker prompt the natively-resumed thread reads first. The transcript
-/// already carries the work, so this is a short orientation: the rolling summary
-/// + a WIP-restore directive (when a snapshot exists) + the operator's note.
+/// the kicker prompt the natively-resumed thread reads first: the rolling summary, a WIP-restore
+/// directive (when a snapshot exists) and the operator's note.
 fn render_native_kicker(
     payload: &HandoffPayload,
     recovery_ref: Option<&str>,
@@ -986,9 +938,8 @@ pub(crate) fn resolve_recipient(id: &str) -> Result<HandoffRecipient> {
     }
 }
 
-/// durable half of a session-to-session delivery (the live-injection half is
-/// [`inject_handoff`]). shared by handoff and finish so a child notifies its
-/// parent through one path.
+/// durable half of a session-to-session delivery (the live half is [`inject_handoff`]), shared by
+/// handoff and finish so a child notifies its parent through one path.
 pub(crate) fn deliver_handoff_mail(
     recipient: &HandoffRecipient,
     from_id: &str,
@@ -1036,10 +987,9 @@ pub(crate) fn inject_handoff(
     wake_cold: bool,
     client_message_id: Option<&str>,
 ) -> Result<SendDelivery> {
-    // route through the daemon's one safe-send path (local injection or
-    // federated) so a handoff never answers a pending question or overwrites
-    // unsubmitted human input. a held delivery comes back as durable pending
-    // mail written by that path.
+    // route through the daemon's safe-send path (local or federated) so a handoff never answers a
+    // pending question or overwrites unsubmitted human input; a held delivery comes back as durable
+    // pending mail written by that path.
     let path = crate::commands::federated::session_path(&recipient.id, "send");
     crate::commands::federated::DaemonClient::load_for_session(&recipient.id)?.post_json(
         &path,
@@ -1110,10 +1060,8 @@ fn collapse_blanks(rows: &[String]) -> Vec<String> {
     out
 }
 
-/// True when the source session has nothing meaningful to hand off —
-/// no rolling summary, no anchored last turn, and no recent transcript.
-/// In that case the rendered prompt is just the resume directive, and
-/// actively submitting it would burn a model turn on nothing.
+/// true when the source has nothing to hand off (no summary, anchored last turn or transcript):
+/// actively submitting the bare resume directive would burn a model turn.
 fn payload_is_essentially_empty(payload: &HandoffPayload) -> bool {
     payload.summary_headline.is_none()
         && payload.summary_body.is_none()
@@ -1139,10 +1087,6 @@ fn summary_label(payload: &HandoffPayload) -> String {
 mod tests {
     use super::*;
 
-    // ---- #4: recovery ref in the payload --------------------------------
-
-    // ---- #2: native-thread mode helpers ---------------------------------
-
     fn temp_path(tag: &str) -> std::path::PathBuf {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::env::temp_dir().join(format!(
@@ -1152,7 +1096,6 @@ mod tests {
         ))
     }
 
-    /// A throwaway git repo with one commit. Returns (dir, git-runner).
     fn temp_repo(tag: &str) -> std::path::PathBuf {
         let dir = temp_path(tag);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1188,7 +1131,6 @@ mod tests {
     fn shared_recovery_then_restore_round_trips_tracked_and_untracked() {
         let dir = temp_repo("roundtrip");
 
-        // WIP: a tracked modification + a brand-new untracked file.
         std::fs::write(dir.join("tracked.txt"), "WORK IN PROGRESS\n").unwrap();
         std::fs::write(dir.join("untracked.txt"), "new file\n").unwrap();
 
@@ -1199,14 +1141,11 @@ mod tests {
         };
         assert_eq!(refname, "refs/recovery/ab-rt");
 
-        // the snapshot did NOT touch the working tree (mirrors preserve_session_wip):
-        // tracked still unstaged, untracked still untracked.
         let status =
             String::from_utf8_lossy(&git_in(&dir, &["status", "--porcelain"]).stdout).into_owned();
         assert!(status.contains(" M tracked.txt"), "{status:?}");
         assert!(status.contains("?? untracked.txt"), "{status:?}");
 
-        // now simulate resuming from a CLEAN checkout: revert tracked, drop untracked.
         std::fs::write(dir.join("tracked.txt"), "original\n").unwrap();
         std::fs::remove_file(dir.join("untracked.txt")).unwrap();
         assert!(
@@ -1214,7 +1153,6 @@ mod tests {
             "tree should be clean before restore"
         );
 
-        // restore: the inverse must bring back BOTH changes verbatim.
         restore_recovery_wip(&cwd, &refname).expect("restore the snapshot");
         assert_eq!(
             std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
@@ -1233,13 +1171,11 @@ mod tests {
         let dir = temp_repo("clean");
         let cwd = dir.to_string_lossy().into_owned();
 
-        // clean tree, no pre-existing ref → nothing to preserve.
         assert_eq!(
             crate::recovery::preserve_worktree(&cwd, "ab-clean", "handoff --native", true),
             crate::recovery::PreserveOutcome::Clean
         );
 
-        // clean tree but a prior reap left a ref → return it (don't lose it).
         let head = String::from_utf8_lossy(&git_in(&dir, &["rev-parse", "HEAD"]).stdout)
             .trim()
             .to_string();

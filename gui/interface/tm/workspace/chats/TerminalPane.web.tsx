@@ -13,6 +13,7 @@ const loadXterm = () => Promise.all([import('@xterm/xterm'), import('@xterm/addo
 
 export function TerminalPane({
   sessionId,
+  topInset = 0,
   bottomInset = 0,
 }: {
   sessionId?: string
@@ -91,7 +92,7 @@ export function TerminalPane({
   }, [])
 
   return (
-    <div {...terminalPane} style={{ backgroundColor: theme.bg, paddingBottom: bottomInset || undefined }} data-testid="terminal-screen">
+    <div {...terminalPane} style={{ backgroundColor: theme.bg, paddingTop: topInset || undefined, paddingBottom: bottomInset || undefined }} data-testid="terminal-screen">
       <TerminalNotice notice={notice} />
       <div ref={mount} {...terminalMount} />
     </div>

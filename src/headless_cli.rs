@@ -10,10 +10,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// Directories holding Team Machine's generated CLI shims (`tm setup-shell`
-/// writes one wrapper per harness into `~/.team-machine/bin`). A headless run
-/// must never resolve its `claude`/`codex`/`opencode` through one of these: the
-/// shim re-wraps the CLI as a tracked session.
+/// directories holding Team Machine's generated CLI shims (`tm setup-shell`). a headless run must never
+/// resolve its CLI through one: the shim re-wraps it as a tracked session.
 fn team_machine_wrapper_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("TM_BIN_DIR") {
@@ -25,16 +23,11 @@ fn team_machine_wrapper_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// `$PATH` with every Team Machine wrapper dir removed. `None` when `$PATH` is
-/// unset — leave the child's inherited PATH untouched in that case.
 pub(crate) fn path_without_wrappers() -> Option<OsString> {
     let path = std::env::var_os("PATH")?;
     Some(strip_wrapper_dirs(&path, &team_machine_wrapper_dirs()))
 }
 
-/// Pure core of [`path_without_wrappers`]: drop `wrappers` entries from a
-/// PATH-shaped value, comparing canonicalized directories so symlinks and
-/// trailing slashes don't let a shim dir slip through.
 fn strip_wrapper_dirs(path: &OsStr, wrappers: &[PathBuf]) -> OsString {
     let kept: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|dir| !wrappers.iter().any(|w| same_dir(dir, w)))
@@ -49,10 +42,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Resolve a CLI name to a concrete executable using a wrapper-free
-/// PATH, so the spawn can't land on a Team Machine shim. A name that already
-/// contains a path separator is trusted as-is; an unresolved name is returned
-/// unchanged so the spawn surfaces a clear "not found" error.
+/// resolve a CLI name to an executable using a wrapper-free PATH. a name containing a path separator is
+/// trusted as-is; an unresolved name is returned unchanged so the spawn surfaces "not found".
 pub(crate) fn resolve_real_cli(cli: &str, clean_path: Option<&OsStr>) -> OsString {
     if cli.contains('/') {
         return OsString::from(cli);
@@ -63,15 +54,9 @@ pub(crate) fn resolve_real_cli(cli: &str, clean_path: Option<&OsStr>) -> OsStrin
     }
 }
 
-/// Resolve a harness CLI and the PATH its child should inherit.
-///
-/// The caller's wrapper-free PATH is consulted first. It can legitimately miss
-/// a harness, though: a `tm _session` agent inherits a sanitized PATH that need
-/// not contain `/opt/homebrew/bin`, where Homebrew installs codex. Falling back
-/// to the login shell is not enough on its own — codex is a
-/// `#!/usr/bin/env node` script, so the child must also get the PATH that found
-/// it. Both the resolution and the returned child PATH come from the same
-/// source for exactly that reason.
+/// resolve a harness CLI and the PATH its child should inherit. the caller's wrapper-free PATH is tried
+/// first; a sanitized `tm _session` PATH can miss `/opt/homebrew/bin`, so fall back to the login shell.
+/// codex is a `#!/usr/bin/env node` script, so resolution and the child PATH must come from the same source.
 pub(crate) fn resolve_real_cli_with_login_path(
     cli: &str,
     clean_path: Option<&OsStr>,
@@ -86,8 +71,6 @@ pub(crate) fn resolve_real_cli_with_login_path(
     resolve_real_cli_with_optional_login(cli, clean_path, login.as_deref())
 }
 
-/// Pure core of [`resolve_real_cli_with_login_path`]; split out so the fallback
-/// is testable without spawning a shell or reading process environment.
 fn resolve_real_cli_with_optional_login(
     cli: &str,
     clean_path: Option<&OsStr>,
@@ -105,9 +88,7 @@ fn resolve_real_cli_with_optional_login(
     (resolved, Some(login_clean))
 }
 
-/// The shell to ask for a login PATH. macOS has guaranteed `/bin/zsh` since
-/// Catalina; Linux distributions vary, so use the account's own login shell and
-/// fall back to bash, which is present on every distribution this daemon runs on.
+/// macOS guarantees `/bin/zsh`; elsewhere use the account's login shell, falling back to bash.
 pub(crate) fn login_shell() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -122,12 +103,10 @@ pub(crate) fn login_shell() -> PathBuf {
     }
 }
 
-/// PATH from the user's login shell, queried with a system PATH so a caller's
-/// wrappers and temporary provider directories cannot leak back through shell
-/// startup files. The shell is interactive as well as login: toolchain dirs
-/// such as Homebrew's keg-only openjdk are added in `~/.zshrc`, which a plain
-/// `-lc` skips, so a daemon-launched or respawned session lacked them
-/// (t-mwchogjb-1b8e0). stdin is closed and stderr dropped for rc-file noise.
+/// PATH from the user's login shell, queried with a system PATH so a caller's wrappers and temporary
+/// provider directories cannot leak back through startup files. the shell is interactive as well as login:
+/// toolchain dirs such as keg-only openjdk are added in `~/.zshrc`, which `-lc` skips. stdin is closed and
+/// stderr dropped for rc-file noise.
 pub(crate) fn login_shell_path(home: &Path) -> Option<OsString> {
     if std::env::var_os(LOGIN_PATH_HOME_ENV).is_some_and(|probed| Path::new(&probed) == home)
         && let Some(path) = std::env::var_os(LOGIN_PATH_ENV).filter(|path| !path.is_empty())
@@ -156,9 +135,8 @@ pub(crate) fn login_shell_path(home: &Path) -> Option<OsString> {
     parse_login_shell_path(&output.stdout)
 }
 
-// the daemon's probe, inherited by its sessions, scheduled scripts and their
-// tm calls. the interactive shell costs about 200ms, and sweeps that start a
-// tm per entry each paid it.
+// the daemon's probe, inherited by its sessions, scheduled scripts and their tm calls: the interactive
+// shell costs about 200ms, which sweeps starting a tm per entry would each pay.
 const LOGIN_PATH_ENV: &str = "TM_LOGIN_SHELL_PATH";
 
 const LOGIN_PATH_HOME_ENV: &str = "TM_LOGIN_SHELL_PATH_HOME";
@@ -179,10 +157,9 @@ pub(crate) unsafe fn export_login_shell_path() {
     }
 }
 
-/// This process's PATH followed by the login shell's entries it lacks, asked
-/// once per process. Worktree git (lfs hooks) and setup commands (bun) need
-/// the user's toolchain, and a caller from plain ssh has only the system dirs;
-/// the caller's own entries stay first so an activated toolchain still wins.
+/// this process's PATH followed by the login shell's entries it lacks, asked once per process. worktree
+/// git (lfs hooks) and setup commands (bun) need the user's toolchain, and a plain ssh caller has only
+/// system dirs; the caller's own entries stay first.
 pub(crate) fn path_with_login_tools() -> Option<&'static OsStr> {
     static PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
@@ -193,11 +170,9 @@ pub(crate) fn path_with_login_tools() -> Option<&'static OsStr> {
     .as_deref()
 }
 
-/// `current` plus the entries of `login` it lacks, in login order, placed just
-/// before the first system dir in `current`. Everything the caller listed ahead
-/// of the system dirs (activated toolchains, wrapper guards) keeps precedence,
-/// while login toolchains such as keg-only openjdk beat the macOS `/usr/bin/java`
-/// stub instead of trailing it (t-mwchogjb-1b8e0).
+/// `current` plus the entries of `login` it lacks, placed just before the first system dir in `current`.
+/// entries the caller listed ahead of the system dirs keep precedence, while login toolchains such as
+/// keg-only openjdk beat the macOS `/usr/bin/java` stub.
 fn append_missing_path_entries(current: &OsStr, login: &OsStr) -> Option<OsString> {
     const SYSTEM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
     let mut entries: Vec<PathBuf> = std::env::split_paths(current).collect();
@@ -214,7 +189,6 @@ fn append_missing_path_entries(current: &OsStr, login: &OsStr) -> Option<OsStrin
     std::env::join_paths(entries).ok()
 }
 
-/// Pure core of [`login_shell_path`]: NUL-delimited fields, take `PATH=`.
 fn parse_login_shell_path(stdout: &[u8]) -> Option<OsString> {
     stdout
         .split(|byte| *byte == 0)
@@ -258,9 +232,8 @@ pub(crate) fn bootstrap_isolated_claude_home(
     )
 }
 
-/// Remove the login-keychain item an older build wrote for an isolated home.
-/// Nothing writes these any more (see [`materialize_claude_credentials`]);
-/// this reclaims the ones already on disk.
+/// remove the login-keychain item an older build wrote for an isolated home (see
+/// [`materialize_claude_credentials`]).
 pub(crate) fn cleanup_isolated_claude_home(target: &Path) {
     let _ = crate::scripts::harness_credentials(
         "claude",
@@ -272,23 +245,13 @@ pub(crate) fn cleanup_isolated_claude_home(target: &Path) {
     );
 }
 
-/// Bring claude's OAuth credentials into the isolated home so a
-/// custom `CLAUDE_CONFIG_DIR` is authenticated. Source precedence: a file-based
-/// `.credentials.json` next to the source config (Linux/CI), then the macOS
-/// login keychain (resolved by `config/scripts/harness/claude.ts`).
-/// Best-effort — if no source is found we leave any existing credentials in place
-/// (claude can refresh via a stored token).
+/// bring claude's OAuth credentials into the isolated home so a custom `CLAUDE_CONFIG_DIR` is
+/// authenticated. source precedence: a file-based `.credentials.json` next to the source config
+/// (Linux/CI), then the macOS login keychain (resolved by `config/scripts/harness/claude.ts`).
+/// best-effort: with no source, existing credentials stay (claude can refresh via a stored token).
 ///
-/// The token is written ONLY to the target's `.credentials.json`. It used to
-/// also be written into that dir's macOS login-keychain item, on the belief
-/// that claude reads OAuth from the keychain and not the file. Measured
-/// against claude 2.1.241 on 2026-08-23: with the keychain item deleted and
-/// only the file present, `claude auth status` reports `loggedIn: true` and a
-/// real `claude -p` call completes. So the keychain write bought nothing, and
-/// it cost a login-keychain item per home — this machine had accumulated 200
-/// of them, each holding a copy of a live OAuth envelope for a directory that
-/// mostly no longer exists. See [`cleanup_isolated_claude_home`], which now
-/// exists to reclaim them.
+/// the token goes only to the target's `.credentials.json`: claude reads the file without the keychain
+/// item, and a keychain write cost a login-keychain item per home.
 fn materialize_claude_credentials(
     source_config: &Path,
     target: &Path,
@@ -323,8 +286,6 @@ fn materialize_claude_credentials(
         return Ok(());
     };
     write_bytes_secure(&target.join(".credentials.json"), creds.as_bytes())?;
-    // Any item a previous build wrote for this same home is now dead weight
-    // holding a live token, so tearing it down is part of writing the file.
     cleanup_isolated_claude_home(target);
     Ok(())
 }
@@ -366,8 +327,7 @@ fn set_user_only_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A random RFC-4122 v4 uuid — the pinned claude `--session-id` (the crate
-/// has no uuid dependency; 16 random bytes + version/variant bits).
+/// a random RFC-4122 v4 uuid, the pinned claude `--session-id` (16 random bytes, no uuid dependency).
 pub(crate) fn generate_uuid_v4() -> String {
     use rand::RngCore;
     let mut b = [0u8; 16];
@@ -395,9 +355,8 @@ pub(crate) fn generate_uuid_v4() -> String {
     )
 }
 
-/// locate a pinned claude session transcript below its config directory's
-/// `projects` directory. claude derives the intermediate project slug, so the
-/// stable session uuid is the only reliable filename.
+/// locate a pinned claude session transcript below `projects`: claude derives the intermediate project
+/// slug, so the session uuid is the only reliable filename.
 pub(crate) fn locate_claude_transcript(projects_dir: &Path, session_uuid: &str) -> Option<PathBuf> {
     let name = format!("{session_uuid}.jsonl");
     let dirs = fs::read_dir(projects_dir).ok()?;
@@ -417,15 +376,12 @@ mod tests {
     #[test]
     fn headless_cli_resolves_the_native_binary_without_using_a_wrapper() {
         {
-            // a headless run must never resolve its CLI through a `tm setup-shell`
-            // wrapper: the wrapper re-wraps the CLI as a tracked session.
             use std::os::unix::fs::PermissionsExt;
             let tmp = tempfile::tempdir().expect("tempdir");
             let wrapper = tmp.path().join("team-machine-bin");
             let real = tmp.path().join("usr-bin");
             fs::create_dir_all(&wrapper).expect("wrapper dir");
             fs::create_dir_all(&real).expect("real dir");
-            // both dirs hold an executable `claude`; only the wrapper one is a shim
             for dir in [&wrapper, &real] {
                 let bin = dir.join("claude");
                 fs::write(&bin, b"#!/bin/sh\n").expect("write claude");
@@ -437,23 +393,18 @@ mod tests {
             let full = std::env::join_paths([&wrapper, &real]).expect("join path");
             let clean = strip_wrapper_dirs(&full, std::slice::from_ref(&wrapper));
 
-            // wrapper dir is gone, real dir survives
             let kept: Vec<PathBuf> = std::env::split_paths(&clean).collect();
             assert!(!kept.contains(&wrapper), "wrapper dir must be stripped");
             assert!(kept.contains(&real), "real dir must remain");
 
-            // resolution lands on the real binary, never the shim
             let resolved = resolve_real_cli("claude", Some(clean.as_os_str()));
             assert_eq!(PathBuf::from(&resolved), real.join("claude"));
         }
 
         {
-            // Regression: a `tm _session` agent inherits a sanitized PATH without
-            // `/opt/homebrew/bin`, so the codex account probe resolved nothing and
-            // died with ENOENT. When the caller's PATH misses the CLI, resolve
-            // against the login-shell PATH and give the child that same PATH —
-            // codex is a `#!/usr/bin/env node` script, so it needs node from the
-            // directory that found it, not just the binary path.
+            // a `tm _session` agent inherits a sanitized PATH without `/opt/homebrew/bin`: when the caller's PATH
+            // misses the CLI, resolve against the login-shell PATH and give the child that same PATH, since codex
+            // is a `#!/usr/bin/env node` script that needs node from the directory that found it.
             use std::os::unix::fs::PermissionsExt;
             let tmp = tempfile::tempdir().expect("tempdir");
             let bare = tmp.path().join("usr-bin");
@@ -477,15 +428,11 @@ mod tests {
             assert_eq!(PathBuf::from(&program), codex);
             assert_eq!(path.as_deref(), Some(login.as_os_str()));
 
-            // A CLI the caller's PATH already sees keeps the caller's PATH; the
-            // login shell is not consulted.
             let (program, path) =
                 resolve_real_cli_with_optional_login("codex", Some(login.as_os_str()), None);
             assert_eq!(PathBuf::from(&program), codex);
             assert_eq!(path.as_deref(), Some(login.as_os_str()));
 
-            // Unresolvable everywhere stays a bare name so the spawn surfaces a
-            // clear "not found" error.
             let (program, _) = resolve_real_cli_with_optional_login(
                 "codex",
                 Some(clean.as_os_str()),

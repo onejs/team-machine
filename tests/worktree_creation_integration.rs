@@ -164,6 +164,7 @@ fn set_machine_policy(home: &Path, machines: Value) {
         serde_json::to_vec(&json!({"schema": 1, "machines": machines})).unwrap(),
     )
     .unwrap();
+    support::tree_fixture::convert(&config);
 }
 
 fn policy(home: &Path, repo: &Path) -> Value {

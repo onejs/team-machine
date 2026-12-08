@@ -1,19 +1,5 @@
-//! Session-owned heavy resources: iOS simulators and automation browsers.
-//!
-//! Agents leak two things that outlive their sessions: booted simulators
-//! (~5 GiB each, plus host CPU) and headless Playwright Chromium processes.
-//! Neither dies with the session's process tree — a sim
-//! is a system service, and a double-forked browser loses its ancestry — so
-//! ending a session must shut them down explicitly.
-//!
-//! Finish, stop and exit release resources owned by the ending session.
-//! Sim claims and names prove device ownership, and environment and wrapper
-//! ancestry prove browser ownership.
-//!
-//! Kills are never matched on argv. Browsers are identified by executable path
-//! (the `ms-playwright` marker) or executable basename (driver binaries), and
-//! sims by UDID. Reading argv to find kill targets is how a sweeper SIGTERMs
-//! its own grep.
+//! session-owned heavy resources: iOS simulators and automation browsers, which outlive their session's process tree (a sim is a system service, a double-forked browser loses its ancestry), so ending a session shuts them down explicitly.
+//! ownership: sim claims and names for simulators, environment and wrapper ancestry for browsers. kills never match on argv: browsers by executable path or driver basename, sims by UDID, since reading argv for targets is how a sweeper SIGTERMs its own grep.
 
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
@@ -25,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// one row of the sim-claims file every repo's agents claim through
-/// (`scripts/sim-claim.sh`: `udid<TAB>name<TAB>session<TAB>metro<TAB>epoch`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimClaim {
     pub udid: String,
@@ -95,18 +79,13 @@ impl SimulatorOwner {
             .any(|claim| is_sim_udid(claim.udid.as_bytes()) && self.owns(claim))
     }
 
-    /// a quiet request that inherited this host's live claim goes before an
-    /// earlier quiet request that did not, so prepare-then-measure keeps the
-    /// device instead of being drained by the waiter in front.
+    /// a quiet request holding this host's live claim goes first, so prepare-then-measure keeps the device.
     pub(crate) fn outranks(&self, earlier: &Self, claims: &[SimClaim]) -> bool {
         self.has_claim(claims) && !earlier.has_claim(claims)
     }
 }
 
-/// one successful claim, from the append-only history `scripts/sim-claim.sh`
-/// keeps beside the claims file (`udid<TAB>session<TAB>epoch`). the claims
-/// file forgets a holder the moment it releases or ends; the history is how
-/// the daemon still knows who booted a sim.
+/// the claims file forgets a holder on release; this append-only history is how the daemon still knows who booted a sim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimEvent {
     pub udid: String,
@@ -137,16 +116,13 @@ pub fn read_claim_history() -> Vec<ClaimEvent> {
         .collect()
 }
 
-/// run `f` holding the lock `scripts/sim-claim.sh` takes around every claims
-/// write (a lock dir whose `pid` file names the holder and its start time).
-/// `None` when someone else holds it: the caller tries again next tick.
+/// `None` when someone else holds the lock: the caller retries next tick.
 pub fn with_sim_claims_lock<T>(f: impl FnOnce() -> T) -> Option<T> {
     let dir = std::env::var("SIM_CLAIM_LOCKDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp/team-machine-sim-claims.lock"));
     std::fs::create_dir(&dir).ok()?;
     let pid = std::process::id();
-    // the script's own proof of a live holder: `ps -o lstart=` of the pid.
     let start = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "lstart="])
         .output()
@@ -158,14 +134,12 @@ pub fn with_sim_claims_lock<T>(f: impl FnOnce() -> T) -> Option<T> {
         return None;
     }
     let result = f();
-    // only remove the lock while it is still ours: a stealer's must survive.
     if std::fs::read_to_string(dir.join("pid")).is_ok_and(|held| held == stamp) {
         let _ = std::fs::remove_dir_all(&dir);
     }
     Some(result)
 }
 
-/// unreadable or malformed claims cannot establish that a simulator is free.
 pub fn read_sim_claims() -> anyhow::Result<Vec<SimClaim>> {
     let path = claims_path();
     let text = match fs::read_to_string(&path) {
@@ -202,26 +176,16 @@ pub fn read_sim_claims() -> anyhow::Result<Vec<SimClaim>> {
         .collect()
 }
 
-/// sim-claim's `SIM_CLAIM_INVENTORY_SECONDS` default for the same read.
 pub const SIM_INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// a currently booted simulator plus its proven boot time, when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimView {
     pub udid: String,
     pub name: String,
-    /// start of the sim's `launchd_sim`, the true boot time. `None` when the
-    /// sim is mid-boot/shutdown and no `launchd_sim` maps to it.
     pub boot_ms: Option<u64>,
 }
 
-/// `simctl list` records carry `lastUsedAt`, but any `simctl` invocation —
-/// including a bare `list` — bumps it, so it is useless as a boot time. the
-/// sim's `launchd_sim` start is the ground truth instead.
-///
-/// CoreSimulator answers a list in 20-25s on a loaded mac while using almost
-/// no cpu (compute-64, 2026-10-31), so a sweep or stop cleanup that has no other
-/// source waits as long as sim-claim's inventory read does.
+/// `simctl list` `lastUsedAt` is bumped by any simctl call, so the sim's `launchd_sim` start is the boot time. CoreSimulator can take 20-25s to list on a loaded mac, so callers wait as long as sim-claim's inventory read.
 pub fn list_booted_sims(timeout: Duration) -> anyhow::Result<Vec<SimView>> {
     if !cfg!(target_os = "macos") {
         return Ok(Vec::new());
@@ -289,9 +253,7 @@ fn parse_booted_sims(json_bytes: &[u8]) -> anyhow::Result<Vec<(String, String)>>
     Ok(booted)
 }
 
-/// map every booted sim UDID to its boot time via `launchd_sim`: each booted
-/// sim runs one, its kernel start is the boot, and its environment names the
-/// sim (`XPC_SERVICE_NAME=com.apple.CoreSimulator.SimDevice.<UDID>`).
+/// each booted sim runs one `launchd_sim`; its kernel start is the boot and its environment names the sim (`XPC_SERVICE_NAME=com.apple.CoreSimulator.SimDevice.<UDID>`).
 #[cfg(target_os = "macos")]
 fn sim_boot_times() -> HashMap<String, u64> {
     let mut boots = HashMap::new();
@@ -344,13 +306,10 @@ pub(crate) fn process_start_ms(_pid: u32) -> Option<u64> {
     None
 }
 
-/// the same process only when its kernel start time reads back and matches:
-/// an unreadable start time is not a match.
 pub(crate) fn same_process(pid: u32, start_ms: u64) -> bool {
     crate::session::pid_is_live(pid) && process_start_ms(pid) == Some(start_ms)
 }
 
-/// a session id must occupy a whole field in the simulator name.
 pub fn sim_name_has_token(sim_name: &str, session_id: &str) -> bool {
     !session_id.is_empty()
         && sim_name
@@ -358,9 +317,6 @@ pub fn sim_name_has_token(sim_name: &str, session_id: &str) -> bool {
             .any(|field| field == session_id)
 }
 
-/// booted sims the ending session owns: claimed by it, or named for it, and in
-/// both cases claimed by no other live session. shared sims another live
-/// session holds stay booted.
 pub fn finish_sim_targets(
     sims: &[SimView],
     claims: &[SimClaim],
@@ -387,13 +343,7 @@ pub fn finish_sim_targets(
         .collect()
 }
 
-/// the UDID whose app container `exe_path` runs from, when the executable
-/// lives under `CoreSimulator/Devices/<UDID>/data/Containers/Bundle/` — the
-/// same app-bearing marker `scripts/sim-claim.sh` sweep and load-hawk use. a
-/// released or missing claim does not mean the previous run's app has exited,
-/// so an app-bearing sim is never idle. matched on the executable path, never
-/// on argv. `launchd_sim` also names the device directory but never a bundle
-/// path, so it never matches.
+/// the UDID whose app container `exe_path` runs from (`CoreSimulator/Devices/<UDID>/data/Containers/Bundle/`), the app-bearing marker `scripts/sim-claim.sh` and load-hawk use. a released claim does not mean the app exited, so an app-bearing sim is never idle. `launchd_sim` never matches: it has no bundle path.
 pub fn sim_app_udid_from_exe(exe_path: &str) -> Option<String> {
     let rest = exe_path
         .find("CoreSimulator/Devices/")
@@ -406,10 +356,7 @@ pub fn sim_app_udid_from_exe(exe_path: &str) -> Option<String> {
     Some(udid.to_ascii_uppercase())
 }
 
-/// every booted sim UDID (uppercased) with at least one live process whose
-/// executable sits in the device's app bundle container. errors when the
-/// process list cannot be read; on macOS an unreadable live executable
-/// needs proven ancestry. callers retain sims when the inventory is unavailable.
+/// errors when the process list cannot be read; callers retain sims when the inventory is unavailable.
 pub fn sims_with_app_processes() -> anyhow::Result<HashSet<String>> {
     sims_with_app_processes_for(crate::process_env::all_pids().context("read process inventory")?)
 }
@@ -431,8 +378,7 @@ fn sims_with_app_processes_for(
                 }
             },
         };
-        // CoreSimulator runs on macOS. Linux often hides other users' exe
-        // links, so keep its existing best-effort fixture inventory.
+        // CoreSimulator runs on macOS; Linux often hides other users' exe links, so this stays best-effort there.
         #[cfg(not(target_os = "macos"))]
         let udid = process_exe_path(pid).and_then(|exe| sim_app_udid_from_exe(&exe));
         if let Some(udid) = udid {
@@ -447,8 +393,7 @@ fn sim_app_udid_without_exe(pid: u32) -> anyhow::Result<Option<String>> {
     let mut current = pid;
     let mut identity = process_identity(pid).context("unreadable process identity")?;
 
-    // bracket the second path read so an exit and PID reuse cannot mix two
-    // processes' executable and ancestry.
+    // bracket the second read so an exit and pid reuse cannot mix two processes.
     if let Ok(exe) = process_exe_path_result(pid) {
         anyhow::ensure!(process_identity(pid) == Some(identity), "process changed");
         return Ok(sim_app_udid_from_exe(&exe));
@@ -484,7 +429,6 @@ fn sim_app_udid_without_exe(pid: u32) -> anyhow::Result<Option<String>> {
                 .map(Some)
                 .with_context(|| format!("unverified launchd_sim device at process {current}"));
         }
-        // pid 1 is the fixed host root, including for reparented host jobs.
         if info.ppid == 1 {
             return Ok(None);
         }
@@ -504,8 +448,6 @@ fn is_sim_udid(bytes: &[u8]) -> bool {
         })
 }
 
-/// every 36-char UUID-shaped substring in one argv element, uppercased.
-/// matched on raw bytes so non-utf8 neighbors cannot shift the window.
 fn sim_udids_in_arg(arg: &[u8]) -> Vec<String> {
     if arg.len() < 36 {
         return Vec::new();
@@ -516,43 +458,25 @@ fn sim_udids_in_arg(arg: &[u8]) -> Vec<String> {
             if !is_sim_udid(window) {
                 return None;
             }
-            // ascii hex and dashes are always valid utf8.
             Some(String::from_utf8_lossy(window).to_ascii_uppercase())
         })
         .collect()
 }
 
-/// every booted sim UDID (uppercased) named by at least one live process's
-/// command line: `simctl spawn <UDID> log stream`, `xcodebuild -destination
-/// ...id=<UDID>`, Xcode DeviceHub `-CurrentDeviceUDID <UDID>`. a released or
-/// missing claim does not mean the previous run's stream has exited, so a
-/// referenced sim is never idle. errors when the process list cannot be read;
-/// macOS uses one setuid `/bin/ps` snapshot instead of retrying denied kernel
-/// reads per process; a live command line unreadable there fails the inventory.
-/// callers retain sims when the inventory is unavailable.
+/// sims named by a live command line (`simctl spawn <UDID> log stream`, `xcodebuild -destination ...id=<UDID>`, DeviceHub `-CurrentDeviceUDID`): a released claim does not mean the stream exited. macOS uses one setuid `/bin/ps` snapshot; an unreadable live command line fails the inventory, and callers retain sims then.
 pub fn sims_with_device_attachments() -> anyhow::Result<HashSet<String>> {
     sims_with_device_attachments_for(
         crate::process_env::all_pids().context("read process inventory")?,
     )
 }
 
-/// a pid that cannot hold a simulator stream: exited, or a zombie that still
-/// answers `kill(pid, 0)` but has no command line.
 #[cfg(target_os = "macos")]
 fn pid_gone(pid: u32) -> bool {
     !crate::session::pid_is_live(pid)
         || short_bsdinfo(pid).is_some_and(|info| info.status == libc::SZOMB)
 }
 
-/// the rendered command lines of live `pids` as the setuid `/bin/ps` reads
-/// them. `KERN_PROCARGS2` denies a non-root caller every other user's
-/// processes, which on any macOS host is hundreds of root daemons, so without
-/// a privileged reader every non-root scan fails and retains all idle sims.
-/// ps reads the same kernel memory root would; its rendering joins arguments
-/// with spaces and escapes control bytes, which never splits a printable
-/// UUID, so the UUID scan matches what root sees. a live pid missing from the
-/// table, or one ps itself could not read (rendered `(name)`), fails the
-/// inventory; an exited pid cannot hold a stream and is skipped.
+/// `KERN_PROCARGS2` denies a non-root caller every other user's processes, so without the setuid `/bin/ps` every non-root scan fails and retains all idle sims. ps rendering never splits a printable UUID. a live pid missing from the table, or rendered `(name)`, fails the inventory; an exited pid is skipped.
 #[cfg(target_os = "macos")]
 fn privileged_ps_args(pids: &[u32]) -> anyhow::Result<Vec<(u32, Vec<u8>)>> {
     if pids.is_empty() {
@@ -580,11 +504,7 @@ fn privileged_ps_args(pids: &[u32]) -> anyhow::Result<Vec<(u32, Vec<u8>)>> {
     Ok(found)
 }
 
-/// split one bulk `ps -o pid=,args=` snapshot into pid to rendered command
-/// line. strict: a repeated pid or any non-empty row that does not start with
-/// a pid fails the inventory, so parser ambiguity retains simulators instead
-/// of clearing them. ps escapes newlines in arguments, so one row is one
-/// process.
+/// strict: a repeated pid or a non-empty row not starting with a pid fails the inventory, so ambiguity retains sims. ps escapes newlines, so one row is one process.
 #[cfg(target_os = "macos")]
 fn parse_ps_table(output: &[u8]) -> anyhow::Result<HashMap<u32, Vec<u8>>> {
     let mut table = HashMap::new();
@@ -610,21 +530,14 @@ fn parse_ps_table(output: &[u8]) -> anyhow::Result<HashMap<u32, Vec<u8>>> {
     Ok(table)
 }
 
-/// ps renders a live process whose arguments it could not read as `(name)`:
-/// a fully parenthesized rendering is unreadable and fails closed. a genuine
-/// command line merely containing parens still scans.
+/// ps renders unreadable arguments as `(name)`: a fully parenthesized rendering fails closed.
 #[cfg(target_os = "macos")]
 fn ps_value_is_unreadable(rendered: &[u8]) -> bool {
     let trimmed = rendered.trim_ascii();
     trimmed.len() >= 2 && trimmed.starts_with(b"(") && trimmed.ends_with(b")")
 }
 
-/// a booted sim's own `launchd_sim`, whose whole command line is
-/// `launchd_sim <root>/Devices/<UDID>/data/var/run/launchd_bootstrap.plist`.
-/// it names the sim it runs, but it is the runtime itself, not a stream
-/// holding the device; counting it vetoed every booted sim forever. the exact
-/// shape with that single UUID is required, so any other argument that names
-/// a device still attaches.
+/// a sim's own `launchd_sim` names its device but is the runtime, not a stream holding it; counting it vetoed every booted sim. only that exact shape is exempt.
 fn is_sim_launchd_command(command: &[u8]) -> bool {
     command
         .strip_prefix(b"launchd_sim ")
@@ -660,8 +573,6 @@ fn sims_with_device_attachments_for(
     #[cfg(target_os = "macos")]
     for (pid, rendered) in privileged_ps_args(&pids.into_iter().collect::<Vec<_>>())? {
         if !is_sim_launchd_command(&rendered) {
-            // the kernel path identifies an app inside the guest. scan its
-            // arguments for attachments without counting its own bundle path.
             let executable = std::str::from_utf8(&rendered)
                 .ok()
                 .filter(|command| sim_app_udid_from_exe(command).is_some())
@@ -688,9 +599,7 @@ fn sims_with_device_attachments_for(
     Ok(attached)
 }
 
-/// webdriver servers. never a human's interactive browser, so the basename
-/// alone identifies them. Match the executable path to avoid treating a
-/// command line that mentions a driver as a running driver.
+/// webdriver servers; never a human's browser, so the basename identifies them. match the executable path so a command line mentioning a driver does not count.
 const DRIVER_BASENAMES: &[&str] = &[
     "chromedriver",
     "safaridriver",
@@ -700,9 +609,7 @@ const DRIVER_BASENAMES: &[&str] = &[
     "headless_shell",
 ];
 
-/// an automation browser executable: Playwright Chromium (its path
-/// carries the `ms-playwright` cache marker) as opposed to a human's
-/// `/Applications` browser, which no cleanup path may touch.
+/// Playwright Chromium (the `ms-playwright` cache marker), never a human's `/Applications` browser, which no cleanup may touch.
 pub fn is_playwright_browser(exe_path: &str) -> bool {
     exe_path.contains("ms-playwright")
 }
@@ -717,11 +624,8 @@ pub struct BrowserView {
     pub pid: u32,
     pub exe: String,
     pub start_ms: Option<u64>,
-    /// strict session ownership or wrapper-descendant attribution, resolved by
-    /// the caller — the pure selectors below never touch the process table.
     pub attributed: bool,
     pub driver: bool,
-    /// whether this browser belongs to an active CI job/runner.
     pub active_ci: bool,
 }
 
@@ -786,9 +690,6 @@ fn protect_ci_browsers(browsers: &mut [BrowserView]) {
     }
 }
 
-/// every live automation browser and driver on this machine: ms-playwright
-/// chromiums plus webdriver-server basenames. headed user browsers
-/// (`/Applications/...`) are never listed.
 pub fn list_automation_browsers() -> Vec<BrowserView> {
     let Ok(pids) = crate::process_env::all_pids() else {
         return Vec::new();
@@ -819,9 +720,7 @@ pub fn list_automation_browsers() -> Vec<BrowserView> {
     views
 }
 
-/// browsers the ending session owns: attributed to it (environment proof or
-/// wrapper descendant) and outside the caller's own process chain, so cleanup
-/// can never signal itself or the session that invoked it.
+/// outside the caller's own process chain, so cleanup never signals itself or its invoker.
 pub fn finish_browser_targets(browsers: &[BrowserView], self_chain: &HashSet<u32>) -> Vec<u32> {
     browsers
         .iter()
@@ -834,7 +733,6 @@ pub fn finish_browser_targets(browsers: &[BrowserView], self_chain: &HashSet<u32
         .collect()
 }
 
-/// this process plus every ancestor: the set no cleanup kill may intersect.
 pub fn self_chain_set() -> HashSet<u32> {
     let mut chain = HashSet::new();
     let mut pid = std::process::id();
@@ -851,8 +749,7 @@ pub fn self_chain_set() -> HashSet<u32> {
     chain
 }
 
-/// executable path without reading argv: the kernel's vnode path, not the
-/// process's own `argv[0]`, so a hostile or odd command line cannot spoof it.
+/// the kernel's vnode path, not `argv[0]`, so a hostile command line cannot spoof it.
 #[cfg(target_os = "macos")]
 pub(crate) fn process_exe_path(pid: u32) -> Option<String> {
     process_exe_path_result(pid).ok()
@@ -879,9 +776,7 @@ fn process_exe_path_result(pid: u32) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// `proc_bsdshortinfo`, absent from the locked libc. unlike the full BSD
-/// record, which denies a non-root caller every root daemon, the short record
-/// reads any process.
+/// `proc_bsdshortinfo`, absent from the locked libc; unlike the full record it reads any process for a non-root caller.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct ShortBsdInfo {
@@ -895,8 +790,7 @@ struct ShortBsdInfo {
     _reserved: u32,
 }
 
-/// `proc_uniqidentifierinfo` from xnu's `sys/proc_info_private.h`. the id
-/// survives exec and is unique across PID reuse. the parent id is from fork.
+/// from xnu's `sys/proc_info_private.h`; the id survives exec and is unique across pid reuse.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -955,10 +849,7 @@ pub(crate) fn process_exe_path(_pid: u32) -> Option<String> {
     None
 }
 
-/// cwd without scanning the system: the kernel's vnode path for our own
-/// processes. `None` covers dead pids, other users' processes, and unreadable
-/// cwd alike — all three mean "not this directory", never an error, so callers
-/// can test a whole census row by row.
+/// `None` covers dead pids, other users' processes and unreadable cwd alike: all mean "not this directory".
 #[cfg(target_os = "macos")]
 pub(crate) fn process_cwd(pid: u32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
@@ -991,13 +882,10 @@ pub(crate) fn process_cwd(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
-/// paths of the regular-file descriptors a process holds open, read from the
-/// kernel (libproc) with no child process, so load cannot time it out. `None`
-/// means the process is gone or the descriptor inventory is incomplete.
+/// read from the kernel (libproc) with no child process; `None` means the process is gone or the inventory is incomplete.
 #[cfg(target_os = "macos")]
 pub(crate) fn process_open_files(pid: u32) -> Option<Vec<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
-    // sys/proc_info.h: proc_fileinfo followed by vnode_info_path; libc lacks the pair.
     #[repr(C)]
     struct FdVnodePathInfo {
         _fileinfo: [u8; 24],
@@ -1010,7 +898,6 @@ pub(crate) fn process_open_files(pid: u32) -> Option<Vec<PathBuf>> {
     if needed <= 0 {
         return None;
     }
-    // room for descriptors opened between the size query and the read.
     let capacity = needed as usize / std::mem::size_of::<libc::proc_fdinfo>() + 16;
     let mut descriptors = vec![
         libc::proc_fdinfo {
@@ -1096,7 +983,6 @@ pub(crate) fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
-/// live session ids (records, not archived): the ownership oracle for claims.
 pub fn live_session_ids() -> HashSet<String> {
     crate::session::list_records(crate::session::ScopeFilter {
         scope: None,
@@ -1107,8 +993,7 @@ pub fn live_session_ids() -> HashSet<String> {
     .unwrap_or_default()
 }
 
-/// whether `pid` descends from `ancestor`, for browsers that scrubbed their
-/// environment but kept their ancestry. capped so a corrupt table cannot spin.
+/// for browsers that scrubbed their environment but kept ancestry; capped so a corrupt table cannot spin.
 fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
     let mut current = pid;
     for _ in 0..64 {
@@ -1130,13 +1015,11 @@ fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
 pub enum TerminateOutcome {
     Killed,
     AlreadyGone,
-    /// refused: own chain, or the start time no longer matches (recycled pid).
     Refused,
     Survived,
 }
 
-/// SIGTERM then SIGKILL one pid, revalidating liveness and (when known) kernel
-/// start time before every signal so a recycled pid number is never signalled.
+/// revalidates liveness and start time before every signal so a recycled pid is never signalled.
 pub fn terminate_validated(pid: u32, start_ms: Option<u64>) -> TerminateOutcome {
     terminate_checked(pid, || still_same_process(pid, start_ms))
 }
@@ -1187,8 +1070,6 @@ fn still_same_process(pid: u32, start_ms: Option<u64>) -> bool {
     }
 }
 
-/// current holders veto shutdown unless they are positively proven ended.
-/// read under the claims lock; an earlier session census cannot clear a claim.
 pub fn sim_claim_veto(
     udid: &str,
     claims: &[crate::session_resources::SimClaim],
@@ -1209,9 +1090,7 @@ pub fn sim_claim_veto(
         .map(|claim| claim.session.clone())
 }
 
-/// a claim's session is ended only when its record on this machine exited at
-/// least `ended_grace_ms` ago and its control socket is gone. a missing or
-/// foreign record is unknown ownership, which keeps the claim.
+/// a missing or foreign record is unknown ownership, which keeps the claim.
 pub fn claim_session_ended(id: &str, ended_grace_ms: u64) -> bool {
     let now = crate::events::now_ms();
     crate::machine::this_machine_id().is_some_and(|machine| {
@@ -1225,16 +1104,7 @@ pub fn claim_session_ended(id: &str, ended_grace_ms: u64) -> bool {
     })
 }
 
-/// recheck current claims while holding the same lock every claim writer uses.
-/// an explicit session stop may release its own claim; hygiene/sweep may only
-/// release a claim whose local holder is freshly proven ended. hygiene/sweep
-/// (`terminating_session` none) also refuse a sim with app processes attached,
-/// a sim named by a live command line, or an unreadable inventory, rechecked
-/// under the same lock so an app or stream started after the dry-run listing
-/// still vetoes. an explicit session stop keeps its semantics: the ending
-/// session owns its sims' apps and streams, so its own shutdown is not vetoed
-/// by them. hygiene may release the app on a dedicated boot with a proven
-/// ended owner. device attachments still veto that release.
+/// recheck claims under the lock every claim writer uses. a session stop may release its own claim; hygiene/sweep only a claim whose local holder is proven ended, and they also refuse a sim with app processes, a live command-line reference or an unreadable inventory, rechecked under the lock so a late start still vetoes. a stop is not vetoed by its own apps and streams.
 pub fn shutdown_sim(
     udid: &str,
     terminating_session: Option<&str>,
@@ -1449,8 +1319,7 @@ fn shutdown_sim_device(udid: &str, timeout: Duration) -> anyhow::Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // already-shut-down between listing and acting is the expected race, not a
-    // failure: the end state (not booted) is what the caller wanted.
+    // already shut down between listing and acting is the expected race, not a failure.
     if stderr.contains("Invalid device state") || stderr.contains("not booted") {
         return Ok(());
     }
@@ -1489,7 +1358,6 @@ pub fn cleanup_log_path(record: &crate::session::SessionRecord) -> std::path::Pa
     record.events_path.with_extension("cleanup.log")
 }
 
-/// keep the result of exit cleanup visible after `tm stop` has returned.
 pub fn log_cleanup(record: &crate::session::SessionRecord, outcome: &SessionCleanup) {
     let path = cleanup_log_path(record);
     let result = (|| -> std::io::Result<()> {
@@ -1540,9 +1408,6 @@ pub fn log_cleanup(record: &crate::session::SessionRecord, outcome: &SessionClea
     }
 }
 
-/// one scan of every cleanable resource, shared across a multi-target stop so
-/// each `simctl` listing and process-table walk happens once, not once per
-/// session.
 pub struct ResourceSnapshot {
     pub sims: Result<Vec<SimView>, String>,
     pub claims: Result<Vec<SimClaim>, String>,
@@ -1557,11 +1422,7 @@ pub fn snapshot_resources() -> ResourceSnapshot {
     }
 }
 
-/// shut down everything `record` owned: its sims (claims + name tokens, never
-/// another live session's) and its automation browsers (environment proof or
-/// wrapper descent, never the caller's own chain). idempotent: a second call
-/// finds nothing. best-effort per resource — one failure never blocks the
-/// rest, and every failure is reported in the returned struct, never raised.
+/// best-effort per resource: one failure never blocks the rest, and failures are reported in the returned struct, never raised.
 pub fn cleanup_session_resources(
     record: &crate::session::SessionRecord,
     live_ids: &HashSet<String>,
@@ -1739,12 +1600,7 @@ pub fn cleanup_with_snapshot(
     outcome
 }
 
-/// temp build dirs: xcode derived data, generated apps, and pods caches agents
-/// leave in `/private/tmp` (127G seen on one machine). a dir is attributable
-/// to a session only when its name carries the session id as a whole
-/// `-`-separated field (`perf-bundle-independent-p47861`) — descriptive names
-/// (`demo-app-uniswap-profile`) identify a task, never an owner, so the sweep
-/// reports those and only ever removes token-attributed ones.
+/// temp build dirs agents leave in `/private/tmp`. a dir is attributable to a session only when its name carries the session id as a whole `-`-separated field; descriptive names identify a task, never an owner, so the sweep reports those and removes only token-attributed ones.
 pub const TMP_SCAN_DIR: &str = "/private/tmp";
 
 pub fn tmp_scan_dir() -> PathBuf {
@@ -1760,9 +1616,7 @@ pub struct TmpDirView {
     pub token_owner: Option<String>,
 }
 
-/// build-dir shapes: derived data, generated trees and apps, pods caches.
-/// anything else (`claude-501`, `cc-socks`, screenshots, temporary homes) is never a removal
-/// candidate no matter who owns it.
+/// anything else (`claude-501`, `cc-socks`, screenshots, temporary homes) is never a removal candidate.
 pub fn tmp_shape_match(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("derived")
@@ -1771,8 +1625,6 @@ pub fn tmp_shape_match(name: &str) -> bool {
         || lower.ends_with(".app")
 }
 
-/// classify only bounded trees containing compiled binary artifacts. names
-/// narrow the scan; unreadable, linked, mixed or unknown content stays put.
 pub fn is_disposable_tmp_candidate(path: &Path, name: &str) -> bool {
     if !tmp_shape_match(name) {
         return false;
@@ -1841,9 +1693,7 @@ pub fn is_disposable_tmp_candidate(path: &Path, name: &str) -> bool {
     artifacts > 0
 }
 
-/// the session id carried as a whole `-`-separated name field, if exactly one
-/// field parses as a compact session id. dates (`0922`), hashes, and bare
-/// numbers never match; two different id-like fields mean ambiguous (none).
+/// dates, hashes and bare numbers never match; two different id-like fields mean ambiguous (none).
 pub fn tmp_token_owner(name: &str) -> Option<String> {
     let mut found: Option<&str> = None;
     for field in name.split('-') {
@@ -1867,9 +1717,7 @@ fn is_compact_session_token(field: &str) -> bool {
         && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// temp build dirs the ending session created: its token, a build shape. the
-/// caller re-checks open files at removal time — a build mid-flight keeps its
-/// dir even when the session ends first.
+/// the caller rechecks open files at removal: a build mid-flight keeps its dir.
 pub fn finish_tmp_targets(dirs: &[TmpDirView], session_id: &str) -> Vec<String> {
     finish_tmp_targets_with_root(dirs, session_id, &tmp_scan_dir())
 }
@@ -1888,12 +1736,7 @@ fn finish_tmp_targets_with_root(
         .collect()
 }
 
-/// sweep removals: shaped, token-attributed, owner dead, untouched past the
-/// window. live owners and unattributed dirs are report-only — a between-steps
-/// build has no open files but is still somebody's.
-/// every immediate child dir of `/private/tmp` with its mtime and token, but
-/// no sizes — the cheap scan for finish/stop/exit, which never needs a size.
-/// symlinks are skipped, never followed.
+/// every immediate child dir of `/private/tmp` with its mtime and token, no sizes; symlinks are skipped, never followed.
 pub fn list_tmp_build_candidates() -> Vec<TmpDirView> {
     let Ok(entries) = std::fs::read_dir(tmp_scan_dir()) else {
         return Vec::new();
@@ -1912,21 +1755,13 @@ pub fn list_tmp_build_candidates() -> Vec<TmpDirView> {
         .collect()
 }
 
-/// end a timed-out child that leads its own process group: TERM first so git
-/// removes the `index.lock` or ref lock it holds (it cleans up only from its
-/// signal handler, which SIGKILL never runs), reap the leader within a short
-/// grace, then KILL whatever the group still holds (an ssh transport, a filter).
-/// the leader is reaped through its handle: a group whose only member is an
-/// unreaped zombie still answers a liveness probe on macOS.
+/// TERM first so git removes the lock it holds (only its signal handler cleans up), reap the leader within a short grace, then KILL the rest of the group. reap through the handle: a group whose only member is a zombie still answers a liveness probe on macOS.
 pub(crate) fn end_owned_group(child: &mut std::process::Child) {
     end_owned_group_within(child, Duration::from_secs(2));
 }
 
-/// [`end_owned_group`] with the TERM grace chosen by a caller that has its own
-/// deadline to keep: a zero grace sends TERM and KILL back to back.
 pub(crate) fn end_owned_group_within(child: &mut std::process::Child, grace: Duration) {
     let pgid = -(child.id() as i32);
-    // safety: signalling the group this process created for the child.
     unsafe {
         libc::kill(pgid, libc::SIGTERM);
     }
@@ -1938,47 +1773,22 @@ pub(crate) fn end_owned_group_within(child: &mut std::process::Child, grace: Dur
         libc::kill(pgid, libc::SIGKILL);
     }
     let _ = child.kill();
-    // a process stuck in uninterruptible io on a stalled volume ignores KILL
-    // until the io returns; an unbounded wait would hold the caller past its
-    // own deadline, so give up on reaping after a few seconds.
+    // a process stuck in uninterruptible io ignores KILL; give up reaping after a few seconds rather than hold the caller past its deadline.
     let reap = std::time::Instant::now();
     while matches!(child.try_wait(), Ok(None)) && reap.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// Kill-deadline watchdog for leaf subprocesses (local git).
-///
-/// A wedged disk stalls even local git forever (stowe-64, 2026-10-14: a lane
-/// `git` on a stalled /Volumes/Studio-Ext never returned), and polling
-/// `try_wait` adds ~20ms per call to hot paths that spawn thousands of gits.
-/// Instead each spawn arms a deadline here and then blocks in `wait` /
-/// `wait_with_output` (no overhead on the fast path); one shared watchdog
-/// thread terms armed groups past their deadline, then kills what still holds
-/// on after the grace below. TERM first so git removes the ref locks and tmp
-/// objects SIGKILL would strand; the kill still lands on a wedged child that
-/// never runs a handler.
-///
-/// the child leads its own process group (see [`spawn_with_kill_deadline`]) and
-/// the watchdog kills the whole group: a hook or helper that outlives git and
-/// keeps its captured pipes open would otherwise hold the waiter past the
-/// deadline, and only descendants of this child share its group.
-///
-/// Entries disarm on drop; a child that exits and releases its pipes is removed
-/// before the watchdog can observe it, so kills only land on groups somebody
-/// still waits on.
+/// kill-deadline watchdog for leaf subprocesses (local git). a wedged disk stalls git forever, and polling `try_wait` costs ~20ms per call on hot paths, so each spawn arms a deadline and blocks in `wait`; one shared thread terms armed groups past their deadline, then kills what remains after the grace. TERM first so git removes ref locks and tmp objects SIGKILL would strand.
+/// the watchdog kills the whole group: a hook that outlives git and holds the pipes would otherwise hold the waiter past the deadline. entries disarm on drop, so kills only land on groups somebody still waits on.
 pub(crate) struct KillDeadline {
     pid: u32,
     fired: Arc<AtomicBool>,
 }
 
-/// Armed kill deadlines by pid: the instant the watchdog terminates the
-/// group, the flag the waiter reads to tell its own kill from a natural exit,
-/// and the instant SIGKILL follows once SIGTERM was delivered.
 type KillDeadlines = HashMap<u32, (Instant, Arc<AtomicBool>, Option<Instant>)>;
 
-/// how long a terminated group may clean up before SIGKILL. git removes its
-/// ref locks and tmp objects on SIGTERM; SIGKILL strands them.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
 static KILL_DEADLINES: OnceLock<Mutex<KillDeadlines>> = OnceLock::new();
@@ -1989,11 +1799,7 @@ pub(crate) struct CapturedCommandOutput {
     pub(crate) timed_out: bool,
 }
 
-/// run `cmd` (inheriting the process environment plus any overrides on `cmd`)
-/// as the leader of its own process group, writing `stdin_bytes` and capturing
-/// stdout/stderr under a kill deadline. on macOS this uses `posix_spawn` with
-/// `POSIX_SPAWN_SETPGROUP` and `addchdir_np` so the daemon never calls `fork()`
-/// and triggers `_xzm_foreach_lock` across every malloc zone.
+/// on macOS this uses `posix_spawn` with `POSIX_SPAWN_SETPGROUP` and `addchdir_np` so the daemon never calls `fork()`, which triggers `_xzm_foreach_lock` across every malloc zone.
 pub(crate) fn run_captured_with_kill_deadline(
     cmd: &mut Command,
     stdin_bytes: &[u8],
@@ -2072,7 +1878,6 @@ fn try_run_captured_posix_spawn(
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // safety: pipe returned two fresh owned descriptors.
         let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
@@ -2127,7 +1932,6 @@ fn try_run_captured_posix_spawn(
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    // dup2 targets 0/1/2 directly; if stdio was closed before spawn, let Command handle it.
     if [
         stdin_read.as_raw_fd(),
         stdout_write.as_raw_fd(),
@@ -2286,7 +2090,6 @@ fn try_run_captured_posix_spawn(
         return Some(Err(std::io::Error::from_raw_os_error(spawn_rc)));
     }
 
-    // close child pipe ends in the parent before polling so EOF arrives on exit.
     drop(stdin_read);
     drop(stdout_write);
     drop(stderr_write);
@@ -2471,8 +2274,6 @@ fn try_run_captured_posix_spawn(
     }))
 }
 
-/// spawn `cmd` as the leader of its own process group with a kill deadline
-/// armed on that group.
 pub(crate) fn spawn_with_kill_deadline(
     cmd: &mut Command,
     timeout: Duration,
@@ -2500,9 +2301,7 @@ fn arm_kill_deadline(pid: u32, timeout: Duration) -> KillDeadline {
 }
 
 impl KillDeadline {
-    /// disarm; true when the deadline expired while somebody still waited on
-    /// the group, whatever the leader's own exit status: a leader that exited
-    /// cleanly but left a descendant holding the pipes still overran.
+    /// true when the deadline expired while somebody still waited, even if the leader exited cleanly: a descendant holding the pipes still overran.
     pub(crate) fn disarm(&self) -> bool {
         if let Some(deadlines) = KILL_DEADLINES.get() {
             deadlines
@@ -2536,9 +2335,6 @@ fn watch_kill_deadlines() {
             if now < *deadline {
                 return true;
             }
-            // safety: signalling the group of a pid somebody armed and still
-            // waits on; a reaped leader is disarmed before reuse, and ESRCH
-            // (empty group) self-cleans.
             let signal = if kill_at.is_some_and(|at| now >= at) {
                 libc::SIGKILL
             } else {
@@ -2549,9 +2345,7 @@ fn watch_kill_deadlines() {
             if signal == libc::SIGTERM && kill_at.is_none() {
                 *kill_at = Some(now + TERM_GRACE);
             }
-            // a delivered signal stays armed until its waiter disarms: the
-            // waiter wakes on the death and reports the timeout itself, and
-            // a group ignoring SIGTERM gets SIGKILL after the grace.
+            // a delivered signal stays armed until its waiter disarms; a group ignoring SIGTERM gets SIGKILL after the grace.
             delivered
         });
     }
@@ -2562,7 +2356,6 @@ pub(crate) fn run_command_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
-    // each bounded command owns its group so a timeout also closes inherited pipes.
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take();
@@ -2598,11 +2391,9 @@ pub(crate) fn run_command_with_timeout(
         }
     };
     if result.is_err() {
-        // the group also owns any child still holding a captured pipe.
         end_owned_group(&mut child);
     }
     if matches!(child.try_wait(), Ok(None)) {
-        // the child outlived KILL, so its pipes may stay open; leave the reader threads detached.
         return Err(anyhow::anyhow!(
             "command timed out after {:?} and could not be stopped",
             timeout
@@ -2618,7 +2409,6 @@ pub(crate) fn run_command_with_timeout(
     })
 }
 
-/// A snapshot of open file paths on the system, obtained from a single `lsof` invocation.
 #[derive(Debug, Clone)]
 pub struct OpenFilesSnapshot {
     paths: Vec<PathBuf>,
@@ -2640,7 +2430,6 @@ impl OpenFilesSnapshot {
         cmd.stderr(std::process::Stdio::piped());
 
         let output = run_command_with_timeout(cmd, timeout)?;
-        // lsof exits 0 when matches found, 1 when no matching processes/files found.
         if !matches!(output.status.code(), Some(0 | 1)) || !output.stderr.is_empty() {
             anyhow::bail!(
                 "lsof failed with status {:?}: {}",
@@ -2666,7 +2455,6 @@ impl OpenFilesSnapshot {
                 continue;
             }
             let raw_path = &line[1..];
-            // Only consider absolute filesystem paths
             if !raw_path.starts_with(b"/") {
                 continue;
             }
@@ -2722,7 +2510,6 @@ impl OpenFilesSnapshot {
     }
 }
 
-/// whether any process holds a file open under `name`, checked against a snapshot.
 pub fn tmp_dir_has_open_files_with_snapshot(name: &str, snapshot: &OpenFilesSnapshot) -> bool {
     if name.contains('/') || name.contains('\0') {
         return true;
@@ -2730,8 +2517,6 @@ pub fn tmp_dir_has_open_files_with_snapshot(name: &str, snapshot: &OpenFilesSnap
     snapshot.has_open_files_under(&tmp_scan_dir().join(name))
 }
 
-/// remove one attributed temp build dir. refuses anything but a real dir
-/// still under `/private/tmp` after canonicalization.
 pub fn remove_tmp_dir(name: &str) -> anyhow::Result<()> {
     if name.contains('/') || name.contains('\0') {
         anyhow::bail!("refusing to remove non-bare tmp name");
@@ -2815,7 +2600,6 @@ pub fn find_claude_scratch_dirs_in_root(claude_root: &Path, uuid: &str) -> Vec<P
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        // never follow symlinks
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
@@ -2857,8 +2641,7 @@ pub fn finish_claude_scratch_targets_with_root(
     if uuids.is_empty() {
         return Vec::new();
     }
-    // A resumed conversation can be shared with a second live wrapper. Read
-    // each live record once rather than once per UUID or scratch directory.
+    // a resumed conversation can be shared with a second live wrapper; read each live record once.
     for live_id in live_ids {
         if live_id != &record.id
             && let Ok(other) = crate::session::load_record(live_id)
@@ -2903,8 +2686,7 @@ pub fn remove_claude_scratch_dir_with_snapshot_and_root(
     let relative = path
         .strip_prefix(&claude_root)
         .map_err(|_| anyhow::anyhow!("refusing path outside claude root {}", path.display()))?;
-    // Validate the lexical path before canonicalization: `project/../uuid`
-    // and a symlinked project can otherwise resolve to a safe-looking target.
+    // validate the lexical path before canonicalization: `project/../uuid` and a symlinked project can resolve to a safe-looking target.
     let components: Vec<_> = relative.components().collect();
     if components.len() != 2
         || !components
@@ -2944,7 +2726,6 @@ pub fn remove_claude_scratch_dir_with_snapshot_and_root(
         );
     }
 
-    // target must be exactly claude_root/<project-slug>/<uuid>
     let relative = canonical_target
         .strip_prefix(&canonical_root)
         .map_err(|e| anyhow::anyhow!("strip prefix error: {e}"))?;
@@ -2963,15 +2744,11 @@ pub fn remove_claude_scratch_dir_with_snapshot_and_root(
         );
     }
 
-    // Recheck at the deletion boundary using the snapshot.
     if snapshot.has_open_files_under(path) {
         anyhow::bail!("refusing to remove {}: open files", path.display());
     }
 
-    // a scratch dir that holds a linked git worktree is a work tree a
-    // successor can adopt after the owning session ends. an open-file
-    // snapshot cannot see a git command that starts after it, so the
-    // removal would delete tracked files out from under that command.
+    // a scratch dir holding a linked git worktree is one a successor can adopt, and an open-file snapshot cannot see a git command starting after it.
     if let Some(worktree) = linked_worktree_under(&canonical_target) {
         record_claude_scratch_event("claude_scratch_kept", path, Some(&worktree), None);
         anyhow::bail!(
@@ -2981,8 +2758,7 @@ pub fn remove_claude_scratch_dir_with_snapshot_and_root(
         );
     }
 
-    // the removal is recorded before it starts: a partial delete leaves no
-    // other trace of who emptied the tree.
+    // recorded before the delete: a partial delete leaves no other trace of who emptied the tree.
     record_claude_scratch_event("claude_scratch_removing", path, None, None);
     let removed = std::fs::remove_dir_all(&canonical_target);
     if let Err(error) = &removed {
@@ -3018,14 +2794,9 @@ fn record_claude_scratch_event(
     }));
 }
 
-/// how deep under a scratch dir a worktree checkout is looked for:
-/// `<uuid>/scratchpad/wt/<name>/.git` is four levels, with one to spare.
 const SCRATCH_WORKTREE_SCAN_DEPTH: usize = 5;
 
-/// the first linked git worktree checkout under `dir`: a `.git` file whose
-/// `gitdir:` pointer names an existing `worktrees/<name>` admin directory.
-/// dependency and git directories are skipped, they never hold a checkout
-/// root a session made.
+/// a `.git` file whose `gitdir:` names an existing `worktrees/<name>` admin dir; dependency and git dirs are skipped.
 fn linked_worktree_under(dir: &Path) -> Option<PathBuf> {
     fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
         let mut subdirs = Vec::new();
@@ -3038,7 +2809,6 @@ fn linked_worktree_under(dir: &Path) -> Option<PathBuf> {
                 if let Ok(pointer) = std::fs::read_to_string(entry.path())
                     && let Some(admin) = pointer.strip_prefix("gitdir:").map(str::trim)
                     && admin.contains("/worktrees/")
-                    // git resolves a relative pointer against the checkout, not the cwd.
                     && dir.join(admin).is_dir()
                 {
                     return Some(dir.to_path_buf());
@@ -3055,10 +2825,7 @@ fn linked_worktree_under(dir: &Path) -> Option<PathBuf> {
     walk(dir, SCRATCH_WORKTREE_SCAN_DEPTH)
 }
 
-/// whether the session owns a process holding a listening TCP socket — a dev
-/// server, tunnel, or hosted preview that must keep its session alive. pids in
-/// `exclude` (the agent leader, the wrapper) never count. unreadable answers
-/// count as yes: the backstop may only fire on proven-idle.
+/// a dev server, tunnel or preview that keeps its session alive; pids in `exclude` never count. unreadable counts as yes: the backstop fires only on proven-idle.
 pub fn session_owns_listening_service(session_id: &str, exclude: &[u32]) -> bool {
     let mut cmd = Command::new("lsof");
     cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-t"]);
@@ -3286,7 +3053,6 @@ mod tmp_tests {
             let temp = tempfile::tempdir().expect("temp dir");
             let temp_root = temp.path();
 
-            // 1. Build directory without source custody -> disposable
             let clean_build = temp_root.join("build-derived-clean");
             std::fs::create_dir_all(&clean_build).expect("create clean build dir");
             std::fs::write(clean_build.join("output.o"), b"!<arch>\n").expect("write file");
@@ -3295,7 +3061,6 @@ mod tmp_tests {
                 "build-derived-clean"
             ));
 
-            // 2. Build directory containing .git -> preserved!
             let git_build = temp_root.join("build-derived-repo");
             std::fs::create_dir_all(git_build.join(".git")).expect("create .git");
             assert!(!is_disposable_tmp_candidate(
@@ -3303,7 +3068,6 @@ mod tmp_tests {
                 "build-derived-repo"
             ));
 
-            // 3. Build directory containing Cargo.toml -> preserved!
             let cargo_build = temp_root.join("build-derived-manifest");
             std::fs::create_dir_all(&cargo_build).expect("create dir");
             std::fs::write(cargo_build.join("Cargo.toml"), b"[package]\nname=\"foo\"")
@@ -3313,12 +3077,10 @@ mod tmp_tests {
                 "build-derived-manifest"
             ));
 
-            // 4. Temporary home / claude harness -> preserved!
             let claude_home = temp_root.join("claude-501");
             std::fs::create_dir_all(&claude_home).expect("create dir");
             assert!(!is_disposable_tmp_candidate(&claude_home, "claude-501"));
 
-            // 5. User home directory marker -> preserved!
             let home_dir = temp_root.join("s945-ce-home");
             std::fs::create_dir_all(&home_dir).expect("create dir");
             assert!(!is_disposable_tmp_candidate(&home_dir, "s945-ce-home"));

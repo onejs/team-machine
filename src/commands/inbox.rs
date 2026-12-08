@@ -1,5 +1,3 @@
-//! Inbox reads, replies and the shared publisher behind `tm share`.
-
 use std::io::{self, IsTerminal, Read, Write};
 use std::time::Duration;
 
@@ -80,8 +78,6 @@ pub fn run_markdown_post(request: MarkdownPost) -> Result<i32> {
     };
     let title = match request.title {
         Some(title) => title,
-        // Without an explicit title the first line is the title, which is how
-        // every markdown document already works.
         None => body
             .lines()
             .find(|line| !line.trim().is_empty())
@@ -162,11 +158,8 @@ pub(crate) fn run_question(
 
     match publish_to_reader(&item)? {
         ReaderDelivery::Confirmed => {}
-        // The row is durably queued and the federation session re-offers it
-        // every heartbeat, so this is "not confirmed yet", not "will never
-        // arrive". Refusing here is what threw away questions whose reader
-        // could see them a minute later, and the reader's copy stayed behind
-        // as an ask nobody was waiting on any more.
+        // durably queued and re-offered every heartbeat: "not confirmed yet", not "never arrives".
+        // refusing here would discard questions the reader can see a minute later.
         ReaderDelivery::Queued => eprintln!(
             "queued {} for the coordinator inbox but it has not confirmed it yet; it is retried every 15s",
             item.item_id
@@ -177,74 +170,15 @@ pub(crate) fn run_question(
     if request.no_wait {
         return report(&item, request.json, "asked");
     }
-    wait_and_report(&item, request.timeout_seconds, request.json, waiter)
-}
-
-fn wait_and_report(
-    item: &InboxItem,
-    timeout_seconds: u64,
-    json: bool,
-    waiter: Option<inbox::WaiterLock>,
-) -> Result<i32> {
-    let answered = wait_for_answer(&item.item_id, timeout_seconds)?;
-    if waiter.is_some() && answered.answered_at_ms.is_none() {
+    let answered = wait_for_answer(&item.item_id, request.timeout_seconds)?;
+    if answered.answered_at_ms.is_none() {
         inbox::stop_waiting(&item.item_id)?;
     }
-    let code = report_answer(&answered, timeout_seconds, json)?;
+    let code = report_answer(&answered, request.timeout_seconds, request.json)?;
     if let Some(waiter) = waiter {
-        if code == 0 && stdout_reaches_reader() {
-            inbox::acknowledge_waited_answer(item)?;
-        }
         waiter.finish();
     }
     Ok(code)
-}
-
-fn stdout_reaches_reader() -> bool {
-    use std::io::IsTerminal;
-    use std::os::{fd::AsRawFd, unix::process::parent_id};
-
-    let stdout = io::stdout();
-    if parent_id() == 1 {
-        return false;
-    }
-    if stdout.is_terminal() {
-        return true;
-    }
-    let fd = stdout.as_raw_fd();
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    match unsafe { stat.assume_init() }.st_mode & libc::S_IFMT {
-        libc::S_IFIFO | libc::S_IFSOCK => true,
-        libc::S_IFREG => is_claude_tool_capture(fd),
-        _ => false,
-    }
-}
-
-// claude spools bash stdout to a file in the native conversation's task directory.
-fn is_claude_tool_capture(fd: i32) -> bool {
-    let Some(conversation) = std::env::var_os("CLAUDE_CODE_SESSION_ID") else {
-        return false;
-    };
-    let Some(path) = crate::process_env::open_fd_path(fd) else {
-        return false;
-    };
-    let Some(tasks) = path.parent() else {
-        return false;
-    };
-    if path.extension().is_none_or(|ext| ext != "output")
-        || tasks.file_name().is_none_or(|name| name != "tasks")
-    {
-        return false;
-    }
-    let Some(native) = tasks.parent() else {
-        return false;
-    };
-    let root = format!("claude-{}", unsafe { libc::geteuid() });
-    native.file_name() == Some(conversation.as_os_str())
-        && native.ancestors().nth(2).and_then(|p| p.file_name()) == Some(root.as_ref())
 }
 
 fn refuse_repeat_ask() -> Result<()> {
@@ -271,20 +205,21 @@ fn refuse_repeat_ask() -> Result<()> {
     Ok(())
 }
 
-/// Print an answer the way `tm session inbox ask` does: the answer text (or the item as
-/// JSON) and 0, or a no-answer note and 1 once the timeout ran out.
 fn report_answer(item: &InboxItem, timeout_seconds: u64, json: bool) -> Result<i32> {
     match item.answer.as_deref() {
         Some(answer) => {
             let mut stdout = io::stdout().lock();
             if json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(item)?)?;
-            } else if let Some(text) =
-                answer.strip_suffix("\n\n[This message was dictated via voice.]")
-            {
-                writeln!(stdout, "[This message was dictated via voice.]\n\n{text}")?;
             } else {
-                writeln!(stdout, "{answer}")?;
+                let prefix = inbox::answer_prefix(&item.item_id, &item.title);
+                match answer.strip_suffix("\n\n[This message was dictated via voice.]") {
+                    Some(text) => writeln!(
+                        stdout,
+                        "{prefix}[This message was dictated via voice.]\n\n{text}"
+                    )?,
+                    None => writeln!(stdout, "{prefix}{answer}")?,
+                }
             }
             stdout.flush()?;
             Ok(0)
@@ -307,7 +242,6 @@ fn report_answer(item: &InboxItem, timeout_seconds: u64, json: bool) -> Result<i
     }
 }
 
-/// reject command-shaped text before an ask can write or notify.
 fn validate_question(question: &str) -> Result<()> {
     let mut words = question.split_whitespace();
     let Some(first) = words.next() else {
@@ -360,10 +294,8 @@ fn validate_question(question: &str) -> Result<()> {
     Ok(())
 }
 
-/// Poll the item until it carries an answer. One process waiting on one local
-/// file costs nothing; there is no daemon round trip and nothing to reconnect
-/// if the daemon restarts underneath it. Falls back to the permanent settlement
-/// record if the row aged out of `items/` between polls.
+/// polls one local file (no daemon round trip, survives a daemon restart); falls back to the
+/// settlement record if the row aged out of `items/`.
 pub(crate) fn wait_for_answer(item_id: &str, timeout_seconds: u64) -> Result<InboxItem> {
     let deadline = (timeout_seconds > 0)
         .then(|| std::time::Instant::now() + Duration::from_secs(timeout_seconds));
@@ -445,8 +377,11 @@ pub fn run(request: InboxRequest) -> Result<i32> {
             if item.kind != InboxKind::Question {
                 bail!("{item_id} is a {}, not a question", item.kind.as_str());
             }
-            let waiter = inbox::acquire_open_waiter(&item_id)?;
-            wait_and_report(&item, timeout_seconds, json, waiter)
+            report_answer(
+                &wait_for_answer(&item_id, timeout_seconds)?,
+                timeout_seconds,
+                json,
+            )
         }
         InboxRequest::Show { item_id, json } => {
             let item = match inbox::load(&item_id) {
@@ -530,9 +465,7 @@ pub fn run(request: InboxRequest) -> Result<i32> {
                     println!("\n{}", item.body);
                 }
             }
-            // a person reading it is reading it; an agent checking on its own
-            // question must not dismiss it before the owner has seen it, the
-            // same exemption share views give agent sessions.
+            // an agent checking its own question must not dismiss it before the owner has seen it.
             if crate::authorization::current_session().is_none() {
                 let _ = inbox::set_read(&item_id, true);
             }
@@ -570,8 +503,7 @@ pub fn run(request: InboxRequest) -> Result<i32> {
     }
 }
 
-/// Option index resolution lives here rather than being restated per caller, so
-/// the CLI and the app agree on what "option 1" means.
+/// resolved here so the CLI and the app agree on what "option 1" means.
 pub fn resolve_answer(
     item: &InboxItem,
     text: Option<String>,
@@ -608,15 +540,12 @@ pub fn resolve_answer(
     }
 }
 
-/// Text output is a bounded summary. Threads arrive most urgent first, so the
-/// top of the list is what needs attention; `--all` and `--json` print everything.
+/// threads arrive most urgent first; `--all` and `--json` print everything.
 const DEFAULT_THREADS: usize = 15;
 const DEFAULT_DIGEST_THREADS: usize = 40;
 const DEFAULT_ITEMS_PER_THREAD: usize = 3;
 const LIST_TITLE_CHARS: usize = 200;
 
-/// Fetch one inbox item by question `item_id` or linked `share_id`, checking
-/// local disk (items + settled-answers) first and then the fleet daemon.
 pub(crate) fn fetch_item(id: &str) -> Result<Option<InboxItem>> {
     if let Some(item) = inbox::load_item_or_settled(id)? {
         return Ok(Some(item));
@@ -701,7 +630,6 @@ fn list(
             } else {
                 ""
             };
-            // a question's title can be its whole body; the list names it, `show` reads it.
             let (title, cut) = if all {
                 (item.title.clone(), false)
             } else {
@@ -724,9 +652,7 @@ fn list(
     Ok(0)
 }
 
-/// One rolled-up line per thread: the short view a fresh coordinator reads
-/// to see what it missed while it was gone. Read-only; nothing here marks
-/// read, mutes, or evicts.
+/// read-only rolled-up line per thread; nothing here marks read, mutes, or evicts.
 fn digest(unread_only: bool, all: bool, json: bool) -> Result<i32> {
     let items: Vec<InboxItem> = inbox::list()
         .into_iter()
@@ -789,40 +715,30 @@ struct InboxFederateResponse {
     accepted: bool,
 }
 
-/// Whether the machine the reader's app reads from holds this row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaderDelivery {
-    /// The coordinator confirms the row is in its inbox.
     Confirmed,
-    /// Durably queued for the coordinator, not confirmed within the window.
-    /// The federation session retries it every heartbeat, so this is a slow
-    /// route rather than a dead one.
+    /// durably queued, not confirmed within the window; the federation session retries every heartbeat.
     Queued,
 }
 
-/// On a participant, hand the item to the coordinator inbox so the reader's
-/// app can see it. Standalone and coordinator posts are already in the store
-/// the app reads.
+/// on a participant, hand the item to the coordinator inbox; standalone and coordinator
+/// posts are already in the store the app reads.
 pub(crate) fn publish_to_reader(item: &InboxItem) -> Result<ReaderDelivery> {
     if crate::federation::Network::load()?.is_none() {
         return Ok(ReaderDelivery::Confirmed);
     }
     let client = crate::commands::federated::DaemonClient::load()
         .context("load daemon client to federate an inbox item")?;
-    // Longer than the daemon's own wait for the coordinator's ack: it re-kicks
-    // the queue while it waits, and giving up on the HTTP call first would
-    // report a dead route for one that is still retrying.
+    // longer than the daemon's own wait for the coordinator's ack, or a still-retrying route reads as dead.
     let response: InboxFederateResponse = match client.post_json_with_timeout(
         "/api/inbox/federate",
         &serde_json::json!({ "itemId": item.item_id }),
         Duration::from_secs(30),
     ) {
         Ok(response) => response,
-        // The daemon was not listening (a restart window, a stale serve
-        // record). Nothing queued the item, so nothing would ever retry it.
-        // Write the same durable outbound copy the daemon's handler writes;
-        // its federation session flushes it on connect and every heartbeat,
-        // and the coordinator dedupes on the item id.
+        // the daemon was not listening, so nothing queued the item: write the same durable outbound
+        // copy the daemon handler writes; the coordinator dedupes on the item id.
         Err(error) if daemon_unreachable(&error) => {
             inbox::queue_for_coordinator(item)
                 .context("queue inbox item for the coordinator while the daemon is unreachable")?;
@@ -837,9 +753,7 @@ pub(crate) fn publish_to_reader(item: &InboxItem) -> Result<ReaderDelivery> {
     })
 }
 
-/// Whether the request never got a daemon answer: refused or dropped
-/// connection. A timeout is excluded because the daemon was there and has
-/// already queued the item.
+/// a refused or dropped connection; a timeout is excluded because the daemon already queued the item.
 fn daemon_unreachable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -848,12 +762,8 @@ fn daemon_unreachable(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Publish an item the caller is not parked on (`tm share`, `tm session inbox update`).
-///
-/// Best-effort like the inbox write itself: the local row is already durable
-/// and the queue retries, so a slow or absent coordinator must not fail the
-/// command. A route that could not even be queued is worth seeing, because
-/// nothing will retry it.
+/// best-effort: the local row is durable and the queue retries, so a slow coordinator must not
+/// fail the command. a route that could not even be queued is worth seeing.
 pub(crate) fn publish_or_warn(item: &InboxItem) {
     match publish_to_reader(item) {
         Ok(ReaderDelivery::Confirmed) => {}
@@ -898,24 +808,14 @@ fn answer_item(item_id: String, text: Option<String>, option_index: Option<usize
     }
 }
 
-/// Apply the reader's policy to a freshly posted item: sound it if a rule asks
-/// for a push, hand it to an agent if a rule asks for that.
-///
-/// Both decisions belong to the reader. The sender already said everything it
-/// legitimately knows by the time it gets here.
+/// apply the reader's policy to a freshly posted item: sound it or hand it to an agent per rule.
 pub(crate) fn deliver(item: &InboxItem) -> Result<()> {
     let config = crate::config::Config::load()?;
     let decision = inbox::decide(item, &config.inbox, crate::session::now_ms());
 
     if decision.notify == crate::config::InboxNotify::Push {
-        // Deliberately not `alert::deliver`. That posts to `/api/alerts`, and
-        // every alert becomes an inbox item, so pushing a question this way
-        // would draw a second row of kind `alert` saying the same thing and
-        // hand it to the alert escalation rules. The ping and the row are
-        // different things: this asks the daemon to ping, nothing more.
-        //
-        // A ping that fails to leave is not worth failing the post over: the
-        // item is already durable and already in the app's list.
+        // not `alert::deliver`: every alert becomes an inbox item, so that would draw a second row and
+        // trigger alert escalation. a ping that fails to leave is not worth failing the post.
         if let Err(error) = crate::commands::federated::DaemonClient::load().and_then(|client| {
             client.post_json_with_timeout::<_, serde_json::Value>(
                 "/api/inbox/notify",

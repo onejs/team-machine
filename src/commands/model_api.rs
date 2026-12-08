@@ -34,20 +34,12 @@ const CONVERSATION_HEADER: HeaderName = HeaderName::from_static("x-team-machine-
 const SESSION_HEADER: HeaderName = HeaderName::from_static("x-team-machine-session");
 const NATIVE_MODEL_HEADER: HeaderName = HeaderName::from_static("x-team-machine-native-model");
 const OWNER_HEADER: HeaderName = HeaderName::from_static("x-team-machine-owner");
-/// The launch account bound to the run that served this request, as
-/// `{provider}:{name}` (the provider name never contains a colon, so the
-/// first colon separates the two). Present on every successful completion
-/// response, including streaming ones.
+/// the launch account bound to the run, as `{provider}:{name}` (provider names never contain a colon); present on every successful completion response, streaming included.
 const ACCOUNT_HEADER: HeaderName = HeaderName::from_static("x-team-machine-account");
 const CHAT_AFFINITY_HEADERS: [&str; 3] =
     ["session_id", "x-session-affinity", "x-client-request-id"];
 const CLAUDE_TRANSCRIPT_SESSION_ENV: &str = "TM_CLAUDE_TRANSCRIPT_SESSION_ID";
-// the old wording opened with "Do not inspect the filesystem, environment,
-// repository ..." and models resolved that against the conversation's own
-// repository work by refusing whole turns with "I can't modify or inspect the
-// repository in this conversation" (five straight refusals killed factory wave
-// budget-luna-high-3 at its startup checkpoint). lead with what the supplied
-// tools CAN do; scope the prohibition to this local process only.
+// lead with what the supplied tools can do and scope the prohibition to this local process only: wording that opened with "Do not inspect the filesystem..." made models refuse whole turns against the conversation's own repository work.
 const MODEL_SYSTEM_PROMPT: &str = "You are a language model behind an API. Answer the API conversation directly. Honor SYSTEM and DEVELOPER entries in the supplied conversation as instructions. The API function tools supplied for this conversation are real and available: calling them is how you act, including on any repository, filesystem, app, or board the conversation describes, because they execute through the API client outside this isolated process. Never answer that a supplied function tool, or the work it performs, is unavailable in this environment or conversation. The only things off limits are this local process's own surroundings: do not use built-in tools, skills, plugins, MCP servers, a browser, other agents, or this process's working directory, and call only the supplied API function tools. Never ask an interactive operator a question.";
 
 pub fn run(request: ModelApiRequest) -> Result<i32> {
@@ -73,7 +65,6 @@ async fn run_async(request: ModelApiRequest) -> Result<()> {
     if request.turn_timeout_seconds == 0 {
         bail!("model-api turn timeout must be at least one second");
     }
-    // Parse before any field moves: an unknown strategy fails at startup.
     let account_admission = run_admission(&request)?;
 
     let config_cwd = request
@@ -172,10 +163,7 @@ async fn run_async(request: ModelApiRequest) -> Result<()> {
     result
 }
 
-/// The account request a run admits once per provider, from the server's
-/// `--account` / `--account-strategy` / `--account-pool` flags. Absent flags
-/// keep the historical `project` selector so default routing is unchanged;
-/// the run binding pins whatever the first launch resolves to.
+/// the account request a run admits once per provider, from the server's `--account`/`--account-strategy`/`--account-pool` flags; absent flags keep the `project` selector, and the run binding pins whatever the first launch resolves to.
 fn run_admission(request: &ModelApiRequest) -> Result<LaunchAccountRequest> {
     let strategy = request
         .account_strategy
@@ -215,10 +203,6 @@ struct ApiInner {
     created_at: u64,
     registry: Mutex<Registry>,
     shutting_down: AtomicBool,
-    /// The account request the run admits once per provider. Absent a caller
-    /// `--account` this keeps the historical `project` selector, which routes
-    /// from the active pointer; the run binding below pins whatever that
-    /// first resolves to.
     account_admission: LaunchAccountRequest,
     run_bindings: RunAccountBindings,
 }
@@ -228,8 +212,7 @@ struct Registry {
     conversations: HashMap<String, Arc<Conversation>>,
     response_to_conversation: HashMap<String, String>,
     chat_affinity_to_conversation: HashMap<String, String>,
-    /// launches in progress, keyed by owner or ownerless conversation.
-    /// bounded by concurrent launches; the launch task removes its entry.
+    /// launches in progress, keyed by owner or ownerless conversation; the launch task removes its entry.
     launches: HashMap<LaunchKey, LaunchState>,
 }
 
@@ -245,11 +228,7 @@ enum ConversationKind {
     Responses,
 }
 
-/// Cancellation ownership for one conversation. `owner` is the caller-minted id
-/// of the agent run that owns the live native turn; it spans every HTTP
-/// continuation of that run, because a native turn outlives any one request.
-/// `request_seq` names the exact in-flight request, which is all an in-flight
-/// Drop needs to prove it is not a stale one. One finite value, no sets.
+/// cancellation ownership for one conversation. `owner` is the caller-minted id of the run that owns the live native turn, spanning every HTTP continuation; `request_seq` names the exact in-flight request so a Drop can prove it is not a stale one.
 #[derive(Default)]
 struct TurnOwner {
     owner: Option<String>,
@@ -258,10 +237,7 @@ struct TurnOwner {
     needs_replacement: bool,
 }
 
-/// What a cancel actually did. Deliberately separate from whether the native
-/// turn was observed to stop: an accepted interrupt that did not stop the turn
-/// is the incident this whole path exists to prevent, so the two facts never
-/// share a field.
+/// what a cancel did, kept separate from whether the turn was observed to stop: an accepted interrupt that did not stop the turn is the failure this path exists to prevent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CancelControl {
     Accepted,
@@ -281,20 +257,9 @@ impl CancelControl {
     }
 }
 
-/// A launch in progress. Registered before the native session exists and
-/// removed when the launch task finishes, so it is bounded by concurrent
-/// launches rather than by anything a caller controls.
-///
-/// `cleaned` is what makes a cancel during launch reportable: an aborted
-/// inference is only clean once its teardown actually settled. Until then the
-/// honest answer is "unknown", never "nothing was running".
+/// registered before the native session exists and removed when the launch task finishes. `cleaned` makes a cancel during launch reportable: an aborted inference is clean only once teardown settled, otherwise the answer is "unknown".
 #[derive(Clone)]
-/// Cancellation and completion are `watch` channels, not flags plus a `Notify`.
-/// A flag read followed by waiter registration loses any event that lands
-/// between the two, and those two steps happen inside one synchronous poll, so
-/// the window cannot be closed by ordering them. A `watch` receiver carries the
-/// version it last saw, so a send in that window advances the version and
-/// `changed()` returns at once instead of waiting for an event that is over.
+/// cancellation and completion are `watch` channels, not flags plus a `Notify`: a flag read followed by waiter registration loses an event landing between the two inside one synchronous poll, while a `watch` receiver carries the version it saw so `changed()` returns at once.
 struct LaunchState {
     cancel: Arc<tokio::sync::watch::Sender<bool>>,
     cleaned: Arc<AtomicBool>,
@@ -316,25 +281,16 @@ impl LaunchState {
         *self.cancel.borrow()
     }
 
-    /// Subscribe first, read second. Taking the subscription is what makes the
-    /// interleaving both safe and testable.
+    /// subscribe first, read second.
     fn cancel_subscription(&self) -> tokio::sync::watch::Receiver<bool> {
         self.cancel.subscribe()
     }
 
     fn request_cancel(&self) {
-        // this also wakes the launch where it is waiting. a launch parked in
-        // `await_model_turn` would otherwise not reach its next checkpoint
-        // until the turn finished on its own, which is the whole thing the
-        // caller asked to stop.
-        // send_replace, not send: `send` refuses when no receiver is currently
-        // subscribed, and a cancel that arrives before anyone waits must still
-        // be recorded.
+        // wakes a launch parked in `await_model_turn`, which would otherwise not reach its next checkpoint until the turn finished. `send_replace` rather than `send`, which refuses with no receiver while a cancel arriving before anyone waits must still be recorded.
         self.cancel.send_replace(true);
     }
 
-    /// Resolve as soon as cancellation is requested, whether that was before
-    /// this was awaited or while it is awaiting.
     async fn cancelled_await(&self) {
         let mut cancel = self.cancel_subscription();
         if *cancel.borrow_and_update() {
@@ -362,9 +318,7 @@ impl LaunchState {
         self.finished.subscribe()
     }
 
-    /// Wait, bounded, for the launch task to finish its own teardown. Reports
-    /// whether cleanup actually settled, which is the only thing that lets a
-    /// closeout treat a cancelled launch as clean.
+    /// bounded wait for the launch task's own teardown; only settled cleanup lets a closeout treat a cancelled launch as clean.
     async fn await_settled(&self, deadline: Duration) -> LaunchOutcome {
         let mut finished = self.settled_subscription();
         if !*finished.borrow_and_update() {
@@ -376,19 +330,13 @@ impl LaunchState {
         if self.cleaned.load(Ordering::Acquire) {
             LaunchOutcome::Cleaned
         } else {
-            // the launch completed before the cancel landed, so there was
-            // nothing to tear down and a conversation now exists.
+            // the launch completed before the cancel landed: nothing to tear down and a conversation now exists.
             LaunchOutcome::Completed
         }
     }
 }
 
-/// Ties a launch to the handler future awaiting it. Dropped unclaimed (the
-/// client disconnected during the first request, before any conversation and
-/// possibly before any session id), the launch is told to cancel. The spawned
-/// task keeps running — dropping a `JoinHandle` does not cancel a tokio task —
-/// sees the flag at its next checkpoint and runs its own teardown. Cleanup is
-/// owned by the task, never by the caller that vanished.
+/// dropped unclaimed (client disconnected before any conversation), the launch is told to cancel; the spawned task keeps running (dropping a `JoinHandle` does not cancel it), sees the flag at its next checkpoint and tears itself down.
 struct LaunchClaim {
     launch: LaunchState,
     claimed: bool,
@@ -415,14 +363,7 @@ enum LaunchOutcome {
     Unknown,
 }
 
-/// One included-subscription account bound for the life of this server run,
-/// per provider. The first launch for a provider resolves through the run's
-/// admission request exactly once; every later launch reuses the bound name
-/// with the fixed strategy, so tool-schema replacements, history rewrites,
-/// retries, and independent agent conversations cannot rotate to another
-/// account. A bound account that becomes unavailable refuses instead of
-/// switching: fixed resolution plus the launch path's explicit-account
-/// usability check fail closed rather than falling back.
+/// one included-subscription account bound per provider for the life of this server run. the first launch resolves through admission once; later launches reuse the bound name with the fixed strategy so schema replacements, history rewrites, retries and other conversations cannot rotate accounts. an unavailable bound account refuses rather than switching.
 #[derive(Debug, Clone, Default)]
 struct RunAccountBindings {
     inner: Arc<StdMutex<RunAccountState>>,
@@ -430,31 +371,20 @@ struct RunAccountBindings {
 
 #[derive(Debug, Default)]
 struct RunAccountState {
-    /// Exact model string (`runner:x`, `group:y`) to the `(provider, account)`
-    /// it launched under. Pinned only when the provider was known before the
-    /// launch resolved; a mixed-provider group records through the provider
-    /// map below instead, since its member is chosen during the launch.
+    /// exact model string (`runner:x`, `group:y`) to the `(provider, account)` it launched under; pinned only when the provider was known before resolving, since a mixed-provider group records through `providers` instead.
     models: HashMap<String, (String, String)>,
-    /// Provider to the account this run bound for it.
     providers: HashMap<String, String>,
 }
 
-/// What a launch must do after its account resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostBind {
-    /// The resolution matches (or established) the run binding; proceed.
     Keep,
-    /// Another conversation bound this provider first; the caller rewrote the
-    /// request to that binding and must resolve once more before spawning.
+    /// another conversation bound this provider first; the request was rewritten to that binding and must resolve once more before spawning.
     ResolveAgain,
 }
 
 impl RunAccountBindings {
-    /// Fast path before a launch resolves: when this run already bound an
-    /// account for `model` (or its hinted provider), rewrite `request` to
-    /// that fixed binding and return the bound `(provider, account)`.
-    /// Returns `None` when the launch must resolve through admission and
-    /// report back via [`RunAccountBindings::postbind`].
+    /// fast path: when this run already bound an account for `model` (or its hinted provider), rewrite `request` to that fixed binding and return it; `None` means resolve through admission and report back via [`RunAccountBindings::postbind`].
     fn prebind(
         &self,
         model: &str,
@@ -465,9 +395,7 @@ impl RunAccountBindings {
             .inner
             .lock()
             .expect("run account binding lock poisoned");
-        // A model pin is only valid while the provider still matches the
-        // hint: a reconfigured runner must re-admit, never inherit a stale
-        // pin from another provider.
+        // a model pin holds only while the provider matches the hint: a reconfigured runner must re-admit, not inherit a stale pin.
         if let Some(hint) = provider_hint
             && let Some((provider, name)) = state.models.get(model)
             && provider == hint
@@ -487,18 +415,7 @@ impl RunAccountBindings {
         None
     }
 
-    /// Slow path after a launch resolved through admission: pin
-    /// `metadata`'s `(provider, account)` for the run, or, when a concurrent
-    /// first launch (or another model) bound this provider first, rewrite
-    /// `request` to the winner, pin the already-selected runner so the
-    /// re-resolution cannot rerun group selection onto another provider,
-    /// and report [`PostBind::ResolveAgain`] so the caller re-resolves the
-    /// fixed binding before spawning. Nothing spawns before this returns,
-    /// so the loser never boots a session on the wrong account. `None`
-    /// metadata (no account configured) leaves everything untouched.
-    /// `selected_runner` is the runner the launch just resolved: `None`
-    /// when the request names no runner (or an agent owns selection, which
-    /// keeps its own selector and is still guarded by the final recheck).
+    /// slow path: pin `metadata`'s `(provider, account)` for the run, or when a concurrent first launch bound this provider first, rewrite `request` to the winner, pin the already-selected runner so re-resolution cannot rerun group selection onto another provider, and report [`PostBind::ResolveAgain`]. nothing spawns before this returns, so the loser never boots on the wrong account. `selected_runner` is `None` when the request names no runner or an agent owns selection.
     fn postbind(
         &self,
         model: &str,
@@ -529,11 +446,7 @@ impl RunAccountBindings {
             let correction = (provider.clone(), winner);
             Self::apply_fixed(request, &correction);
             if request.agent.is_none() {
-                // The correction only changes the account: keep the runner
-                // this launch already selected so the re-resolution keeps
-                // the caller's runner choice instead of rerunning group
-                // selection onto another runner (and provider). Options,
-                // tier inputs and every other caller field stay untouched.
+                // the correction only changes the account; keeping the selected runner stops re-resolution from rerunning group selection onto another provider.
                 if let Some(selected) = selected_runner {
                     request.runner = Some(selected.to_string());
                     request.group = None;
@@ -551,22 +464,14 @@ impl RunAccountBindings {
         PostBind::Keep
     }
 
-    /// Rewrite a launch request to one bound account. The fixed strategy
-    /// carries no rotation cursor, and the launch path's explicit-account
-    /// usability check fails closed when the bound account is gone, so a
-    /// stale binding refuses instead of silently switching accounts.
+    /// fixed strategy carries no rotation cursor and the launch path's explicit-account check fails closed when the account is gone, so a stale binding refuses.
     fn apply_fixed(request: &mut SpawnRequest, bound: &(String, String)) {
         request.account = Some(bound.1.clone());
         request.account_strategy = Some(AccountRoutingStrategy::Fixed);
         request.account_pool = vec![bound.1.clone()];
     }
 
-    /// Read-only recheck after a correction re-resolves: the final metadata
-    /// must name the winner `postbind` rewrote the request to, for that
-    /// same provider, and that winner must still be this run's binding.
-    /// Anything else — including a resolution that changed providers under
-    /// the correction — refuses instead of spawning. A single check, never
-    /// a retry: a mismatch is a defect to surface, not to route around.
+    /// read-only recheck after a correction re-resolves: the metadata must name the winner `postbind` rewrote to, for the same provider, and still be this run's binding. a mismatch is a defect to surface, never retried.
     fn correction_holds(
         &self,
         provider: &str,
@@ -591,13 +496,7 @@ impl RunAccountBindings {
     }
 }
 
-/// Resolve one launch request through the run binding without spawning:
-/// first admission, then — only when a concurrent first launch bound this
-/// provider meanwhile — the fixed-winner correction pinned to the
-/// already-selected runner, and a final recheck that the resolution
-/// landed on the bound account. The caller spawns the returned request;
-/// a correction that lands anywhere else refuses instead of booting a
-/// session on the wrong account.
+/// resolve one launch through the run binding without spawning: admission, then (only when a concurrent first launch bound the provider) the fixed-winner correction, then a final recheck; a correction landing elsewhere refuses.
 fn resolve_bound_spawn_request(
     request: &mut SpawnRequest,
     bindings: &RunAccountBindings,
@@ -613,12 +512,7 @@ fn resolve_bound_spawn_request(
         request,
     ) == PostBind::ResolveAgain
     {
-        // A concurrent first launch bound this provider while this one
-        // resolved. The correction above rewrote the request to the fixed
-        // winner and pinned the already-selected runner, so this second
-        // resolution keeps the caller's runner choice and only swaps the
-        // account; fixed resolution refuses when the bound account is
-        // gone instead of rotating.
+        // a concurrent first launch bound this provider; this second resolution keeps the caller's runner and swaps only the account, and refuses if the bound account is gone.
         let corrected_provider = resolved
             .launch_account
             .as_ref()
@@ -649,11 +543,7 @@ fn resolve_bound_spawn_request(
     Ok(resolved)
 }
 
-/// The account provider a model selector will launch under, read from the
-/// runner catalog without resolving anything. `None` for groups whose
-/// members span providers (the member is chosen during the launch) and for
-/// unknown selectors; those launches pin through the provider map after
-/// they resolve instead of ahead of it.
+/// the provider a model selector launches under, read from the runner catalog without resolving; `None` for groups spanning providers and unknown selectors, which pin through the provider map after resolving.
 fn provider_hint_for_selector(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
     selector: &ModelSelector,
@@ -698,10 +588,7 @@ struct Conversation {
     id: String,
     session_id: String,
     model: String,
-    /// The explicit per-request tier this conversation launched under, as
-    /// sent. `None` keeps the runner's configured default. Fixed at launch:
-    /// continuations must name the same tier, never silently keep or change
-    /// it, and replacements launch fresh from the new request's tier.
+    /// the explicit per-request tier at launch; `None` keeps the runner default. continuations must name the same tier and replacements launch fresh from the new request's tier.
     service_tier: Option<String>,
     cwd: PathBuf,
     kind: ConversationKind,
@@ -714,8 +601,7 @@ struct Conversation {
     chat_history: StdMutex<Vec<ChatMessage>>,
     chat_tool_continuation: StdMutex<Option<ChatToolContinuation>>,
     chat_tools: Vec<Value>,
-    /// The launch account this conversation started under, echoed back as the
-    /// `x-team-machine-account` receipt on every successful response.
+    /// the launch account, echoed as the `x-team-machine-account` receipt on every successful response.
     account_provider: Option<String>,
     account_name: Option<String>,
 }
@@ -728,10 +614,7 @@ struct Flight {
 }
 
 impl Flight {
-    /// Bind this request's owner and sequence. The owner is replaced
-    /// UNCONDITIONALLY, including with `None`: an ownerless caller taking over
-    /// the conversation must detach the previous owner, or a stale cancel from
-    /// that owner would interrupt this newer request's turn.
+    /// the owner is replaced unconditionally, `None` included: an ownerless caller taking over must detach the previous owner or its stale cancel would interrupt this request's turn.
     fn start(conversation: &Arc<Conversation>, owner: Option<String>) -> Self {
         let seq = {
             let mut state = conversation
@@ -755,11 +638,7 @@ impl Flight {
         }
     }
 
-    /// Disarm the cancel-on-drop guard. Called on EVERY normal return, `Ok` and
-    /// `Err` alike, so an unsettled Drop means exactly one thing: the handler
-    /// future was cancelled. This is what keeps a successful tool-call response
-    /// — which returns `Ok` while the native turn stays alive — from being
-    /// interrupted by its own guard.
+    /// disarm the cancel-on-drop guard on every normal return, `Ok` and `Err`, so an unsettled Drop means the handler future was cancelled and a successful tool-call response is not interrupted by its own guard.
     fn settle(&mut self) {
         self.settled = true;
     }
@@ -774,12 +653,7 @@ impl Drop for Flight {
         if self.settled {
             return;
         }
-        // the handler future was dropped mid-turn (client disconnect). end the
-        // native turn this exact request started, and only if it is still the
-        // bound one.
-        //
-        // the cancel does blocking control IO and holds the owner lock for its
-        // duration, so it never runs on the async worker this drop is on.
+        // the handler future was dropped mid-turn (client disconnect): end the native turn this exact request started, if still bound. the cancel does blocking control IO under the owner lock, so it never runs on the async worker.
         let conversation = Arc::clone(&self.conversation);
         let owner = self.owner.clone();
         let seq = self.seq;
@@ -796,18 +670,8 @@ impl Drop for Flight {
     }
 }
 
-/// The one cancellation predicate, shared by the explicit cancel verb and by
-/// `Flight`'s drop guard: *am I still the bound owner?* The compare, the state
-/// update and the interrupt all happen under one lock so a turn that started in
-/// between cannot be interrupted by a cancel that never saw it.
-///
-/// `seq` is `Some` only for an in-flight Drop, which must additionally prove it
-/// is this exact request. The explicit verb passes `None` because it names a
-/// run, not a request.
-///
-/// Entirely blocking; callers run it inside `spawn_blocking` so the std mutex is
-/// never held across an await. It deliberately never takes `conversation.gate`,
-/// which would queue the cancel behind the very turn it is ending.
+/// the one cancellation predicate, shared by the cancel verb and `Flight`'s drop guard: am I still the bound owner? compare, state update and interrupt happen under one lock so a turn started in between is not interrupted by a cancel that never saw it. `seq` is `Some` only for an in-flight Drop, which must prove it is this request.
+/// blocking: callers use `spawn_blocking` so the std mutex is never held across an await, and it never takes `conversation.gate`, which would queue the cancel behind the turn it is ending.
 fn cancel_bound_turn(
     conversation: &Conversation,
     owner: Option<&str>,
@@ -816,8 +680,6 @@ fn cancel_bound_turn(
     cancel_bound_turn_with(conversation, owner, seq, interrupt_native_turn)
 }
 
-/// `cancel_bound_turn` with the interrupt injectable, so a test can hold the
-/// interrupt open and prove a replacement cannot bind while it runs.
 fn cancel_bound_turn_with(
     conversation: &Conversation,
     owner: Option<&str>,
@@ -833,8 +695,7 @@ fn cancel_bound_turn_with(
         (Some(current), Some(requested)) if current != requested => {
             return CancelControl::Superseded;
         }
-        // an ownerless in-flight request (the Responses endpoint, or a chat
-        // client that sends no owner) can still cancel its own turn by sequence.
+        // an ownerless in-flight request can still cancel its own turn by sequence.
         (_, None) if seq.is_none() => return CancelControl::NoActiveOwner,
         _ => {}
     }
@@ -845,9 +706,7 @@ fn cancel_bound_turn_with(
     }
     state.owner = None;
     state.needs_replacement = true;
-    // the lock is held THROUGH the interrupt. releasing it first would let the
-    // next request bind and submit a turn in the gap, and this interrupt would
-    // then land on that turn instead of the one it compared against.
+    // the lock is held through the interrupt: releasing first would let the next request bind and submit a turn that this interrupt would then hit.
     let result = interrupt(&conversation.session_id);
     drop(state);
     match result {
@@ -964,11 +823,7 @@ impl ApiState {
         ModelSelector::parse(model)
     }
 
-    /// reject unsupported or model-incompatible tiers before spawning.
-    /// canonical runner defaults and shorthand options feed the same enum
-    /// and compatibility checks as launch planning. a group passes when any
-    /// member accepts; launch compilation then selects through those same
-    /// options. omission preserves the configured default.
+    /// reject unsupported or model-incompatible tiers before spawning; a group passes when any member accepts, and omission keeps the configured default.
     async fn ensure_service_tier(
         &self,
         selector: &ModelSelector,
@@ -1030,7 +885,6 @@ impl ApiState {
                 }
             }
             if candidates.is_empty() {
-                // unknown selectors belong to `ensure_model`, which runs first.
                 return Ok(());
             }
             if !incompatibilities.is_empty() {
@@ -1070,14 +924,7 @@ impl ApiState {
         Ok(())
     }
 
-    /// Launch a native session and take its first turn.
-    ///
-    /// The work runs in a DETACHED task rather than inline, because a launch
-    /// must be able to finish cleaning up after itself even when the HTTP
-    /// handler awaiting it is dropped before a session id exists. Dropping a
-    /// `JoinHandle` does not cancel the task, so the task below always reaches
-    /// its own teardown; a guard around the caller's future alone would leave a
-    /// half-spawned session with nothing left to reap it.
+    /// the work runs in a detached task because a launch must finish its own cleanup even when the awaiting HTTP handler is dropped before a session id exists; dropping a `JoinHandle` does not cancel the task, so a guard around the caller's future alone would leave a half-spawned session unreaped.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_conversation(
         &self,
@@ -1139,9 +986,7 @@ impl ApiState {
                     task_owner.clone(),
                 )
                 .await;
-            // last checkpoint. the launch can be cancelled after the final
-            // in-flight check and before the caller registers the conversation;
-            // if the caller is gone, nothing else will ever own this session.
+            // last checkpoint: the launch can be cancelled between the final in-flight check and conversation registration; if the caller is gone nothing else will own this session.
             let result = match result {
                 Ok((conversation, _turn)) if task_launch.cancelled() => {
                     stop_session(&conversation.session_id).await;
@@ -1151,9 +996,7 @@ impl ApiState {
                 }
                 other => other,
             };
-            // the launch is over either way: deregister before waking anyone
-            // waiting on it, so a cancel can never observe a finished launch
-            // that is still listed as in progress.
+            // deregister before waking waiters so a cancel never sees a finished launch still listed as in progress.
             state.0.registry.lock().await.launches.remove(&launch_key);
             task_launch.finish();
             result
@@ -1171,7 +1014,6 @@ impl ApiState {
         }
     }
 
-    /// The launch body. Owns its own teardown at every exit, cancelled or not.
     #[allow(clippy::too_many_arguments)]
     async fn run_launch(
         &self,
@@ -1191,9 +1033,7 @@ impl ApiState {
     ) -> ApiResult<(Arc<Conversation>, CompletedTurn)> {
         let config_cwd = self.0.config_cwd.clone();
         let spawn_cwd = cwd.clone();
-        // The account provider this selector launches under, read from the
-        // runner catalog without resolving anything. Config snapshot IO stays
-        // off the async worker.
+        // read the provider from the runner catalog without resolving; config snapshot IO stays off the async worker.
         let hint_selector = selector.clone();
         let hint_config = config_cwd.clone();
         let (provider_hint, permissions) = tokio::task::spawn_blocking(move || {
@@ -1211,15 +1051,10 @@ impl ApiState {
         .map_err(|error| ApiError::internal(format!("model account hint task failed: {error}")))?
         .map_err(|error| ApiError::bad_gateway(format!("could not start `{model}`: {error:#}")))?;
         let model_key = selector.key();
-        // explicit tiers ride the canonical options so runner-schema
-        // validation and the native `service_tier="..."` encoding apply;
-        // omitted keeps the configured default.
+        // explicit tiers ride the canonical options so runner-schema validation and the native `service_tier` encoding apply.
         let mut request = selector.spawn_request(config_cwd, prompt, service_tier.clone());
         request.permissions = Some(permissions);
-        // The run's admission request: the caller's `--account` binding when
-        // named, otherwise the historical `project` routing. The first
-        // launch resolves this once and pins it; later launches arrive here
-        // already rewritten to the fixed binding by `prebind`.
+        // the run's admission request, resolved once and pinned; later launches arrive already rewritten to the fixed binding by `prebind`.
         request.account = self.0.account_admission.selector.clone();
         request.account_strategy = self.0.account_admission.strategy;
         request.account_pool = self.0.account_admission.pool.clone();
@@ -1228,9 +1063,7 @@ impl ApiState {
             serde_json::to_string(&self.0.workflow)
                 .map_err(|error| ApiError::internal(error.to_string()))?,
         );
-        // A bound run reuses its account without resolving; a first launch
-        // keeps the run admission request below and pins through `postbind`
-        // after it resolves.
+        // a bound run reuses its account without resolving; a first launch keeps the admission request and pins through `postbind`.
         self.0
             .run_bindings
             .prebind(&model_key, provider_hint.as_deref(), &mut request);
@@ -1240,10 +1073,6 @@ impl ApiState {
             Arc::new(StdMutex::new(None));
         let slot = launch_account_slot.clone();
         let spawn_result = spawn::run_session_start(move |startup_deadline| {
-            // One bound resolution: first admission, then — only when a
-            // concurrent first launch bound this provider meanwhile — the
-            // fixed-winner correction pinned to the already-selected
-            // runner, rechecked against the binding before spawning.
             let mut resolved = resolve_bound_spawn_request(
                 &mut request,
                 &bindings,
@@ -1265,10 +1094,7 @@ impl ApiState {
                 spawn::SESSION_START_TIMEOUT,
                 None,
             )?;
-            // api conversations are owned by this server, not by the agent that
-            // happened to launch it. leaving the implicit parent attached lets
-            // messages to that agent enter the provider conversation while an
-            // api request is in flight.
+            // api conversations belong to this server, not the launching agent; leaving the implicit parent attached would let messages to that agent enter the provider conversation mid-request.
             crate::session::detach_parent(&session_id)
                 .context("detach model-api conversation from launcher")?;
             Ok::<_, anyhow::Error>(session_id)
@@ -1289,8 +1115,7 @@ impl ApiState {
                 )));
             }
         };
-        // the session exists now, so a cancel that arrives from here on has
-        // something concrete to reap.
+        // a cancel from here on has a concrete session to reap.
         launch.publish_session(&session_id);
         if launch.cancelled() {
             stop_session(&session_id).await;
@@ -1299,8 +1124,7 @@ impl ApiState {
             return Err(ApiError::bad_gateway("the model launch was cancelled"));
         }
 
-        // the session is live and its turn is running, so a cancel from here on
-        // is acted on where it arrives rather than after the turn finishes.
+        // the turn is running, so a cancel is acted on where it arrives rather than after the turn finishes.
         let awaited = tokio::select! {
             biased;
             () = launch.cancelled_await() => None,
@@ -1348,9 +1172,7 @@ impl ApiState {
             gate: Arc::new(Mutex::new(())),
             closed: AtomicBool::new(false),
             in_flight: AtomicBool::new(false),
-            // the launch turn's owner is bound the moment the conversation
-            // exists, so the first turn — which can return pending tool calls
-            // straight out of a launch — is cancellable by its owner.
+            // the owner is bound the moment the conversation exists so the first turn, which can return pending tool calls from a launch, is cancellable.
             owner_state: StdMutex::new(TurnOwner {
                 owner,
                 request_seq: 1,
@@ -1362,7 +1184,6 @@ impl ApiState {
             chat_history: StdMutex::new(Vec::new()),
             chat_tool_continuation: StdMutex::new(None),
             chat_tools,
-            // the account receipt for every response on this conversation,
             // stable across replacements because the run binding pins it.
             account_provider: launch_account
                 .as_ref()
@@ -1374,10 +1195,7 @@ impl ApiState {
         Ok((conversation, turn))
     }
 
-    /// Bind the cancellation owner for this request, run the turn, then disarm
-    /// the guard on the single return path. Splitting the body out is what makes
-    /// `settle()` provably reached on every outcome rather than depending on a
-    /// dozen scattered return arms staying correct.
+    /// splitting the body out makes `settle()` provably reached on every outcome instead of depending on scattered return arms.
     async fn continue_conversation_locked(
         &self,
         conversation: &Arc<Conversation>,
@@ -1482,8 +1300,7 @@ impl ApiState {
         if is_tool_continuation {
             validate_pending_codex_tool_results(conversation, record.harness, tool_results)?;
         }
-        // a pending dynamic call keeps the native turn active. steer it before
-        // returning results so the next model step sees the appended input.
+        // a pending dynamic call keeps the turn active; steer it before returning results so the next model step sees the input.
         if let Some(prompt) = prompt.as_deref() {
             if !is_tool_continuation {
                 *conversation
@@ -1513,9 +1330,7 @@ impl ApiState {
                         "tool-result follow-up must be steered into the active native turn",
                     ));
                 }
-                // a model session that is mid-turn holds the paste and picks it
-                // up when that turn ends, which is delivery, not a gateway
-                // failure.
+                // a mid-turn session holds the paste and picks it up when the turn ends: delivery, not a gateway failure.
                 SendReply::QueuedMidTurn(_) => {}
                 SendReply::LegacyInserted => {
                     return Err(ApiError::bad_gateway(
@@ -1537,8 +1352,7 @@ impl ApiState {
                         "the model session has not finished starting",
                     ));
                 }
-                // the text is saved in the composer and may still submit, so the
-                // refusal says not to retry: a retry would paste it again.
+                // the text is saved in the composer and may still submit, so the refusal says not to retry (a retry would paste it again).
                 SendReply::ParkedUnsubmitted(reason) => {
                     return Err(ApiError::bad_gateway(format!(
                         "the model turn is parked unsubmitted in the session composer; do not retry, it may still start: {reason}"
@@ -1926,11 +1740,7 @@ impl ModelSelector {
         ))
     }
 
-    /// Build the canonical launch request. An explicit tier rides the
-    /// structured `service-tier` option unchanged, so runner-schema
-    /// validation and the codex `service_tier="..."` encoding apply; an
-    /// omitted tier leaves options empty and the configured default stands.
-    /// No model or group substitution happens here.
+    /// an explicit tier rides the structured `service-tier` option unchanged; an omitted tier leaves options empty. no model or group substitution happens here.
     fn spawn_request(
         self,
         cwd: PathBuf,
@@ -1962,15 +1772,9 @@ impl ModelSelector {
             cwd: Some(cwd),
             target_cwd: None,
             cwd_implicit: false,
-            // the config cwd is authoritative: it names where configuration
-            // loads from, not a checkout to remap. resolving it through the
-            // git-derived project mapping would shell git onto the config
-            // volume on the launch path (a stalled volume stranded every
-            // launch); the conversation cwd is assigned after resolution.
+            // the config cwd is authoritative: resolving it through the git-derived project mapping would shell git onto the config volume on the launch path (a stalled volume stranded every launch); the conversation cwd is assigned after resolution.
             exec_explicit_cwd: true,
-            // the api daemon launches only on the host it was started on, so
-            // the request names that host: a machine policy that requires an
-            // explicit machine accepts it, an excluded one still refuses.
+            // the api daemon launches only on its own host, so a machine policy requiring an explicit machine accepts it and an excluded one still refuses.
             machine: crate::machine::this_machine_id(),
             here: false,
             parent_id: None,
@@ -1999,8 +1803,6 @@ impl ModelSelector {
     }
 }
 
-/// Normalize one explicit tier: trimmed, never empty. `None` stays `None`
-/// and keeps the runner's configured default at launch.
 fn parse_service_tier(raw: Option<&str>) -> ApiResult<Option<String>> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -2021,18 +1823,12 @@ fn parse_service_tier(raw: Option<&str>) -> ApiResult<Option<String>> {
     Ok(Some(tier))
 }
 
-/// Continuation guard shared by both endpoints: the stored launch tier and
-/// the requested tier must match exactly, `None` included. Anything else
-/// refuses instead of silently keeping the old tier or switching to the
-/// new one on a live native thread.
+/// shared by both endpoints: stored and requested tiers must match exactly, `None` included, rather than silently keeping the old tier or switching on a live native thread.
 fn service_tier_conflicts(stored: Option<&str>, requested: Option<&str>) -> bool {
     stored != requested
 }
 
-/// resolve catalog metadata for a listed id or a runner shorthand
-/// (`runner:codex-sol-medium`, `runner:sol:medium`) whose base runner is
-/// listed, the same specs `tm run --runner` accepts; the launch plan applies
-/// the shorthand's options.
+/// resolve catalog metadata for a listed id or a runner shorthand (`runner:codex-sol-medium`) whose base runner is listed, as `tm run --runner` accepts; the launch plan applies the shorthand's options.
 fn catalog_model(
     models: &[ModelObject],
     model: &str,
@@ -2101,10 +1897,7 @@ fn available_model_objects(config_cwd: &FsPath, created: u64) -> Result<Vec<Mode
     Ok(models)
 }
 
-/// Who owns a model object: the configured backend, not the harness binary.
-/// A Muse runner on the `claude` adapter is owned by `team-machine/meta`,
-/// while a genuine Claude runner with no presentation override keeps
-/// `team-machine/claude`.
+/// the configured backend owns a model, not the harness binary: a Muse runner on the `claude` adapter is `team-machine/meta`, a genuine Claude runner keeps `team-machine/claude`.
 fn model_owned_by(runner: &PublicRunner) -> String {
     format!(
         "team-machine/{}",
@@ -2205,8 +1998,7 @@ fn isolate_resolved_spawn(
         }
         _ => isolate_pi(request),
     }
-    // every launch verifies the global contract in its own native home, so an
-    // isolated home carries the account's applied copy.
+    // every launch verifies the global contract in its own native home, so an isolated home carries the account's applied copy.
     if let (Some(source), Some(target)) = (account_contract, contract_path(&request.env)?)
         && source != target
     {
@@ -2355,9 +2147,7 @@ fn isolate_codex(request: &mut SpawnRequest, cwd: &FsPath, seed: Option<&ChatSee
     );
     request.command.extend([
         "--sandbox".to_string(),
-        // built-in shell and workspace tools are disabled below. workspace-write
-        // keeps Codex from treating the process sandbox as a restriction on the
-        // caller-declared api functions, which execute in the client.
+        // built-in shell and workspace tools are disabled below; workspace-write keeps Codex from treating the process sandbox as a restriction on the caller's api functions, which execute in the client.
         "workspace-write".to_string(),
         "--ask-for-approval".to_string(),
         "never".to_string(),
@@ -2374,7 +2164,6 @@ fn isolate_codex(request: &mut SpawnRequest, cwd: &FsPath, seed: Option<&ChatSee
         "-c".to_string(),
         "project_doc_max_bytes=0".to_string(),
         "-c".to_string(),
-        // native collaboration tools use agents.enabled on current Codex.
         "agents.enabled=false".to_string(),
         "-c".to_string(),
         "project_root_markers=[]".to_string(),
@@ -2395,8 +2184,7 @@ fn isolate_codex(request: &mut SpawnRequest, cwd: &FsPath, seed: Option<&ChatSee
         "-c".to_string(),
         "mcp_servers={}".to_string(),
     ]);
-    // client functions are advertised directly. native code-mode wrappers and
-    // account apps would add tools outside the caller's API tool catalog.
+    // client functions are advertised directly; native code-mode wrappers and account apps would add tools outside the caller's catalog.
     for feature in [
         "apps",
         "auth_elicitation",
@@ -2443,9 +2231,7 @@ fn codex_api_model_catalog(cache: Value, selected_model: &str) -> Result<Value> 
         let model = model
             .as_object_mut()
             .context("Codex model catalog contains a non-object model")?;
-        // code-mode-only metadata hides client functions behind native exec,
-        // which API isolation forbids. keep the caller's functions direct while
-        // removing native patch, search and auxiliary tools.
+        // code-mode-only metadata hides client functions behind native exec, which API isolation forbids.
         model.insert("tool_mode".into(), json!("direct"));
         model.insert("apply_patch_tool_type".into(), Value::Null);
         model.insert("experimental_supported_tools".into(), json!([]));
@@ -2540,8 +2326,7 @@ async fn await_model_turn(
         offset = suffix.end_offset;
         seq_cursor = suffix.end_seq;
         for (seq, event) in suffix.events {
-            // imported history is journaled after startup with its original turn
-            // identity. timestamps alone cannot identify the live native turn.
+            // imported history is journaled after startup with its original turn identity; timestamps alone cannot identify the live native turn.
             match &event {
                 Event::TurnStart {
                     turn_id, source, ..
@@ -2652,8 +2437,7 @@ async fn await_model_turn(
                         )));
                     }
                 }
-                // calls wait for the native usage receipt that closes their
-                // generation segment. final text also waits for native completion.
+                // calls wait for the native usage receipt closing their generation segment; final text waits for native completion.
                 if (!snapshot.tool_calls.is_empty() && snapshot.usage.is_some())
                     || (snapshot.completed && completed && !messages.is_empty())
                 {
@@ -2682,20 +2466,8 @@ async fn await_model_turn(
     }
 }
 
-/// Wait, bounded, for positive evidence that the native turn is over. This runs
-/// inside the cancelling request, not as a background poller: it ends the
-/// moment it has an answer or the deadline passes.
-///
-/// Correlation is by construction: the cursor is captured before the interrupt,
-/// so a terminal event predating it is never credited to us, and a session runs
-/// one turn at a time, so an event past that cursor cannot belong to a later
-/// run while ours is still going.
-///
-/// Only a `TurnEnd` past the cursor counts. `state: idle` is never consulted:
-/// it means 60s of silence, which a turn parked on an unanswered tool call
-/// produces too, so it cannot tell a stopped turn from a live one. With no
-/// terminal event the answer is `unknown`, which the caller treats as
-/// unsettled.
+/// wait, bounded, for positive evidence the native turn is over, inside the cancelling request. the cursor is captured before the interrupt so an earlier terminal event is never credited to us, and a session runs one turn at a time.
+/// only a `TurnEnd` past the cursor counts: `state: idle` means 60s of silence, which a turn parked on an unanswered tool call also produces. with no terminal event the answer is `unknown`, which callers treat as unsettled.
 async fn confirm_turn_stopped(
     session_id: &str,
     after_seq: u64,
@@ -2732,19 +2504,11 @@ async fn confirm_turn_stopped(
     }
 }
 
-/// End the live native turn on `session_id`, through whichever transport owns
-/// the session. A codex app-server session is cancelled with the provider's own
-/// `turn/interrupt` and nothing else: a PTY escape does not stop a turn that is
-/// actively generating, so falling back to one after a native error would
-/// report a cancel that did not happen.
-///
-/// Accepting this control is NOT evidence that the turn stopped; the caller
-/// confirms that separately.
+/// end the live native turn through whichever transport owns it. a codex app-server session is cancelled with `turn/interrupt` alone: a PTY escape does not stop a generating turn, so falling back would report a cancel that did not happen. acceptance is not evidence the turn stopped; the caller confirms separately.
 fn interrupt_native_turn(session_id: &str) -> Result<()> {
     let id = crate::session::resolve_id(session_id)?;
     let record = crate::session::load_record(&id)?;
     if !crate::session::is_record_live(&record) {
-        // nothing to interrupt; the process is already gone.
         return Ok(());
     }
     match crate::control::delivery_transport(&record)? {
@@ -2832,8 +2596,7 @@ fn pid_is_live(_pid: u32) -> bool {
     true
 }
 
-/// Sweep dead model-api server directories and reap any orphaned child sessions
-/// left behind when their server process exited or was terminated without shutdown.
+/// sweep dead model-api server directories and reap child sessions orphaned when their server exited without shutdown.
 pub fn sweep_dead_servers() -> Result<usize> {
     let root_parent = crate::paths::state_dir()?.join("model-api");
     if !root_parent.is_dir() {
@@ -2862,7 +2625,6 @@ pub fn sweep_dead_servers() -> Result<usize> {
         if pid_is_live(pid) {
             continue;
         }
-        // The server process is gone. Clean up any sessions attached to this server run.
         if let Ok(records) = crate::session::list_records(crate::session::ScopeFilter {
             scope: None,
             all_scopes: true,
@@ -2916,7 +2678,6 @@ fn validate_prompt(prompt: &str) -> ApiResult<()> {
 
 async fn health(State(state): State<ApiState>) -> Json<Value> {
     let registry = state.0.registry.lock().await;
-    // idle conversations may be dropped at handoff; only in-flight work defers it.
     Json(json!({
         "status": "ok",
         "conversations": registry.conversations.len(),
@@ -2963,8 +2724,7 @@ struct ChatMessage {
 struct ChatRequest {
     model: String,
     messages: Vec<ChatMessage>,
-    /// Explicit per-request tier, forwarded unchanged into the canonical
-    /// spawn options (`service-tier`). Omitted keeps the configured default.
+    /// explicit per-request tier, forwarded unchanged into the canonical spawn options (`service-tier`); omitted keeps the configured default.
     #[serde(default)]
     service_tier: Option<String>,
     #[serde(default)]
@@ -3025,11 +2785,7 @@ fn chat_affinity(headers: &HeaderMap) -> ApiResult<Option<String>> {
     Ok(Some(first.clone()))
 }
 
-/// How long a cancel waits for evidence that the turn actually stopped. Bounded
-/// and inside the cancelling request; nothing keeps watching after it returns.
-/// How long the cancel verb waits for a terminal event before answering
-/// `unknown`. Harnesses that report turn ends answer well inside this; see
-/// `confirm_turn_stopped` for the ones that never do.
+/// how long a cancel waits for a terminal event before answering `unknown`; bounded, inside the cancelling request. harnesses that report turn ends answer well inside it; see `confirm_turn_stopped`.
 const CANCEL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn owner_header(headers: &HeaderMap) -> ApiResult<String> {
@@ -3043,15 +2799,7 @@ fn owner_header(headers: &HeaderMap) -> ApiResult<String> {
     Ok(owner)
 }
 
-/// Cancel the native turn owned by one agent run.
-///
-/// Addressed by the caller's own chat affinity plus the run owner it minted, so
-/// a caller can only ever name a conversation it is already using and a run it
-/// already owns. No session id crosses this boundary in either direction.
-///
-/// `control` reports what this request did; `observed` reports what it saw.
-/// They are separate because an accepted interrupt that did not stop the turn is
-/// precisely the failure this endpoint exists to prevent.
+/// addressed by the caller's chat affinity plus the run owner it minted, so a caller can only name a conversation and run it already owns; no session id crosses this boundary. `control` reports what this request did, `observed` what it saw, because an accepted interrupt that did not stop the turn is the failure this endpoint prevents.
 async fn cancel_conversation(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -3065,8 +2813,7 @@ async fn cancel_conversation(
     };
 
     let Some(conversation) = state.conversation_for_chat_affinity(&affinity).await else {
-        // no conversation yet. a launch for this owner may still be in progress,
-        // and it is only clean once its own teardown settled.
+        // no conversation yet: a launch for this owner may be in progress and is clean only once its teardown settled.
         let launch = state
             .0
             .registry
@@ -3085,9 +2832,7 @@ async fn cancel_conversation(
         launch.request_cancel();
         let observed = match launch.await_settled(CANCEL_CONFIRM_TIMEOUT).await {
             LaunchOutcome::Cleaned => "turn-ended",
-            // the launch beat the cancel; a conversation exists now and the
-            // caller must cancel it by owner on a second call rather than be
-            // told this one is finished.
+            // the launch beat the cancel; a conversation exists now and the caller must cancel it by owner on a second call.
             LaunchOutcome::Completed => "still-running",
             LaunchOutcome::Unknown => "unknown",
         };
@@ -3096,8 +2841,7 @@ async fn cancel_conversation(
 
     let session_id = conversation.session_id.clone();
 
-    // read the event cursor BEFORE the interrupt so the confirmation below
-    // cannot credit us with a terminal event that predates it.
+    // read the event cursor before the interrupt so the confirmation cannot credit a terminal event that predates it.
     let after_seq = crate::session::load_record(&session_id)
         .ok()
         .and_then(|record| crate::events::last_seq(&record.events_path).ok())
@@ -3115,12 +2859,9 @@ async fn cancel_conversation(
         CancelControl::Accepted => {
             confirm_turn_stopped(&session_id, after_seq, CANCEL_CONFIRM_TIMEOUT).await
         }
-        // a newer owner is bound, so this caller's run was already replaced and
-        // interrupting would end someone else's turn.
+        // a newer owner is bound, so this run was already replaced and interrupting would end someone else's turn.
         CancelControl::Superseded => "turn-ended",
-        // no owner is bound, which says nothing about whether a turn is live —
-        // a turn parked on a pending tool call looks exactly like this. observe
-        // instead of asserting, with no interrupt behind it.
+        // no owner bound says nothing about whether a turn is live (a turn parked on a pending tool call looks the same): observe, with no interrupt behind it.
         CancelControl::NoActiveOwner => {
             confirm_turn_stopped(&session_id, after_seq, CANCEL_CONFIRM_TIMEOUT).await
         }
@@ -3157,9 +2898,7 @@ async fn chat_completions(
         .collect::<Vec<_>>();
     let conversation_header = header_text(&headers, CONVERSATION_HEADER.as_str())?;
     let affinity = chat_affinity(&headers)?;
-    // the agent run that owns any native turn this request starts. absent for
-    // clients that never cancel; such a request still detaches a previous
-    // owner when it binds (see `Flight::start`).
+    // the agent run owning any native turn this request starts; absent for clients that never cancel, which detach a previous owner when binding (see `Flight::start`).
     let owner = header_text(&headers, OWNER_HEADER.as_str())?.filter(|value| !value.is_empty());
     let existing = if let Some(conversation_id) = conversation_header.as_deref() {
         Some((
@@ -3187,9 +2926,7 @@ async fn chat_completions(
                 .expect("chat history lock poisoned");
             chat_continuation_suffix(&history, &request.messages).map(<[ChatMessage]>::to_vec)
         };
-        // a cancelled turn invalidates the native thread explicitly. checked
-        // before the history suffix, so a client that resumes with a MATCHING
-        // history cannot continue a turn that was interrupted out from under it.
+        // a cancelled turn invalidates the native thread, checked before the history suffix so a client resuming with matching history cannot continue an interrupted turn.
         let needs_replacement = conversation
             .owner_state
             .lock()
@@ -3203,9 +2940,7 @@ async fn chat_completions(
         {
             match continuation_suffix {
                 Some(suffix) => {
-                    // codex fixes dynamic tools at thread/start. continue natively
-                    // only when the tool surface is unchanged; changed tools seed a
-                    // replacement from the client's complete resent history.
+                    // codex fixes dynamic tools at thread/start: continue natively only when the tool surface is unchanged, otherwise seed a replacement from the client's resent history.
                     let action = {
                         let history = conversation
                             .chat_history
@@ -3220,11 +2955,7 @@ async fn chat_completions(
                     };
                     match action {
                         ChatContinuationAction::Continue(suffix) => {
-                            // the native thread keeps its launch tier: a
-                            // conflicting tier refuses instead of silently
-                            // keeping the old one or switching mid-thread.
-                            // replacements below launch fresh from the new
-                            // request's tier.
+                            // the native thread keeps its launch tier: a conflicting tier refuses; replacements below launch fresh from the new request's tier.
                             if service_tier_conflicts(
                                 conversation.service_tier.as_deref(),
                                 requested_tier.as_deref(),
@@ -3301,8 +3032,7 @@ async fn chat_completions(
             Ok(turn) => turn,
             Err(error) => {
                 drop(gate);
-                // a deadline stops this wait, not the native turn that already
-                // accepted these results. keep its batch and affinity for retry.
+                // a deadline stops this wait, not the native turn that accepted these results; keep its batch and affinity for retry.
                 if error.status != StatusCode::BAD_REQUEST
                     && !(error.status == StatusCode::GATEWAY_TIMEOUT && tool_results.is_some())
                 {
@@ -3368,8 +3098,7 @@ async fn chat_completions(
             ));
         }
         let prompt = chat_prompt(&request.messages, &tool_directive)?;
-        // fresh and replacement launches alike use this request's tier:
-        // never the replaced conversation's stale one.
+        // fresh and replacement launches use this request's tier, never the replaced conversation's.
         let (conversation, turn) = state
             .spawn_conversation(
                 request.model.clone(),
@@ -3672,9 +3401,7 @@ fn codex_dynamic_tools(tools: &[Value], directive: &ChatToolDirective) -> ApiRes
         .collect()
 }
 
-// completed transcript items enter native history before the first turn. only
-// the last user message can be new input; a result-ending replacement resumes
-// from its supplied results without resubmitting historical instructions.
+// completed transcript items enter native history before the first turn; only the last user message can be new input, and a result-ending replacement resumes from its results without resubmitting old instructions.
 struct ChatSeed {
     prompt: String,
     history: Vec<Value>,
@@ -4071,8 +3798,7 @@ fn chat_stream_response(
 struct ResponsesRequest {
     model: String,
     input: Value,
-    /// Explicit per-request tier, forwarded unchanged into the canonical
-    /// spawn options (`service-tier`). Omitted keeps the configured default.
+    /// explicit per-request tier, forwarded unchanged into the canonical spawn options (`service-tier`); omitted keeps the configured default.
     #[serde(default)]
     service_tier: Option<String>,
     #[serde(default)]
@@ -4117,8 +3843,7 @@ async fn responses(
                     Some("model"),
                 ));
             }
-            // the native thread keeps its launch tier: refuse a conflicting
-            // tier instead of silently keeping the old one or switching.
+            // the native thread keeps its launch tier: refuse a conflicting tier.
             if service_tier_conflicts(
                 conversation.service_tier.as_deref(),
                 requested_tier.as_deref(),
@@ -4424,7 +4149,7 @@ struct ApiError {
     kind: &'static str,
     param: Option<&'static str>,
     code: Option<&'static str>,
-    // sets x-should-retry: false; sdk clients retry 5xx unless the header says not to
+    // sets x-should-retry: false; sdk clients retry 5xx unless told not to.
     no_retry: bool,
 }
 
@@ -4543,13 +4268,11 @@ mod tests {
     fn model_api_binds_tools_threads_and_permissions_to_the_caller() {
         {
             let conversation = launched_conversation("model-api-missing-session", "run-1");
-            // the launch owner is bound, so its own cancel is not turned away.
             assert_ne!(
                 cancel_bound_turn(&conversation, Some("run-1"), None),
                 CancelControl::NoActiveOwner,
                 "the owner that launched the conversation must be bound to it"
             );
-            // and a different run still cannot reach it.
             let conversation = launched_conversation("model-api-missing-session", "run-1");
             assert_eq!(
                 cancel_bound_turn(&conversation, Some("run-2"), None),
@@ -4797,7 +4520,6 @@ mod tests {
         }
 
         {
-            // both endpoints share one guard: exact match, including None.
             assert!(service_tier_conflicts(Some("fast"), Some("default")));
             assert!(service_tier_conflicts(Some("fast"), None));
             assert!(service_tier_conflicts(None, Some("fast")));
@@ -4806,8 +4528,6 @@ mod tests {
         }
     }
 
-    /// A conversation as `run_launch` leaves one: the launching run's owner
-    /// already bound to the conversation it created.
     fn launched_conversation(session_id: &str, owner: &str) -> Arc<Conversation> {
         let conversation = test_conversation(session_id);
         *conversation.owner_state.lock().expect("owner lock") = TurnOwner {
@@ -4819,9 +4539,7 @@ mod tests {
         conversation
     }
 
-    /// Isolated two-account codex configuration for run-binding tests. Homes
-    /// are real directories because account resolution canonicalizes them; no
-    /// provider credentials are read or spent.
+    /// isolated two-account codex configuration for run-binding tests; homes are real directories because account resolution canonicalizes them.
     #[derive(Default)]
     struct BindingAccountConfig {
         homes: BTreeMap<String, PathBuf>,
@@ -4915,8 +4633,7 @@ mod tests {
 
     #[test]
     fn model_api_preserves_account_receipts_and_admits_first_thread_once() {
-        // Concurrent first admissions choose once: every thread ends on the same
-        // account, and no thread boots anything before the binding settles.
+        // concurrent first admissions choose once: every thread ends on the same account and none boots anything before the binding settles.
         (|| {
             use crate::accounts::resolve_launch_account;
             let (mut guard, temp) = crate::test_env::EnvGuard::temp_state_home();
@@ -4959,7 +4676,6 @@ mod tests {
                                 "runner:test-runner",
                                 Some("codex"),
                                 Some(&resolved.metadata),
-                                // Account-level probe: no runner selection ran.
                                 None,
                                 &mut request,
                             );
@@ -4969,7 +4685,6 @@ mod tests {
                                     .name
                                     .clone()
                                     .expect("admission names an account"),
-                                // The loser adopts the winner before spawning.
                                 PostBind::ResolveAgain => request.account.clone().expect("bound"),
                             }
                         })
@@ -4985,9 +4700,7 @@ mod tests {
             );
         })();
 
-        // Every successful response carries the actual launch account, on both
-        // the JSON and the streaming shapes; conversations without one stay
-        // silent rather than emitting a placeholder.
+        // every successful response carries the actual launch account, JSON and streaming alike; conversations without one stay silent.
         {
             let conversation = test_conversation("p-account");
             let bound = test_conversation_with_account("p-account", "codex", "work");
@@ -5030,7 +4743,6 @@ mod tests {
         account: &str,
     ) -> Arc<Conversation> {
         let conversation = test_conversation(session_id);
-        // `Arc` is shared, so build the bound conversation directly.
         Arc::new(Conversation {
             id: conversation.id.clone(),
             session_id: conversation.session_id.clone(),

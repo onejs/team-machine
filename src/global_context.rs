@@ -338,9 +338,7 @@ pub enum ContextState {
     Invalid,
     DeployPending,
     Conflict,
-    /// A known machine the writer has never deployed to. Distinct from `Clean`,
-    /// which used to swallow it: a peer with no desired and no applied state
-    /// reads as up to date only because nothing was ever sent to it.
+    /// Never deployed to yet; distinct from `Clean`.
     NeverDeployed,
 }
 
@@ -523,9 +521,7 @@ fn parse_context_file<T: serde::de::DeserializeOwned>(
     tm_machine::config_file::parse(serde_json::to_value(raw)?, path)
 }
 
-/// real skill directories in a harness skills folder that synced context does not manage.
-/// a skill installed by hand reaches one harness on one machine, never the other harnesses
-/// or the fleet. symlinked skills belong to installed packages and are left alone.
+/// non-symlink skill directories unowned by synced context
 pub(crate) fn unmanaged_skills() -> Result<Vec<PathBuf>> {
     let Some(applied) = load_applied_for(&machine_id()?)? else {
         return Ok(Vec::new());
@@ -686,14 +682,10 @@ pub fn git_head(repo: &Path) -> Result<String> {
     git(repo, &["rev-parse", "HEAD"]).map(|sha| sha.trim().to_string())
 }
 
-/// git in the context checkout. Team Machine owns this repository, so the
-/// user's global hooks never run here: a lefthook wrapper without lefthook
-/// installed falls back to `swift package`, which leaves a SwiftPM `.build`
-/// in the checkout that then fails every context validation.
+/// runs git in the context checkout without user global hooks (which can create `.build` artifacts)
 fn context_git(repo: &Path) -> Command {
     let mut command = tm_machine::git::command("git");
-    // t-mvgjoadc-5vh0: the dirty check reads `status` here and must not take
-    // index.lock; required locks (add, commit) are unaffected.
+    // skip optional index locks on read-only status checks
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["-c", "core.hooksPath=/dev/null", "-C"])
@@ -735,9 +727,7 @@ fn clear_committed_tree() {
     COMMITTED_TREE.with(|cache| *cache.borrow_mut() = None);
 }
 
-/// one `ls-tree` for the whole pinned tree, cached for the delivery commit.
-/// per-file `ls-tree`/`show` here cost a fork each and held the writer lock
-/// for seconds on large checkouts; a missing entry fails closed.
+/// caches one `ls-tree` per delivery commit to avoid per-file git forks under lock; fails closed if missing
 fn committed_entry(repo: &Path, commit: &str, relative: &str) -> Result<CommittedEntry> {
     if let Some(entry) = COMMITTED_TREE.with(|cache| {
         let cache = cache.borrow();
@@ -1233,7 +1223,7 @@ fn resolve_target_declarations(targets: &[ContextTarget]) -> Result<Vec<Resolved
         .iter()
         .map(|target| target.id.as_str())
         .collect::<BTreeSet<_>>();
-    if let Some(local) = read_json::<Vec<LocalTarget>>(&local_target_file()?)? {
+    if let Some(local) = crate::paths::read_json_opt::<Vec<LocalTarget>>(&local_target_file()?)? {
         let mut seen = BTreeSet::new();
         for target in local {
             validate_id("target id", &target.id)?;
@@ -1516,20 +1506,6 @@ fn validate_snapshot_targets(snapshot: &Snapshot) -> Result<()> {
             bail!("duplicate ownership for {}", entry.path);
         }
         let path = Path::new(&entry.path);
-        if snapshot
-            .target_harness
-            .get(&entry.target_id)
-            .is_some_and(|harness| harness == "team-machine")
-            && let Some(home) = snapshot.target_ids.get(&entry.target_id)
-            && let Ok(relative) = path.strip_prefix(home)
-            && crate::home_layout::legacy_config_path(relative)
-        {
-            bail!(
-                "context snapshot {} uses legacy configuration at {}; publish the converted tree on the context writer",
-                snapshot.desired.commit,
-                relative.display()
-            );
-        }
         if !path.is_absolute() {
             bail!("snapshot destination {} is not absolute", entry.path);
         }
@@ -1570,8 +1546,7 @@ fn validate_snapshot_engine(snapshot: &Snapshot, old: Option<&AppliedState>) -> 
         }
     }
     let mut report = crate::config_engine::load_from_roots(candidate.path(), None);
-    // the loader isolates a broken agent definition so unrelated commands keep
-    // working (83a9e8a6b), but delivering one is still a refused candidate.
+    // broken agents are isolated at runtime but must still block context delivery
     let broken_agents: Vec<_> = report
         .snapshot
         .iter()
@@ -1773,8 +1748,7 @@ pub(crate) fn prepare_delivery_publication() -> Result<String> {
     if remote.is_empty() {
         bail!("isolated context delivery requires a publication remote");
     }
-    // fetch into an explicit ref: a nonstandard remote refspec must not leave
-    // a stale tracking tip deciding which committed inputs are published.
+    // explicit ref avoids stale tracking tips under nonstandard remote refspecs
     let reference = "refs/team-machine/context-publication-base";
     git(
         &repo,
@@ -1842,10 +1816,7 @@ impl ContextLock {
         Ok(Self { _file: file })
     }
 
-    /// like `acquire`, but a contended lock is waited out in announced steps:
-    /// a launch that waits on a long `tm context apply` keeps its startup
-    /// handshake alive instead of reading as a silent child, and a holder that
-    /// never lets go fails naming the lock rather than hanging.
+    /// contended acquire with periodic announcements so slow applies do not stall launch handshakes
     pub(crate) fn acquire_announcing(name: &str, ceiling: std::time::Duration) -> Result<Self> {
         let path = context_state()?.join(format!("{name}.lock"));
         let file = OpenOptions::new()
@@ -1923,77 +1894,8 @@ impl ContextLock {
     }
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?,
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
-}
-
 pub fn load_applied() -> Result<Option<AppliedState>> {
     load_applied_for(&machine_id()?)
-}
-
-pub(crate) fn migrate_config_ownership(
-    root: &Path,
-    destinations: &BTreeMap<PathBuf, Vec<PathBuf>>,
-    legacy_hashes: &BTreeMap<PathBuf, String>,
-) -> Result<()> {
-    let machine_path = root.join("machine.json");
-    let Some(identity) = read_json::<serde_json::Value>(&machine_path)? else {
-        return Ok(());
-    };
-    let Some(id) = identity.get("id").and_then(serde_json::Value::as_str) else {
-        bail!("missing machine id in {}", machine_path.display());
-    };
-    let _lock = ContextLock::acquire("apply")?;
-    let applied_path = machine_state_file("applied", id)?;
-    let Some(mut applied) = read_json::<AppliedState>(&applied_path)? else {
-        return Ok(());
-    };
-    let old = entries_by_path(&applied.entries);
-    let mut new = old.clone();
-    for (destination, sources) in destinations {
-        let destination = root.join(destination);
-        let key = destination.to_string_lossy().into_owned();
-        if old.contains_key(&key) {
-            continue;
-        }
-        let tracked = sources
-            .iter()
-            .map(|source| {
-                let original = root.join(source);
-                let entry = old.get(original.to_string_lossy().as_ref())?;
-                (legacy_hashes.get(source)? == &entry.sha256).then_some(entry)
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(tracked) = tracked else { continue };
-        let Some(entry) = tracked.first() else {
-            continue;
-        };
-        let bytes = fs::read(&destination)?;
-        let mut entry = (*entry).clone();
-        entry.path.clone_from(&key);
-        entry.sha256 = sha256_hex(&bytes);
-        entry.bytes = bytes.len() as u64;
-        entry.executable =
-            current_executable(&destination)?.context("migrated context target is not a file")?;
-        let base = base_file(&entry)?;
-        tm_machine::paths::atomic_write_private(&base, &bytes)?;
-        for replaced in tracked {
-            new.remove(&replaced.path);
-        }
-        new.insert(key, entry);
-    }
-    applied.entries = new.into_values().collect();
-    write_json(
-        &machine_state_file("ownership", id)?,
-        &ownership_records(&applied.entries, &applied.commit),
-    )?;
-    write_json(&applied_path, &applied)
 }
 
 pub fn is_applied_target(path: &Path) -> bool {
@@ -2057,11 +1959,11 @@ pub(crate) fn edit_tree_path(relative: &Path) -> Result<(PathBuf, bool)> {
 }
 
 pub fn load_desired_for(machine: &str) -> Result<Option<DesiredState>> {
-    read_json(&machine_state_file("desired", machine)?)
+    crate::paths::read_json_opt(&machine_state_file("desired", machine)?)
 }
 
 pub fn load_applied_for(machine: &str) -> Result<Option<AppliedState>> {
-    read_json(&machine_state_file("applied", machine)?)
+    crate::paths::read_json_opt(&machine_state_file("applied", machine)?)
 }
 
 fn write_desired(desired: &DesiredState) -> Result<()> {
@@ -2237,16 +2139,13 @@ fn refresh_preflight_cache(machine: &str) -> Result<()> {
     write_preflight_cache(&status)
 }
 
-/// Return the owner-computed status maintained by the context watcher.
-///
-/// The daemon mirrors this into the cloud projection every two seconds, so it
-/// must not rescan the checkout and every managed target on each sync pass.
-/// Older state files are upgraded once by computing and rewriting the cache.
+/// returns cached status maintained by the context watcher so 2s sync passes skip disk scans
 pub fn projected_status() -> Result<ContextStatus> {
     let machine = machine_id()?;
-    if let Some(status) = read_json::<PreflightCache>(&preflight_cache_path(&machine)?)?
-        .and_then(|cache| cache.status)
-        .filter(|status| status.machine_id == machine)
+    if let Some(status) =
+        crate::paths::read_json_opt::<PreflightCache>(&preflight_cache_path(&machine)?)?
+            .and_then(|cache| cache.status)
+            .filter(|status| status.machine_id == machine)
     {
         return Ok(status);
     }
@@ -2425,9 +2324,6 @@ fn status_drifted_paths(
             if let Some(desired_entry) = desired_entries.get(&entry.path)
                 && is_updatable_target(path, Some(entry), desired_entry)?
             {
-                continue;
-            }
-            if crate::home_layout::parked_by_tree_migration(path, &entry.sha256) {
                 continue;
             }
             drift.push(entry.path.clone());
@@ -2643,11 +2539,7 @@ pub fn status(machine: Option<&str>) -> Result<ContextStatus> {
         applied = Some(new_applied);
     }
     let state = if id != local_machine && desired.is_none() && applied.is_none() {
-        // A peer the writer has never deployed to. Without this it fell through
-        // to `Clean` — the remaining arms all describe the writer's own repo or
-        // its own targets, so a peer stuck on stale defaults looked up to date.
-        // The local machine keeps its own pre-first-apply states, which say
-        // something more specific than "never deployed".
+        // distinct from Clean for peers that have never received a bundle
         ContextState::NeverDeployed
     } else if source_dirty && !all_paths.is_empty() {
         ContextState::Diverged
@@ -2699,10 +2591,7 @@ pub fn status(machine: Option<&str>) -> Result<ContextStatus> {
     })
 }
 
-/// Reconcile one event batch from the daemon's native file watcher. This is
-/// the only automatic writer path: it adopts a designated Claude edit only on
-/// the configured writer, then publishes and deploys according to manifest
-/// policy. Other drift remains untouched and visible to the operator.
+/// reconciles one watcher batch; auto-adopts designated Claude edits only on the writer
 pub(crate) fn reconcile_watched_change_locked() -> Result<ReconcileOutcome> {
     let manifest = load_manifest()?;
     let current_machine = machine_id()?;
@@ -3076,27 +2965,10 @@ pub fn apply_bundle_with_review(
     apply_snapshot(snapshot, &bundle.account_files, reviews)
 }
 
-/// Canonical Claude harness settings shared by every machine.
-///
-/// The context repository carries one file,
-/// `config/harness-settings/harness/claude-shared.json`, which the normal
-/// config sync materializes to `<state>/harness/claude-shared.json` on every
-/// machine. Every apply (local or peer bundle) then merges exactly the keys that
-/// file holds into `$HOME/.claude/settings.json` and every
-/// `$HOME/.ccs/instances/*/settings.json`, overwriting drift and reporting
-/// what changed. One path: apply overwrites local edits and says so. A
-/// mid-session /config edit lands only in that instance's file, so the next
-/// apply replaces it; to keep a change, edit the canonical file, publish, and
-/// deploy. All other keys (per-account tuning such as `modelSettings`) and
-/// all credential files (`.claude.json`, `.oauth-token`, `.credentials.json`)
-/// are never touched.
+/// managed keys overwrite local drift in Claude settings on apply; credentials and modelSettings stay untouched
 pub const CLAUDE_SHARED_SETTINGS_RELATIVE: &str = "harness/claude-shared.json";
 const CLAUDE_SHARED_SETTINGS_REQUIRED_KEYS: &[&str] =
     &["model", "effortLevel", "autoCompactWindow"];
-/// Env keys deleted from every managed settings file on apply. The canonical
-/// file carries no `env` at all (rejected below): one setting,
-/// `autoCompactWindow`, owns compaction and the percentage override is gone
-/// for good.
 const CLAUDE_STRIPPED_ENV_KEYS: &[&str] = &["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3188,14 +3060,7 @@ fn claude_settings_homes() -> Result<Vec<PathBuf>> {
     Ok(homes)
 }
 
-/// Point every instance home's skills at the managed `$HOME/.claude/skills`.
-///
-/// Instance homes whose `skills` is already a symlink (the ccs shared layout)
-/// resolve to the managed directory and need nothing. A home with its own real
-/// `skills` directory gets one symlink per managed skill, replacing a stale
-/// copy, while skills the managed directory lacks (home-specific links) stay.
-/// A link into the managed directory whose skill was dropped is removed.
-/// Returns the instance skill paths that changed.
+/// symlinks managed skills into CCS instances while preserving home-specific links
 fn link_managed_skills(homes: &[PathBuf]) -> Result<Vec<String>> {
     let user_home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     let managed = user_home.join(".claude").join("skills");
@@ -3284,9 +3149,7 @@ fn merge_shared_settings(
             changed.push(key.clone());
         }
     }
-    // an instance home (CLAUDE_CONFIG_DIR under ~/.ccs) loads its own global
-    // CLAUDE.md, and claude's upward project walk loads ~/.claude/CLAUDE.md a
-    // second time as project memory; exclude that walked-up copy.
+    // instance homes under ~/.ccs already load their own global CLAUDE.md
     if let Some(global) = home
         .parent()
         .filter(|instances| instances.ends_with(".ccs/instances"))
@@ -3667,8 +3530,6 @@ fn apply_snapshot(
             let matched = matching_review(path, actual.as_deref()).filter(|_| reviewable);
             if let Some(index) = matched {
                 used_reviews[index] = true;
-            } else if prior.is_none() && crate::home_layout::migrated_tree_path(Path::new(path)) {
-                // this machine's own tree migration wrote it; the published tree replaces it
             } else if let Err(error) = ensure_not_conflicting(Path::new(path), prior, Some(entry)) {
                 return Err(deploy_conflict_error(
                     &snapshot,
@@ -4487,7 +4348,7 @@ fn store_pending_bundle_locked(bundle: &ContextBundle) -> Result<PathBuf> {
 }
 
 pub fn load_pending_bundle(machine: &str) -> Result<Option<ContextBundle>> {
-    read_json(&pending_bundle_file(machine)?)
+    crate::paths::read_json_opt(&pending_bundle_file(machine)?)
 }
 
 pub fn clear_pending_bundle(machine: &str) -> Result<()> {
@@ -4515,12 +4376,7 @@ pub fn refuse_pending_bundle_if(bundle: &ContextBundle, reason: &str) -> Result<
     Ok(true)
 }
 
-/// A context bundle the owning peer processed and refused. Pending means "not
-/// yet attempted since the peer was unreachable", which is retried on every
-/// connect; refused means "attempted and deterministically rejected", which
-/// must NOT be retried, or every reconnect re-pushes megabytes the peer will
-/// refuse identically (this loop repeatedly stalled the slowest peer's
-/// federation link past its write bound and dropped it).
+/// bundle rejected by its owning peer; parked instead of retrying on reconnect
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RefusedBundle {
@@ -4538,7 +4394,7 @@ fn refused_bundle_file(machine: &str) -> Result<PathBuf> {
 }
 
 pub fn load_refused_bundle(machine: &str) -> Result<Option<RefusedBundle>> {
-    read_json(&refused_bundle_file(machine)?)
+    crate::paths::read_json_opt(&refused_bundle_file(machine)?)
 }
 
 pub fn clear_refused_bundle(machine: &str) -> Result<()> {
@@ -4549,10 +4405,7 @@ pub fn clear_refused_bundle(machine: &str) -> Result<()> {
     }
 }
 
-/// Park the pending bundle for `machine` after the peer refused it. The bundle
-/// leaves pending so reconnects stop re-pushing it; the refusal (commit +
-/// reason) is kept for inspection. A later publish stores a fresh pending
-/// bundle, which clears the refusal and retries once against the new content.
+/// parks a refused bundle so reconnects stop re-pushing until the next publish
 pub fn refuse_pending_bundle(machine: &str, reason: &str) -> Result<()> {
     let commit = load_pending_bundle(machine)?
         .map(|bundle| bundle.commit)
@@ -4681,11 +4534,7 @@ pub fn restore(path: &Path, from: &str) -> Result<()> {
         .with_context(|| format!("restore {}", path.display()))
 }
 
-/// a launch found the global contract edited in place. the applied record's
-/// authenticated bytes (the base copy) go back, after the edited bytes are
-/// saved under the context state `drift/` directory and named on stderr. the
-/// context writer is left alone: its watcher adopts a designated edit, and
-/// restoring first would lose it. caller holds the apply lock.
+/// restores authenticated base copy after saving drifted bytes; skips writer (watcher adopts recent edits)
 pub(crate) fn restore_drifted_contract(path: &Path, entry: &SnapshotEntry) -> Result<()> {
     let writer = context_repo()?.is_dir()
         && load_manifest().is_ok_and(|manifest| {
@@ -4769,10 +4618,7 @@ fn adopt_locked(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// a live edit to a deployed copy on the writer is assumed wanted while it is
-/// recent: a target its source copies verbatim, edited within the last day,
-/// goes back into that source and publishes with it. older drift, or a target
-/// whose source also changed, stays for review.
+/// adopts recent live edits back into their source on the writer when source is unchanged
 fn adopt_recent_edits(
     repo: &Path,
     applied: &AppliedState,
@@ -4944,10 +4790,7 @@ fn ensure_context_writer() -> Result<()> {
     Ok(())
 }
 
-/// a proposal edits a source its own machine selects, and sets differ per
-/// machine. the writer records what it deploys to each machine whenever it
-/// builds that machine's bundle, so ownership is checked there; the writer's
-/// own snapshot would refuse sources only the proposing machine deploys.
+/// checks ownership against what was deployed to the proposing machine, not the writer's own set
 fn proposer_entries(proposal: &ContextProposal) -> Result<Vec<SnapshotEntry>> {
     validate_id("proposal peer machine id", &proposal.peer_machine_id)?;
     let desired = load_desired_for(&proposal.peer_machine_id)?.with_context(|| {
@@ -5384,13 +5227,6 @@ pub(crate) fn plan_selected(machine: Option<&str>, sets: Option<&[String]>) -> R
                 {
                     "update"
                 }
-                // this machine's own tree migration wrote it; the published tree replaces it
-                Some(_)
-                    if !old_entries.contains_key(path)
-                        && crate::home_layout::migrated_tree_path(path_ref) =>
-                {
-                    "update"
-                }
                 Some(_) => "conflict",
             }
         };
@@ -5667,10 +5503,7 @@ fn fast_forward_checkout(repo: &Path, local: &str, target: &str, merge_ref: &str
     Ok(())
 }
 
-/// published tip for a local-only writer: the manifest names a remote the
-/// checkout does not have, and delivery keeps the durable published history in
-/// `context-state/local-publication.git`. a configured remote stays
-/// authoritative when present; anything else missing or ambiguous fails.
+/// resolves published tip from `local-publication.git` when checkout has no configured remote
 fn local_publication_tip(repo: &Path, manifest: &ContextManifest) -> Result<String> {
     let current_machine = machine_id()?;
     if !manifest.git.writer_machine.is_empty() && manifest.git.writer_machine != current_machine {
@@ -6191,28 +6024,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_the_tree_migration_parked_unedited_is_not_drift() {
-        let _fixture = fixture();
-        let repo = context_repo().unwrap();
-        fs::write(
-            repo.join("context.toml"),
-            "version = 1\n[[targets]]\nid = \"claude-global\"\nharness = \"claude\"\nrequired = true\n\n[[targets]]\nid = \"codex-global\"\nharness = \"codex\"\nrequired = true\n\n[[targets]]\nid = \"team-machine-global\"\nharness = \"team-machine\"\nrequired = true\n",
-        )
-        .unwrap();
-        fs::write(repo.join("notes.txt"), "owned\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "a machine file"]);
-        apply(None).unwrap();
-        let config = crate::paths::config_dir().unwrap();
-        let parked = config.join(".pre-tree");
-        fs::create_dir_all(&parked).unwrap();
-        fs::rename(config.join("notes.txt"), parked.join("notes.txt")).unwrap();
-        assert_ne!(status(None).unwrap().state, "target-drift");
-        fs::write(parked.join("notes.txt"), "edited before the migration\n").unwrap();
-        assert_eq!(status(None).unwrap().state, "target-drift");
-    }
-
-    #[test]
     fn status_keeps_a_dropped_file_pending_until_apply_removes_it() {
         let fixture = fixture();
         let repo = context_repo().unwrap();
@@ -6374,17 +6185,14 @@ mod tests {
         assert_eq!(views[0].status, "matches base");
         assert_eq!(views[0].note.as_deref(), Some("added custom edit"));
 
-        // Accept the proposal
         let outcome = accept_proposal(&proposal.id, false).unwrap();
         assert_eq!(outcome.id, proposal.id);
         assert_eq!(outcome.source_path, "instructions.md");
 
-        // Repo source now has the edit
         let repo = context_repo().unwrap();
         let accepted_content = fs::read_to_string(repo.join("instructions.md")).unwrap();
         assert_eq!(accepted_content, "global\ncustom peer edit\n");
 
-        // Proposal file is deleted
         assert!(!file.exists());
         assert!(list_proposals_view().unwrap().is_empty());
     }
@@ -6406,7 +6214,6 @@ mod tests {
         fs::write(&target_file, "global\nsome edit\n").unwrap();
         let (proposal, _, _) = create_proposal(&target_file, None).unwrap();
 
-        // Change writer to someone else
         manifest.git.writer_machine = "mc-other-writer".to_string();
         fs::write(
             manifest_path().unwrap(),

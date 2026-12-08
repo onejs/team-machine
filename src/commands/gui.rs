@@ -20,11 +20,7 @@ pub fn run(request: GuiRequest) -> Result<i32> {
         );
         let token = info.token.context("local daemon has no bearer token")?;
         let login = format!("http://{addr}{}", crate::web_assets::LOGIN_PATH);
-        let ticket = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?
+        let ticket = crate::http::loopback_blocking(Duration::from_secs(5))?
             .post(&login)
             .bearer_auth(token)
             .send()?

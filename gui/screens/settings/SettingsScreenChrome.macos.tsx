@@ -20,6 +20,8 @@ import {
 
 export { SettingsPane }
 export const isMacSettings = true
+// the window's own material shows through the settings pages
+export const settingsGround = 'transparent'
 
 type PaneDescriptor = {
   id: SettingsPaneId
@@ -72,10 +74,10 @@ const sidebarItemSelected = style(sidebarItem, {
 const sidebarLabel = style(singleLine, {
   fontSize: 13,
   lineHeight: '17px',
-  fontWeight: '400',
+  fontWeight: '500',
   color: systemColor.label,
 })
-const sidebarLabelSelected = style(sidebarLabel, { fontWeight: '600' })
+const sidebarLabelSelected = style(sidebarLabel, {})
 
 const detailPane = style(column, fill, { minHeight: 0, backgroundColor: 'transparent' })
 const detailScroll = style(scrollY, quietScroll, fill, { minHeight: 0 })

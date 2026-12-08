@@ -10,24 +10,18 @@ pub fn project_name(cwd: &Path) -> String {
     scope_name(&project_root(cwd))
 }
 
-/// Whether `cwd` sits inside a git checkout. Outside one there is no project
-/// to scope to — callers list machine-wide instead of filtering to the bare
-/// directory name.
+/// whether `cwd` sits inside a git checkout; outside one callers list machine-wide.
 pub(crate) fn in_git_project(cwd: &Path) -> bool {
     git_toplevel(cwd).is_some()
 }
 
-/// Stable local project root for a primary checkout or any linked worktree.
-/// Linked worktrees share a common git directory with a configured primary.
-/// Without that ownership record, display-only callers keep the local root.
+/// linked worktrees share a git directory with a configured primary; without an ownership record display callers keep the local root.
 pub fn project_root(cwd: &Path) -> PathBuf {
     let toplevel = git_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf());
     primary_root(&toplevel).unwrap_or(toplevel)
 }
 
-/// resolve checkout metadata without spawning git in a possibly dead login
-/// context. unlike display-only scope resolution, config callers propagate
-/// unreadable pointers rather than selecting a different policy directory.
+/// callers propagate unreadable pointers instead of silently selecting a different policy directory.
 pub(crate) fn primary_root(toplevel: &Path) -> Result<PathBuf> {
     let toplevel = crate::diag::startup_operation("config_canonicalize", toplevel, || {
         std::fs::canonicalize(toplevel)
@@ -67,9 +61,7 @@ pub(crate) fn primary_root(toplevel: &Path) -> Result<PathBuf> {
         std::fs::canonicalize(&common_path)
     })
     .with_context(|| format!("resolve common directory from {}", common_pointer.display()))?;
-    // git records no primary backlink, even when a separate store is named
-    // .git. use the explicit project ownership record and verify its forward
-    // pointer instead of inferring ownership from the common directory's name.
+    // git records no primary backlink for a separate store, so verify the explicit ownership record's forward pointer.
     let snapshot = crate::config_engine::current_runtime_global_snapshot()?;
     let roots = snapshot
         .engine
@@ -111,10 +103,7 @@ pub(crate) fn primary_root(toplevel: &Path) -> Result<PathBuf> {
         }
     }
     if primary.is_none() {
-        // an unconfigured repository still has a verifiable owner when the
-        // common directory sits at `<root>/.git` and that root's own `.git`
-        // resolves back to it. a separate git dir has no such forward
-        // pointer, so it stays unidentified and needs projects.roots.
+        // an unconfigured repo has a verifiable owner when the common dir is `<root>/.git` and that root's `.git` resolves back to it; a separate git dir needs projects.roots.
         primary = common.parent().and_then(|root| {
             let candidate = checkout_git_dir(root).ok()?;
             (candidate == common).then(|| root.to_path_buf())
@@ -159,9 +148,7 @@ fn checkout_git_dir(root: &Path) -> Result<PathBuf> {
     .with_context(|| format!("resolve git directory from {}", marker.display()))
 }
 
-/// Stored scope names that have represented this project. New sessions use the
-/// primary project name; older sessions may live under a linked worktree's
-/// basename, so archive readers include both without walking unrelated scopes.
+/// older sessions may live under a linked worktree's basename, so archive readers include both names.
 pub fn project_scope_names(cwd: &Path) -> std::collections::HashSet<String> {
     let root = project_root(cwd);
     let mut names = std::collections::HashSet::from([scope_name(&root)]);

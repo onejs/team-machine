@@ -1,24 +1,5 @@
-//! Opt-in, per-session "sites" — an agent deliberately publishing a dev server
-//! it's running so it can be browsed from the Team Machine app (a mini web view).
-//!
-//! This is distinct from [`crate::local_servers`], which *passively discovers*
-//! every listening dev server on the machine (the "open my dev server from my
-//! phone" feature). A **site** is an explicit opt-in: a session runs
-//! `tm share 3000` (or `tm share http://localhost:3000`), and only then does
-//! that port surface as a browsable site bound to the session. That keeps the
-//! surface deliberate (privacy-respecting, not every random listener becomes
-//! browsable) while reusing the same framework classifier for a nice label.
-//!
-//! There is one extension: **auto-expose**. When the daemon's `local_servers`
-//! scanner discovers a listening port that matches the `sites.auto_expose_ports`
-//! config list, the port is automatically registered as a site under the
-//! synthetic session id `"auto-local"`. This eliminates the manual
-//! `tm share <port>` step for common dev ports (5173, 3000, 3001, 8081)
-//! while keeping the same surfacing — they appear alongside session-exposed
-//! sites in the GUI's Sites tab. Auto-exposed sites have no owning session;
-//! their liveness is determined by whether the port is still listening. They
-//! are derived in memory by the daemon and are not written to the sites
-//! registry.
+//! opt-in per-session "sites": an agent publishes a dev server (`tm share 3000`) so the app can browse it. unlike passive `local_servers` discovery, only an explicit share surfaces a port, reusing the same framework classifier for labels.
+//! auto-expose: a listening port matching `sites.auto_expose_ports` is registered in memory under the synthetic session `"auto-local"`; it has no owning session, lives while the port listens, and is never written to the registry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -30,10 +11,8 @@ use crate::local_servers::{Framework, LocalServerRecord};
 use crate::paths;
 use crate::session;
 
-/// One exposed site (`/api/sites` canonical shape).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct SiteRecord {
-    /// Stable id, `site-<session_id>-<port>`.
     pub site_id: String,
     /// the session that exposed it. local owners require a live socket;
     /// owners absent from this machine retain the explicit-share window.
@@ -43,44 +22,30 @@ pub struct SiteRecord {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// Human-friendly label shown on the tab / card (defaults to the detected
-    /// framework + port, e.g. "Vite · :3000").
+    /// defaults to the detected framework + port, e.g. "Vite · :3000".
     pub title: String,
     pub scheme: String,
     pub host: String,
     pub port: u16,
     pub url: String,
-    /// Detected framework, when the port answered an HTTP probe at expose time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<Framework>,
     pub exposed_at_ms: u64,
 }
 
-/// Synthetic session id for auto-exposed sites (those discovered by the
-/// passive `local_servers` scanner rather than an explicit CLI command).
+/// synthetic session id for sites the passive `local_servers` scanner auto-exposes.
 pub const AUTO_SESSION_ID: &str = "auto-local";
 
 fn site_id(session_id: &str, port: u16) -> String {
     format!("site-{session_id}-{port}")
 }
 
-/// Auto-exposed sites have no owning session, so they cannot borrow a session
-/// id's uniqueness: [`AUTO_SESSION_ID`] is a constant every machine shares.
-/// Keying them by port alone mints the same `site` row id on two machines that
-/// happen to run the same dev port, and the cloud rejects the second machine's
-/// upsert as unowned. That rejection is permanent and it blocks the outbox
-/// cursor, which takes down the machine's whole cloud pipeline, including the
-/// command acknowledgements every fleet control verb waits on. Scope by machine,
-/// matching `local_servers`' `srv-<machine>-<port>`.
+/// auto-exposed sites have no session to make ids unique, so key them by machine too (like `local_servers`' `srv-<machine>-<port>`): the same port on two machines would mint one row id, the cloud rejects the second upsert as unowned, and that blocks the outbox cursor and every command acknowledgement.
 pub(crate) fn auto_site_id(machine_id: Option<&str>, port: u16) -> String {
     format!("site-auto-{}-{port}", machine_id.unwrap_or("local"))
 }
 
-/// Read the sites a single session has exposed (empty if none / file absent).
 pub fn list_for_session(session_id: &str) -> Vec<SiteRecord> {
-    let Ok(_layout) = crate::home_layout::LivePaths::acquire() else {
-        return Vec::new();
-    };
     let Ok(path) = paths::site_record_path(session_id) else {
         return Vec::new();
     };
@@ -90,11 +55,7 @@ pub fn list_for_session(session_id: &str) -> Vec<SiteRecord> {
     serde_json::from_slice::<Vec<SiteRecord>>(&bytes).unwrap_or_default()
 }
 
-/// Every exposed site across all sessions (the daemon liveness-filters these).
 pub fn read_all() -> Vec<SiteRecord> {
-    let Ok(_layout) = crate::home_layout::LivePaths::acquire() else {
-        return Vec::new();
-    };
     let Ok(dir) = paths::sites_dir() else {
         return Vec::new();
     };
@@ -117,10 +78,7 @@ pub fn read_all() -> Vec<SiteRecord> {
     out
 }
 
-/// read exposed sites and remove registries whose owners are known to have
-/// ended. a peer owner may have no local record; its routes retain the same
-/// bounded window as explicit shares. reconciliation runs off the async
-/// runtime because local liveness probes and registry reads block.
+/// a peer owner may have no local record; its routes keep the explicit-share window. runs off the async runtime because liveness probes and registry reads block.
 pub fn read_live() -> Vec<SiteRecord> {
     let retention_ms = crate::share::completed_share_retention_ms();
     let all = read_all();
@@ -128,11 +86,9 @@ pub fn read_live() -> Vec<SiteRecord> {
     let mut retained_owners = BTreeSet::new();
     let now_ms = crate::events::now_ms();
     let _ = clear_session(AUTO_SESSION_ID);
-    // one liveness check per distinct session, not per site.
     let mut verdict = std::collections::HashMap::new();
     for site in all {
-        // auto-exposed sites are derived from the live scanner cache and should
-        // never be resurrected from the durable per-session registry.
+        // auto-exposed sites come from the live scanner cache, never the durable registry.
         if site.session_id == AUTO_SESSION_ID {
             continue;
         }
@@ -161,21 +117,14 @@ pub fn read_live() -> Vec<SiteRecord> {
     live
 }
 
-/// Expose `port` for `session_id` as a browsable site. Probes the port once to
-/// label it with its framework (reusing [`crate::local_servers`]' classifier);
-/// idempotent per (session, port) — re-exposing updates the record in place.
-/// Loopback by RFC 6761: `localhost` reserves the whole `.localhost` tree, so
-/// `example-app.localhost` is as much this machine as `localhost` is. Matching only
-/// the three bare literals meant a vhost-style dev URL was treated as a public
-/// address, no site was ever exposed for it, and the share opened the VIEWER's
-/// own loopback and painted nothing.
+/// probes the port once to label its framework; idempotent per (session, port).
+/// loopback per RFC 6761: `localhost` reserves the whole `.localhost` tree, so vhost-style URLs like `example-app.localhost` are this machine too, not the viewer's.
 pub fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let host = host.to_ascii_lowercase();
     if host == "localhost" || host == "::1" || host.ends_with(".localhost") {
         return true;
     }
-    // the whole 127.0.0.0/8 block is loopback, not just 127.0.0.1.
     host.parse::<std::net::Ipv4Addr>()
         .is_ok_and(|ip| ip.is_loopback())
 }
@@ -206,9 +155,7 @@ pub fn expose(
         project_id: record.project_id.clone(),
         title,
         scheme: scheme.to_string(),
-        // the proxy dials this host, so it has to be the one the server actually
-        // answers on: a vhost like `example-app.localhost` serves different content
-        // than bare `localhost` on the same port.
+        // the proxy must dial the host the server answers on: `example-app.localhost` serves different content than bare `localhost`.
         host: host.to_string(),
         port,
         url: format!("{scheme}://{host}:{port}"),
@@ -224,10 +171,7 @@ pub fn expose(
     Ok(site)
 }
 
-/// Build the in-memory auto-exposed site set from the current local-server
-/// scan. `previous` is the current `/api/sites` cache and is used only to keep
-/// `exposed_at_ms` stable across reconcile ticks, avoiding spurious
-/// `site.updated` events.
+/// `previous` (the `/api/sites` cache) only keeps `exposed_at_ms` stable across ticks, avoiding spurious `site.updated` events.
 pub fn auto_exposed_sites_from_servers(
     servers: &[LocalServerRecord],
     ports: &[u16],
@@ -276,10 +220,7 @@ fn auto_site_from_server(server: &LocalServerRecord, exposed_at_ms: u64) -> Site
     }
 }
 
-/// Remove a session's entire sites file (used by the daemon's GC for ended
-/// sessions).
 pub fn clear_session(session_id: &str) -> Result<()> {
-    let _layout = crate::home_layout::LivePaths::acquire()?;
     let path = paths::site_record_path(session_id)?;
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -288,9 +229,7 @@ pub fn clear_session(session_id: &str) -> Result<()> {
     }
 }
 
-/// Atomic write-then-rename, matching the mailbox/session record convention.
 fn write_session_sites(session_id: &str, sites: &[SiteRecord]) -> Result<()> {
-    let _layout = crate::home_layout::LivePaths::acquire()?;
     let path = paths::site_record_path(session_id)?;
     let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_vec_pretty(sites).context("serialize sites")?;
@@ -347,16 +286,12 @@ mod tests {
         Ok(())
     }
 
-    // serialize/round-trip is the pure, testable core (expose() needs a real
-    // session record + a live port, which the daemon integration tests cover).
+    // the round-trip is the pure core; expose() needs a live port, covered by daemon integration tests.
 
     #[test]
     fn automatic_sites_use_configured_ports_and_distinct_machine_identities() {
         {
-            // two machines each running a dev server on 5173 must not mint the same
-            // cloud row id: the loser's upsert is refused as unowned, and that
-            // refusal wedges its outbox cursor and every command acknowledgement
-            // queued behind it.
+            // two machines on the same dev port must not mint the same cloud row id: the loser's upsert is refused as unowned and wedges its outbox cursor.
             let servers = |machine: &str| {
                 vec![LocalServerRecord {
                     machine_id: Some(machine.to_string()),

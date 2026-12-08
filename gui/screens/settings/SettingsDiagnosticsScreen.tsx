@@ -4,11 +4,11 @@ import { useTeamMachineDaemonVersion } from '~/features/tm/store'
 import { oneV3Diagnostics } from '~/features/tm/oneV3Diagnostics'
 import { performanceRecordingAvailable, setPerformanceRecording, usePerformanceRecording } from '~/features/tm/rollingProfiler'
 import { showToast } from '~/interface/platform/toast'
-import { InfoRow, PressRow, Row, Section } from './SettingsScreenRows'
+import { InfoRow, PressRow, Row, Section, appVersionLabel } from './SettingsScreenRows'
 import { column, fill } from '~/interface/layout'
-import { SettingsScreenChrome, isMacSettings } from './SettingsScreenChrome'
+import { SettingsScreenChrome, settingsGround } from './SettingsScreenChrome'
 
-const diagnosticsScreen = style(column, fill, { backgroundColor: isMacSettings ? 'transparent' : 'var(--color1)' })
+const diagnosticsScreen = style(column, fill, { backgroundColor: settingsGround })
 const recordingLabel = style(fill, { fontSize: 17, lineHeight: '22px', color: systemColor.label })
 
 export function SettingsDiagnosticsScreen() {
@@ -25,15 +25,13 @@ export function SettingsDiagnosticsScreen() {
     ((One.Updates.manifest?.metadata.gitCommit as string | undefined) ?? '').slice(0, 7) ||
     (One.Updates.isEmbeddedLaunch ? 'embedded' : '—')
   const bundleBuiltAt = One.Updates.createdAt?.getTime() ? One.Updates.createdAt.toLocaleString() : '—'
-  const appVersion = One.AppInfo.version ?? '—'
-  const buildNumber = One.AppInfo.build ?? '—'
 
   return (
     <div {...diagnosticsScreen} data-testid="diagnostics-screen">
       <SettingsScreenChrome detailTitle="Diagnostics">
 
           <Section testID="diagnostics-build-section" title="This build">
-            <InfoRow label="App version" value={`${appVersion} (${buildNumber})`} />
+            <InfoRow label="App version" value={appVersionLabel()} />
             <InfoRow label="Bundle source" value={otaRuntime ? `${otaSource}, runtime ${otaRuntime}` : otaSource} />
             <InfoRow label="Update ID" value={otaUpdateId} />
             <InfoRow label="Bundle commit" value={bundleCommit} />

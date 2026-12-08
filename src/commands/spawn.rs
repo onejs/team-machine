@@ -1,13 +1,8 @@
-//! `tm run` launches one configured agent or explicit inline session,
-//! detached.
-//!
-//! Resolves the requested agent definition, launches the hidden `_session` PTY owner as a detached
-//! child whose PTY Team Machine owns (no controlling terminal, no tmux),
-//! receives the wrapper's identity and ready signals, optionally injects
-//! the agent's durable instructions, and prints
-//! the new id. The child outlives this process. A shorthand with no prompt
-//! typed at a terminal attaches instead. Watch a detached session with
-//! `tm show tail` or the terminal lens.
+//! `tm run` launches one configured agent or explicit inline session, detached: resolves the agent
+//! definition, launches the hidden `_session` PTY owner as a detached child (no controlling terminal, no
+//! tmux), receives the wrapper's identity and ready signals, optionally injects the agent's durable
+//! instructions, and prints the new id. the child outlives this process. a shorthand with no prompt typed
+//! at a terminal attaches instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -45,11 +40,9 @@ pub(crate) const FIRST_PROMPT_ACTOR_ENV: &str = "TM_FIRST_PROMPT_ACTOR";
 const MODEL_PERMISSION_ENV: &str = "TM_MODEL_PERMISSION_ATTESTATION";
 const MODEL_PERMISSION_FLOOR_ENV: &str = "TM_MODEL_PERMISSION_FLOOR";
 const AGENT_INSTRUCTIONS_TEXT_ENV: &str = "TM_AGENT_INSTRUCTIONS_TEXT";
-/// The first turn of a detached saved-agent launch given no prompt or task.
 const AGENT_KICKOFF_PROMPT: &str = "Begin: do the job your instructions describe.";
 const CODEX_AGENT_INSTRUCTIONS_MARKER: &str = "[tm agent instructions]\n";
 const REVIEW_SETTINGS_ENV: &str = "TM_REVIEW_SETTINGS";
-/// the runner's `cpu_clamp`, applied by the session wrapper at exec.
 pub(crate) const CPU_CLAMP_ENV: &str = "TM_RUNNER_CPU_CLAMP";
 pub(crate) const LAUNCH_METADATA_ENV_KEYS: &[&str] = &[
     session::ChatControls::ENV,
@@ -73,55 +66,36 @@ pub(crate) const LAUNCH_METADATA_ENV_KEYS: &[&str] = &[
     PROVIDER_ROUTE_ENV,
 ];
 pub(crate) const SESSION_START_TIMEOUT: Duration = Duration::from_secs(10);
-/// How much longer than the HTTP start budget a daemon spawn thread keeps
-/// working after the caller was handed a pending id. A start that only
-/// missed the 10s budget under load finishes instead of being stopped and
-/// double-spawned; a start still wedged at the abandon deadline is stopped.
-/// the wrapper fsyncs its receipt and record inside single startup phases, and
-/// fsync on a builder at load 100 measured p90 1.4s and max 4.8s, so a phase
-/// summing several outran the old 10s grace (20s of silence) and aborted
-/// launches that were only slow (t-mwe2yuw9-1h3h0).
+/// how much longer than the HTTP start budget a daemon spawn thread keeps working after the caller was
+/// handed a pending id: a start that only missed the 10s budget under load finishes instead of being
+/// stopped and double-spawned; one still wedged at the abandon deadline is stopped. the wrapper fsyncs
+/// inside single startup phases and fsync on a loaded builder reached 4.8s, so a phase summing several
+/// outran the old 10s grace and aborted launches that were only slow.
 pub(crate) const SESSION_START_ABANDON_GRACE: Duration = Duration::from_secs(50);
-/// Backstop for a start that keeps printing yet never becomes ready or starts
-/// its first turn. Normal starts are bounded by silence, never by this.
+/// backstop for a start that keeps printing yet never becomes ready or starts its first turn; normal
+/// starts are bounded by silence, never by this.
 pub(crate) const SESSION_START_CEILING: Duration = Duration::from_secs(180);
-/// How long a stopped startup candidate may keep tearing down before its
-/// cleanup reads as unconfirmed.
 const SPAWN_CLEANUP_CONFIRM: Duration = Duration::from_secs(10);
-/// How long a remote launch may go unacknowledged before the caller is handed
-/// its launch token while it keeps waiting.
 const LAUNCH_ACK_NOTICE_AFTER: Duration = Duration::from_secs(10);
-/// exit status of a launch the target proved never started (EX_UNAVAILABLE).
-/// the build dispatcher retries placement on it.
 pub(crate) const EXIT_LAUNCH_NOT_STARTED: i32 = 69;
-/// how often one launch resubmits after its target fenced a spawn that never arrived.
 const MAX_UNREACHED_LAUNCH_RETRIES: u32 = 2;
-/// the lookup a waiting caller makes after its launch-ack deadline expired. the
-/// deadline spends the whole `--timeout`, so a budget of "time remaining" is
-/// zero and the lookup would never run: a command that finished while the
-/// carrier was slow (t-mvnbm3cb-1ubf0) reported 124 with its output unread.
+/// the lookup a waiting caller makes after its launch-ack deadline expired. the deadline spends the whole
+/// `--timeout`, so a "time remaining" budget would be zero and the lookup would never run, reporting 124
+/// for a command that finished while the carrier was slow.
 const LAUNCH_RECONCILE_GRACE: Duration = Duration::from_secs(15);
-/// Client budget for a federated spawn: the daemon's worst-case answer plus
-/// room for the loopback hop, so its reconciled verdict always arrives.
 const REMOTE_SPAWN_CLIENT_TIMEOUT: Duration =
     Duration::from_secs(crate::serve::REMOTE_SPAWN_ANSWER_WORST_CASE.as_secs() + 30);
-/// Client budget for the read-only federated spawn preview. The daemon's own
-/// capability fetch allows 30s for the target, so this leaves room for the
-/// loopback hop on either side.
+/// client budget for the read-only federated spawn preview: the daemon's own capability fetch allows 30s
+/// for the target, so this leaves room for the loopback hop on either side.
 pub(crate) const SPAWN_PREVIEW_TIMEOUT: Duration = Duration::from_secs(45);
-/// Shared client budget for a dry run's machine lookup and automatic placement,
-/// which run before any preview. The preview then has its own
-/// [`SPAWN_PREVIEW_TIMEOUT`]. Publishing the pending caller task happens before
-/// the preview call and is covered by neither budget.
+/// shared client budget for a dry run's machine lookup and automatic placement, which run before the
+/// preview (which has its own [`SPAWN_PREVIEW_TIMEOUT`]). publishing the pending caller task is covered
+/// by neither.
 const DRY_RUN_PRELAUNCH_BUDGET: Duration = Duration::from_secs(45);
-/// How long a harness may stay silent before it draws its first screen.
 pub(crate) const SESSION_FIRST_DRAW_TIMEOUT: Duration = Duration::from_secs(60);
-/// Pty output below this is terminal escapes, not a drawn screen.
 const FIRST_DRAW_BYTES: u64 = 256;
 static SESSION_START_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The HTTP start budget fired but the launch announced a session id and is
-/// still working: the caller must poll the session, not respawn.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionStartPending {
     pub id: String,
@@ -139,8 +113,6 @@ impl std::fmt::Display for SessionStartPending {
 
 impl std::error::Error for SessionStartPending {}
 
-/// accepted preparation has no session identity yet; its durable receipt owns
-/// the result while the HTTP observer stops waiting.
 #[derive(Debug)]
 pub(crate) struct SessionPreparationPending {
     pub token: String,
@@ -158,12 +130,10 @@ impl std::fmt::Display for SessionPreparationPending {
 
 impl std::error::Error for SessionPreparationPending {}
 
-/// Run resolution and launch on a dedicated thread, off Tokio's shared
-/// blocking pool so a launch never queues behind unrelated SQLite/archive work.
-/// The launch must fork before `startup_deadline`; after that every phase is
-/// bounded by its own silence window, so the caller waits for the real outcome.
-/// Capping the whole start at the deadline threw away harnesses that boot
-/// slower than it (Muse needs ~40s to its first turn) while they kept running.
+/// run resolution and launch on a dedicated thread, off Tokio's shared blocking pool so a launch never
+/// queues behind unrelated SQLite/archive work. the launch must fork before `startup_deadline`; after
+/// that every phase is bounded by its own silence window. capping the whole start at the deadline threw
+/// away harnesses that boot slower than it (Muse needs ~40s to its first turn).
 pub(crate) async fn run_session_start<F>(launch: F) -> Result<String>
 where
     F: FnOnce(Instant) -> Result<String> + Send + 'static,
@@ -305,7 +275,6 @@ impl Serialize for LaunchReceiptBody<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
 
-        // an in-flight request may be retried after a daemon update.
         let mut map = serializer.serialize_map(None)?;
         for &field in self.legacy_fields {
             let value = self.fields.get(field).or_else(|| {
@@ -479,10 +448,6 @@ pub(crate) fn spawn_detached_with_deadline(
     spawn_detached_inner(request, startup_budget, announced)
 }
 
-/// Daemon spawn: the HTTP caller stops waiting at `http_deadline` and polls
-/// the announced id, while this thread keeps working until the abandon
-/// deadline. A start that only missed the HTTP budget under load finishes
-/// instead of being stopped and double-spawned.
 pub(crate) fn spawn_detached_with_pending(
     request: &SpawnRequest,
     _http_deadline: Instant,
@@ -495,12 +460,10 @@ pub(crate) fn spawn_detached_with_pending(
     )
 }
 
-/// How many times a daemon launch runs before a revision change is final.
 const CONFIG_REVISION_ATTEMPTS: usize = 3;
 
-/// Daemon spawn of a request it resolved itself: when a configuration write
-/// lands between resolving and launching, resolve the original request again
-/// against the new revision and launch that, instead of refusing a valid spawn.
+/// daemon spawn of a request it resolved itself: when a configuration write lands between resolving and
+/// launching, resolve the original request again against the new revision instead of refusing a valid spawn.
 pub(crate) fn spawn_detached_resolving(
     resolved: SpawnRequest,
     resolve: impl Fn() -> Result<SpawnRequest>,
@@ -533,9 +496,8 @@ pub(super) fn relaunch_on_revision_change<T>(
     launch(&request)
 }
 
-/// Names the step a slow launch waited in. Each `lap` closes the step since the
-/// previous one; the single INFO line logs on drop, so a launch that fails
-/// midway still names the steps it reached (t-mw3xsp5t-16sx0).
+/// names the step a slow launch waited in. each `lap` closes the step since the previous one; the INFO
+/// line logs on drop, so a launch that fails midway still names the steps it reached.
 pub(crate) struct Laps {
     what: &'static str,
     session: Option<String>,
@@ -619,19 +581,16 @@ fn spawn_detached_inner(
         .env
         .get("TM_CONFIG_REVISION")
         .context("detached spawn requires a canonically resolved configuration revision")?;
-    // fail before anything with a side effect (the managed worktree, the
-    // child) if the pinned revision has since been replaced: the child is
-    // launched against this exact revision, and a caller holding the original
-    // request can resolve it again and retry cleanly.
+    // fail before anything with a side effect (the managed worktree, the child) if the pinned revision has
+    // since been replaced: a caller holding the original request can resolve it again and retry cleanly.
     let snapshot =
         crate::config_engine::runtime_snapshot_at_revision(&config_context, config_revision)?;
-    // every launch of a standing agent's identity passes this reservation: it
-    // holds until the new session announces its id, so two launches cannot
-    // both find the identity free.
+    // every launch of a standing agent's identity passes this reservation, held until the new session
+    // announces its id, so two launches cannot both find the identity free.
     let reservation = crate::agent_holder::reserve(request, &snapshot, &config_context)?;
     laps.lap("snapshot_reserve");
-    // task ownership belongs to the repository lane, so refuse a held task
-    // before creating and hydrating a checkout that cannot host this launch.
+    // task ownership belongs to the repository lane: refuse a held task before creating and hydrating a
+    // checkout that cannot host this launch.
     let source_cwd = spawn_cwd(request)?;
     let task_context = resolve_spawn_task(&source_cwd, request.task.as_deref())?;
     let declared = request
@@ -644,9 +603,8 @@ fn spawn_detached_inner(
         !request.lifecycle_managed && !declared && !spawner_detaches_what_it_launches(),
         implicit_spawn_parent(),
     );
-    // Fall back to the ambient session for spawns issued outside the daemon
-    // (triage, canary, activation); the daemon fills `spawner_id` from its
-    // authenticated actor instead, since its own environment is not the
+    // fall back to the ambient session for spawns issued outside the daemon (triage, canary, activation);
+    // the daemon fills `spawner_id` from its authenticated actor, since its own environment is not the
     // caller's.
     let spawner_id = request
         .spawner_id
@@ -720,8 +678,6 @@ fn spawn_detached_inner(
         .and_then(|(reference, _)| {
             snapshot.resolve_permission_set(reference, crate::config_engine::ConfigScope::Global)
         });
-        // the attested set is the model default or, for a launcher holding
-        // less, a set fitted inside it; either must fit the worktree's default.
         let attested =
             snapshot.resolve_permission_set(expected, crate::config_engine::ConfigScope::Global);
         if !actual.zip(attested).is_some_and(|(actual, attested)| {
@@ -740,7 +696,6 @@ fn spawn_detached_inner(
             .map(PathBuf::from)
             .unwrap_or_else(|| cwd.clone()),
     )?;
-    // delivers a shipped hook change to the repo this launch works in.
     if let Err(error) = crate::commands::setup_git::refresh_managed_hooks(&cwd) {
         tracing::warn!(cwd = %cwd.display(), "managed git hook refresh failed: {error:#}");
     }
@@ -789,7 +744,6 @@ fn spawn_detached_inner(
     };
     let mut owner_status_injected = false;
 
-    // ownership can change during preparation; re-read before starting a child.
     let task_context = resolve_spawn_task(&cwd, request.task.as_deref())?;
     refuse_held_spawn_task(task_context.as_ref())?;
     let agent = request
@@ -878,11 +832,9 @@ fn spawn_detached_inner(
     }
     let scope = scope::resolve(&cwd);
     apply_durable_agent_instructions(&mut launch_request.command, &launch_request.env)?;
-    // a standing agent's definition body is its whole context. its configured
-    // startup turn or first incoming message arrives without launcher framing.
     let standing = request.lifecycle_managed;
-    // a shell reads its first turn as a command line, so assignment prose
-    // would execute; it receives the prompt verbatim, like an inline command.
+    // a shell reads its first turn as a command line, so assignment prose would execute: it receives the
+    // prompt verbatim, like an inline command.
     let is_inline_command = launch_takes_verbatim_prompt(
         &launch_request.command,
         launch_request.runner.is_none()
@@ -936,11 +888,9 @@ fn spawn_detached_inner(
         }
         other => other,
     };
-    // an idle start keeps the composed first prompt out of the harness: it is
-    // staged below into the pending-context file next to the brief, and the
-    // wrapper prepends it to the first submitted send exactly once. folding
-    // it into an inline `--print` prompt instead would start a turn at boot,
-    // which is what idle refuses to do.
+    // an idle start keeps the composed first prompt out of the harness: it is staged into the pending-context
+    // file next to the brief, and the wrapper prepends it to the first submitted send exactly once. folding
+    // it into an inline `--print` prompt would start a turn at boot.
     let deferred_prompt = if request.idle {
         intro_to_inject.clone()
     } else {
@@ -951,18 +901,13 @@ fn spawn_detached_inner(
     } else {
         intro_to_inject
     };
-    // an exec stdin payload is staged on the machine that launches: the temp
-    // file the command's shell redirects fd 0 from. staging here (after every
-    // command rewrite, before the wrapper spawns) covers the daemon, direct,
-    // and federated-target launches through one site.
-    // the guard owns the staged payload until the wrapper hands off: any
-    // early exit below (log path, log open, provider or account env, spawn,
-    // session-id wait) removes it, so no failure litters the temp dir.
+    // an exec stdin payload is staged on the machine that launches (the temp file the command's shell
+    // redirects fd 0 from), after every command rewrite and before the wrapper spawns, so one site covers
+    // daemon, direct and federated-target launches. the guard owns it until the wrapper hands off: any early
+    // exit removes it so no failure litters the temp dir.
     let mut staged_stdin = StagedExecStdin(stage_exec_stdin(&mut launch_request)?);
     laps.lap("compose");
     let launch_id = session::new_session_id()?;
-    // a fresh pty launch can reuse the id already reserved for its log.
-    // a native resume may still discover a previous session in the wrapper.
     let embedded = is_embedded_execution(&launch_request.env);
     let session_id = (launch_request.adopt_session_id.is_none()
         && !embedded
@@ -1020,13 +965,10 @@ fn spawn_detached_inner(
     if let Some(target) = crate::worktree_lifecycle::cargo_target_dir_for(&cwd) {
         cmd.env("CARGO_TARGET_DIR", target);
     }
-    // id-reusing relaunches (resume adopts the closed session's id) race the
-    // new wrapper: until it overwrites the record, waiters still see the
-    // previous attempt's terminal state. stamp the launch so readiness waits
-    // can tell a stale exit from this launch failing.
+    // id-reusing relaunches (resume adopts the closed session's id) race the new wrapper: until it
+    // overwrites the record, waiters still see the previous attempt's terminal state. stamp the launch so
+    // readiness waits can tell a stale exit from this launch failing.
     let launched_at_ms = crate::session::now_ms();
-    // a spawn failure returns through the guard, which removes the staged
-    // payload the never-started wrapper cannot unlink.
     let mut child = cmd.spawn().map_err(|error| {
         if error.raw_os_error() == Some(libc::E2BIG) {
             let argv_bytes = cmd.get_args().map(|arg| arg.len() + 1).sum::<usize>();
@@ -1058,9 +1000,6 @@ fn spawn_detached_inner(
     if let Some(reservation) = &reservation {
         reservation.mark(&id)?;
     }
-    // the wrapper has a durable session identity and owns its lifecycle
-    // from here: disarm the guard so the target shell's unlink-after-open
-    // is the one that removes the payload.
     staged_stdin.handoff();
     let (mut intro_to_inject, mut deferred_prompt) = (intro_to_inject, deferred_prompt);
     if !owner_status_injected
@@ -1083,20 +1022,17 @@ fn spawn_detached_inner(
     {
         let _ = crate::owner_status::record_delivered_digest(&id, &snap.digest);
     }
-    // Claim the tree this launch actually runs in, not only the one a
-    // `--worktree` request has just created. A relaunch (`tm session resume`,
-    // `tm session respawn`, `tm session handoff`) inherits the record's own cwd, so the managed
-    // path is not in the env even though that cwd *is* a managed worktree:
-    // without this the resumed worker ran unlocked in a tree the sweep and
-    // `tm git worktree prune` are free to reap under it. `attach_session` is a
-    // no-op for a path that is not a managed worktree.
+    // claim the tree this launch actually runs in, not only one a `--worktree` request just created. a
+    // relaunch (`resume`, `respawn`, `handoff`) inherits the record's own cwd, so the managed path is not in
+    // the env even though that cwd is a managed worktree: without this the resumed worker ran unlocked in a
+    // tree the sweep can reap under it. `attach_session` is a no-op for a path that is not managed.
     let managed_path = launch_request
         .env
         .get("TM_MANAGED_WORKTREE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.clone());
-    // a failed attach leaves a running writer no sweep or sibling exit can see,
-    // so the tree is reapable under it. keep the error for the stop below.
+    // a failed attach leaves a running writer no sweep or sibling exit can see, so the tree is reapable
+    // under it: keep the error for the stop below.
     let attach_result = launch_request.attach_worktree(&managed_path, &id, predecessor.as_deref());
     if let Some(guard) = execution_guard.as_mut() {
         guard.disarm();
@@ -1104,8 +1040,6 @@ fn spawn_detached_inner(
     laps.lap("attach");
     finalize_spawn_stderr_path(&scope, &stderr_path, &id);
     if let Some(brief) = launch_request.kept_brief.as_ref().or(brief.as_ref()) {
-        // a failed write only costs a later respawn its brief, and that
-        // respawn says so; it is no reason to fail a started session.
         let _ = paths::launch_brief_path(&id).and_then(|path| {
             OpenOptions::new()
                 .create(true)
@@ -1117,9 +1051,8 @@ fn spawn_detached_inner(
                 .with_context(|| format!("write launch brief {}", path.display()))
         });
     }
-    // from this point the wrapper has a durable session identity and owns its
-    // own lifecycle. keep only a waiter in the daemon so every exit status is
-    // consumed, including failures in task claim or first-prompt delivery.
+    // from here the wrapper has a durable session identity and owns its lifecycle: keep only a waiter in
+    // the daemon so every exit status is consumed, including failures in task claim or first-prompt delivery.
     crate::reaper::reap_detached(child);
     if let Err(error) = attach_result {
         let cause = format!("attach to {}: {error:#}", managed_path.display());
@@ -1135,8 +1068,7 @@ fn spawn_detached_inner(
         && let Err(error) = write_pending_context(&id, deferred)
     {
         let cause = format!("write pending context: {error:#}");
-        // without its pending context an idle start is a blank session that
-        // claims a brief: stop it rather than leave it running context-free.
+        // without its pending context an idle start is a blank session that claims a brief: stop it.
         return Err(error).with_context(|| {
             format!(
                 "write pending context for idle session {id}; {}",
@@ -1191,14 +1123,12 @@ fn spawn_detached_inner(
         }
 
         laps.lap("claim");
-        // the first-prompt owner outlives daemon restarts. save its input before
-        // returning the id, then launch it in its own process group.
         let skip_delivery = intro_to_inject.is_none()
             && (is_inline_command
                 || launch_request.inline_mode == Some(crate::config_engine::RunnerMode::Terminal));
         if !skip_delivery {
-            // staged after the claim above, so carrying it means the claim was
-            // made and the delivery worker must undo it on startup failure.
+            // staged after the claim above, so carrying it means the claim was made and the delivery worker must
+            // undo it on startup failure.
             let delivery = SpawnDelivery {
                 id: id.clone(),
                 prompt: intro_to_inject,
@@ -1264,9 +1194,8 @@ fn spawn_detached_inner(
             *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.clone());
             crate::serve::launch_executor::announce(&id);
         } else {
-            // internal callers such as respawn, resume, handoff and activation
-            // still receive the old ready-to-work contract. only /api/spawn opts
-            // into an id before the first turn.
+            // internal callers (respawn, resume, handoff, activation) keep the ready-to-work contract; only
+            // /api/spawn opts into an id before the first turn.
             wait_for_initial_delivery_since(&id, launched_at_ms)?;
             laps.lap("initial_delivery_wait");
         }
@@ -1277,9 +1206,8 @@ fn spawn_detached_inner(
         if !claim_failed {
             return Err(error);
         }
-        // a detached caller can leave before task handoff or the initial
-        // delivery wait fails. retain that error before cleanup for every
-        // failure, which otherwise records only an unexplained internal stop.
+        // a detached caller can leave before task handoff or the initial delivery wait fails: retain that
+        // error before cleanup, which otherwise records only an unexplained internal stop.
         let outcome = Some(
             record_spawn_startup_failure(&id, &format!("startup aborted: {error:#}")).map(|_| ()),
         );
@@ -1289,7 +1217,6 @@ fn spawn_detached_inner(
             &actor,
             Some(crate::events::ActionCause::ORIGIN_INTERNAL_STOP),
         );
-        // only emit the final notice once the startup failure is durable and the candidate has stopped.
         let completion = if matches!(outcome, Some(Ok(()))) && cleanup.is_ok() {
             Some(complete_spawn_startup_failure(&id))
         } else {
@@ -1301,11 +1228,9 @@ fn spawn_detached_inner(
         );
         return Err(error).with_context(|| format!("spawned session {id} failed to start"));
     }
-    // stamp the spawner's durable lead mark while the outcome is known. when
-    // the child runs on another machine this daemon holds no child record, so
-    // without the mark idle maintenance reads a remote-only lead as a plain
-    // worker. best-effort and idempotent: a parent this machine does not hold
-    // is skipped, and marking never fails the launch.
+    // stamp the spawner's durable lead mark while the outcome is known: when the child runs on another
+    // machine this daemon holds no child record, so idle maintenance would read a remote-only lead as a
+    // plain worker. best-effort and idempotent; marking never fails the launch.
     if let Some(parent) = parent_id.as_deref() {
         crate::session::mark_worker_launched(parent);
     }
@@ -1314,8 +1239,6 @@ fn spawn_detached_inner(
 }
 
 pub(crate) fn wait_for_initial_delivery(id: &str) -> Result<()> {
-    // the executor can observe a short inline command after it has ended.
-    // use that command's launch, not the later time this wait was entered.
     let record = session::load_record(id)?;
     let launched_at_ms = if !record.harness.has_conversation_turns() {
         record.started_at_ms
@@ -1333,18 +1256,13 @@ pub(crate) fn initial_delivery_pending(id: &str) -> Result<bool> {
     })
 }
 
-/// readiness after a launch that stamped `launched_at_ms`: an `Exited` record
-/// older than the launch is the previous attempt's terminal state (resume
-/// reuses the closed session's id), not this launch failing.
+/// readiness after a launch that stamped `launched_at_ms`: an `Exited` record older than the launch is
+/// the previous attempt's terminal state (resume reuses the closed session's id), not this launch failing.
 ///
-/// the delivery worker stages its file before the id is returned, so when one
-/// owns this launch its outcome is the answer: it waits for readiness, injects
-/// the prompt, and records any failure on the record. waiting for an idle
-/// composer here as well raced it: once the prompt landed the agent was busy,
-/// the composer never read ready again, and a working agent was reported as
-/// "did not become ready; its prompt was not delivered" (r83928, t-mv3f5da1).
-/// only a launch without a worker (inline command, bare terminal) waits for
-/// readiness itself.
+/// the delivery worker stages its file before the id is returned, so when one owns this launch its
+/// outcome is the answer: it waits for readiness, injects the prompt and records any failure. waiting for
+/// an idle composer here as well raced it (a working agent was reported as "did not become ready"). only
+/// a launch without a worker (inline command, bare terminal) waits for readiness itself.
 pub(crate) fn wait_for_initial_delivery_since(id: &str, launched_at_ms: u64) -> Result<()> {
     if !initial_delivery_pending(id)? {
         let record = wait_for_startup_since(id, SESSION_START_TIMEOUT, launched_at_ms, true)?;
@@ -1354,12 +1272,10 @@ pub(crate) fn wait_for_initial_delivery_since(id: &str, launched_at_ms: u64) -> 
     }
     let started = Instant::now();
     loop {
-        // the worker records its outcome strictly before it releases its
-        // file, so the ownership read must come first: loading the record and
-        // then observing the release can report a clean start from a record
-        // sampled before the failure landed (linux ci returned Ok for a
-        // refused prompt exactly this way). every outcome below reads from a
-        // record loaded after the ownership it answers.
+        // the worker records its outcome strictly before it releases its file, so the ownership read must
+        // come first: loading the record and then observing the release can report a clean start from a record
+        // sampled before the failure landed. every outcome below reads from a record loaded after the ownership
+        // it answers.
         let pending = initial_delivery_pending(id)?;
         let record = session::load_record(id);
         if pending {
@@ -1385,9 +1301,8 @@ pub(crate) fn wait_for_initial_delivery_since(id: &str, launched_at_ms: u64) -> 
             }
             return Ok(());
         }
-        // the worker bounds its own readiness by the same ceiling and then
-        // confirms the submission; this outlasts it and only catches a worker
-        // that died without recording an outcome.
+        // the worker bounds its own readiness by the same ceiling and then confirms the submission; this
+        // outlasts it and only catches a worker that died without recording an outcome.
         let ceiling = SESSION_START_CEILING + 2 * SESSION_START_TIMEOUT;
         if started.elapsed() > ceiling {
             bail!(
@@ -1427,11 +1342,9 @@ fn first_turn_exit_error(record: &crate::session::SessionRecord) -> anyhow::Erro
     )
 }
 
-/// who ended a session that never started a turn, and whether its first
-/// prompt was ever delivered. a bare exit code plus the startup banner
-/// cannot tell a provider failure from a stop with an undelivered prompt:
-/// two contributor workers were stopped idle with no send ever recorded,
-/// and every surface reported only exit 1 and the banner (t-mvs5wus9-uxm0).
+/// who ended a session that never started a turn, and whether its first prompt was ever delivered: a
+/// bare exit code plus the startup banner cannot tell a provider failure from a stop with an undelivered
+/// prompt.
 fn pre_turn_exit_receipt(record: &crate::session::SessionRecord) -> Option<String> {
     let termination = crate::events::read_termination_attribution(&record.events_path).ok()??;
     let ending = match termination.action {
@@ -1478,19 +1391,16 @@ struct SpawnDelivery {
     prompt: Option<String>,
     #[serde(default)]
     actor: Option<crate::events::ActionActor>,
-    // 0 = unstamped (staged by a binary predating the launch gate): the
-    // readiness wait falls back to bailing on any terminal record.
+    // 0 = unstamped (staged by a binary predating the launch gate): the readiness wait bails on any
+    // terminal record.
     #[serde(default)]
     launched_at_ms: u64,
-    // the --task claim this launch made for `id`, staged after the claim so a
-    // delivery file carrying it means the claim was made. a startup failure
-    // releases it while it is still ours (t-mvsxjecb-1vl40).
+    // the `--task` claim this launch made for `id`, staged after the claim so a delivery file carrying it
+    // means the claim was made. a startup failure releases it while it is still ours.
     #[serde(default)]
     task: Option<SpawnTaskClaim>,
 }
 
-/// A task claim one spawn launch made and its delivery worker must undo when
-/// the session fails before its first prompt.
 #[derive(Serialize, Deserialize, Clone)]
 struct SpawnTaskClaim {
     dir: PathBuf,
@@ -1516,16 +1426,11 @@ pub(crate) fn run_spawn_delivery(id: &str, file: &Path) -> Result<i32> {
         if delivery.id != id {
             bail!("spawn delivery file names a different session");
         }
-        // captured only for this session's own file: a foreign claim is never
-        // ours to release.
         staged_task = delivery.task.clone();
-        // a raw command that already finished cleanly is a launched command
-        // with its own exit status, not a start that failed before readiness.
         let record =
             wait_for_startup_since(id, SESSION_START_TIMEOUT, delivery.launched_at_ms, true)?;
         ready = Some(record.clone());
         if let Some(prompt) = delivery.prompt {
-            // terminal scripts execute their argv; a launch brief is not stdin.
             if shell_script_runs_from_argv(&record) {
                 record_undelivered_first_prompt(
                     &record,
@@ -1534,14 +1439,10 @@ pub(crate) fn run_spawn_delivery(id: &str, file: &Path) -> Result<i32> {
                 return Ok(());
             }
             if record.harness == crate::harness::Harness::Shell {
-                // shells refuse chat at sender and listener; their first prompt
-                // arrives as terminal input in one lossless request: the
-                // wrapper holds the slave non-canonical across the write so
-                // long lines survive the tty canonical limit, and a failed
-                // write errors instead of parking a half-submitted line. no
-                // turn to confirm: a shell child reads plain text, and
-                // readiness (a prompt or a completed line) already proved it
-                // is past its initializer.
+                // shells refuse chat at sender and listener; their first prompt arrives as terminal input in one
+                // lossless request: the wrapper holds the slave non-canonical across the write so long lines survive the
+                // tty canonical limit, and a failed write errors instead of parking a half-submitted line. no turn to
+                // confirm: readiness already proved a shell child is past its initializer.
                 let socket = session::live_socket_path(id)?;
                 crate::control::submit_shell_first_prompt(&socket, &prompt, None)
                     .with_context(|| format!("inject first prompt into {id}"))?;
@@ -1550,9 +1451,8 @@ pub(crate) fn run_spawn_delivery(id: &str, file: &Path) -> Result<i32> {
             } else {
                 let transport = crate::control::delivery_transport(&record)?;
                 let injected_at_ms = crate::events::now_ms();
-                // the launch resolver recorded the author before detaching.
-                // old pending deliveries have no author evidence; retain that
-                // uncertainty instead of claiming the delivery worker's user.
+                // the launch resolver recorded the author before detaching; old pending deliveries have no author
+                // evidence, so retain that uncertainty instead of claiming the delivery worker's user.
                 let actor = delivery.actor.unwrap_or_else(|| {
                     crate::events::ActionActor::external("unattributed_spawn_prompt", None)
                 });
@@ -1577,8 +1477,6 @@ pub(crate) fn run_spawn_delivery(id: &str, file: &Path) -> Result<i32> {
                     Some(actor),
                 )
                 .or_else(|error| {
-                    // a failed send confirmation does not undo a first prompt
-                    // the harness already received and started executing.
                     if crate::events::turn_progress_or_user_message_seen_since(
                         &record.events_path,
                         record.harness,
@@ -1604,8 +1502,8 @@ pub(crate) fn run_spawn_delivery(id: &str, file: &Path) -> Result<i32> {
         }
         Ok::<_, anyhow::Error>(())
     })();
-    // the staged file marks this worker as the outcome's owner until the
-    // failure is recorded, so command readers never report the bare exit
+    // the staged file marks this worker as the outcome's owner until the failure is recorded, so command
+    // readers never report the bare exit.
     let recorded = result.as_ref().err().map(|error| {
         record_delivery_error(
             id,
@@ -1632,11 +1530,9 @@ fn record_delivery_error(
             record_undelivered_first_prompt(record, error)
         }
         _ => {
-            // a conversation session that finished on its own before delivery
-            // confirmed keeps its own terminal state. stamping a startup abort
-            // over it presents a finished session as one that never started a
-            // turn, beside its own finish (r59103). the prompt outcome stays a
-            // separate note that never touches the session's exit.
+            // a conversation session that finished on its own before delivery confirmed keeps its own terminal
+            // state: stamping a startup abort over it presents a finished session as one that never started a turn.
+            // the prompt outcome stays a separate note that never touches the session's exit.
             if let Ok(record) = session::load_record(id)
                 && record.finished_at_ms.is_some()
             {
@@ -1665,7 +1561,6 @@ fn command_has_final_outcome(record: &SessionRecord, launched_at_ms: u64) -> boo
     if !completed {
         return false;
     }
-    // unrecognized commands can still emit an explicit provider failure.
     let tail = crate::pty::read_attempt_pty_tail_stripped(
         &record.pty_log_path,
         record.pty_attempt_start_offset,
@@ -1679,14 +1574,11 @@ fn command_has_final_outcome(record: &SessionRecord, launched_at_ms: u64) -> boo
     .is_none()
 }
 
-/// A command without conversation turns (a raw shell or script) does its work
-/// from its own argv, and its exit code is its outcome. When it started and has
-/// already ended by the time its first prompt is injected, the injection fails
-/// against a closed control socket: that is a separate prompt outcome, never a
-/// failed start that would overwrite the command's own exit. The wrapper drops
-/// the injection while it tears down, a moment before its socket goes away, so
-/// this waits for that with uncached probes instead of reading a socket that
-/// was live a moment ago as a command still running.
+/// a command without conversation turns (raw shell or script) does its work from its own argv, and its
+/// exit code is its outcome. when it already ended by the time its first prompt is injected, the injection
+/// fails against a closed control socket: a separate prompt outcome, never a failed start that would
+/// overwrite the command's exit. the wrapper drops the injection a moment before its socket goes away, so
+/// this waits with uncached probes instead of reading a just-live socket as a command still running.
 fn command_finished_before_prompt(ready: &SessionRecord) -> bool {
     if ready.harness.has_conversation_turns() {
         return false;
@@ -1734,26 +1626,21 @@ fn record_spawn_delivery_failure(
     staged_task: Option<&SpawnTaskClaim>,
     error: &str,
 ) -> Result<()> {
-    // readiness failures already carry the startup output
     let diagnostic = startup_diagnostic(id)
         .filter(|_| !error.contains("startup output:"))
         .map(|output| format!("\nstartup output:\n{output}"))
         .unwrap_or_default();
     let reason = format!("startup aborted: {error}{diagnostic}");
     let record = record_spawn_startup_failure(id, &reason)?;
-    // a launch that died at the harness's own sign-in error marks its account,
-    // so placement stops choosing it before the next probe
     if let Some(account) = record.launch_account.as_ref()
         && let Some((status, line)) = crate::pty::classify_launch_account_health(&reason)
     {
         crate::accounts::record_launch_output_health(account, status, line);
     }
-    // this session never received its first prompt, so the --task claim its
-    // launch made would pin the task until the liveness sweep. release it
-    // while it is still ours so a replacement can claim it at once
-    // (t-mvsxjecb-1vl40). conditional on the holder, so a claim that already
-    // moved on is untouched. a failed release must not prevent the stop or
-    // the completion below; it surfaces at the end instead.
+    // this session never received its first prompt, so the `--task` claim its launch made would pin the task
+    // until the liveness sweep: release it while it is still ours so a replacement can claim it at once.
+    // conditional on the holder, so a claim that already moved on is untouched. a failed release must not
+    // prevent the stop or the completion below; it surfaces at the end.
     let release_error = staged_task.and_then(|task| {
         crate::tasks::release_if_claimed_by(&task.dir, &task.id, id)
             .err()
@@ -1778,9 +1665,9 @@ fn record_spawn_delivery_failure(
         &actor,
         Some(&reason),
     );
-    // the failure record precedes cleanup, but a failed stop leaves a possible
-    // working session. keep its prompt gate and delivery owner until cleanup
-    // is confirmed, and do not send a final failure notice that invites a retry.
+    // the failure record precedes cleanup, but a failed stop leaves a possible working session: keep its
+    // prompt gate and delivery owner until cleanup is confirmed, and send no final failure notice that
+    // invites a retry.
     stop.with_context(|| format!("session {id} startup cleanup unconfirmed; do not relaunch"))?;
     complete_spawn_startup_failure(id)?;
     action.context("record failed spawn result")?;
@@ -1790,11 +1677,10 @@ fn record_spawn_delivery_failure(
     Ok(())
 }
 
-/// stops a launch that cannot continue and says only what was confirmed. a
-/// stop that errors before signaling, or a wrapper still live afterwards, leaves
-/// a running session, so the text names it and tells the caller not to relaunch.
-/// the cause is recorded as the startup failure first, so the wrapper's exit
-/// finalization keeps it instead of archiving an unexplained stop.
+/// stops a launch that cannot continue and says only what was confirmed. a stop that errors before
+/// signaling, or a wrapper still live afterwards, leaves a running session, so the text names it and says
+/// not to relaunch. the cause is recorded as the startup failure first, so the wrapper's exit finalization
+/// keeps it.
 fn abort_started_launch(id: &str, cause: &str) -> String {
     let recorded = record_spawn_startup_failure(id, &format!("startup aborted: {cause}"));
     let actor = crate::events::ActionActor::current_or_local();
@@ -1817,13 +1703,11 @@ fn abort_started_launch(id: &str, cause: &str) -> String {
 
 fn complete_spawn_startup_failure(id: &str) -> Result<()> {
     ensure_spawn_cleanup_complete(id)?;
-    // a failed same-id resume leaves the original conversation stopped, not
-    // finished: a finish mark would make it unresumable by an agent and
-    // unregister the slug it still owns.
+    // a failed same-id resume leaves the original conversation stopped, not finished: a finish mark would
+    // make it unresumable by an agent and unregister the slug it still owns.
     if session::has_prior_launch(id)? {
         return session::clear_startup_prompt(id).context("clear failed spawn prompt gate");
     }
-    // the finish sweep can retry notices from this mark independently of us.
     let record = session::mutate_record(id, |record| {
         record
             .finished_at_ms
@@ -1846,16 +1730,15 @@ fn complete_spawn_startup_failure(id: &str) -> Result<()> {
 
 fn ensure_spawn_cleanup_complete(id: &str) -> Result<()> {
     let unconfirmed = || format!("session {id} startup cleanup unconfirmed; do not relaunch");
-    // stop returns once the leader is gone; its wrapper files the exit about a
-    // second later. one check straight after the stop read that teardown as a
-    // live session, so the completion mark, the spawner's final notice and the
-    // launch receipt's failure were all skipped (p106167).
+    // stop returns once the leader is gone; its wrapper files the exit about a second later. checking
+    // straight after the stop read that teardown as a live session and skipped the completion mark, the
+    // spawner's final notice and the launch receipt's failure.
     let deadline = Instant::now() + SPAWN_CLEANUP_CONFIRM;
     loop {
         let record = session::load_record_readonly(id).with_context(unconfirmed)?;
-        // stop can accept a young socketless record or observe a closed socket
-        // before its processes end. check the known pids as well as session
-        // ownership: unreadable identity of a live recorded pid is not absence.
+        // stop can accept a young socketless record or observe a closed socket before its processes end:
+        // check the known pids as well as session ownership, since an unreadable identity of a live recorded
+        // pid is not absence.
         let live = session::is_record_live_fresh(&record)
             || session::pid_is_live(record.pid)
             || record.wrapper_pid.is_some_and(session::pid_is_live)
@@ -1871,9 +1754,8 @@ fn ensure_spawn_cleanup_complete(id: &str) -> Result<()> {
     }
 }
 
-/// launch a worker in its own session so it outlives the daemon. the daemon
-/// still owns its exit status: an unwaited child stays a zombie for the
-/// daemon's whole life.
+/// launch a worker in its own session so it outlives the daemon. the daemon still owns its exit status:
+/// an unwaited child stays a zombie for the daemon's whole life.
 fn start_independent_worker(
     worker: &mut Command,
 ) -> io::Result<(u32, std::thread::JoinHandle<()>)> {
@@ -1900,9 +1782,8 @@ fn resolve_spawn_task(cwd: &Path, task_id: Option<&str>) -> Result<Option<SpawnT
     let Some(task_id) = task_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    // the read path: `locate_for_cwd` reconciles every ref of the lane first, and
-    // a fresh launch process has no parsed-object cache, so on a large checkout
-    // that held a launch silent for minutes (t-mvhlmmwt-1kjg0). the claim
+    // the read path: `locate_for_cwd` reconciles every ref of the lane first, and a fresh launch process
+    // has no parsed-object cache, so on a large checkout that held a launch silent for minutes. the claim
     // below is published under the writer lock either way.
     let (dir, resolved_id) = crate::tasks::locate_for_read(cwd, task_id)
         .with_context(|| format!("resolve task `{task_id}` for spawn cwd {}", cwd.display()))?;
@@ -1911,10 +1792,9 @@ fn resolve_spawn_task(cwd: &Path, task_id: Option<&str>) -> Result<Option<SpawnT
     Ok(Some(SpawnTaskContext { dir, record }))
 }
 
-// the handoff repeats the holder check under the task writer lock. the local
-// record can predate the holder's release (lane mirrors refresh on a
-// minute-scale interval), so a refusal is confirmed against origin first: a
-// stale observation must never turn a released task into a 422.
+// the handoff repeats the holder check under the task writer lock. the local record can predate the
+// holder's release (lane mirrors refresh on a minute-scale interval), so a refusal is confirmed against
+// origin first: a stale observation must never turn a released task into a 422.
 fn refuse_held_spawn_task(task: Option<&SpawnTaskContext>) -> Result<()> {
     let Some(task) = task else {
         return Ok(());
@@ -1932,9 +1812,8 @@ fn refuse_held_spawn_task(task: Option<&SpawnTaskContext>) -> Result<()> {
     Ok(())
 }
 
-/// Who to name in the first prompt's assignment frame: the parent session when
-/// this worker was adopted into a tree, else the session that issued the
-/// spawn, else the human operator at a terminal.
+/// who to name in the first prompt's assignment frame: the parent session when this worker was adopted
+/// into a tree, else the session that issued the spawn, else the human operator.
 fn spawner_label(parent_id: Option<&str>, spawner_id: Option<&str>) -> String {
     let id = parent_id
         .filter(|id| !id.is_empty())
@@ -1951,11 +1830,9 @@ fn spawner_label(parent_id: Option<&str>, spawner_id: Option<&str>) -> String {
     }
 }
 
-/// the task the spawner can see, for publication before a peer preview or
-/// carrying its record with a remote spawn. reads
-/// the spawn cwd's lanes first, then the spawner's own shell lanes; `None`
-/// when the spawner cannot see the task either, leaving the peer to resolve
-/// it in its own lane (peer-only tasks keep working).
+/// the task the spawner can see, for publication before a peer preview or carrying its record with a
+/// remote spawn: the spawn cwd's lanes first, then the spawner's own shell lanes. `None` when the spawner
+/// cannot see it either, leaving the peer to resolve it in its own lane.
 fn spawner_visible_task(cwd: &Path, task_id: &str) -> Option<SpawnTaskContext> {
     let mut dirs = crate::tasks::cached_lookup_dirs_for_cwd(cwd);
     if let Ok(here) = std::env::current_dir() {
@@ -1976,20 +1853,18 @@ fn spawner_visible_task(cwd: &Path, task_id: &str) -> Option<SpawnTaskContext> {
     None
 }
 
-/// Make the task for a federated spawn visible in this machine's lane. When
-/// the lane already holds the task, that record wins; otherwise the spawner's
-/// copy (carried in the spawn) is written through the normal record path, so
-/// the claim below and later `task show` work, and lane sync pushes the ref.
+/// make the task for a federated spawn visible in this machine's lane. when the lane already holds the
+/// task, that record wins; otherwise the spawner's copy is written through the normal record path so the
+/// claim below and later `task show` work.
 pub(crate) fn ensure_spawn_task_visible(cwd: &Path, task_id: &str, record_str: &str) -> Result<()> {
     let task_id = task_id.trim();
     if task_id.is_empty() {
         return Ok(());
     }
-    // local knowledge only: reconciling the lane or fetching an absent task
-    // here ran before the launch could start, and the carried record is the
-    // spawner's own copy of what a fetch would find.
-    // the lanes the next `resolve_spawn_task` searches count too: a configured
-    // project that already holds the id would otherwise gain a second copy here.
+    // local knowledge only: reconciling the lane or fetching an absent task here ran before the launch
+    // could start, and the carried record is the spawner's own copy of what a fetch would find. the lanes
+    // the next `resolve_spawn_task` searches count too, or a configured project already holding the id
+    // would gain a second copy.
     if crate::tasks::held_in_known_lanes(cwd, task_id)? {
         return Ok(());
     }
@@ -2002,17 +1877,16 @@ pub(crate) fn ensure_spawn_task_visible(cwd: &Path, task_id: &str, record_str: &
     Ok(())
 }
 
-/// True when the first turn must arrive as typed, with no assignment framing:
-/// a runner-less inline command, or any shell (it would execute the prose).
+/// true when the first turn must arrive as typed, with no assignment framing: a runner-less inline
+/// command, or any shell (it would execute the prose).
 fn launch_takes_verbatim_prompt(command: &[String], runnerless: bool) -> bool {
     runnerless || crate::harness::Harness::detect(command) == crate::harness::Harness::Shell
 }
 
-/// a waited runnerless inline command captures its pty output verbatim: the
-/// kernel's ONLCR translation duplicates carriage returns under concurrent
-/// load, and only a translation-free capture is byte-exact (t-mv8o8s6w-21ut0).
-/// interactive shells (`tm run`) never wait, so they keep cooked output for
-/// attached display; agent runs always resolve a runner, agent, or group.
+/// a waited runnerless inline command captures its pty output verbatim: the kernel's ONLCR translation
+/// duplicates carriage returns under concurrent load, and only a translation-free capture is byte-exact.
+/// interactive shells (`tm run`) never wait and keep cooked output; agent runs always resolve a runner,
+/// agent or group.
 pub(crate) fn raw_pty_output_for(request: &SpawnRequest) -> bool {
     request.wait
         && request.who.is_empty()
@@ -2064,7 +1938,6 @@ pub(crate) fn recorded_lane_task(record: &session::SessionRecord) -> Option<Stri
         .launch_receipt
         .as_ref()
         .and_then(|receipt| receipt.lane_task.clone())
-        // a per-session inbox override routes notices without assigning the lane.
         .or_else(|| crate::delivery::agent_inbox(record).ok().flatten()?.task)
         .or_else(|| {
             crate::task_slots::lane_for_launch(
@@ -2259,17 +2132,13 @@ fn apply_durable_agent_instructions(
     Ok(())
 }
 
-/// the role file a harness auto-loads from a state workspace, and the sidecar
-/// recording the bytes Team Machine wrote there.
 const STATE_WORKSPACE_ROLE_FILE: &str = "AGENTS.md";
 const STATE_WORKSPACE_ROLE_MARKER: &str = "AGENTS.md.team-machine";
 
-/// agy has no system-prompt flag and reads its role from the state workspace;
-/// every other harness receives the role through the launch. A role file an
-/// earlier agy launch wrote is therefore loaded as a second, older role after
-/// a runner change. Retire exactly the bytes this launch would have written
-/// (or the bytes the sidecar records), and leave every other file alone: a
-/// hand-written workspace instruction stays where its author put it.
+/// agy has no system-prompt flag and reads its role from the state workspace; every other harness gets
+/// the role through the launch, so a role file an earlier agy launch wrote would load as a second, older role
+/// after a runner change. retire exactly the bytes this launch would have written (or the bytes the
+/// sidecar records) and leave every other file alone: a hand-written instruction stays where its author put it.
 fn sync_state_workspace_role(
     workspace: &Path,
     role: &str,
@@ -2348,10 +2217,9 @@ fn sync_state_workspace_role(
     Ok(())
 }
 
-/// Dispatch a spawn request through the daemon so local workers always inherit
-/// its clean launch environment instead of the caller's shell, SSH, or sandbox
-/// context. Remote spawns route through the same daemon's federation path.
-/// Returns the new session id without writing to stdout.
+/// dispatch a spawn request through the daemon so local workers inherit its clean launch environment
+/// instead of the caller's shell, SSH or sandbox context. remote spawns route through the same daemon's
+/// federation path. returns the new session id without writing to stdout.
 pub fn spawn_one(request: &SpawnRequest) -> Result<String> {
     spawn_one_until(
         request,
@@ -2359,9 +2227,8 @@ pub fn spawn_one(request: &SpawnRequest) -> Result<String> {
     )
 }
 
-/// `deadline` is the caller's own bound on the whole launch, including a wait
-/// for a restarting daemon. The request's `wait_timeout` only bounds one
-/// acknowledgement, so a retry after the restart gets a fresh one.
+/// `deadline` is the caller's own bound on the whole launch, including a wait for a restarting daemon;
+/// the request's `wait_timeout` only bounds one acknowledgement, so a retry after the restart gets a fresh one.
 fn spawn_one_until(request: &SpawnRequest, deadline: Option<Duration>) -> Result<String> {
     let started = Instant::now();
     let mut request = request.clone();
@@ -2394,8 +2261,6 @@ fn spawn_one_on_daemon(request: &SpawnRequest) -> Result<String> {
     }
 }
 
-/// a waiting exec to a peer the fleet view lists offline refuses up front: the
-/// launch would only time out and leave an unconfirmed token to settle.
 fn refuse_offline_exec_peer(request: &SpawnRequest, started: Instant) -> Result<()> {
     let Some(machine) = request.machine.as_deref() else {
         return Ok(());
@@ -2416,9 +2281,8 @@ fn refuse_offline_exec_peer(request: &SpawnRequest, started: Instant) -> Result<
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    // a peer whose link dropped within the last minute, or every peer of a
-    // coordinator that just restarted, is reconnecting; the coordinator waits
-    // for it itself in that window.
+    // a peer whose link dropped within the last minute, or every peer of a coordinator that just
+    // restarted, is reconnecting; the coordinator waits for it itself in that window.
     let coordinator_settled = || -> Result<bool> {
         let timeout = prelaunch_budget(request, started, "machine liveness")?;
         Ok(match timeout {
@@ -2452,18 +2316,14 @@ fn is_local_machine(reference: &str) -> bool {
     })
 }
 
-/// A brief an operator piped or redirected into a launch that never reads it.
+/// a brief an operator piped or redirected into a launch that never reads it. `tm run` takes its first
+/// prompt from `--prompt`/`--task`, so bytes waiting on stdin are a task nobody receives. returns a
+/// one-line preview of what is waiting for the refusal to quote (empty for a pipe, which cannot be
+/// peeked).
 ///
-/// `tm run` takes its first prompt from `--prompt`/`--task`, so bytes waiting on
-/// stdin are a task nobody receives: the harness boots to an empty input and the
-/// worker idles there until someone notices. Returns a one-line preview of what
-/// is waiting so the refusal can quote it back (empty for a pipe, which cannot
-/// be peeked).
-///
-/// Only data that is already there counts. A terminal, `/dev/null`, and the
-/// empty pipe a harness hands its children all read as nothing waiting, so an
-/// ordinary scripted launch is untouched. Nothing is consumed: the stdin a
-/// `while read` spawn loop shares with `tm run` still holds its next lines.
+/// only data already there counts: a terminal, `/dev/null` and the empty pipe a harness hands its
+/// children read as nothing waiting. nothing is consumed, so the stdin a `while read` spawn loop shares
+/// with `tm run` keeps its next lines.
 #[cfg(unix)]
 fn waiting_stdin_preview(fd: std::os::fd::BorrowedFd<'_>) -> Option<String> {
     use std::os::fd::AsRawFd;
@@ -2478,8 +2338,6 @@ fn waiting_stdin_preview(fd: std::os::fd::BorrowedFd<'_>) -> Option<String> {
     }
     let info = unsafe { info.assume_init() };
     match info.st_mode & libc::S_IFMT {
-        // `tm run < brief.md`: everything past the current offset is unread,
-        // and pread leaves that offset where it is.
         libc::S_IFREG => {
             let offset = unsafe { libc::lseek(raw, 0, libc::SEEK_CUR) };
             if offset < 0 || offset >= info.st_size {
@@ -2492,9 +2350,9 @@ fn waiting_stdin_preview(fd: std::os::fd::BorrowedFd<'_>) -> Option<String> {
                 &buffer[..read.max(0) as usize],
             )))
         }
-        // `cat brief.md | tm run`: a writer that has not written yet looks the
-        // same as one that never will, so give the pipe a moment and treat
-        // silence as nothing waiting. POLLIN is also set at end of file, so the
+        // `cat brief.md
+        // tm run`: a writer that has not written yet looks the same as one that never will, so
+        // give the pipe a moment and treat silence as nothing waiting. POLLIN is also set at end of file, so the
         // byte count, not the poll, decides.
         libc::S_IFIFO | libc::S_IFSOCK => {
             let mut poll = libc::pollfd {
@@ -2511,13 +2369,10 @@ fn waiting_stdin_preview(fd: std::os::fd::BorrowedFd<'_>) -> Option<String> {
             }
             Some(String::new())
         }
-        // a character device here is a terminal or /dev/null; neither is a brief.
         _ => None,
     }
 }
 
-/// The first non-empty line of a prompt or brief, short enough to sit on one
-/// line of a refusal or a launch plan.
 fn one_line_preview(text: &str) -> String {
     let line = text
         .lines()
@@ -2537,10 +2392,8 @@ fn waiting_stdin_preview(_fd: std::os::fd::BorrowedFd<'_>) -> Option<String> {
     None
 }
 
-/// Refuse a launch whose brief was piped instead of passed. Silently dropping
-/// it costs a worker its whole task: two Codex sessions once sat on an
-/// untouched boot screen for the better part of an hour because
-/// `tm run <runner> --cwd <dir> < brief.md` launched them with nothing to do.
+/// refuse a launch whose brief was piped instead of passed: silently dropping it leaves the worker idle
+/// on an empty boot screen.
 fn refuse_piped_brief() -> Result<()> {
     use std::os::fd::AsFd;
 
@@ -2563,30 +2416,19 @@ fn refuse_piped_brief() -> Result<()> {
     )
 }
 
-/// Largest piped caller stdin an exec delivers as its command's stdin: large
-/// enough for heredoc scripts, small enough to ride the spawn bodies without
-/// crowding the 4 MiB spawn budget.
 pub(crate) const MAX_EXEC_STDIN_BYTES: usize = 1024 * 1024;
 
-/// Read piped caller stdin for `tm exec`, which consumes it fully as the
-/// command's stdin (like `ssh host cmd < file`). Returns the raw bytes, or
-/// none when nothing waits (a closed or empty input keeps the EOF path).
-/// Only call when stdin is not a terminal: a terminal caller keeps the
-/// interactive pty untouched. Reads to EOF with a hard cap; over-cap input
-/// refuses loudly instead of truncating. A closed stdin reads as empty, the
-/// same as today's `/dev/null` prefix path. Any other read failure refuses
-/// loudly before anything launches: running the command with empty input
-/// when the caller piped something in would do the opposite of what was
-/// asked, including when the failure lands after partial input.
+/// read piped caller stdin for `tm exec`, which consumes it fully as the command's stdin (like `ssh host
+/// cmd < file`). returns the raw bytes, or none when nothing waits. call only when stdin is not a
+/// terminal. reads to EOF with a hard cap; over-cap input refuses instead of truncating. a closed stdin
+/// reads as empty; any other read failure refuses before anything launches, since running with empty input
+/// when the caller piped something would do the opposite of what was asked.
 ///
-/// The command cannot start before its input ends, so the read shares the
-/// exec deadline: a stdin left open and never closed (an agent shell's
-/// background socket) refuses at the deadline instead of hanging forever.
+/// the command cannot start before its input ends, so the read shares the exec deadline: a stdin left open
+/// and never closed refuses at the deadline instead of hanging.
 ///
-/// Unless `wait_for_eof` (`tm exec --stdin`), a pipe or socket that shows
-/// neither data nor EOF within a short grace is treated as carrying no input,
-/// loudly: some callers inherit a pipe nobody writes to. The command cannot
-/// stream stdin after launch because the input rides the spawn body.
+/// unless `wait_for_eof` (`tm exec --stdin`), a pipe or socket that shows neither data nor EOF within a
+/// short grace is treated as carrying no input, loudly: some callers inherit a pipe nobody writes to.
 pub(crate) fn capture_exec_stdin(
     deadline: Duration,
     wait_for_eof: bool,
@@ -2612,15 +2454,12 @@ pub(crate) fn capture_exec_stdin(
     })
 }
 
-/// How long a pipe or socket stdin may stay silent before exec treats it as
-/// carrying no input. An agent shell leaves fd 0 as an open pipe nobody writes
-/// to; a real producer (`cat file | tm exec`) has data or EOF almost at once.
+/// how long a pipe or socket stdin may stay silent before exec treats it as carrying no input: an agent
+/// shell leaves fd 0 as an open pipe nobody writes to, while a real producer has data or EOF almost at once.
 const EXEC_STDIN_FIRST_BYTE_GRACE_MS: libc::c_int = 2000;
 
-/// False when stdin is a pipe or socket that shows neither data nor EOF within
-/// the grace window. POLLIN and POLLHUP both count as activity, so a producer
-/// that wrote or closed is read to EOF as before; files and other devices
-/// always read.
+/// false when stdin is a pipe or socket that shows neither data nor EOF within the grace window. POLLIN
+/// and POLLHUP both count as activity; files and other devices always read.
 #[cfg(unix)]
 fn exec_stdin_has_input() -> bool {
     use std::os::fd::AsRawFd;
@@ -2645,18 +2484,15 @@ fn exec_stdin_has_input() -> bool {
     true
 }
 
-/// How long an exec runs when `--timeout` is not given.
 pub(crate) const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
-/// True for the read error a deliberately closed stdin produces: closing
-/// fd 0 means empty input, while every other read failure must refuse.
+/// true for the read error a deliberately closed stdin produces: closing fd 0 means empty input, while
+/// every other read failure must refuse.
 fn closed_stdin(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(libc::EBADF)
 }
 
-/// Read piped caller stdin from an injected source: the test seam for
-/// [`capture_exec_stdin`], so read failures are reproducible without
-/// sabotaging the test process's own fd 0.
+/// read piped caller stdin from an injected source: the test seam for [`capture_exec_stdin`].
 pub(crate) fn capture_exec_stdin_from<R: std::io::Read>(source: R) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
 
@@ -2666,8 +2502,6 @@ pub(crate) fn capture_exec_stdin_from<R: std::io::Read>(source: R) -> Result<Opt
         .read_to_end(&mut bytes)
     {
         Ok(_) => {}
-        // a closed stdin still reads as empty input; anything else,
-        // including a failure after partial input, refuses payload-free.
         Err(error) if closed_stdin(&error) && bytes.is_empty() => return Ok(None),
         Err(error) => {
             return Err(error)
@@ -2683,17 +2517,13 @@ pub(crate) fn capture_exec_stdin_from<R: std::io::Read>(source: R) -> Result<Opt
     Ok(Some(bytes))
 }
 
-/// Owns a staged exec-stdin payload file from staging until the launched
-/// wrapper hands off to the target shell. Every early `?` exit drops the
-/// guard and removes the payload, so a launch that never starts leaves no
-/// litter; a successful handoff disarms the guard and the shell unlinks the
-/// file after opening it as fd 0. Removing an already-unlinked path (a
-/// wrapper that started its shell anyway) is a harmless no-op.
+/// owns a staged exec-stdin payload file from staging until the launched wrapper hands off to the target
+/// shell. every early `?` exit drops the guard and removes the payload; a successful handoff disarms it and
+/// the shell unlinks the file after opening it as fd 0.
 struct StagedExecStdin(Option<PathBuf>);
 
 impl StagedExecStdin {
-    /// The wrapper announced its session: the target shell now owns the
-    /// unlink-after-open, so the guard must not remove the payload.
+    /// the wrapper announced its session: the target shell now owns the unlink-after-open.
     fn handoff(&mut self) {
         self.0 = None;
     }
@@ -2707,17 +2537,12 @@ impl Drop for StagedExecStdin {
     }
 }
 
-/// Stage an exec stdin payload on the launching machine and point the
-/// command's shell at it. Writes the bytes to a uniquely-named `0600` temp
-/// file and prefixes the `sh -c` script with a redirect of fd 0 from it, so
-/// the command reads exact bytes with a real EOF and fd 0 is not a terminal.
-/// The payload is generated-path only (never caller text), so the script
-/// prefix cannot interpolate caller input. Returns the staged path: the
-/// shell unlinks it after opening, so a started command leaves no litter;
-/// a spawn that fails before starting removes it on the error path. Refuses
-/// before launching when the payload is undecodable, over cap, or the
-/// command is not the expected `sh -c` shape: running without the input
-/// would silently do the wrong thing.
+/// stage an exec stdin payload on the launching machine and point the command's shell at it: the bytes go
+/// to a uniquely-named `0600` temp file and the `sh -c` script is prefixed with a redirect of fd 0 from it,
+/// so the command reads exact bytes with a real EOF. the path is generated, never caller text, so the
+/// prefix cannot interpolate caller input. returns the staged path (the shell unlinks it after opening).
+/// refuses before launching when the payload is undecodable, over cap, or the command is not the expected
+/// `sh -c` shape: running without the input would silently do the wrong thing.
 pub(crate) fn stage_exec_stdin(launch_request: &mut SpawnRequest) -> Result<Option<PathBuf>> {
     let Some(payload) = launch_request.stdin_b64.as_deref() else {
         return Ok(None);
@@ -2768,18 +2593,14 @@ pub(crate) fn stage_exec_stdin(launch_request: &mut SpawnRequest) -> Result<Opti
     Ok(Some(path))
 }
 
-/// The explicit `--machine` that placement must still validate. A human's
-/// explicit machine is a deliberate choice (a device-dependent test, say) and
-/// stays untouched. An agent's is checked against the idle floor and session
-/// cap like any placement. The launcher decides this, never parent linkage: a
-/// coordinator launches detached, and keying on the parent let its
-/// `--machine` pile sessions onto a machine past its cap.
+/// the explicit `--machine` that placement must still validate. a human's is a deliberate choice and
+/// stays untouched; an agent's is checked against the idle floor and session cap like any placement. the
+/// launcher decides this, never parent linkage: a coordinator launches detached, and keying on the parent
+/// let its `--machine` pile sessions past a machine's cap.
 fn explicit_machine_to_validate(request: &SpawnRequest) -> Option<String> {
     request.spawner_id.as_ref().and(request.machine.clone())
 }
 
-/// A shorthand typed at a terminal with no brief attaches. A prompt, `--quiet`,
-/// `--wait`, or a launch from inside an agent stays detached and prints the id.
 fn launch_attaches_immediately(request: &SpawnRequest) -> bool {
     launch_wants_attach(
         request.quiet,
@@ -2804,14 +2625,8 @@ fn launch_wants_attach(
     interactive && !quiet && !json && !wait && !has_prompt && !has_task && !caller_is_agent
 }
 
-/// Minimal machine-readable receipt for a detached real launch under
-/// `--json`: the new session id plus the already-resolved machine identity.
-/// It carries no prompt, env, or account data. `--wait` and attach return
-/// before the detached receipt, so `--json` with either keeps its existing
-/// behavior; `--json` with `--quiet` renders this receipt (it still carries
-/// the id), while bare `--quiet` keeps the plain id line.
-/// One placement candidate whose confirmed startup failure moved the launch
-/// to the next machine. Reported in the final receipt, never hidden.
+/// one placement candidate whose confirmed startup failure moved the launch to the next machine.
+/// reported in the final receipt, never hidden.
 #[derive(Debug, Clone, serde::Serialize)]
 struct FailedPlacementAttempt {
     machine: String,
@@ -2825,24 +2640,17 @@ struct SpawnReceipt {
     machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slug: Option<String>,
-    /// where the session's shell runs: its execution target's host, absent for
-    /// a shell on the session machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     shell: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failed_machines: Vec<FailedPlacementAttempt>,
 }
 
-/// Render a detached launch result: structured JSON when requested, else the
-/// human pending line. Pure so the receipt shape is unit-testable without
-/// spawning.
 fn render_pending_receipt(
     receipt: &crate::launch_receipt::PendingLaunchReceipt,
     json: bool,
     request: &SpawnRequest,
 ) -> String {
-    // the slug and requested shell come from this request; the target may
-    // still settle the shell differently.
     let slug = request.slug.as_deref();
     let shell = request.execution_target.as_deref();
     if json {
@@ -2868,18 +2676,14 @@ fn render_pending_receipt(
     }
 }
 
-/// What the started session's record says about it, for the receipt. The
-/// request's own slug and shell stand in when the record cannot be read.
 #[derive(Default)]
 struct StartedDetails {
     runner: Option<String>,
     slug: Option<String>,
     shell: Option<String>,
-    /// placement chose the shell; the caller named no execution target.
     placed_shell: bool,
 }
 
-/// The host an execution target binding runs the shell on, else its id.
 fn binding_shell(binding: &serde_json::Value) -> Option<String> {
     binding["state"]["host"]
         .as_str()
@@ -2942,8 +2746,6 @@ fn started_details(
     }
 }
 
-/// The `--json` receipt, the plain id for `--quiet`, else the human
-/// `started` line naming the session, machine, slug and shell.
 fn render_detached_receipt(
     id: &str,
     machine: Option<&str>,
@@ -3000,8 +2802,6 @@ fn render_detached_receipt(
     line
 }
 
-/// Attach earlier placement attempts to a terminal spawn error, so an
-/// exhausted retry reports every machine it tried, not just the last.
 fn with_prior_startup_failures(
     error: anyhow::Error,
     failures: &[FailedPlacementAttempt],
@@ -3023,8 +2823,6 @@ fn with_prior_startup_failures(
     anyhow::anyhow!("{error:#}; earlier placement attempts failed: {prior}")
 }
 
-/// True when this process is an agent session or a shell that agent spawned.
-/// A human terminal has no `TM_SESSION`. A human `tm` shell's parents are shells.
 fn caller_is_agent() -> bool {
     let Some(start) = crate::authorization::current_session() else {
         return false;
@@ -3048,11 +2846,9 @@ fn caller_is_agent() -> bool {
     }
 }
 
-/// Format a placed spawn failure for the operator. A definitive refusal
-/// names the next-best candidate for a clean retry; a spawn that may still
-/// be starting (timeout, lost reply, pending worktree preparation) must
-/// never read as refused and must never suggest another machine, since
-/// retrying would duplicate the launch (t-mv796ixb-ext0).
+/// format a placed spawn failure for the operator. a definitive refusal names the next-best candidate for
+/// a clean retry; a spawn that may still be starting must never read as refused or suggest another machine,
+/// since retrying would duplicate the launch.
 fn placement_spawn_error(
     machine: &str,
     decision: &crate::placement::PlacementDecision,
@@ -3073,11 +2869,9 @@ fn placement_spawn_error(
     anyhow::anyhow!("chosen machine `{machine}` refused the spawn: {error:#}{next}")
 }
 
-/// True when a spawn failure leaves the launch outcome unknown: a transport
-/// timeout, a gateway error, or a coordinator/daemon verdict that says the
-/// target may still be preparing. Such an error must not invite a retry on
-/// another machine. A settled failure stays a refusal even when its reason
-/// mentions a timeout or a lost reply (t-mv796ixb-ext0).
+/// true when a spawn failure leaves the launch outcome unknown: a transport timeout, a gateway error, or a
+/// verdict that the target may still be preparing. such an error must not invite a retry on another machine.
+/// a settled failure stays a refusal even when its reason mentions a timeout or a lost reply.
 fn is_spawn_in_progress_error(error: &anyhow::Error) -> bool {
     if settled_spawn_verdict(error) || daemon_refused_launch(error) {
         return false;
@@ -3117,10 +2911,8 @@ fn is_spawn_in_progress_error(error: &anyhow::Error) -> bool {
     .any(|marker| message.contains(marker))
 }
 
-/// The target daemon answered the launch with a definitive 4xx, so nothing
-/// started there, whatever words its reason uses (an account named "pending"
-/// is still a refusal). A token conflict (409) is not one: the token may
-/// already run.
+/// the target daemon answered with a definitive 4xx, so nothing started there, whatever words its reason
+/// uses. a token conflict (409) is not one: the token may already run.
 pub(crate) fn daemon_refused_launch(error: &anyhow::Error) -> bool {
     matches!(
         crate::commands::federated::daemon_rejection_status(error),
@@ -3128,12 +2920,9 @@ pub(crate) fn daemon_refused_launch(error: &anyhow::Error) -> bool {
     ) || crate::commands::federated::draining_daemon_started_at(error).is_some()
 }
 
-/// A settled spawn failure the next candidate may take instead: the target
-/// confirmed the launch will never start there (a 422 startup verdict, a
-/// session that failed to start, a reconcile that proved nothing runs).
-/// Caller-fixable refusals (signed-out accounts, claimed tasks) and unknown
-/// outcomes (still starting, gateway timeouts) never qualify: retrying those
-/// would fail identically or duplicate the launch (t-mv7r5sq9-1mn60).
+/// a settled spawn failure the next candidate may take instead: the target confirmed the launch will never
+/// start there. caller-fixable refusals and unknown outcomes (still starting, gateway timeouts) never
+/// qualify: retrying would fail identically or duplicate the launch.
 fn is_confirmed_startup_failure(error: &anyhow::Error) -> bool {
     if is_spawn_in_progress_error(error) || !settled_spawn_verdict(error) {
         return false;
@@ -3156,10 +2945,9 @@ fn is_confirmed_startup_failure(error: &anyhow::Error) -> bool {
     .any(|marker| message.contains(marker))
 }
 
-/// A spawn the target already settled: it failed, it never arrived, or the
-/// daemon answered 422. The reason text is not the verdict. "harness startup
-/// timed out" and "its reply was lost" appear inside these answers and must
-/// not read as a launch that is still running.
+/// a spawn the target already settled: it failed, it never arrived, or the daemon answered 422. the
+/// reason text is not the verdict: "harness startup timed out" and "its reply was lost" appear inside
+/// these answers and must not read as a launch still running.
 fn settled_spawn_verdict(error: &anyhow::Error) -> bool {
     if error.downcast_ref::<LocalLaunchSettled>().is_some() {
         return true;
@@ -3240,11 +3028,6 @@ fn follow_unresolved_launch(
     FollowLaunchOutcome::TimedOut
 }
 
-/// Classify a spawn error on an auto-placed candidate. Only affirmative
-/// machine-owned checkout/worktree/admission refusals (under a settled
-/// verdict), confirmed startup failures, carried-file mismatches, and
-/// shutting-down daemons fail over; unknown 422s, caller-fixable 422s, and
-/// in-progress errors stay terminal.
 fn placement_retry_kind(error: &anyhow::Error) -> Option<PlacementRetryKind> {
     if is_spawn_in_progress_error(error) {
         return None;
@@ -3276,7 +3059,6 @@ pub(crate) fn run_peer_exec(request: SpawnRequest) -> Result<i32> {
 }
 
 fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i32> {
-    // placement writes its chosen shell into the request; the receipt needs the caller's.
     let caller_shell = request.execution_target.is_some();
     if let Some(directory) = std::env::var_os("TM_EXECUTION_OUTPUT_DIRECTORY") {
         let directory = PathBuf::from(directory);
@@ -3297,14 +3079,11 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
         request.launch_token = Some(crate::session::mint_launch_token());
     }
     request.validate_worktree_options()?;
-    // a task launch reports on its task; only a Blocker still mails the parent
     request.finish_notice_muted |= request.task.is_some();
     let launched_at = Instant::now();
     if request.here && request.machine.is_some() {
         bail!("run accepts either --here or --machine, not both");
     }
-    // monotonic: daemon-side rebuilds carry the caller's verdict in the
-    // field (their own `wait` is always false), so this only ever adds it.
     request.pty_raw_output |= raw_pty_output_for(&request);
     if request.agent.is_none()
         && request.runner.is_none()
@@ -3327,9 +3106,8 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             return print_launch_picker(request.cwd.as_deref(), request.machine.as_deref());
         }
     }
-    // with a first prompt passed (directly or via a claimed task), stdin is
-    // not where the brief is, and a caller's loop may be reading it. an exec
-    // stdin payload is the opposite: the caller already captured stdin as the
+    // with a first prompt passed (directly or via a claimed task), stdin is not where the brief is, and a
+    // caller's loop may be reading it. an exec stdin payload is the opposite: stdin is already captured as the
     // command's input, so there is no unread brief to refuse.
     if request.prompt_override.is_none() && request.task.is_none() && request.stdin_b64.is_none() {
         refuse_piped_brief()?;
@@ -3342,8 +3120,6 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
     request.spawner_id = request
         .spawner_id
         .or_else(crate::authorization::current_session);
-    // a hostname or alias names a machine as well as its id or label does;
-    // placement candidates know only ids and labels.
     if let Some(machine) = request.machine.as_deref() {
         let timeout = prelaunch_budget(&request, launched_at, "machine resolution")
             .map_err(no_launch_submitted_error)?;
@@ -3376,8 +3152,6 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
         );
         Some(decision)
     };
-    // Only the chosen local launch uses this machine's agent catalog. A peer
-    // resolves its own project overlay and may expose an agent absent here.
     if request.machine.as_deref().is_none_or(is_local_machine) {
         if let Some(agent) = request.agent.as_deref() {
             let cwd = spawn_cwd(&request)?;
@@ -3399,9 +3173,6 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
     if request.dry_run {
         return dry_run(&request, placement.as_ref());
     }
-    // a saved agent's body arrives as system instructions, not a turn: a
-    // detached launch with no prompt or task would sit at the welcome screen
-    // with nobody to type into it. its body is the job, so start it.
     if request.agent.is_some()
         && request.prompt_override.is_none()
         && request.task.is_none()
@@ -3411,9 +3182,8 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
         request.prompt_override = Some(AGENT_KICKOFF_PROMPT.to_string());
     }
     let mut placement = placement;
-    // candidates whose confirmed startup failure moved this launch along.
-    // reported in the final receipt and recorded as placement blockers, so a
-    // retry never hides the machine it retried from.
+    // candidates whose confirmed startup failure moved this launch along: reported in the final receipt and
+    // recorded as placement blockers.
     let mut startup_failures: Vec<FailedPlacementAttempt> = Vec::new();
     let mut unreached_retries = 0;
     let id = 'launch: loop {
@@ -3451,8 +3221,6 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
                     .as_ref()
                     .map(|receipt| (receipt.launch_token.clone(), receipt.machine.clone()))
             });
-        // an acknowledgement deadline is shorter than preparation. keep observing
-        // the original token through the detached launch or awaited exec budget.
         let follow_timeout = if request.wait && retain_receipt {
             Some(request.wait_timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT))
         } else if !request.wait && !request.is_raw_command() && !early_worktree_receipt(&request) {
@@ -3505,14 +3273,10 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             crate::tm_eprintln!("{error}");
             return Ok(124);
         }
-        // the outcome is unconfirmed whether or not the caller waits, so the
-        // exit is the same incomplete status as a lost launch-ack deadline and
-        // never 0. bare `--quiet` promises a plain session id on stdout, so the
-        // token line goes to stderr and stdout stays empty: a caller capturing
-        // `rid=$(tm run --quiet)` must not read the token line as an id.
+        // the outcome is unconfirmed whether or not the caller waits, so the exit is the same incomplete status
+        // as a lost launch-ack deadline, never 0. bare `--quiet` promises a plain session id on stdout, so the
+        // token line goes to stderr: `rid=$(tm run --quiet)` must not read it as an id.
         if let Some(receipt) = pending_receipt.as_ref() {
-            // the session id exists only once the target finishes preparing, so
-            // the receipt names the token and the command that resolves it.
             if early_worktree_receipt(&request) && receipt.preparing {
                 if request.json {
                     println!("{}", render_pending_receipt(receipt, true, &request));
@@ -3530,10 +3294,9 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             }
             return Ok(124);
         }
-        // the target fenced the token as never received: the request was lost
-        // on the way there (a coordinator restart or link flap), so nothing
-        // ran and the same machine takes a fresh token. a caller-pinned token
-        // is fenced for good and stays a failure.
+        // the target fenced the token as never received (request lost on the way, e.g. a coordinator restart or
+        // link flap), so nothing ran and the same machine takes a fresh token. a caller-pinned token is fenced for
+        // good and stays a failure.
         if !pinned_launch_token
             && unreached_retries < MAX_UNREACHED_LAUNCH_RETRIES
             && format!("{error:#}").contains(crate::serve::SPAWN_NEVER_REACHED)
@@ -3548,14 +3311,10 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             );
             continue;
         }
-        // an automatic placement cannot see what a peer holds. a carried-file
-        // refusal happens on the target before anything launches, so the next
-        // eligible machine is a clean second choice (t-mv3fu1if: pm's board
-        // differed on stowe-64 and the daily pm launch failed). a confirmed
-        // startup failure is the same shape: the target settled the launch as
-        // never starting there, so the next eligible machine takes it instead
-        // (t-mv7r5sq9-1mn60: alpha-24 stalled 20s in `config_directory` and
-        // answered 422). an explicit --machine never moves.
+        // an automatic placement cannot see what a peer holds. a carried-file refusal happens on the target
+        // before anything launches, so the next eligible machine is a clean second choice; a confirmed startup
+        // failure is the same shape (the target settled the launch as never starting there). an explicit
+        // --machine never moves.
         if explicit_child_machine.is_none()
             && let (Some(refused), Some(decision)) = (request.machine.clone(), placement.as_mut())
             && let Some(retry_kind) = placement_retry_kind(&error)
@@ -3618,9 +3377,8 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
     });
     let id = match id {
         Ok(id) => id,
-        // the target settled the launch as never starting, so a caller that
-        // owns the retry (the build transport) can place it again at once
-        // instead of reading a bare failure as an unknown outcome.
+        // the target settled the launch as never starting, so a caller that owns the retry (the build transport)
+        // can place it again at once instead of reading a bare failure as an unknown outcome.
         Err(error) if is_confirmed_startup_failure(&error) => {
             crate::tm_eprintln!("{error:#}");
             return Ok(EXIT_LAUNCH_NOT_STARTED);
@@ -3668,10 +3426,8 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             format!("session {id} started but could not be attached; run `tm attach {id}`")
         });
     }
-    // the detached receipt is the only stdout: config warnings, placement
-    // notices, and task sync notices all go to stderr, so `--json` stays
-    // parseable. the machine is already resolved here (explicit, placed, or
-    // local); no further lookup is needed to print it.
+    // the detached receipt is the only stdout: config warnings, placement notices and task sync notices go
+    // to stderr, so `--json` stays parseable.
     let machine = request.machine.clone().or_else(|| {
         if request.json {
             crate::machine::this_machine_id()
@@ -3691,7 +3447,6 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             &startup_failures,
         )
     );
-    // bare `--quiet` keeps stdout to the id; the full receipt goes to stderr.
     if request.quiet && !request.json {
         eprintln!(
             "{}",
@@ -3705,16 +3460,12 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
             )
         );
     }
-    // A `--task` resolve/claim above may have queued sync notices; they flush
-    // after the id line, never ahead of it. Without `--task` nothing was
-    // queued and this is a no-op.
+    // a `--task` resolve/claim above may have queued sync notices; they flush after the id line, never
+    // ahead of it.
     crate::tasks::flush_task_sync_notices();
     Ok(0)
 }
 
-/// Point `request` at the placed machine: a peer receives its own absolute
-/// cwd for the same project, never the caller cwd (homes differ across the
-/// fleet), and this machine launches locally unless it was named explicitly.
 fn place_on(
     request: &mut SpawnRequest,
     decision: &crate::placement::PlacementDecision,
@@ -3749,8 +3500,6 @@ fn place_on(
 
 impl SpawnRequest {
     fn attach_worktree(&self, path: &Path, id: &str, predecessor: Option<&str>) -> Result<()> {
-        // an in-place exec holds the tree for its caller after the exec ends.
-        // a successor carries historical attribution and owns its checkout directly.
         let caller = self
             .spawner_id
             .as_deref()
@@ -3779,9 +3528,6 @@ impl SpawnRequest {
         }
     }
 
-    /// a native resume or move continues a session at the runner and options
-    /// its own launch was admitted with, so xl-tier rules for new launches do
-    /// not apply to it again.
     pub(crate) fn continues_admitted_session(&self) -> bool {
         self.adopt_session_id.as_deref().is_some_and(|id| {
             session::efforts_from_command(&self.command)
@@ -3834,9 +3580,8 @@ impl SpawnRequest {
         Ok(crate::launch_plan::compaction_support(&receipt.harness))
     }
 
-    /// an explicit `-- <command>` with no agent, runner or group. its paths
-    /// and binaries belong to the calling machine and placement cannot tell
-    /// whether they exist on a peer, so it is never placed elsewhere.
+    /// an explicit `-- <command>` with no agent, runner or group: its paths and binaries belong to the
+    /// calling machine and placement cannot tell whether they exist on a peer, so it is never placed elsewhere.
     fn is_raw_command(&self) -> bool {
         self.who.is_empty()
             && self.agent.is_none()
@@ -3845,15 +3590,13 @@ impl SpawnRequest {
             && !self.command.is_empty()
     }
 
-    /// Caller-derived cross-machine project identity (root commit + path
-    /// inside the repo) for placement and federated spawns. `None` when the
-    /// cwd is not on local disk or is outside a repo: such a cwd has no
-    /// cross-machine identity and only ever matches by literal path.
+    /// caller-derived cross-machine project identity (root commit + path inside the repo) for placement and
+    /// federated spawns. `None` when the cwd is not on local disk or is outside a repo: such a cwd only ever
+    /// matches by literal path.
     pub(crate) fn project_identity(&self) -> Option<crate::projects::ProjectIdentity> {
-        // An explicit exec cwd is a peer path: even when it happens to be a
-        // sender-local Git directory, its identity must not travel — the
-        // target would map a missing peer relpath onto its repo root instead
-        // of refusing the missing directory.
+        // an explicit exec cwd is a peer path: even when it happens to be a sender-local Git directory its
+        // identity must not travel, or the target would map a missing peer relpath onto its repo root instead of
+        // refusing the missing directory.
         if self.exec_explicit_cwd {
             return None;
         }
@@ -3862,14 +3605,11 @@ impl SpawnRequest {
     }
 }
 
-/// The selector-only body of a read-only federated preview. It deliberately has
-/// no `env`, `prompt`, `task_record`, `worktree`, or raw `command`:
-/// those can carry secrets or trigger writes. task ids are read-only references.
-/// The one exception is `carried_paths`: home-relative paths (never bytes) of
-/// the prompt references the real launch would carry, so the target can
-/// preflight the same checkout admission `materialize` enforces at launch.
-/// `deny_unknown_fields` makes a caller that sends one fail loudly instead of
-/// having it silently dropped.
+/// the selector-only body of a read-only federated preview. it deliberately has no `env`, `prompt`,
+/// `task_record`, `worktree` or raw `command`: those can carry secrets or trigger writes. the one exception
+/// is `carried_paths`: home-relative paths (never bytes) of the prompt references the real launch would
+/// carry, so the target can preflight the same checkout admission `materialize` enforces. `deny_unknown_fields`
+/// makes a caller that sends a forbidden field fail loudly instead of having it silently dropped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SpawnPreviewRequest {
@@ -3894,13 +3634,8 @@ pub(crate) struct SpawnPreviewRequest {
     pub source_home: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<crate::projects::ProjectIdentity>,
-    /// The caller cwd is implicit (no `--cwd`); the target may fall back to
-    /// its home when the mapped path is missing. Absent from older callers.
     #[serde(default)]
     pub cwd_implicit: bool,
-    /// The cwd came from `exec --cwd` and names a peer path: the target
-    /// validates it literally, with no home-relative or project mapping.
-    /// Absent from older callers, which keep the previous mapping behavior.
     #[serde(default)]
     pub exec_explicit_cwd: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3929,24 +3664,18 @@ pub(crate) struct SpawnPreviewRequest {
     pub inline_capture_provider_raw: Option<bool>,
     #[serde(default)]
     pub in_place: bool,
-    /// The real launch carries a prompt/task (or waits), so it is automated
-    /// intent. The preview never carries the prompt text, only this non-secret
-    /// bit, so the target's signed-out-login decision matches the real launch.
+    /// the real launch carries a prompt/task (or waits), so it is automated intent. the preview never carries
+    /// the prompt text, only this non-secret bit, so the target's signed-out-login decision matches the launch.
     #[serde(default)]
     pub automated_launch: bool,
-    /// Home-relative paths of the prompt references the real launch would
-    /// carry (`collect` set, bytes excluded). The target preflights them
-    /// against its own checkout; absent from older callers, whose previews
-    /// skip the carried-reference check.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_paths: Vec<String>,
 }
 
 impl SpawnPreviewRequest {
-    /// Build the preview body from a caller request. A `!`-indirected option
-    /// value runs a command to produce a secret on the launching machine; it is
-    /// rejected here rather than dropped, so no secret can enter the preview request
-    /// and the caller is told why.
+    /// build the preview body from a caller request. a `!`-indirected option value runs a command to produce
+    /// a secret on the launching machine; it is rejected here rather than dropped, so no secret can enter the
+    /// preview request and the caller is told why.
     pub(crate) fn from_request(
         request: &SpawnRequest,
         cwd: PathBuf,
@@ -3962,11 +3691,9 @@ impl SpawnPreviewRequest {
                 );
             }
         }
-        // Collect the exact home-relative reference set the real launch would
-        // carry, bytes excluded: only the paths travel, so the target can
-        // preflight its checkout admission without ever seeing prompt text.
-        // The same inputs as the launch (caller HOME, caller project root),
-        // the same error text, and the same credential/capacity notes.
+        // collect the exact home-relative reference set the real launch would carry, bytes excluded: only the
+        // paths travel, so the target can preflight its checkout admission without seeing prompt text. same inputs,
+        // error text and credential/capacity notes as the launch.
         let home = std::env::var_os("HOME").context("preview needs caller HOME")?;
         let (carried, _) = super::spawn_files::collect(
             request.prompt_override.as_deref(),
@@ -3979,8 +3706,6 @@ impl SpawnPreviewRequest {
             .collect::<Vec<_>>();
         Ok(Self {
             who: request.who.clone(),
-            // the selected project decides config and validation, never the
-            // directory the caller happened to run from
             source_cwd: cwd.to_string_lossy().into_owned(),
             task: request.task.clone(),
             tier_authority: request.tier_authority.clone(),
@@ -4012,9 +3737,6 @@ impl SpawnPreviewRequest {
         })
     }
 
-    /// Rebuild the federated spec the target resolves, injecting the actor the
-    /// requester authenticated as. command/env/prompt/task contents and
-    /// worktree stay empty; the task reference is a read-only lookup.
     pub(crate) fn into_spec(
         self,
         actor: crate::authorization::Actor,
@@ -4071,12 +3793,10 @@ impl SpawnPreviewRequest {
     }
 }
 
-/// Restrict the options that travel in a preview request to the runner's declared
-/// public selectors: booleans and enum choices. A free-form string (or an
-/// unknown key) is refused, not silently dropped, because an arbitrary string
-/// value can carry a secret. `schema` is the resolved runner's option schema;
-/// without one there is nothing to check a value against, so the option is
-/// refused.
+/// restrict the options that travel in a preview request to the runner's declared public selectors:
+/// booleans and enum choices. a free-form string (or an unknown key) is refused, not silently dropped, because
+/// an arbitrary string can carry a secret. without a resolved `schema` there is nothing to check a value
+/// against, so the option is refused.
 pub(crate) fn validate_preview_options(
     options: &BTreeMap<String, crate::config_engine::OptionValue>,
     schema: Option<&BTreeMap<String, crate::config_engine::RunnerOptionSchema>>,
@@ -4104,10 +3824,9 @@ pub(crate) fn validate_preview_options(
     Ok(())
 }
 
-/// One machine's read-only answer to a preview: the path it would run in plus
-/// the actor-aware launch plan and account it resolved, or the refusal that
-/// stopped it. `home`/`project_id` on the account are intentionally absent — a
-/// preview returns public launch meaning, not target paths.
+/// one machine's read-only answer to a preview: the path it would run in plus the actor-aware launch plan
+/// and account it resolved, or the refusal that stopped it. `home`/`project_id` on the account are absent on
+/// purpose: a preview returns public launch meaning, not target paths.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct SpawnPreviewOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4121,7 +3840,6 @@ pub(crate) struct SpawnPreviewOutcome {
     pub runner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// the resolved model and effort: public catalog selectors
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4130,15 +3848,12 @@ pub(crate) struct SpawnPreviewOutcome {
     pub account: Option<PreviewAccount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_runners: Vec<crate::launch_plan::RunnerSkip>,
-    /// how a group or agent chose its runner: tier, odds, pace and repo class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<crate::model_selection::SelectionReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unresolved: Option<String>,
-    /// Home-relative prompt references the launch would carry, as preflighted
-    /// against the target checkout. Paths only, never bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried: Vec<String>,
 }
@@ -4156,7 +3871,6 @@ pub(crate) struct PreviewAccount {
 }
 
 impl SpawnPreviewOutcome {
-    /// The public launch meaning of one resolved account, without target paths.
     pub(crate) fn account_from(metadata: &LaunchAccountMetadata) -> PreviewAccount {
         PreviewAccount {
             provider: metadata.provider.clone(),
@@ -4175,10 +3889,9 @@ impl SpawnPreviewOutcome {
     }
 }
 
-/// Automatic placement hands the worker a peer's own checkout of the project,
-/// which has origin but none of this tree's uncommitted edits or unpushed
-/// commits. A review of local work placed that way reads the wrong tree, so
-/// the launch says what stays behind and how to keep the worker here.
+/// automatic placement hands the worker a peer's own checkout of the project, which has origin but none of
+/// this tree's uncommitted edits or unpushed commits: a review of local work placed that way reads the wrong
+/// tree, so the launch says what stays behind and how to keep the worker here.
 fn warn_local_work_left_behind(cwd: &Path, machine: &str) {
     let uncommitted = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -4215,10 +3928,8 @@ fn warn_local_work_left_behind(cwd: &Path, machine: &str) {
     );
 }
 
-/// Placement ranks capacity and checkouts, not grants. A grant scoped to a
-/// machine or project refuses a peer only after it was chosen, so drop every
-/// automatic candidate this actor cannot spawn on and move the choice to the
-/// next eligible one.
+/// placement ranks capacity and checkouts, not grants. a grant scoped to a machine or project refuses a
+/// peer only after it was chosen, so drop every automatic candidate this actor cannot spawn on.
 fn exclude_unauthorized_machines(
     request: &SpawnRequest,
     decision: &mut crate::placement::PlacementDecision,
@@ -4231,8 +3942,6 @@ fn exclude_unauthorized_machines(
     };
     let identity = request.project_identity();
     for candidate in decision.candidates.iter_mut().filter(|c| c.eligible) {
-        // a mapped target_cwd is the peer's own path: its project id comes
-        // from the shared root commit, never from deriving that path here.
         let target = match (&identity, candidate.target_cwd.is_some()) {
             (Some(identity), true) => planned_spawn_target_for_project(
                 &actor,
@@ -4273,7 +3982,6 @@ fn exclude_unauthorized_machines(
     }
 }
 
-/// ranks the machines for this request and picks one, refusing with the placement reason.
 fn place_once(
     request: &mut SpawnRequest,
     explicit_child_machine: Option<&str>,
@@ -4284,8 +3992,6 @@ fn place_once(
         prelaunch_budget(request, launched_at, "placement").map_err(no_launch_submitted_error)?,
     )
     .map_err(no_launch_submitted_error)?;
-    // peers whose startup just failed stay out of automatic placement
-    // until their block expires; an explicit --machine bypasses it.
     crate::placement_blockers::apply_to_decision(
         &mut decision,
         explicit_child_machine,
@@ -4321,12 +4027,9 @@ pub(crate) fn choose_placement(
     let source_machine_id =
         crate::machine::this_machine_id().context("resolve this machine for placement")?;
     let input = placement_request(request, source_machine_id, request.project_identity())?;
-    // placement needs the coordinator's live sockets and checkout inventory.
-    // a participant's local view cannot substitute when that read fails.
-    // placement only ranks machines; the coordinator launches nothing for
-    // this request, so a failed read, including one that never reached the
-    // coordinator, proves nothing started. say so plainly: the caller
-    // otherwise has to rule out a duplicate launch by hand.
+    // placement needs the coordinator's live sockets and checkout inventory; a participant's local view cannot
+    // substitute when that read fails. placement only ranks machines, so a failed read proves nothing started:
+    // say so plainly, or the caller has to rule out a duplicate launch by hand.
     let no_launch = |error: anyhow::Error| {
         anyhow::anyhow!(
             "placement before command admission: {error:#}; no launch was submitted, so no session or launch token exists and retrying cannot start a duplicate"
@@ -4342,17 +4045,13 @@ pub(crate) fn choose_placement(
     .map_err(no_launch)
 }
 
-/// A helper joining its lead's linked worktree is pinned to the lead's machine,
-/// even when that machine is past its capacity floor (placement then takes it
-/// "anyway", so a lead's Mac fills with every helper's builds and browsers).
-/// When the tree is clean and its HEAD is reachable from a pushed origin ref,
-/// nothing exists only here: ask for a new worktree instead, which placement may
-/// put on a machine with capacity. The exact revision rides in
-/// `WORKTREE_BASE_ENV` so the peer's tree starts at the lead's commit, not
-/// `origin/main`.
+/// a helper joining its lead's linked worktree is pinned to the lead's machine, even when that machine is
+/// past its capacity floor. when the tree is clean and its HEAD is reachable from a pushed origin ref,
+/// nothing exists only here: ask for a new worktree instead, which placement may put on a machine with
+/// capacity. the exact revision rides in `WORKTREE_BASE_ENV` so the peer's tree starts at the lead's commit,
+/// not `origin/main`.
 /// env key carrying the revision a relocated helper's new worktree starts from.
 const WORKTREE_BASE_ENV: &str = "TM_WORKTREE_BASE_REV";
-/// env key naming the origin branch that carries `WORKTREE_BASE_ENV`'s revision.
 const WORKTREE_BASE_BRANCH_ENV: &str = "TM_WORKTREE_BASE_BRANCH";
 
 fn relocate_reproducible_worktree(
@@ -4374,7 +4073,6 @@ fn relocate_reproducible_worktree(
     };
     let clean = crate::git::git_output(&cwd, &["status", "--porcelain"])
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
-    // the peer fetches only origin, so the revision must be on an origin ref.
     let head = crate::git::git_output(&cwd, &["rev-parse", "HEAD"])
         .ok()
         .filter(|output| output.status.success())
@@ -4412,8 +4110,6 @@ fn relocate_reproducible_worktree(
         .insert(WORKTREE_BASE_BRANCH_ENV.to_string(), branch);
     let mut relocated =
         choose_placement(&moved, prelaunch_budget(&moved, launched_at, "placement")?)?;
-    // the fresh decision ranks every machine again, so reapply the exclusions
-    // the caller's decision already carried.
     crate::placement_blockers::apply_to_decision(&mut relocated, None, crate::events::now_ms());
     exclude_unauthorized_machines(&moved, &mut relocated);
     let source = crate::machine::this_machine_id();
@@ -4430,29 +4126,20 @@ fn relocate_reproducible_worktree(
 
 const EXEC_POLL_MIN: Duration = Duration::from_millis(100);
 const EXEC_IDLE_POLL_MAX: Duration = Duration::from_secs(1);
-/// most commands finish within a few seconds, so the wait keeps the fast
-/// cadence that long before backing off; doubling from the first poll left a
-/// one-second command waiting most of another second for its exit to be read.
+/// most commands finish within a few seconds, so the wait keeps the fast cadence that long before backing off.
 const EXEC_FAST_POLL_WINDOW: Duration = Duration::from_secs(3);
-/// one remote transcript attempt. it outlasts the daemon's own bound on a
-/// peer read (10s federation, 30s cloud capability fetch) so the daemon
-/// answers with its error instead of this client hanging up. a cold route
-/// takes 4-10s on a loaded host; a shorter attempt drops the request
-/// mid-warmup, the daemon cancels it, and every retry starts cold again until
-/// the command deadline reports the output unconfirmed. a long command
-/// deadline must still not sit inside a single read, so an exit already on
-/// the session record is found between attempts.
+/// one remote transcript attempt. it outlasts the daemon's own bound on a peer read (10s federation, 30s
+/// cloud capability fetch) so the daemon answers with its error instead of this client hanging up. a cold
+/// route takes 4-10s on a loaded host; a shorter attempt drops the request mid-warmup and every retry starts
+/// cold again. a long command deadline must still not sit inside a single read, so an exit already on the
+/// session record is found between attempts.
 const EXEC_TRANSCRIPT_ATTEMPT: Duration = Duration::from_secs(35);
-/// at the run deadline, stop only if the transcript route answered recently.
 const EXEC_RECENT_READ_WINDOW: Duration = Duration::from_secs(120);
-/// how often an idle remote wait asks the owner record whether the command
-/// already exited.
 const EXEC_RECORD_LOOKUP_INTERVAL: Duration = Duration::from_secs(15);
 const EXEC_EXIT_LOOKUP: Duration = Duration::from_secs(2);
 
-/// How one command-output page reaches stdout. Every decodable page prints
-/// its bytes bit-for-bit; only old daemons (which omit the field) and
-/// undecodable payloads keep the lossy text lens.
+/// how one command-output page reaches stdout. every decodable page prints its bytes bit-for-bit; only old
+/// daemons (which omit the field) and undecodable payloads keep the lossy text lens.
 enum OutputPage {
     Text,
     Raw(Vec<u8>),
@@ -4460,7 +4147,6 @@ enum OutputPage {
 
 fn output_page_bytes(bytes_b64: &str) -> OutputPage {
     if bytes_b64.is_empty() {
-        // old daemons omit the field; keep the lossy text lens.
         return OutputPage::Text;
     }
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(bytes_b64) else {
@@ -4469,12 +4155,10 @@ fn output_page_bytes(bytes_b64: &str) -> OutputPage {
     OutputPage::Raw(bytes)
 }
 
-/// Render one waited-command output page to the bytes the caller receives. A
-/// raw-capture session recorded exact command bytes, so its pages print
-/// verbatim; a cooked session recorded terminal translation, so its pages
-/// undo ONLCR. An empty page carried no new bytes (a poll that landed
-/// between writes), so a CR held from a cooked page split stays held for
-/// the next page instead of being dropped with the text lens.
+/// render one waited-command output page to the bytes the caller receives. a raw-capture session recorded
+/// exact command bytes, so its pages print verbatim; a cooked session recorded terminal translation, so its
+/// pages undo ONLCR. an empty page carried no new bytes, so a CR held from a cooked page split stays held
+/// for the next page.
 fn render_waited_page(
     output: &crate::transcript::CommandOutput,
     newlines: &mut PtyNewlines,
@@ -4493,17 +4177,15 @@ fn render_waited_page(
             if stripped.is_empty() {
                 return Vec::new();
             }
-            // the text lens drops every CR, a held one included.
             *newlines = PtyNewlines::default();
             stripped.into_bytes()
         }
     }
 }
 
-/// Undo the terminal's output translation on raw pages. The command writes
-/// into a pty whose ONLCR setting turns every LF into CR LF, so dropping the
-/// one CR directly before each LF restores the command's bytes exactly (its
-/// own CR LF arrived as CR CR LF). A CR at a page end waits for the next byte.
+/// undo the terminal's output translation on raw pages. the pty's ONLCR turns every LF into CR LF, so
+/// dropping the one CR before each LF restores the command's bytes (its own CR LF arrived as CR CR LF). a
+/// CR at a page end waits for the next byte.
 #[derive(Default)]
 struct PtyNewlines {
     pending_cr: bool,
@@ -4525,21 +4207,16 @@ impl PtyNewlines {
         out
     }
 
-    /// a CR the output ended on was the command's own.
     fn finish(&mut self) -> Option<u8> {
         std::mem::take(&mut self.pending_cr).then_some(b'\r')
     }
 }
 
-/// explicit cleanup has its own bound after the command's wait ends. the owner
-/// acks a stop only after its whole teardown, so the budget is that worst case
-/// plus room for route selection and one retry.
+/// explicit cleanup has its own bound after the command's wait ends. the owner acks a stop only after its
+/// whole teardown, so the budget is that worst case plus room for route selection and one retry.
 pub(crate) const EXEC_CLEANUP_TIMEOUT: Duration =
     Duration::from_secs(crate::pty::SESSION_TEARDOWN_WORST_CASE.as_secs() + 10);
 
-/// a lost route says nothing about the command's liveness. reads may resume,
-/// and an explicitly requested stop stays owned until acknowledgement or a
-/// bounded recovery receipt.
 pub(crate) fn waited_transport_unavailable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -4575,12 +4252,10 @@ pub(crate) fn waited_transport_unavailable(error: &anyhow::Error) -> bool {
     })
 }
 
-/// stop the session a broken-pipe waiter started, always through a daemon
-/// and never in process: the in-process stop reports to stdout, and this
-/// caller stdout is already broken, so its `println!` would panic and the
-/// panic hook would exit 0, reintroducing the false success. a remote waiter
-/// reuses its read route; a local waiter uses the local daemon that owns the
-/// spawn. the daemon prints to its own log, never to this pipe.
+/// stop the session a broken-pipe waiter started, always through a daemon and never in process: the
+/// in-process stop prints to stdout, which is already broken, so its `println!` would panic and the panic hook
+/// would exit 0, a false success. a remote waiter reuses its read route; a local waiter uses the local daemon
+/// that owns the spawn.
 fn stop_waited_session(
     id: &str,
     client: Option<&crate::commands::federated::DaemonClient>,
@@ -4599,9 +4274,8 @@ fn stop_waited_session(
     })
 }
 
-/// retry idempotent cleanup within one budget, including each http request.
-/// an unreachable owner must leave an actionable receipt rather than an
-/// unbounded waiter or an implied successful stop.
+/// retry idempotent cleanup within one budget, including each http request. an unreachable owner must leave
+/// an actionable receipt rather than an unbounded waiter or an implied successful stop.
 fn stop_waited_session_with_budget(
     id: &str,
     budget: Duration,
@@ -4640,7 +4314,6 @@ fn stop_waited_session_with_budget(
                 std::thread::sleep(remaining.min(Duration::from_millis(250)));
             }
             Err(error) => {
-                // retain the cleanup outcome alongside the failed stop diagnostic.
                 return Err(anyhow::anyhow!(
                     "session `{id}` stop request failed ({error:#}); cleanup unconfirmed; {recovery}"
                 ));
@@ -4649,17 +4322,14 @@ fn stop_waited_session_with_budget(
     }
 }
 
-/// how long a finished command waits on its best-effort close. the exit code
-/// is already published and the wrapper archives the record itself, so a
-/// route that does not answer immediately must not hold the caller. the
-/// request is still sent; a timeout means the owner can finish after we
-/// return. any other failure still surfaces.
+/// how long a finished command waits on its best-effort close. the exit code is already published and the
+/// wrapper archives the record itself, so a route that does not answer immediately must not hold the caller.
+/// a timeout means the owner can finish after we return; any other failure still surfaces.
 const EXEC_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// the owner's record already showed this session exited, so closing it only
-/// drops it from live listings. one short request, never the explicit-stop
-/// retry loop: a route that cannot carry the close (a writer-off owner has no
-/// command lane) must not hold a finished command for the cleanup budget.
+/// the owner's record already showed this session exited, so closing it only drops it from live listings.
+/// one short request, never the explicit-stop retry loop: a route that cannot carry the close must not hold a
+/// finished command for the cleanup budget.
 fn close_exited_remote_session(
     id: &str,
     client: &crate::commands::federated::DaemonClient,
@@ -4677,11 +4347,9 @@ fn close_exited_remote_session(
     }
 }
 
-/// Close a waited session whose command exited and whose output is
-/// drained: the one-shot session drops from live listings instead of
-/// lingering on teardown. Anything it spawned keeps running as a root: a
-/// command that launched a worker and exited must not take that worker down
-/// with it, the way a timed-out waiter's cascading stop would.
+/// close a waited session whose command exited and whose output is drained, so it drops from live
+/// listings. anything it spawned keeps running as a root: a command that launched a worker and exited must
+/// not take that worker down, as a timed-out waiter's cascading stop would.
 fn close_waited_session(
     id: &str,
     client: &Option<crate::commands::federated::DaemonClient>,
@@ -4700,29 +4368,25 @@ fn close_waited_session(
     }
 }
 
-/// the waiter could not deliver this page, so the command verdict is
-/// unconfirmed. report the session identity with the sink failure so the
-/// caller knows which command still needs a terminal verdict.
+/// the waiter could not deliver this page, so the command verdict is unconfirmed: report the session
+/// identity with the sink failure so the caller knows which command still needs a verdict.
 fn waited_output_error(id: &str, error: &std::io::Error) -> anyhow::Error {
     anyhow::anyhow!(
         "session `{id}` output ended before the command exited ({error}); completion is unconfirmed"
     )
 }
 
-/// the waiter could not read this page, so the command verdict is
-/// unconfirmed. report the session identity with the transport failure so the
-/// caller can reconcile the command under its existing owner.
+/// the waiter could not read this page, so the command verdict is unconfirmed: report the session
+/// identity with the transport failure so the caller can reconcile it under its existing owner.
 fn waited_transport_error(id: &str, error: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(
         "read command output for `{id}` ({error:#}); completion is unconfirmed; current command state is unknown (no stop requested). Do not relaunch. Recover output with `tm show tail {id} --full` and completion with `tm show record {id}`; if cancellation is intended, use `tm stop {id}`"
     )
 }
 
-/// write one waited-command output page to stdout. when the sink fails the
-/// caller is gone (a closed pipe) or cannot receive the verdict (a failed
-/// sink), so the waited session is stopped like a signalled or timed-out
-/// waiter stops its own, and the failure reports unconfirmed completion
-/// instead of success.
+/// write one waited-command output page to stdout. when the sink fails the caller is gone (a closed pipe)
+/// or cannot receive the verdict, so the waited session is stopped like a signalled or timed-out waiter's,
+/// and the failure reports unconfirmed completion instead of success.
 fn emit_waited_output(
     id: &str,
     client: &Option<crate::commands::federated::DaemonClient>,
@@ -4759,14 +4423,12 @@ fn emit_waited_stream(
     Ok(())
 }
 
-/// a cancelled `tm wait` or an interrupted caller signals this client; the
-/// session it started would run on under its owner, so it is stopped first,
-/// as the timeout below stops it. a blocked read cannot delay this thread.
+/// a cancelled `tm wait` or an interrupted caller signals this client; the session it started would run
+/// on under its owner, so it is stopped first, as the timeout below stops it. a blocked read cannot delay this thread.
 struct WaitedSignalGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl WaitedSignalGuard {
     fn wait_for_cleanup(&self) {
-        // once cancellation starts, only its cleanup thread may end the caller.
         while self.0.load(std::sync::atomic::Ordering::Acquire) {
             std::thread::park();
         }
@@ -4779,9 +4441,8 @@ impl Drop for WaitedSignalGuard {
     }
 }
 
-/// the coordinator owns the peer link the launch rode; the local cloud lane
-/// cannot reach cloud-off peers. route selection is part of the same cleanup
-/// budget as the idempotent stop request.
+/// the coordinator owns the peer link the launch rode; the local cloud lane cannot reach cloud-off peers.
+/// route selection is part of the same cleanup budget as the idempotent stop request.
 fn stop_remote_waited_session(id: &str, budget: Duration) -> Result<()> {
     stop_waited_session_with_budget(id, budget, |remaining| {
         let started = Instant::now();
@@ -4841,7 +4502,6 @@ pub(crate) fn stop_transferred_waited_session(
     Ok(stopped)
 }
 
-/// if cleanup panics, do not leave the waiting caller parked forever.
 struct ExitOnUnwind(i32);
 
 impl Drop for ExitOnUnwind {
@@ -4852,11 +4512,10 @@ impl Drop for ExitOnUnwind {
     }
 }
 
-/// signal watch for a waited remote launch whose session id is not known yet.
-/// the post may sit in the target's admission queue and start long after this
-/// caller died, so a signal fences the launch by its token (or stops the
-/// session it already started) before the caller exits. it stays armed until
-/// the session guard takes over, so no signal falls between the two.
+/// signal watch for a waited remote launch whose session id is not known yet. the post may sit in the
+/// target's admission queue and start long after this caller died, so a signal fences the launch by its token
+/// (or stops the session it already started) before the caller exits. it stays armed until the session guard
+/// takes over, so no signal falls between the two.
 struct LaunchSignalGuard(signal_hook::iterator::Handle);
 
 impl Drop for LaunchSignalGuard {
@@ -4923,8 +4582,6 @@ fn cancel_launch_on_signal(token: &str) -> Result<LaunchSignalGuard> {
     Ok(guard)
 }
 
-/// the session now parenting a waited command that its caller no longer owns.
-/// an unreadable record answers `None`, so cleanup stays the default.
 fn moved_to_another_owner(id: &str, remote: bool) -> Option<String> {
     let expected = implicit_spawn_parent()?;
     let current = if remote {
@@ -4946,7 +4603,6 @@ fn stop_session_on_signal(id: &str, remote: bool) -> Result<WaitedSignalGuard> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])
         .context("watch exec termination signals")?;
-    // both watchers see a signal in the overlap; the stop is idempotent.
     LAUNCH_SIGNAL_GUARD.lock().unwrap().take();
     let id = id.to_string();
     let cancelling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4958,9 +4614,8 @@ fn stop_session_on_signal(id: &str, remote: bool) -> Result<WaitedSignalGuard> {
         let _exit_on_unwind = ExitOnUnwind(128 + signal);
         signal_cancelling.store(true, std::sync::atomic::Ordering::Release);
         use std::io::Write;
-        // a respawn moves the caller's children to its successor, but this
-        // client still dies with the predecessor's process tree. the command
-        // belongs to the new owner now, and the peer's own deadline still ends it.
+        // a respawn moves the caller's children to its successor, but this client still dies with the
+        // predecessor's process tree: the command belongs to the new owner now, and the peer's own deadline still ends it.
         if let Some(owner) = moved_to_another_owner(&id, remote) {
             let _ = writeln!(
                 std::io::stderr().lock(),
@@ -4992,24 +4647,20 @@ fn stop_session_on_signal(id: &str, remote: bool) -> Result<WaitedSignalGuard> {
     Ok(WaitedSignalGuard(cancelling))
 }
 
-/// the waiting caller hit its launch-ack bound. the token stays the
-/// reconciliation key; the outcome is unknown, so the caller must not
-/// relaunch and must not treat the launch as absent.
+/// the waiting caller hit its launch-ack bound. the token stays the reconciliation key; the outcome is
+/// unknown, so the caller must not relaunch and must not treat the launch as absent.
 fn stalled_launch_notice(machine_id: &str, deadline: Duration, launch_token: &str) -> String {
     format!(
         "note: launch acknowledgement from `{machine_id}` produced no spawn reply after {deadline:?}; launch token `{launch_token}` keeps reconciliation authority and the outcome is unknown (do not relaunch). reconcile with: tm show {launch_token}"
     )
 }
 
-/// the launch resolved to a session: the caller's receipt stays as the record
-/// of that session, so `tm show <token>` keeps answering after the wait ends.
 fn note_launch_resolved(token: &str, machine: &str, session_id: &str) {
     if let Err(error) = crate::launch_receipt::resolve(token, machine, session_id) {
         eprintln!("note: could not record resolved launch {token}: {error:#}");
     }
 }
 
-/// keep the exit status a waited launch returned beside its receipt.
 fn record_waited_exit(token: &str, result: Result<i32>) -> Result<i32> {
     if let Ok(code) = &result
         && let Err(error) = crate::launch_receipt::finish(token, *code)
@@ -5038,7 +4689,6 @@ impl std::fmt::Display for LaunchAckPending {
 
 impl std::error::Error for LaunchAckPending {}
 
-/// acknowledgement has its own budget, independent of command lifetime.
 fn launch_ack_deadline(request: &SpawnRequest) -> Result<Duration> {
     let configured =
         Duration::from_secs(crate::execution_receipt::settings()?.acknowledgement_secs);
@@ -5078,8 +4728,8 @@ fn client_timeout(error: &anyhow::Error) -> bool {
     })
 }
 
-/// a spawn can resolve from its canonical session id. respawn must retain
-/// the owner's complete result, including resume and brief-delivery metadata.
+/// a spawn can resolve from its canonical session id. respawn must retain the owner's complete result,
+/// including resume and brief-delivery metadata.
 pub(crate) trait RemoteLaunchReply: Send + Sized + 'static {
     fn from_session(_id: String) -> Option<Self> {
         None
@@ -5103,10 +4753,9 @@ impl RemoteLaunchReply for serde_json::Value {
     }
 }
 
-/// Run the remote launch call. A waiting caller returns at `deadline` with
-/// [`LaunchAckPending`] when the reply has not arrived: the http budget is
-/// that same deadline, and a timeout leaves the launch token as the
-/// reconciliation authority instead of reporting the launch absent.
+/// run the remote launch call. a waiting caller returns at `deadline` with [`LaunchAckPending`] when the
+/// reply has not arrived; a timeout leaves the launch token as the reconciliation authority instead of
+/// reporting the launch absent.
 pub(crate) fn finish_remote_launch_ack<T, F>(
     machine_id: &str,
     launch_token: &str,
@@ -5121,8 +4770,6 @@ where
     let started = Instant::now();
     let budget = deadline.unwrap_or(REMOTE_SPAWN_CLIENT_TIMEOUT);
     let remaining = || budget.saturating_sub(started.elapsed());
-    // a caller-set deadline is the whole bound: reconciling past it would hold
-    // the ack for the lookup window. only the unbounded ceiling gets a grace.
     let reconcile_window = || {
         if deadline.is_some() {
             remaining()
@@ -5130,9 +4777,8 @@ where
             remaining().max(LAUNCH_RECONCILE_GRACE)
         }
     };
-    // the lookup is read-only, authenticated by the local daemon, and bound
-    // to this exact target and token. never replace a settled outcome with
-    // the older pending spawn reply.
+    // the lookup is read-only, authenticated by the local daemon and bound to this exact target and token.
+    // never replace a settled outcome with the older pending spawn reply.
     let mut accepted = false;
     let mut resolve = || {
         use crate::launch_receipt::LaunchVerdict;
@@ -5170,7 +4816,6 @@ where
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             if budget > LAUNCH_ACK_NOTICE_AFTER && !remaining().is_zero() =>
         {
-            // expose the recovery identity before a lookup can block on transport.
             eprintln!(
                 "note: launch on `{machine_id}` is unresolved after {LAUNCH_ACK_NOTICE_AFTER:?}; still waiting. if this stops, resolve with: tm show {launch_token} (do not relaunch)"
             );
@@ -5181,9 +4826,8 @@ where
         }
         other => other,
     };
-    // a pending body or a lost transport reply can be older than the target's
-    // session record. reconcile it once before handing back an incomplete
-    // result, including for detached callers, without resubmitting the spawn.
+    // a pending body or a lost transport reply can be older than the target's session record: reconcile it
+    // once before handing back an incomplete result, without resubmitting the spawn.
     let unconfirmed = match &received {
         Ok(Ok(value)) => value.needs_reconciliation(launch_token, machine_id, early_receipt),
         Ok(Err(error)) => is_spawn_in_progress_error(error),
@@ -5232,8 +4876,7 @@ where
     }
 }
 
-/// an expired reader never claims complete output or stops a command whose
-/// liveness it could not read. retain the last transport error when available.
+/// an expired reader never claims complete output or stops a command whose liveness it could not read.
 fn waited_read_deadline_error(
     id: &str,
     timeout: Duration,
@@ -5247,11 +4890,9 @@ fn waited_read_deadline_error(
     )
 }
 
-/// the output read ran out of time. a published exit is named in the receipt,
-/// but the caller still fails: the output it waited for never arrived, and an empty stdout
-/// must not pass for a successful run. only a read that delivers every byte
-/// returns the command's own code. the unread output stays recoverable with
-/// `tm show tail`, and nothing is stopped.
+/// the output read ran out of time. a published exit is named in the receipt, but the caller still fails:
+/// an empty stdout must not pass for a successful run. only a read that delivers every byte returns the
+/// command's own code. the unread output stays recoverable with `tm show tail`; nothing is stopped.
 fn settle_read_deadline(
     id: &str,
     timeout: Duration,
@@ -5264,10 +4905,9 @@ fn settle_read_deadline(
     }
 }
 
-/// the owner record published the command's own verdict, but its output was
-/// never read. the receipt keeps the two apart: it names the exit code and
-/// says the output is unavailable, and the caller fails so missing output
-/// cannot pass for success.
+/// the owner record published the command's own verdict, but its output was never read: the receipt names
+/// the exit code and says the output is unavailable, and the caller fails so missing output cannot pass
+/// for success.
 fn waited_unread_exit_error(
     id: &str,
     timeout: Duration,
@@ -5282,9 +4922,8 @@ fn waited_unread_exit_error(
     )
 }
 
-/// the exit code the owner record already published. the transcript read is
-/// not the only place that fact is published: `tm show record` reads this same
-/// view, and a stalled `transcript?raw=true` must not hide it.
+/// the exit code the owner record already published: a stalled `transcript?raw=true` must not hide it,
+/// since `tm show record` reads this same view.
 fn remote_command_exit_published(
     client: &crate::commands::federated::DaemonClient,
     id: &str,
@@ -5305,8 +4944,6 @@ fn remote_command_exit_published(
     view.get("exit_code").and_then(|value| value.as_i64())
 }
 
-/// A restarted daemon that has not seen the owner's session yet answers
-/// either a typed unknown target or a plain 404.
 pub(crate) fn owner_not_visible(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -5337,8 +4974,8 @@ pub(crate) fn wait_for_session_output(
     )
 }
 
-/// A launch already returned a session id. A later wait failure must never be
-/// treated as evidence that the launch was absent and submitted again.
+/// a launch already returned a session id: a later wait failure must never be read as the launch being
+/// absent and submitted again.
 #[derive(Debug)]
 pub(crate) struct WaitedSessionError(pub anyhow::Error);
 
@@ -5350,10 +4987,9 @@ impl std::fmt::Display for WaitedSessionError {
 
 impl std::error::Error for WaitedSessionError {}
 
-/// A pre-admission failure: machine resolution, liveness, or placement failed
-/// before anything was submitted, so no session or launch token exists. The
-/// peer exec retry must not spend the caller's deadline settling a token that
-/// was never sent, against the same stalled daemon that caused this failure.
+/// a pre-admission failure: machine resolution, liveness or placement failed before anything was
+/// submitted, so no launch token exists. the peer exec retry must not spend the caller's deadline settling a
+/// token that was never sent.
 #[derive(Debug)]
 pub(crate) struct NoLaunchSubmitted(pub anyhow::Error);
 
@@ -5369,9 +5005,6 @@ pub(crate) fn no_launch_submitted_error(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(NoLaunchSubmitted(error))
 }
 
-/// `read_grace` extends only the output reads past `timeout`: a command that
-/// already exited keeps its output and code readable, while one still running
-/// at `timeout` is stopped there.
 fn wait_for_session_output_with_read_grace(
     id: &str,
     machine: Option<&str>,
@@ -5383,20 +5016,16 @@ fn wait_for_session_output_with_read_grace(
 ) -> Result<i32> {
     let run_timeout = timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
     let timeout = run_timeout.max(launched_at.elapsed() + read_grace);
-    // the deadline bounds launch plus output, so the clock starts when the
-    // launch did, not when the first output read runs.
     let started = launched_at;
     let remaining = timeout.saturating_sub(started.elapsed());
-    // a remote read has no time left to cross the hub; a local read needs no
-    // transport, so a launch that used the whole deadline still reads once and
-    // then stops the command at the deadline instead of leaking it.
+    // a remote read has no time left to cross the hub; a local read needs no transport, so a launch that used
+    // the whole deadline still reads once and then stops the command at the deadline instead of leaking it.
     if remaining.is_zero() && machine.is_some() {
         return Err(waited_read_deadline_error(id, timeout, None));
     }
     let signal_guard = stop_session_on_signal(id, machine.is_some())?;
-    // resolve a label to its id once: every poll re-resolving it read the peer
-    // registry and fleet projection, and one failed read refused a live exec as
-    // belonging to another machine.
+    // resolve a label to its id once: re-resolving on every poll read the peer registry each time, and one
+    // failed read refused a live exec as belonging to another machine.
     let machine_id = machine
         .map(|machine| {
             crate::commands::federated::resolve_machine_id_with_timeout(machine, Some(remaining))?
@@ -5407,8 +5036,6 @@ fn wait_for_session_output_with_read_grace(
     let machine = machine_id.as_deref();
     let mut client = machine
         .map(|_| {
-            // read through the coordinator that admitted the launch; the local
-            // cloud lane cannot reach cloud-off peers.
             crate::commands::federated::DaemonClient::load_fleet_with_timeout(Some(
                 timeout.saturating_sub(started.elapsed()),
             ))
@@ -5422,8 +5049,8 @@ fn wait_for_session_output_with_read_grace(
     let mut any_output = false;
     let mut owner_exit: Option<i64> = None;
     let mut last_record_lookup = Instant::now();
-    // when the last failed-read lookup ran. a failed transcript read must not
-    // become one owner record read per failure (see below).
+    // when the last failed-read lookup ran: a failed transcript read must not become one owner record read
+    // per failure (see below).
     let mut last_failure_lookup: Option<Instant> = None;
     let mut final_status_checked = false;
     let mut last_route_refresh: Option<Instant> = None;
@@ -5441,8 +5068,6 @@ fn wait_for_session_output_with_read_grace(
             let response: crate::commands::tail::TranscriptResponse = loop {
                 signal_guard.wait_for_cleanup();
                 let remaining = timeout.saturating_sub(started.elapsed());
-                // a read that was answering until the deadline cut its last
-                // attempt short met the run deadline, not a lost route.
                 if remaining.is_zero()
                     && owner_exit.is_none()
                     && started.elapsed() >= run_timeout
@@ -5458,8 +5083,6 @@ fn wait_for_session_output_with_read_grace(
                 if remaining.is_zero() {
                     return settle_read_deadline(id, timeout, owner_exit, last_read_error.as_ref());
                 }
-                // leave time for one owner status read when the last transcript
-                // attempt could consume the entire remaining observation window.
                 let status_budget = if remaining <= EXEC_TRANSCRIPT_ATTEMPT
                     && owner_exit.is_none()
                     && !final_status_checked
@@ -5493,12 +5116,9 @@ fn wait_for_session_output_with_read_grace(
                                     )
                                 })
                             });
-                        // a daemon restart (every deploy) refuses connections for
-                        // seconds, or drops one mid-request, while the command
-                        // keeps running under its owner.
-                        // once it listens again, its cloud writer and fleet sidecar
-                        // still start for a few seconds and answer unavailable, and
-                        // until peers project again it cannot find their sessions.
+                        // a daemon restart (every deploy) refuses connections for seconds, or drops one mid-request, while the
+                        // command keeps running under its owner. once it listens again, its cloud writer and fleet sidecar still
+                        // start for a few seconds and answer unavailable, and until peers project again it cannot find their sessions.
                         let missing_owner_row = owner_not_visible(&error);
                         let daemon_down = !interrupted_body && waited_transport_unavailable(&error);
                         let transient_read = !missing_owner_row
@@ -5513,40 +5133,26 @@ fn wait_for_session_output_with_read_grace(
                                 .is_none_or(|at| at.elapsed() >= EXEC_IDLE_POLL_MAX)
                         {
                             last_route_refresh = Some(Instant::now());
-                            // A command owns its session and cursor, not a LAN
-                            // address. Re-select within the same paired
+                            // a command owns its session and cursor, not a LAN address: re-select within the same paired
                             // coordinator when that address stops answering.
                             let budget = remaining.saturating_sub(status_budget);
                             let refresh_started = Instant::now();
                             if daemon_down && !budget.is_zero() {
                                 let _ = remote_client.refresh_coordinator_route(budget);
                             }
-                            // a client that fell back to the local daemon while
-                            // the coordinator restarted cannot see the peer's session.
                             let budget = budget.saturating_sub(refresh_started.elapsed());
                             if !budget.is_zero() {
                                 let _ = remote_client.reselect_fallback_read_route(budget);
                             }
                             remaining = timeout.saturating_sub(started.elapsed());
                         }
-                        // a transient read failure with the owner possibly
-                        // alive: the same idempotent read resumes from the
-                        // same cursor within the caller deadline. refusals
-                        // never match, so they still fail on the first attempt.
-                        // a failed transcript read is not a liveness answer.
-                        // the record may confirm exit, but cannot grant more time
-                        // or substitute for the unread output and its exact code.
-                        // share the idle path's record cadence across repeated
-                        // failures. each lookup pins one of the owner's few
-                        // view permits past this side's timeout (its compute
-                        // runs to the owner's deadline even after this read
-                        // gives up), so a lookup per failed read fills the
-                        // view pool with abandoned computes and every later
-                        // view — this waiter's own deadline settle, `tm show
-                        // record`, `tm show tail` — is shed as `owner busy ... at
-                        // view admission cap` with the exit unconfirmed. the
-                        // first failure still looks up at once; only repeats
-                        // back off.
+                        // a transient read failure with the owner possibly alive: the same idempotent read resumes from the same
+                        // cursor within the caller deadline; refusals never match, so they fail on the first attempt. a failed
+                        // transcript read is not a liveness answer: the record may confirm exit, but cannot grant more time or
+                        // substitute for the unread output and its exact code. share the idle path's record cadence across repeated
+                        // failures: each lookup pins one of the owner's few view permits past this side's timeout, so a lookup per
+                        // failed read fills the view pool with abandoned computes and every later view is shed as `owner busy`.
+                        // the first failure still looks up at once; only repeats back off.
                         let failure_lookup_due = last_failure_lookup
                             .is_none_or(|at| at.elapsed() >= EXEC_RECORD_LOOKUP_INTERVAL);
                         let final_lookup = !status_budget.is_zero();
@@ -5635,9 +5241,8 @@ fn wait_for_session_output_with_read_grace(
             render_waited_page(&output, &mut newlines, &mut stripper)
         };
         if !rendered.is_empty() {
-            // fallible write, never `print!`: a `print!` panic on a
-            // closed pipe exits 0 through the panic hook, the same
-            // false success the `?` on a raw write used to report.
+            // fallible write, never `print!`: a `print!` panic on a closed pipe exits 0 through the panic hook, a
+            // false success.
             emit_waited_output(id, &client, &rendered)?;
             any_output = true;
         }
@@ -5668,8 +5273,6 @@ fn wait_for_session_output_with_read_grace(
         }
         let advanced = output.next > cursor || stderr_advanced;
         cursor = output.next;
-        // a reaped child publishes its code before the wrapper finishes
-        // teardown; only the owner record's exited state settles the session.
         let exited = output.state == crate::state::State::Exited && !output.delivery_pending;
         if exited || output.capture_incomplete {
             owner_exit = output.exit_code.map(i64::from);
@@ -5677,7 +5280,6 @@ fn wait_for_session_output_with_read_grace(
         if exited {
             signal_guard.wait_for_cleanup();
         }
-        // drain all bounded pages after exit before returning the owner's code.
         if exited && cursor == output.head && stderr_drained {
             let code = output
                 .exit_code
@@ -5690,9 +5292,8 @@ fn wait_for_session_output_with_read_grace(
                     "session `{id}`'s command exited with code {code}, but its wrapper ended before confirming output capture; recover retained output with `tm show tail {id} --full`"
                 );
             }
-            // a reason marks an abnormal end (a prompt that never reached a
-            // command which exited first), so it shows even after output;
-            // its startup-output tail repeats what was just printed.
+            // a reason marks an abnormal end (e.g. a prompt that never reached a command which exited first), so it
+            // shows even after output; its startup-output tail repeats what was just printed.
             if !quiet && let Some(reason) = output.exit_reason {
                 let reason = if any_output {
                     let first = reason.lines().next().unwrap_or_default();
@@ -5705,9 +5306,8 @@ fn wait_for_session_output_with_read_grace(
                 };
                 crate::tm_eprintln!("session `{id}` exited ({code}): {reason}");
             }
-            // the command is done and its output is drained: close the
-            // one-shot session now. a failed close must not rewrite a
-            // command that already succeeded, so it warns instead of failing.
+            // the command is done and its output is drained: close the one-shot session now. a failed close must not
+            // rewrite a command that already succeeded, so it warns instead of failing.
             if let Err(error) =
                 close_waited_session(id, &client, timeout.saturating_sub(started.elapsed()))
             {
@@ -5723,10 +5323,9 @@ fn wait_for_session_output_with_read_grace(
             }
             continue;
         }
-        // every remote read crosses the hub with full authorization, so an
-        // idle command (a lock wait, a long build) backs off to
-        // EXEC_IDLE_POLL_MAX instead of costing the hub ten requests a second
-        // for its whole timeout; fresh output snaps back to the fast cadence.
+        // every remote read crosses the hub with full authorization, so an idle command backs off to
+        // EXEC_IDLE_POLL_MAX instead of costing the hub ten requests a second; fresh output snaps back to the
+        // fast cadence.
         idle_poll = if advanced {
             EXEC_POLL_MIN
         } else {
@@ -5737,10 +5336,9 @@ fn wait_for_session_output_with_read_grace(
                 (idle_poll * 2).min(EXEC_IDLE_POLL_MAX)
             }
         };
-        // a peer transcript view can stay stale (still running, no new bytes)
-        // after the owner record published the exit, so an idle remote wait
-        // asks the record itself on a slow cadence and, once it has exited,
-        // continues reading the output within the original deadline.
+        // a peer transcript view can stay stale after the owner record published the exit, so an idle remote
+        // wait asks the record itself on a slow cadence and, once it has exited, keeps reading the output within
+        // the original deadline.
         if let Some(remote_client) = &client {
             if advanced {
                 last_record_lookup = Instant::now();
@@ -5781,17 +5379,14 @@ fn stop_at_run_deadline(
     } else {
         crate::commands::control_verbs::stop(id)?;
     }
-    // a deadline is a failure verdict, not progress, so it prints even
-    // for `--quiet` (`tm exec`): exit 124 alone never says which limit
-    // ended the command.
+    // a deadline is a failure verdict, not progress, so it prints even for `--quiet`: exit 124 alone never
+    // says which limit ended the command.
     crate::tm_eprintln!(
         "session `{id}` stopped: its {run_timeout:?} deadline expired before the command exited"
     );
     Ok(124)
 }
 
-/// Bare `tm run` lists what it can launch instead of erroring: every runner,
-/// group, and agent in the catalog, plus copy-pasteable examples.
 fn print_launch_picker(cwd: Option<&Path>, machine: Option<&str>) -> Result<i32> {
     let cwd = match cwd {
         Some(cwd) => cwd.to_path_buf(),
@@ -5939,8 +5534,6 @@ fn runner_suffix(runner: &crate::config_engine::PublicRunner) -> String {
     parts.join("; ")
 }
 
-/// Models the runner accepts via `-m`, as lowercase labels (what `-m`
-/// matches), each flagged when it is the runner default.
 fn runner_models(runner: &crate::config_engine::PublicRunner) -> Vec<(String, bool)> {
     let Some(schema) = runner.options.get("model") else {
         return Vec::new();
@@ -5966,11 +5559,9 @@ fn spawn_parent_id(
     explicit_parent.or_else(|| allow_implicit.then_some(current_session).flatten())
 }
 
-/// The session that adopts a spawn issued without an explicit parent.
-///
-/// A plain command session with no agent, such as the one `tm exec` runs a
-/// command in, exits with its command, and its exit cascades a stop to its children. A
-/// worker launched from inside it belongs to the command's own parent.
+/// the session that adopts a spawn issued without an explicit parent. a plain command session with no
+/// agent (such as the one `tm exec` runs a command in) exits with its command, and its exit cascades a stop
+/// to its children, so a worker launched from inside it belongs to the command's own parent.
 fn implicit_spawn_parent() -> Option<String> {
     let id = crate::authorization::current_session()?;
     implicit_spawn_parent_of(id)
@@ -5985,20 +5576,11 @@ fn implicit_spawn_parent_of(id: String) -> Option<String> {
     }
 }
 
-/// Does the session issuing this spawn leave what it launches at top level?
-///
-/// `spawn_parenting` is the migrated `structural_spawner` flag, so it belongs
-/// to the agent doing the spawning, never to the agent being spawned. A
-/// long-lived operator launches roots that outlive it; an ordinary agent adopts
-/// what it launches, so stopping it takes its workers down with it. Reading it
-/// off the requested agent instead reverses both.
-///
-/// It comes from the spawner's session record rather than its launch
-/// environment. The two agree today, since `record.agent` is written once at
-/// creation and `respawn --agent` starts a new session rather than rebinding a
-/// live one. The record is still the right source: it is what every other
-/// resolution reads, and a future path that rebinds a running session would
-/// otherwise keep spawning under the binding its environment was stamped with.
+/// does the session issuing this spawn leave what it launches at top level? `spawn_parenting` belongs to
+/// the agent doing the spawning, never to the one being spawned: a long-lived operator launches roots that
+/// outlive it, while an ordinary agent adopts what it launches. read from the spawner's session record, not
+/// its launch environment: the record is what every other resolution reads, and a future path that rebinds
+/// a running session would otherwise keep spawning under the binding its environment was stamped with.
 fn spawner_detaches_what_it_launches() -> bool {
     let Some(mut id) = crate::authorization::current_session() else {
         return false;
@@ -6020,8 +5602,6 @@ fn spawner_detaches_what_it_launches() -> bool {
             Some(agent) => snapshot
                 .resolve_agent(agent)
                 .map(|agent| agent.value.definition.spawn_parenting),
-            // a session with no agent definition takes the rule from its
-            // permission set when one is configured.
             None => record
                 .permissions
                 .as_deref()
@@ -6031,9 +5611,8 @@ fn spawner_detaches_what_it_launches() -> bool {
         if let Some(parenting) = parenting {
             return parenting == crate::config_engine::SpawnParenting::Independent;
         }
-        // one-shot command sessions (for example `tm exec`) are transparent
-        // to spawn ownership. Their own permission set may not carry the
-        // agent's parenting rule, so continue through their recorded owner.
+        // one-shot command sessions (for example `tm exec`) are transparent to spawn ownership: their own
+        // permission set may not carry the agent's parenting rule, so continue through their recorded owner.
         if record.agent.is_some() || record.harness.has_conversation_turns() {
             return false;
         }
@@ -6102,20 +5681,11 @@ pub(crate) fn authorize_spawn_target(
     )
 }
 
-/// Disable the Claude CLI's interactive auto-updater for spawned workers.
-///
-/// A spawned session runs detached with no human at the keyboard. When the
-/// Claude CLI decides to self-update it renders a blocking "Checking for
-/// updates" / "Installing update" screen that silently swallows any input
-/// injected into the PTY — the session then sits idle-looking-alive forever
-/// (two real incidents). `DISABLE_AUTOUPDATER=1` is the CLI's own opt-out
-/// (v2.1.198 reads it as a truthy env flag), so a spawned worker never
-/// self-updates mid-task. Applied only when the launch actually runs `claude`,
-/// and never clobbering a value the caller set explicitly. Interactive
-/// Shell-wrapper sessions (`claude` / `codex` typed directly) do not go through
-/// here, so a user's attached session keeps normal update behavior.
-/// The advisor tool is disabled too: a per-account `advisorModel` made agents
-/// consult a second large model on every hard step and doubled usage.
+/// disable the Claude CLI's interactive auto-updater for spawned workers: its blocking "Checking for
+/// updates" screen swallows input injected into the PTY and the session sits alive but idle forever.
+/// `DISABLE_AUTOUPDATER=1` is the CLI's own opt-out. applied only when the launch runs `claude`, never
+/// clobbering a value the caller set; interactive shell-wrapper sessions do not go through here. the advisor
+/// tool is disabled too: a per-account `advisorModel` doubled usage by consulting a second large model.
 fn disable_claude_autoupdater_for_spawn(
     runs_claude: bool,
     env: &mut std::collections::BTreeMap<String, String>,
@@ -6128,10 +5698,8 @@ fn disable_claude_autoupdater_for_spawn(
     }
 }
 
-/// Agent sessions must never pop an interactive editor on the user's desktop.
-/// Setting GIT_EDITOR=true and GIT_MERGE_AUTOEDIT=no ensures git commands that
-/// need a commit message fail safely if -m was not provided, rather than inheriting
-/// the user's default EDITOR (e.g. GUI editor windows).
+/// agent sessions must never pop an interactive editor on the user's desktop: GIT_EDITOR=true and
+/// GIT_MERGE_AUTOEDIT=no make git commands that need a message fail safely instead.
 fn apply_agent_git_editor_defaults(env: &mut std::collections::BTreeMap<String, String>) {
     env.entry("GIT_EDITOR".to_string())
         .or_insert_with(|| "true".to_string());
@@ -6139,8 +5707,6 @@ fn apply_agent_git_editor_defaults(env: &mut std::collections::BTreeMap<String, 
         .or_insert_with(|| "no".to_string());
 }
 
-/// also returns the runners a group or agent passed over, so a dry run can say
-/// why it picked the runner it did
 pub(crate) fn resolved_spawn_request_with_commit(
     request: &SpawnRequest,
     commit_round_robin: bool,
@@ -6181,11 +5747,9 @@ pub(crate) fn resolved_spawn_request_for_actor(
     .map(|(resolved, _, _)| resolved)
 }
 
-/// The actor-aware resolver behind every spawn, preview included. A preview
-/// caller passes `commit_round_robin = false` and a `dry_run` request so the
-/// delegation/model refusal comes back as data and no round-robin cursor or
-/// state workspace is touched; the real launch passes `true`. One resolver, so
-/// a preview and a launch resolve identical selectors.
+/// the actor-aware resolver behind every spawn, preview included. a preview passes
+/// `commit_round_robin = false` and a `dry_run` request so refusals come back as data and no round-robin
+/// cursor or state workspace is touched; one resolver, so a preview and a launch resolve identical selectors.
 pub(crate) fn resolved_spawn_request_for_actor_with_commit(
     request: &SpawnRequest,
     commit_round_robin: bool,
@@ -6208,7 +5772,6 @@ pub(crate) fn resolved_spawn_request_for_actor_with_commit(
     )
 }
 
-/// refusal reroutes use the ordinary resolver with a transient account exclusion.
 pub(crate) fn resolved_spawn_request_excluding_account(
     request: &SpawnRequest,
     actor: &crate::authorization::Actor,
@@ -6308,14 +5871,11 @@ fn resolved_spawn_request_for_actor_at_target(
             .context("spawn requires a configuration cwd")?
     };
     let config_context = crate::config::config_resolution_cwd(&cwd)?;
-    // A launch resolves the config on disk now, not the snapshot a debounced
-    // read left in place a moment ago: a runner or permission set written just
-    // before the launch must not read as unknown. The refresh reuses the
-    // snapshot when no watched file moved.
+    // a launch resolves the config on disk now, not the snapshot a debounced read left a moment ago: a runner
+    // or permission set written just before the launch must not read as unknown. reuses the snapshot when no
+    // watched file moved.
     let snapshot = crate::config_engine::refresh_runtime_snapshot(&config_context)?;
     let mut policy_request;
-    // a dry run reports what a real launch would do now; load that would hold
-    // the launch back is that report, not a failure to resolve the plan.
     let mut admission_refusal = None;
     let request = if let Some(engine) = snapshot.engine.as_ref().map(|engine| &engine.value)
         && (!request.is_raw_command()
@@ -6365,8 +5925,6 @@ fn resolved_spawn_request_for_actor_at_target(
     Ok((resolved, trace, admission_refusal.or(refusal)))
 }
 
-/// marks a dry run's load admission inside its refusal. load passes, so the
-/// plan output reports it apart from refusals that hold.
 const DRY_RUN_ADMISSION: &str = "launch would wait for capacity: ";
 
 type ResolvedSpawn = (
@@ -6548,7 +6106,6 @@ impl SpawnResolution<'_> {
                     .resolve_agent(reference)
                     .with_context(|| format!("unknown profile `{reference}`"))?;
                 let definition = &agent.value.definition;
-                // a group can borrow a runner recipe without changing the successor's identity.
                 let inherits_agent = enclosing_group.is_some()
                     && self
                         .replacement
@@ -6773,8 +6330,6 @@ fn resolve_spawn_candidate(
             permission.qualified_id,
         );
     }
-    // a group's default set (group_permissions) can exceed what the
-    // launching session holds; say which set was asked for and why.
     let source = match (explicit_permissions, request.group.as_deref()) {
         (None, Some(group)) if agent.is_none() => {
             format!(", the default for group `{group}`")
@@ -6798,13 +6353,10 @@ fn resolve_spawn_candidate(
 }
     };
     let mut refusal = authorize_permission(binding.permissions, false)?;
-    // an approved agent recipe names its runner explicitly and takes no caller
-    // model/effort overrides; a group-backed agent or any override escalating
-    // to xl-tier enforces normally. No prompt or env flag approves xl. A
-    // fresh respawn merges inherited captured options into `options`, so it
-    // evaluates the same predicate against caller input only and threads the
-    // verdict through the request instead of letting inheritance masquerade
-    // as an explicit override.
+    // an approved agent recipe names its runner explicitly and takes no caller model/effort overrides; a
+    // group-backed agent or any override escalating to xl-tier enforces normally. no prompt or env flag approves
+    // xl. a fresh respawn merges inherited captured options into `options`, so it evaluates the same predicate
+    // against caller input only and threads the verdict through the request.
     let mut via_named_agent = request.tier_via_named_agent
         || selected_agent.is_some_and(|agent| {
             let definition = &agent.value.definition;
@@ -6865,8 +6417,6 @@ fn resolve_spawn_candidate(
             None
         };
     selection_hints.contributor |= contributor_repo.is_some();
-    // A read-only preview must not execute a configured `!command` env
-    // indirection; the same resolver runs with the mode that refuses it.
     let resolution_mode = if request.dry_run {
         crate::launch_plan::LaunchResolutionMode::Preview
     } else {
@@ -7087,8 +6637,6 @@ fn resolve_spawn_candidate(
         bail!("{refusal}");
     }
     if let Some(account) = plan.account.as_ref() {
-        // a pause steers new launches; a session continuing on its own
-        // recorded account runs through it. every other check still applies.
         let continues_paused_account = account.status_at_start
             == crate::accounts::AccountStatus::Paused
             && request.adopt_session_id.as_deref().is_some_and(|id| {
@@ -7152,21 +6700,17 @@ fn resolve_spawn_candidate(
         && let Some(account) = &plan.account
         && let Some(name) = &account.name
     {
-        // caller environment cannot replace the policy-approved account home.
         env.extend(crate::accounts::account_env_base(
             snapshot,
             &crate::accounts::AccountProvider::parse(&account.provider)?,
             name,
         )?);
     }
-    // the record's account is the home the child runs in. caller env can
-    // carry a previous home; leaving that in place names one account while
-    // the process writes another.
+    // the record's account is the home the child runs in: caller env can carry a previous home, and leaving
+    // it would name one account while the process writes another.
     if let Some(account) = &plan.account {
         crate::accounts::apply_account_identity_env(&mut env, account)?;
     }
-    // During outer selector probing, check read-only sign-in blockers without
-    // running prepareHome or mutating rejected candidates.
     if probe
         && plan.runner.is_some()
         && !allow_signed_out_login
@@ -7251,11 +6795,7 @@ fn resolve_spawn_candidate(
             .and_then(|receipt| receipt.task_id.clone());
         receipt.selection = trace.report.clone();
         receipt.contributor_repo = contributor_repo;
-        // raw harness argv can override the effective option captured in the
-        // receipt. until those values are canonicalized, their origin is unknown.
         receipt.effort_is_explicit = if let Some(record) = &adopted {
-            // native resume adopts this durable identity. copied effective options
-            // do not become caller intent, and an absent source stays unknown.
             record
                 .launch_receipt
                 .as_ref()
@@ -7267,13 +6807,11 @@ fn resolve_spawn_candidate(
                 .then(|| request.options.contains_key("effort") || request.effort_level.is_some())
         };
     }
-    // Launch receipts are daemon-owned facts. A caller may provide extra
-    // harness environment, but cannot forge or replace the receipt that the
-    // target machine records.
+    // launch receipts are daemon-owned facts: a caller may add harness environment but cannot forge or
+    // replace the receipt the target machine records.
     env.remove("TM_LAUNCH_RECEIPT");
-    // Privilege origins are daemon-attested the same way: a caller env value
-    // would become the record's origin, so strip it and stamp only the
-    // resolved attestation. The shell's own runner options are untouched.
+    // privilege origins are daemon-attested the same way: strip a caller env value and stamp only the
+    // resolved attestation.
     env.remove(crate::policy::PRIVILEGE_ORIGIN_ENV);
     if let Some(origin) = request.privilege_origin.as_ref() {
         env.insert(
@@ -7285,10 +6823,9 @@ fn resolve_spawn_candidate(
     if let Some(tokens) = request.compact_at {
         env.insert("TM_COMPACT_AT_OVERRIDE".to_string(), tokens.to_string());
     }
-    // a new launch that names a parent session was started by an agent, even
-    // when its shell reached the daemon without session credentials (ssh,
-    // `tm exec` on the target): recording it as a human launch would refuse
-    // the parent's own `tm stop`.
+    // a new launch that names a parent session was started by an agent, even when its shell reached the
+    // daemon without session credentials (ssh, `tm exec` on the target): recording it as a human launch would
+    // refuse the parent's own `tm stop`.
     let launch_kind =
         if launch_kind.is_human() && parent_id.is_some() && request.adopt_session_id.is_none() {
             crate::authorization::ActorKind::AgentSession
@@ -7399,7 +6936,6 @@ fn resolve_spawn_candidate(
                     .path
                     .clone()
                     .context("path workspace has no path")?;
-                // global agents name machine-portable checkouts as `~/<repo>`.
                 match path.strip_prefix("~") {
                     Ok(relative) => crate::paths::login_home_dir()?.join(relative),
                     Err(_) => path,
@@ -7413,11 +6949,9 @@ fn resolve_spawn_candidate(
             fs::create_dir_all(&resolved_cwd).with_context(|| {
                 format!("create agent state workspace {}", resolved_cwd.display())
             })?;
-            // agy has no system-prompt flag; it reads its workspace AGENTS.md.
-            // a state workspace belongs to this agent alone, so the body is
-            // written there and the session starts with it as its context.
-            // every other harness receives the role through the launch, so
-            // reconcile the file rather than leave an older runner's role.
+            // agy has no system-prompt flag and reads its workspace AGENTS.md: a state workspace belongs to this
+            // agent alone, so the body is written there. every other harness gets the role through the launch, so the
+            // file is reconciled rather than left with an older runner's role.
             sync_state_workspace_role(
                 &resolved_cwd,
                 &instructions,
@@ -7425,9 +6959,8 @@ fn resolve_spawn_candidate(
             )?;
         }
     }
-    // Prepare the winning launch plan's harness home once, AFTER resolved_cwd
-    // (including agent state/path workspaces) is finalized. Outer selector
-    // probes skip prepareHome; dry-run/preview runs readonly=true.
+    // prepare the winning launch plan's harness home once, after resolved_cwd (including agent
+    // state/path workspaces) is finalized. outer selector probes skip prepareHome; dry-run/preview is readonly.
     let harness_script_name = match harness {
         crate::harness::Harness::Agy => Some("agy"),
         crate::harness::Harness::Claude => Some("claude"),
@@ -7448,7 +6981,6 @@ fn resolve_spawn_candidate(
         let prepared = crate::scripts::harness_prepare_home(
             script_name,
             script_home.as_deref(),
-            // a dry run plans a worktree it never creates, so its script starts in the default cwd.
             Some(resolved_cwd.as_path()).filter(|cwd| !request.dry_run || cwd.is_dir()),
             crate::scripts::HarnessPreparePurpose::Launch,
             request.dry_run,
@@ -7462,7 +6994,6 @@ fn resolve_spawn_candidate(
                 if !request.dry_run {
                     env.insert(HARNESS_HOME_PREPARED_ENV.to_string(), "1".to_string());
                 }
-                // configured automated launches cannot hand a prompt to a login picker.
                 if plan.runner.is_some()
                     && !allow_signed_out_login
                     && let Some(reason) = prepared.blocker
@@ -7572,22 +7103,15 @@ fn resolve_spawn_candidate(
     Ok((resolved, trace, refusal))
 }
 
-/// Enforce an agent's `read-only` isolation by construction so the reviewer
-/// physically cannot modify the author's repo or push, while still reading the
-/// author's work (including uncommitted changes).
+/// enforce an agent's `read-only` isolation by construction so the reviewer physically cannot modify the
+/// author's repo or push, while still reading the author's work (including uncommitted changes).
 ///
-/// Codex and Claude have different sandbox shapes, so the enforcement differs:
-/// - **codex** has a true `read-only` OS sandbox that denies ALL writes and
-///   network (no worktree needed). The reviewer returns its verdict as ordinary
-///   terminal output, which remains observable in the session event log.
-/// - **Claude** has only a workspace-write bash sandbox (the cwd stays writable)
-///   and its Edit/Write tools bypass the sandbox, so we combine three things: a
-///   throwaway detached worktree as the cwd (any write lands there, not the
-///   author's repo), the bash sandbox with `denyWrite` over the author's repo,
-///   and `--disallowedTools` removing the edit tools (honored even under
-///   `--dangerously-skip-permissions`). Reads of the author's repo stay allowed,
-///   and `network.allowLocalBinding` keeps the loopback daemon reachable so the
-///   reviewer can still report over Team Machine (see `apply_claude_read_only`).
+/// codex has a true `read-only` OS sandbox that denies all writes and network (no worktree needed).
+/// claude has only a workspace-write bash sandbox and its Edit/Write tools bypass it, so combine a
+/// throwaway detached worktree as the cwd, the bash sandbox with `denyWrite` over the author's repo, and
+/// `--disallowedTools` removing the edit tools (honored even under `--dangerously-skip-permissions`);
+/// `network.allowLocalBinding` keeps the loopback daemon reachable so the reviewer can still report
+/// (see `apply_claude_read_only`).
 fn apply_read_only_isolation(request: &mut SpawnRequest) -> Result<()> {
     match crate::harness::Harness::detect(&request.command) {
         crate::harness::Harness::Codex => {
@@ -7599,9 +7123,8 @@ fn apply_read_only_isolation(request: &mut SpawnRequest) -> Result<()> {
     }
 }
 
-/// codex: launch under its `read-only` OS sandbox. Injecting the sandbox flags
-/// also makes `apply_codex_launch_defaults` skip the usual
-/// `--dangerously-bypass-approvals-and-sandbox`, so the reviewer never runs
+/// codex: launch under its `read-only` OS sandbox. injecting the sandbox flags also makes
+/// `apply_codex_launch_defaults` skip `--dangerously-bypass-approvals-and-sandbox`, so the reviewer never runs
 /// unconfined.
 fn apply_codex_read_only(request: &mut SpawnRequest) {
     let mut command = if request.command.is_empty() {
@@ -7609,8 +7132,8 @@ fn apply_codex_read_only(request: &mut SpawnRequest) {
     } else {
         std::mem::take(&mut request.command)
     };
-    // isolation is authoritative: strip any explicit full-access flags so a
-    // caller can't spawn a nominally-isolated reviewer that is actually yolo.
+    // isolation is authoritative: strip explicit full-access flags so a caller can't spawn a nominally
+    // isolated reviewer that is actually yolo.
     command.retain(|arg| {
         arg != "--dangerously-bypass-approvals-and-sandbox"
             && arg != "--dangerously-bypass-hook-trust"
@@ -7628,11 +7151,9 @@ fn apply_codex_read_only(request: &mut SpawnRequest) {
     request.command = command;
 }
 
-/// claude: run in a throwaway detached worktree off HEAD (so any write lands in
-/// the throwaway, never the author's repo), with the bash sandbox denying writes
-/// to the author's repo and the edit tools removed. The tree is a managed
-/// worktree, so `_session` releases it on session end through
-/// `worktree_lifecycle::on_session_exit` (`TM_MANAGED_WORKTREE_PATH`).
+/// claude: run in a throwaway detached worktree off HEAD, with the bash sandbox denying writes to the
+/// author's repo and the edit tools removed. the tree is a managed worktree, so `_session` releases it on
+/// session end through `worktree_lifecycle::on_session_exit` (`TM_MANAGED_WORKTREE_PATH`).
 fn apply_claude_read_only(request: &mut SpawnRequest) -> Result<()> {
     let author_cwd = match request.cwd.clone() {
         Some(cwd) => cwd,
@@ -7644,27 +7165,15 @@ fn apply_claude_read_only(request: &mut SpawnRequest) -> Result<()> {
             author_cwd.display()
         )
     })?;
-    // bash sandbox: writes to the author's repo are denied at the OS level, so a
-    // `git -C <repo> …` or a stray redirect cannot touch it, while reads (the
-    // author's diff and dirty files) stay allowed. The cwd (this worktree) stays
-    // writable — a throwaway.
+    // bash sandbox: writes to the author's repo are denied at the OS level, so a `git -C <repo> …` or a stray
+    // redirect cannot touch it, while reads stay allowed; the cwd (this throwaway worktree) stays writable.
     //
-    // `network.allowLocalBinding` re-opens outbound to loopback so the reviewer
-    // can still reach the daemon on 127.0.0.1:7777 to report over Team Machine
-    // (send/handoff/task update). Without it, enabling the sandbox defaults
-    // network to deny-all and severs the reviewer's only reporting channel — it
-    // emits exactly `(allow network-outbound (remote ip "localhost:*"))` in the
-    // seatbelt profile, so the daemon is reachable while GitHub/npm stay denied
-    // (git push over the network is still blocked, on top of the disallowed
-    // `Bash(git push:*)` tool below).
-    // `failIfUnavailable` + `allowUnsandboxedCommands:false` close the escape
-    // hatches around the sandbox (Sol cross-review of eef8320b, P1): without the
-    // former, a sandbox that fails to start silently runs the reviewer UNCONFINED
-    // (claude's default is a warning + unsandboxed); without the latter, the Bash
-    // tool's `dangerouslyDisableSandbox` parameter is honored, so the reviewer
-    // could run a single write/`git push` command outside the sandbox and defeat
-    // the whole isolation. With these, the sandbox is mandatory and there is no
-    // opt-out.
+    // `network.allowLocalBinding` re-opens outbound to loopback so the reviewer can still reach the daemon to
+    // report: enabling the sandbox otherwise defaults network to deny-all and severs its only reporting
+    // channel, while GitHub/npm stay denied. `failIfUnavailable` + `allowUnsandboxedCommands:false` close the
+    // escape hatches: without the former a sandbox that fails to start silently runs the reviewer unconfined;
+    // without the latter the Bash tool's `dangerouslyDisableSandbox` parameter is honored and defeats the
+    // isolation.
     let settings = serde_json::json!({
         "sandbox": {
             "enabled": true,
@@ -7710,14 +7219,10 @@ fn apply_claude_read_only(request: &mut SpawnRequest) -> Result<()> {
     } else {
         std::mem::take(&mut request.command)
     };
-    // remove the edit tools and block push (honored even under the yolo flag the
-    // claude launch defaults add, which the reviewer keeps so it never hangs on
-    // a permission prompt — isolation here is filesystem + tool removal, not the
-    // permission mode). `--strict-mcp-config` with an empty `--mcp-config` loads
-    // NO MCP servers: the OS bash sandbox only confines Bash subprocesses, so a
-    // configured MCP tool with write/network access would otherwise sidestep it
-    // entirely and touch the author's repo (Sol cross-review of eef8320b, P2). A
-    // reviewer needs only built-in Read/Bash, so dropping MCP costs it nothing.
+    // remove the edit tools and block push (honored even under the yolo flag the claude launch defaults add,
+    // which keeps the reviewer from hanging on a permission prompt). `--strict-mcp-config` with an empty
+    // `--mcp-config` loads no MCP servers: the OS bash sandbox only confines Bash subprocesses, so a configured
+    // MCP tool with write/network access would sidestep it. a reviewer needs only built-in Read/Bash.
     let insert_at = command.len().min(1);
     command.splice(
         insert_at..insert_at,
@@ -7740,9 +7245,8 @@ fn apply_claude_read_only(request: &mut SpawnRequest) -> Result<()> {
     Ok(())
 }
 
-/// The git top-level of `cwd`, or an error when it is not a work tree.
-/// Bounded through the shared metadata runner, never a second unbounded
-/// `git -C` of its own.
+/// the git top-level of `cwd`, or an error when it is not a work tree. bounded through the shared
+/// metadata runner, never a second unbounded `git -C`.
 pub(crate) fn git_toplevel(cwd: &Path) -> Result<PathBuf> {
     let out = crate::git::git_output(cwd, &["rev-parse", "--show-toplevel"])
         .context("run git rev-parse --show-toplevel")?;
@@ -7756,7 +7260,6 @@ pub(crate) fn git_toplevel(cwd: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(root))
 }
 
-/// Create a disposable DETACHED managed worktree off HEAD for a review session.
 fn create_review_worktree(git_root: &Path) -> Result<PathBuf> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7774,9 +7277,8 @@ fn create_review_worktree(git_root: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// the one answer to "does this launch create a managed tree, and under what
-/// slug": an explicit slug, else the cwd's `worktree.default_for_run`. placement,
-/// preparation and the preview all read it so none can disagree.
+/// the one answer to "does this launch create a managed tree, and under what slug": an explicit slug, else
+/// the cwd's `worktree.default_for_run`. placement, preparation and the preview all read it.
 pub(crate) fn effective_worktree_slug(
     request: &SpawnRequest,
     cwd: &Path,
@@ -7804,17 +7306,14 @@ fn prepare_managed_worktree(request: &mut SpawnRequest) -> Result<()> {
     if request.in_place {
         return Ok(());
     }
-    // Resolve the slug BEFORE demanding a cwd: a launch that asked for no
-    // worktree must still reach `spawn_cwd`, whose missing-cwd error tells the
-    // caller what to pass.
+    // resolve the slug before demanding a cwd: a launch that asked for no worktree must still reach
+    // `spawn_cwd`, whose missing-cwd error tells the caller what to pass.
     let Some(cwd) = request.cwd.clone() else {
         return Ok(());
     };
     let Some(slug) = effective_worktree_slug(request, &cwd)? else {
         return Ok(());
     };
-    // shared main can hold another owner's unpublished work even locally.
-    // only a local feature branch or detached checkout deliberately carries HEAD.
     let spawner = request
         .spawner_id
         .as_deref()
@@ -7822,10 +7321,9 @@ fn prepare_managed_worktree(request: &mut SpawnRequest) -> Result<()> {
     let carried_base = request.env.remove(WORKTREE_BASE_ENV);
     let carried_branch = request.env.remove(WORKTREE_BASE_BRANCH_ENV);
     if let (Some(rev), Some(carried_branch)) = (carried_base.as_deref(), carried_branch) {
-        // the revision is on a pushed ref; this machine may not have it yet.
-        // bounded like the main-base fetch: a slow volume must fail, not hang.
+        // the revision is on a pushed ref; this machine may not have it yet. bounded like the main-base fetch: a
+        // slow volume must fail, not hang.
         let timeout = crate::git_operations::worktree_fetch_timeout();
-        // the revision sits on the lead's pushed branch; fetch only that one.
         let mut fetch_args = crate::commands::worktree::base_fetch_scope(&cwd, &carried_branch);
         fetch_args.extend([
             "--quiet".to_string(),
@@ -7876,11 +7374,9 @@ fn prepare_managed_worktree(request: &mut SpawnRequest) -> Result<()> {
     Ok(())
 }
 
-/// Create or reuse the managed tree for `slug`, without ever waiting on its
-/// dependency install.
-///
-/// `None` uses the same default as `tm git worktree add`. A local feature
-/// branch or detached review selects HEAD to keep its parent's committed work.
+/// create or reuse the managed tree for `slug`, without waiting on its dependency install. `None` uses the
+/// same default as `tm git worktree add`; a local feature branch or detached review selects HEAD to keep its
+/// parent's committed work.
 fn add_managed_worktree(
     git_root: &Path,
     slug: &str,
@@ -7889,8 +7385,6 @@ fn add_managed_worktree(
     no_hydrate: bool,
     caller: Option<&str>,
 ) -> Result<(PathBuf, String)> {
-    // launches never wait on the dependency install: the session starts on
-    // the hydrated checkout as soon as it exists.
     let created = crate::commands::worktree::ensure_fast(
         git_root, slug, None, base, detach, no_hydrate, caller,
     )
@@ -7900,7 +7394,6 @@ fn add_managed_worktree(
             git_root.display()
         )
     })?;
-    // same stderr notice as `tm git worktree add`, so a deferred install is visible
     for warning in &created.warnings {
         eprintln!("worktree: {warning}");
     }
@@ -7918,9 +7411,8 @@ fn early_worktree_receipt(request: &SpawnRequest) -> bool {
     request.quiet && !request.wait && request.worktree.is_some()
 }
 
-/// the body `POST /api/spawn` reads on the local daemon. every launch field
-/// the daemon resolves from must ride here, `selection` included: a field
-/// missing from this body is silently defaulted on the other side.
+/// the body `POST /api/spawn` reads on the local daemon: every launch field the daemon resolves from must
+/// ride here, `selection` included, or it is silently defaulted on the other side.
 pub(crate) fn local_daemon_spawn_body(
     request: &SpawnRequest,
     launch_token: &str,
@@ -7948,9 +7440,8 @@ pub(crate) fn local_daemon_spawn_body(
 
 fn spawn_local_daemon(request: &SpawnRequest) -> Result<String> {
     let preparing_at = Instant::now();
-    // stamped before the request leaves: a child that exits during the 10s
-    // budget finalizes before the pending wait begins, and a wait stamped
-    // later would read that fresh exit as a previous attempt's record.
+    // stamped before the request leaves: a child that exits during the 10s budget finalizes before the
+    // pending wait begins, and a later stamp would read that exit as a previous attempt's record.
     let launched_at_ms = crate::session::now_ms();
     let cwd = if request.adopt_session_id.is_some() {
         request
@@ -7961,8 +7452,8 @@ fn spawn_local_daemon(request: &SpawnRequest) -> Result<String> {
         spawn_cwd(request)?
     };
     let client = crate::commands::federated::DaemonClient::load()?;
-    // minted before the request leaves, like a remote spawn: a reply lost to a
-    // timeout or disconnect is answered from the daemon's attempt receipt.
+    // minted before the request leaves, like a remote spawn: a reply lost to a timeout or disconnect is
+    // answered from the daemon's attempt receipt.
     let launch_token = request
         .launch_token
         .clone()
@@ -7974,8 +7465,6 @@ fn spawn_local_daemon(request: &SpawnRequest) -> Result<String> {
         match client.post_json_idempotent_with_timeout("/api/spawn", &body, timeout) {
             Ok(value) => value,
             Err(error) => {
-                // the daemon is still starting the spawn past the HTTP budget:
-                // poll the pending session instead of failing and double-spawning.
                 if let Some(id) = pending_spawn_id(&error) {
                     return wait_for_pending_spawn(
                         &id,
@@ -7984,8 +7473,6 @@ fn spawn_local_daemon(request: &SpawnRequest) -> Result<String> {
                         launched_at_ms,
                     );
                 }
-                // preparation can outlive the HTTP budget without a session id.
-                // the exact token proves this is our accepted attempt, not a refusal.
                 if let Some(fleet) = error.downcast_ref::<crate::fleet::FleetError>()
                     && fleet.code == crate::fleet::FleetErrorCode::DeadlineExceeded
                     && fleet
@@ -7997,8 +7484,6 @@ fn spawn_local_daemon(request: &SpawnRequest) -> Result<String> {
                 {
                     return reconcile_local_spawn(&launch_token, request, error, launched_at_ms);
                 }
-                // a daemon that answered resolved the attempt in that answer; only
-                // a lost reply leaves its outcome to the receipt.
                 if error.downcast_ref::<reqwest::Error>().is_none() {
                     return Err(error);
                 }
@@ -8033,8 +7518,6 @@ fn spawn_local_daemon(request: &SpawnRequest) -> Result<String> {
     Ok(session_id)
 }
 
-/// the target receipt settled this attempt. retain transport diagnostics in
-/// the chain without letting them override that terminal verdict.
 #[derive(Debug)]
 struct LocalLaunchSettled(String);
 
@@ -8046,10 +7529,9 @@ impl std::fmt::Display for LocalLaunchSettled {
 
 impl std::error::Error for LocalLaunchSettled {}
 
-/// Resolve a local spawn whose reply never arrived from the daemon's attempt
-/// receipt. Only a receipt the caller itself settled as abandoned proves the
-/// attempt cannot start; one still pending after the start ceiling stays
-/// unknown and must not be relaunched.
+/// resolve a local spawn whose reply never arrived from the daemon's attempt receipt. only a receipt the
+/// caller itself settled as abandoned proves the attempt cannot start; one still pending after the start
+/// ceiling stays unknown and must not be relaunched.
 fn reconcile_local_spawn(
     launch_token: &str,
     request: &SpawnRequest,
@@ -8083,9 +7565,8 @@ fn reconcile_local_spawn(
     }
 }
 
-/// The pending session id from a 504 whose daemon is still starting the
-/// spawn past the HTTP budget. Anything else (plain refusal, transport
-/// error) is not pollable.
+/// the pending session id from a 504 whose daemon is still starting the spawn past the HTTP budget;
+/// anything else is not pollable.
 fn pending_spawn_id(error: &anyhow::Error) -> Option<String> {
     let fleet = error.downcast_ref::<crate::fleet::FleetError>()?;
     if fleet.code != crate::fleet::FleetErrorCode::DeadlineExceeded {
@@ -8096,14 +7577,11 @@ fn pending_spawn_id(error: &anyhow::Error) -> Option<String> {
     Some(id.to_string())
 }
 
-/// Wait out a spawn the daemon is still starting past the HTTP budget:
-/// verify the session record is loaded and live. A session that exits or
-/// fails errors instead of returning a half-started id. `launched_at_ms` is
-/// when the launch began, so an exit during the HTTP budget still counts as
-/// this attempt failing. A launch whose delivery worker still owns the first
-/// prompt is waited on up to `delivery_timeout`: that worker bounds its
-/// own readiness wait and records the outcome, so giving up at `timeout`
-/// reported healthy launches as unconfirmed (t-mvrs7kre).
+/// wait out a spawn the daemon is still starting past the HTTP budget: verify the session record is loaded
+/// and live, and fail instead of returning a half-started id. `launched_at_ms` is when the launch began, so an
+/// exit during the HTTP budget still counts as this attempt failing. a launch whose delivery worker still
+/// owns the first prompt waits up to `delivery_timeout`: that worker bounds its own readiness wait and
+/// records the outcome, so giving up at `timeout` reported healthy launches as unconfirmed.
 pub(crate) fn wait_for_pending_spawn(
     id: &str,
     timeout: Duration,
@@ -8113,12 +7591,9 @@ pub(crate) fn wait_for_pending_spawn(
     let started = Instant::now();
     let waited_since_ms = launched_at_ms;
     loop {
-        // read ownership before the outcome: a delivery worker records failure
-        // before releasing its file, so a stale record cannot confirm success.
         let delivery_pending = initial_delivery_pending(id)?;
-        // an id-reusing relaunch (resume) still shows the previous attempt's
-        // terminal record until the new wrapper overwrites it; only a fresh
-        // exit fails the wait.
+        // an id-reusing relaunch (resume) still shows the previous attempt's terminal record until the new
+        // wrapper overwrites it; only a fresh exit fails the wait.
         let loaded = session::load_record(id).ok();
         if let Some(record) = loaded.as_ref()
             && (record.state != crate::state::State::Exited
@@ -8137,8 +7612,6 @@ pub(crate) fn wait_for_pending_spawn(
                 }
                 bail!("spawned session `{id}` failed to start: {reason}");
             }
-            // a raw command like `/bin/pwd` can finish before readiness; exit 0
-            // with no failure reason is a completed launch, not a failed one.
             if !delivery_pending {
                 if record.state == crate::state::State::Exited && record.exit_code != Some(0) {
                     let receipt = pre_turn_exit_receipt(record)
@@ -8166,9 +7639,8 @@ pub(crate) fn wait_for_pending_spawn(
     }
 }
 
-/// The placement body for one spawn. Account selectors ride with the runner
-/// so the coordinator's eligibility check sees the same request the target
-/// resolves. Older placement callers omit them and keep default-pool checks.
+/// the placement body for one spawn. account selectors ride with the runner so the coordinator's
+/// eligibility check sees the same request the target resolves; older callers omit them and keep default-pool checks.
 pub(crate) fn placement_request(
     request: &SpawnRequest,
     source_machine_id: String,
@@ -8286,19 +7758,16 @@ fn spawn_requires_console_aqua(request: &SpawnRequest) -> bool {
         .any(|grant| grant.action == "computer.use")
 }
 
-/// Ask the local coordinator daemon to spawn an agent on a federated peer
-/// reads `serve.info` for the daemon address + bearer, POSTs
-/// the spec to `/api/machines/<id>/spawn`, and returns the new session id.
+/// ask the local coordinator daemon to spawn an agent on a federated peer: reads `serve.info` for the
+/// daemon address and bearer, POSTs the spec to `/api/machines/<id>/spawn`, returns the new session id.
 fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
     let preparing_at = Instant::now();
     if machine_id.trim().is_empty() {
         bail!("run --machine needs a machine id, label, or hostname");
     }
     let cwd = remote_spawn_cwd(request)?;
-    // placement already mapped the caller cwd onto the peer's own checkout;
-    // an explicit `--machine` launch carries the caller path plus its
-    // project identity and the target maps it (homes differ across the
-    // fleet, so the caller path may exist nowhere there).
+    // placement already mapped the caller cwd onto the peer's own checkout; an explicit `--machine` launch
+    // carries the caller path plus its project identity and the target maps it (homes differ across the fleet).
     let target_cwd = request.target_cwd.clone().unwrap_or(cwd.clone());
     let home = std::env::var_os("HOME").context("remote launch needs caller HOME")?;
     let (carried_files, prompt_override) = super::spawn_files::collect(
@@ -8306,8 +7775,6 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
         Path::new(&home),
         &git_toplevel(&cwd).unwrap_or_else(|_| cwd.clone()),
     )?;
-    // a task the spawner can see rides the spawn: the peer materializes it
-    // when its own checkout has not fetched the ref yet.
     let task_record = request
         .task
         .as_deref()
@@ -8316,19 +7783,14 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
         .and_then(|id| spawner_visible_task(&cwd, id))
         .and_then(|task| crate::tasks::to_file_string(&task.record).ok());
 
-    // the caller mints the token: it must survive every hop so a lost reply can
-    // be resolved from the target's record instead of retried into a duplicate.
     let launch_token = request
         .launch_token
         .clone()
         .unwrap_or_else(crate::session::mint_launch_token);
 
-    // launch through the coordinator's peer links: a participant's local
-    // daemon holds no link to other participants, and its cloud lane cannot
-    // reach cloud-off peers. the coordinator records the owner binding before
-    // it acknowledges the launch, so the output reader needs no projection
-    // wait; load_fleet still falls back to the local daemon when the
-    // coordinator is unreachable.
+    // launch through the coordinator's peer links: a participant's local daemon holds no link to other
+    // participants, and its cloud lane cannot reach cloud-off peers. the coordinator records the owner binding
+    // before it acknowledges the launch, so the output reader needs no projection wait.
     let client = crate::commands::federated::DaemonClient::load_fleet_for_spawn(prelaunch_budget(
         request,
         preparing_at,
@@ -8347,10 +7809,9 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
     })?;
     let machine = machine_id.trim().to_string();
     let path = format!("/api/machines/{machine}/spawn");
-    // the daemon answers once the start resolves or, when the peer's reply is
-    // lost, once it has reconciled the launch token there. a waiting caller
-    // still returns at its own deadline: the reply carries the launch token
-    // and an unknown outcome, which is not an absent launch and not a refusal.
+    // the daemon answers once the start resolves or, when the peer's reply is lost, once it has reconciled the
+    // launch token there. a waiting caller still returns at its own deadline: the reply carries the token and an
+    // unknown outcome, which is neither an absent launch nor a refusal.
     let mut launch = request.launch.clone();
     launch.prompt_override = prompt_override;
     let body = launch.wire_body(serde_json::json!({
@@ -8371,13 +7832,12 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
             "env": request.env.clone(),
             "stdin_b64": request.stdin_b64.clone(),
             "carried_files": carried_files,
-        // carry the caller record if the target lane has not fetched its ref.
             "task_record": task_record,
             "early_receipt": accept_detached_worktree_launch(request),
             "pty_raw_output": request.pty_raw_output,
     }));
-    // remember the launch before the post: the caller can be cut off while the
-    // target prepares, and the saved receipt is what `tm show <token>` resolves.
+    // remember the launch before the post: the caller can be cut off while the target prepares, and the saved
+    // receipt is what `tm show <token>` resolves.
     let ack_budget = prelaunch_budget(request, preparing_at, "launch preparation")?;
     crate::launch_receipt::remember(&crate::launch_receipt::PendingLaunchReceipt::new(
         &launch_token,
@@ -8402,8 +7862,6 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
         .context("cannot index launch receipt for task slots; no spawn was submitted")?;
     }
     eprintln!("[team-machine] execution {launch_token}; read again with: tm show {launch_token}");
-    // a waited caller owns the command: a cancel before the session id arrives
-    // must fence the launch, or the target starts it for nobody.
     let launch_guard = request
         .wait
         .then(|| cancel_launch_on_signal(&launch_token))
@@ -8417,9 +7875,8 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
         accept_detached_worktree_launch(request),
         move |timeout| client.post_json_with_timeout(&path, &body, timeout),
     ) {
-        // the coordinator had no live link to the target and cannot attest a
-        // cloud launch for this machine's caller; nothing was sent, so this
-        // machine's daemon sends it through its own cloud lane.
+        // the coordinator had no live link to the target and cannot attest a cloud launch for this caller;
+        // nothing was sent, so this machine's daemon sends it through its own cloud lane.
         Err(error)
             if coordinator_route
                 && format!("{error:#}").contains(crate::serve::CLOUD_ATTESTATION_NEEDS_CALLER)
@@ -8436,7 +7893,6 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
         }
         reply => reply,
     };
-    // the session guard takes over after a direct reply or token reconciliation.
     *LAUNCH_SIGNAL_GUARD.lock().unwrap() = launch_guard;
     let body: serde_json::Value = match reply {
         Ok(body) => body,
@@ -8465,18 +7921,14 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
                 }
                 return Err(error.context(receipt));
             }
-            // a definitive refusal launched nothing, so the pre-post receipt
-            // must not read pending. a daemon's 4xx answer is one; transport
-            // errors, busy or gateway answers and a token conflict keep it.
+            // a definitive refusal launched nothing, so the pre-post receipt must not read pending: a daemon's 4xx is
+            // one; transport errors, busy or gateway answers and a token conflict keep it.
             if daemon_refused_launch(&error) || settled_spawn_verdict(&error) {
                 crate::launch_receipt::forget(&launch_token);
                 return Err(error.context(format!(
                     "launch acknowledgement from `{machine}` produced no spawn reply"
                 )));
             }
-            // the launch may still start there: carry the receipt so the caller
-            // follows the token to its verdict instead of reporting a failure
-            // for a session that then runs.
             return Err(
                 error.context(crate::launch_receipt::PendingLaunchReceipt::new(
                     &launch_token,
@@ -8516,8 +7968,6 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
             "note: spawn reply from {machine_id} was lost; resolved session `{session_id}` via launch token"
         );
     }
-    // the target skips a file that lands inside its own checkout and logs that
-    // only in its daemon, so this side can say what it sent, not what was written.
     for file in &carried_files {
         eprintln!("sent ~/{0} to {machine_id}", file.relative_path);
     }
@@ -8526,23 +7976,19 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
             "note: a sent file inside {machine_id}'s checkout is not written there; the worker reads the checkout's copy (`--dry-run` lists what is carried)"
         );
     }
-    // the child runs on another machine and leaves no local record here, so
-    // stamp the spawner's durable lead mark on this side while the outcome is
-    // known. without it idle maintenance reads a remote-only lead as a plain
-    // worker and tells it to finish. best-effort and idempotent: marking never
-    // fails the launch.
+    // the child runs on another machine and leaves no local record here, so stamp the spawner's durable lead
+    // mark on this side while the outcome is known, or idle maintenance reads a remote-only lead as a plain
+    // worker. best-effort and idempotent; marking never fails the launch.
     if let Some(parent) = request.parent_id.as_deref() {
         crate::session::mark_worker_launched(parent);
     }
     Ok(session_id)
 }
 
-/// Ask the local daemon — which owns the cloud capability lane — to resolve
-/// this launch on the target machine: the mapped cwd plus the actor-aware plan
-/// and account that machine would use. Read-only: it resolves with
-/// `commit_round_robin = false`, launches nothing, and writes no task,
-/// worktree, or round-robin state. Existing caller task writes are published
-/// before target lookup, so queued creation cannot cause a false refusal.
+/// ask the local daemon (which owns the cloud capability lane) to resolve this launch on the target
+/// machine: the mapped cwd plus the actor-aware plan and account it would use. read-only: resolves with
+/// `commit_round_robin = false` and writes no task, worktree or round-robin state. existing caller task
+/// writes are published before target lookup, so queued creation cannot cause a false refusal.
 fn preview_remote_spawn(machine_id: &str, request: &SpawnRequest) -> Result<SpawnPreviewOutcome> {
     if machine_id.trim().is_empty() {
         bail!("run --machine needs a machine id, label, or hostname");
@@ -8784,8 +8230,6 @@ fn dry_run(
             }
             println!("  status: {}", account.status_at_start.as_str());
         } else {
-            // a missing section reads as a rendering bug; say plainly the
-            // launch resolves no provider account at all.
             match plan.runner {
                 Some(runner) => {
                     println!("account: (none — runner `{runner}` resolves no provider account)")
@@ -8806,25 +8250,22 @@ fn dry_run(
     Ok(0)
 }
 
-/// A peer resolves its own plan: its catalog, its accounts and its sign-in
-/// state. Resolving here as well would judge the peer by this machine's
-/// logins, so a runner signed in only on the peer read as "not signed in".
+/// a peer resolves its own plan: its catalog, accounts and sign-in state. resolving here as well would
+/// judge the peer by this machine's logins.
 fn federated_dry_run(
     request: &SpawnRequest,
     decision: &crate::placement::PlacementDecision,
     chosen: &str,
 ) -> Result<i32> {
-    // only declared public selectors travel in the preview request: a
-    // free-form string option can carry a secret. the peer picks the runner,
-    // so an option passes when some runner here declares it as a choice.
+    // only declared public selectors travel in the preview request: a free-form string option can carry a
+    // secret. the peer picks the runner, so an option passes when some runner here declares it as a choice.
     let source_cwd = match request.cwd.as_deref() {
         Some(cwd) => cwd.to_path_buf(),
         None => std::env::current_dir().context("resolve preview source cwd")?,
     };
     let snapshot = crate::config_engine::runtime_snapshot(&source_cwd)?;
-    // `--model sonnet` names a declared choice the way a launch resolves it;
-    // send the declared value itself (`claude-sonnet-5-5`), preferring the
-    // requested runner's schema.
+    // `--model sonnet` names a declared choice the way a launch resolves it: send the declared value itself,
+    // preferring the requested runner's schema.
     let mut canonical = request.clone();
     let schemas = request
         .runner
@@ -8923,9 +8364,6 @@ fn federated_dry_run(
             None if plan.task.is_some() => println!("prompt: (task handoff only)"),
             None => println!("prompt: (none) - the worker boots with nothing to do"),
         }
-        // the prompt references the real launch would carry, preflighted
-        // against the target checkout: empty when the prompt names no
-        // home files, or names only files inside the caller checkout.
         if target.carried.is_empty() {
             println!("carried: (none)");
         } else {
@@ -8961,8 +8399,6 @@ struct FederatedDryRun<'a> {
     route: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     permissions: Option<&'a str>,
-    /// the chosen peer's own read-only resolution: mapped cwd, actor-aware
-    /// plan, account, or refusal.
     target: &'a SpawnPreviewOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_id: Option<&'a str>,
@@ -9058,9 +8494,8 @@ pub(crate) fn wrapper_model_permission_floor<'a>(
     Ok(Some(group))
 }
 
-/// a group or model default is a ceiling, not a demand: a launcher holding
-/// less hands down the largest configured set it can delegate within that
-/// default. an explicit --permissions still refuses.
+/// a group or model default is a ceiling, not a demand: a launcher holding less hands down the largest
+/// configured set it can delegate within that default. an explicit --permissions still refuses.
 fn fit_default_permission(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
     actor: &crate::authorization::Actor,
@@ -9160,7 +8595,6 @@ fn model_permission_for_command<'a>(
         while let Some(arg) = args.next() {
             if arg == "--settings" {
                 let path = args.next()?;
-                // the generated reviewer settings configure only the sandbox.
                 if env.get(REVIEW_SETTINGS_ENV) != Some(path) {
                     return None;
                 }
@@ -9304,7 +8738,6 @@ struct SpawnDryRun<'a> {
     runner: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection: Option<&'a crate::model_selection::SelectionReport>,
-    /// candidates the group or agent passed over on this machine, and why
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped_runners: Vec<SpawnDryRunSkip<'a>>,
     command: &'a [String],
@@ -9313,22 +8746,17 @@ struct SpawnDryRun<'a> {
     account: Option<&'a LaunchAccountMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     task: Option<SpawnDryRunTask>,
-    /// First line of the prompt this launch delivers. A plan with no prompt and
-    /// no task boots a worker to an empty input, which is the whole failure a
-    /// piped brief used to cause silently.
+    /// first line of the prompt this launch delivers: a plan with no prompt and no task boots a worker to an
+    /// empty input.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
     sidecars_off: bool,
-    /// Coalescing window for inbound agent messages, in ms. Absent when the
-    /// spawned session takes every message as it arrives.
     #[serde(skip_serializing_if = "Option::is_none")]
     throttle_interval_ms: Option<u64>,
     compact_at: Option<u64>,
     compaction_support: String,
-    /// If authorization or delegation refused the launch, the refusal reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     refusal: Option<String>,
-    /// Load that would hold a real launch back right now; the plan resolves.
     #[serde(skip_serializing_if = "Option::is_none")]
     admission: Option<String>,
 }
@@ -9354,8 +8782,8 @@ pub(crate) fn preview_spawn_task(
     let Some(task_id) = task.map(str::trim).filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    // a preview is a read: the read locator and merged read loader never
-    // reconcile a found lane's writers the way the launch resolver does.
+    // a preview is a read: the read locator and merged read loader never reconcile a found lane's writers
+    // the way the launch resolver does.
     let (dir, resolved_id) = crate::tasks::locate_for_read(cwd, task_id)
         .with_context(|| format!("resolve task `{task_id}` for spawn cwd {}", cwd.display()))?;
     let record = crate::tasks::load_record_for_read(&dir, &resolved_id)
@@ -9400,7 +8828,6 @@ fn spawn_cwd(request: &SpawnRequest) -> Result<PathBuf> {
     validate_spawn_cwd(request.cwd.as_deref())
 }
 
-/// Shared by local and federated launch and preview.
 pub(crate) fn validate_spawn_cwd(cwd: Option<&Path>) -> Result<PathBuf> {
     let cwd = cwd
         .context("run requires `cwd`; pass the project/repo directory the agent should work in")?;
@@ -9440,7 +8867,6 @@ pub fn resolve_project_cwd_for_machine(target_machine: &str, local_cwd: &Path) -
     let local_git_root = local_project.git_root.as_deref().map(Path::new);
     let relative_path = local_git_root.and_then(|root| local_cwd.strip_prefix(root).ok());
 
-    // 1. Try reading from cached placement ranking
     if let Ok(cache_path) = paths::placement_cache_path()
         && let Ok(raw) = std::fs::read(&cache_path)
         && let Ok(cache) =
@@ -9450,7 +8876,6 @@ pub fn resolve_project_cwd_for_machine(target_machine: &str, local_cwd: &Path) -
                 || c.label.eq_ignore_ascii_case(target_machine)
         })
     {
-        // First: match by root_commit
         if let Some(local_root) = &local_project.root_commit
             && let Some(proj) = candidate
                 .projects
@@ -9462,7 +8887,6 @@ pub fn resolve_project_cwd_for_machine(target_machine: &str, local_cwd: &Path) -
                 .map(|p| peer_root.join(p))
                 .unwrap_or_else(|| peer_root.to_path_buf()));
         }
-        // Second: match by project name
         if let Some(proj) = candidate
             .projects
             .iter()
@@ -9492,8 +8916,6 @@ pub(crate) fn apply_spawn_provider_env(
     cmd: &mut Command,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
-    // launch metadata belongs to the child being resolved, never its parent.
-    // inline commands omit runner attribution and must not inherit any.
     for key in LAUNCH_METADATA_ENV_KEYS {
         cmd.env_remove(key);
     }
@@ -9554,9 +8976,8 @@ fn finalize_spawn_stderr_path(scope: &str, path: &std::path::Path, id: &str) {
     let _ = fs::rename(path, final_path);
 }
 
-/// stage an idle start's deferred first prompt where the wrapper finds it on
-/// the first submitted send. written before the session is waited on, so by
-/// the time any sender learns the id the context is already durable.
+/// stage an idle start's deferred first prompt where the wrapper finds it on the first submitted send.
+/// written before the session is waited on, so the context is durable before any sender learns the id.
 fn write_pending_context(id: &str, prompt: &str) -> Result<()> {
     let path = paths::pending_context_path(id)?;
     OpenOptions::new()
@@ -9601,8 +9022,6 @@ fn session_wrapper_args(
         args.push("--config-revision".to_string());
         args.push(config_revision.clone());
     }
-    // record the spawning session as this worker's parent so ending the parent
-    // (Ctrl+C / close / `tm stop`) cascades down and ends this sub-agent.
     if let Some(parent) = parent_id.filter(|p| !p.is_empty()) {
         args.push("--parent-id".to_string());
         args.push(parent.to_string());
@@ -9805,10 +9224,9 @@ impl SilenceWatcher {
     }
 }
 
-/// How long the wrapper held each announced startup phase. Phase lines carry
-/// no time, so a launch that succeeds late would otherwise keep nothing that
-/// names the step it waited in. A phase is held from the poll that first saw
-/// it to the poll that saw the next one.
+/// how long the wrapper held each announced startup phase. phase lines carry no time, so a launch that
+/// succeeds late would otherwise keep nothing naming the step it waited in. a phase is held from the poll
+/// that first saw it to the poll that saw the next one.
 struct PhaseClock {
     started: Instant,
     phase: String,
@@ -9817,7 +9235,6 @@ struct PhaseClock {
     longest_phase: String,
 }
 
-/// a launch slower than this logs the phase it waited longest in.
 const SLOW_SESSION_START: Duration = Duration::from_secs(5);
 
 impl PhaseClock {
@@ -9850,7 +9267,6 @@ impl PhaseClock {
         if elapsed < SLOW_SESSION_START {
             return;
         }
-        // the phase still held when the handshake arrived counts too.
         let last = at.duration_since(self.since);
         let (longest, longest_phase) = if last > self.longest {
             (last, self.phase.as_str())
@@ -9872,8 +9288,6 @@ pub(crate) fn parse_session_phase_line(line: &str) -> Option<&str> {
     if phase.is_empty() { None } else { Some(phase) }
 }
 
-/// Poll the child's stderr log until it prints the current or legacy session
-/// handshake, `<prefix> session <id> ...`.
 fn parse_session_id(
     child: &mut Child,
     stderr_path: &std::path::Path,
@@ -9961,7 +9375,6 @@ fn parse_session_id_with_clock(
         held.observe(&watcher.phase, now());
         if let Some(status) = child.try_wait().context("poll spawned agent")? {
             let log = read_spawn_stderr(stderr_path);
-            // the handshake can arrive between the first log read and exit.
             if let Some(id) = log.lines().find_map(parse_session_id_line) {
                 if let Some(phase) = log.lines().filter_map(parse_session_phase_line).next_back() {
                     watcher.set_phase(phase);
@@ -9981,8 +9394,8 @@ fn parse_session_id_with_clock(
                 spawn_stderr_diagnostics(stderr_path, &log)
             );
         }
-        // identity has no harness readiness deadline: filesystem phases can
-        // keep advancing for longer than the harness startup ceiling under load.
+        // identity has no harness readiness deadline: filesystem phases can keep advancing longer than the
+        // harness startup ceiling under load.
         if let Err(timeout) = watcher.check_silence_at(None, now()) {
             let log = read_spawn_stderr(stderr_path);
             bail!(
@@ -10006,8 +9419,6 @@ fn wait_for_session_ready(
 ) -> Result<String> {
     let result = parse_session_id(child, stderr_path, silence, on_identity);
     if let Err(error) = &result {
-        // the wrapper leads a fresh session; config helpers and a harness
-        // started before the handshake belong to that same owned group.
         crate::session_resources::end_owned_group(child);
         if let Ok(mut log) = OpenOptions::new().append(true).open(stderr_path) {
             let _ = writeln!(log, "startup aborted: {error:#}");
@@ -10024,8 +9435,8 @@ fn read_spawn_stderr(path: &std::path::Path) -> String {
     }
 }
 
-/// render only a bounded tail; semantic handshake and refusal scans use the
-/// complete log above, and the original bytes stay in the retained file.
+/// render only a bounded tail; semantic handshake and refusal scans use the complete log above, and the
+/// original bytes stay in the retained file.
 fn spawn_stderr_diagnostics(path: &Path, log: &str) -> String {
     const TAIL_BYTES: usize = 4096;
     let mut start = log.len().saturating_sub(TAIL_BYTES);
@@ -10037,8 +9448,8 @@ fn spawn_stderr_diagnostics(path: &Path, log: &str) -> String {
     } else {
         format!("[omitted {start} bytes; showing stderr tail]\n")
     };
-    // the retained path goes last: cloud acknowledgements keep only the head
-    // and tail of a long error, and the path must survive that cut.
+    // the retained path goes last: cloud acknowledgements keep only the head and tail of a long error, and
+    // the path must survive that cut.
     format!(
         "stderr:\n{omitted}{}\nfull child stderr: {}",
         log[start..].trim_end(),
@@ -10071,30 +9482,24 @@ fn find_session_run_log(id: &str) -> Option<PathBuf> {
     None
 }
 
-/// block until a freshly spawned session has reached its idle prompt and its
-/// selected delivery transport can receive input.
-/// Wait until `id` accepts input. `silence` bounds how long the harness may go
-/// without printing while it boots, not the boot itself: a loaded machine
-/// booting Opus takes longer, and stopping it mid-boot only makes the caller
-/// start the same thing again. [`SESSION_START_CEILING`] catches a harness that
-/// keeps drawing without ever reaching its composer.
+/// wait until `id` accepts input. `silence` bounds how long the harness may go without printing while it
+/// boots, not the boot itself: a loaded machine booting Opus takes longer, and stopping it mid-boot only
+/// makes the caller start the same thing again. [`SESSION_START_CEILING`] catches a harness that keeps
+/// drawing without ever reaching its composer.
 pub(crate) fn wait_for_ready(id: &str, silence: Duration) -> Result<SessionRecord> {
-    // 0 disables the launch gate: every terminal record bails, as before.
     wait_for_ready_since(id, silence, 0)
 }
 
-/// whether a terminal record observed while waiting for a launch stamped
-/// `launched_at_ms` belongs to that launch. an exit stamped before the launch
-/// began is the previous attempt's state, not this launch failing; a missing
-/// stamp reads as fresh so undated terminal records still fail fast.
+/// whether a terminal record observed while waiting for a launch stamped `launched_at_ms` belongs to that
+/// launch: an exit stamped before it is the previous attempt's state. a missing stamp reads as fresh so
+/// undated terminal records still fail fast.
 fn exit_is_fresh(exited_at_ms: Option<u64>, launched_at_ms: u64) -> bool {
     exited_at_ms.unwrap_or(u64::MAX) >= launched_at_ms
 }
 
-/// whether the session's delivery transport is up. a lookup failure (the
-/// control socket is not bound yet while the wrapper is still booting) reads
-/// as not-ready rather than failing the wait: the silence timeout bounds it
-/// either way, and failing fast here reports a healthy boot as dead.
+/// whether the session's delivery transport is up. a lookup failure (the control socket is not bound yet
+/// while the wrapper boots) reads as not-ready rather than failing the wait: the silence timeout bounds it
+/// either way, and failing fast would report a healthy boot as dead.
 fn transport_is_ready(record: &SessionRecord) -> bool {
     matches!(
         crate::control::delivery_transport(record),
@@ -10147,19 +9552,17 @@ fn startup_composer_is_ready(harness: crate::harness::Harness, screen: &str) -> 
     StartupModal::on_screen(harness, screen).is_none() && harness.is_prompt_ready(screen)
 }
 
-/// a modal still on the current screen this long after its key missed it:
-/// agy draws its notice before it reads input, and drops a key sent then.
+/// a modal still on the current screen this long after its key missed it: agy draws its notice before it
+/// reads input, and drops a key sent then.
 const STARTUP_MODAL_REDISMISS: Duration = Duration::from_secs(2);
 
 fn prepare_startup_composer(
     record: &SessionRecord,
     dismissed: &mut Vec<(StartupModal, Instant)>,
 ) -> Result<bool> {
-    // opencode paints boot text and a cycling model footer before its input
-    // box is live; the durable record can already read idle off that early
-    // output, so startup waits on the current screen like agy and muse do.
-    // injecting earlier parks the first prompt in a composer that never
-    // submits it (m70253/m70237/m70236, zero turns).
+    // opencode paints boot text and a cycling model footer before its input box is live, and the durable
+    // record can already read idle off that output, so startup waits on the current screen like agy and muse
+    // do: injecting earlier parks the first prompt in a composer that never submits it.
     if session::uses_acp_input(record)
         || !matches!(
             record.harness,
@@ -10170,8 +9573,8 @@ fn prepare_startup_composer(
     {
         return Ok(true);
     }
-    // use the wrapper's current screen, never the append-only PTY tail:
-    // erased notices remain in that tail and would intercept every ready check.
+    // use the wrapper's current screen, never the append-only PTY tail: erased notices remain in that tail
+    // and would intercept every ready check.
     let mut stream = crate::control::open_term_attach(
         &record.socket_path,
         false,
@@ -10189,10 +9592,9 @@ fn prepare_startup_composer(
     drop(stream);
     let screen = crate::ansi::strip(&String::from_utf8_lossy(&ansi));
     if let Some(modal) = StartupModal::on_screen(record.harness, &screen) {
-        // send, then require the screen to show the composer. a key again
-        // within a lagging repaint could cancel or submit a turn, so Escape
-        // repeats only once the modal has outlasted STARTUP_MODAL_REDISMISS,
-        // and Enter never repeats.
+        // send, then require the screen to show the composer. a key again within a lagging repaint could cancel
+        // or submit a turn, so Escape repeats only once the modal has outlasted STARTUP_MODAL_REDISMISS, and Enter
+        // never repeats.
         let sent = dismissed.iter_mut().find(|(sent, _)| *sent == modal);
         let send = match &sent {
             None => true,
@@ -10215,13 +9617,10 @@ fn prepare_startup_composer(
     Ok(startup_composer_is_ready(record.harness, &screen))
 }
 
-/// wait until `id` accepts input. `launched_at_ms` is the stamp of the launch
-/// this wait belongs to: a terminal record stamped before it is the previous
-/// attempt's state (resume relaunches onto the closed session's id while the
-/// new wrapper is still booting), so it is ignored rather than reported as
-/// this launch exiting before readiness. a missing stamp reads as new, so an
-/// undated terminal record still fails fast instead of hanging the wait.
-/// a ready record must also belong to this launch, never its predecessor.
+/// wait until `id` accepts input. `launched_at_ms` is the stamp of the launch this wait belongs to: a
+/// terminal record stamped before it is the previous attempt's state (resume relaunches onto the closed
+/// session's id while the new wrapper boots), so it is ignored. a missing stamp reads as new, so an undated
+/// terminal record still fails fast. a ready record must also belong to this launch, never its predecessor.
 pub(crate) fn wait_for_ready_since(
     id: &str,
     silence: Duration,
@@ -10260,8 +9659,8 @@ fn wait_for_startup_since(
             if record.state == crate::state::State::Exited
                 && exit_is_fresh(record.exited_at_ms, launched_at_ms)
             {
-                // completion confirms launch, not command success: the output
-                // reader still returns the wrapper's actual exit status.
+                // completion confirms launch, not command success: the output reader still returns the wrapper's actual
+                // exit status.
                 if accept_command_outcome && command_has_final_outcome(&record, launched_at_ms) {
                     return Ok(record);
                 }
@@ -10290,9 +9689,8 @@ fn wait_for_startup_since(
             {
                 bail!("spawned session `{id}` failed auth or startup: {auth_or_startup}");
             }
-            // the durable record can lag its event tail. enrich the same
-            // readiness marker used by safe send so every spawn-time caller
-            // waits on one contract.
+            // the durable record can lag its event tail: enrich it with the readiness marker safe send uses, so
+            // every spawn-time caller waits on one contract.
             session::enrich_delivery_state_from_events(&mut record);
             let live = session::is_record_live_fresh(&record);
             if record.started_at_ms >= launched_at_ms && live && transport_is_ready(&record) {
@@ -10316,20 +9714,15 @@ fn wait_for_startup_since(
                 }
             }
         }
-        // before its first screen a harness is silent on purpose (claude waits
-        // on its bootstrap requests), and a loaded machine stretches that past
-        // `silence`: primary-64 lost four claude starts at 10s with only the
-        // cursor-show escape in the pty. a first screen is kilobytes, so a few
-        // bytes of escapes do not count as drawn. a screen the harness holds
-        // while it signs in and loads is the same quiet phase.
+        // before its first screen a harness is silent on purpose (claude waits on its bootstrap requests), and a
+        // loaded machine stretches that past `silence`. a first screen is kilobytes, so a few bytes of escapes do
+        // not count as drawn; a screen the harness holds while it signs in and loads is the same quiet phase.
         let allowed = if output_len > FIRST_DRAW_BYTES && !loading_screen {
             silence
         } else {
             silence.max(SESSION_FIRST_DRAW_TIMEOUT)
         };
         if let Err(timeout) = watcher.check_timeout(Some(allowed)) {
-            // probe only once the start has failed: on a saturated Mac the
-            // probe itself can miss its bound while the harness still loads.
             if keychain_blocked() {
                 bail!(
                     "spawned session `{id}` cannot start: this Mac's login keychain is not \
@@ -10353,10 +9746,8 @@ fn wait_for_startup_since(
     }
 }
 
-/// whether the macOS login keychain has stopped answering. a pending keychain
-/// or permission dialog blocks securityd, trustd then stalls every TLS
-/// handshake, and each agent CLI hangs silently until the ready bound (every
-/// primary-128 start aborted at 60s while healthy Macs answer this in ~20ms).
+/// whether the macOS login keychain has stopped answering: a pending keychain or permission dialog blocks
+/// securityd, trustd then stalls every TLS handshake, and each agent CLI hangs silently until the ready bound.
 #[cfg(target_os = "macos")]
 fn keychain_blocked() -> bool {
     let Some(home) = std::env::var_os("HOME") else {
@@ -10438,28 +9829,19 @@ fn codex_app_server_startup_diagnostic(id: &str) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// require harness evidence that the injected first prompt became a real user
-/// turn. later exact native work also confirms startup when the turn-start
-/// row predates the submission clock. if the paste is still parked in the
-/// composer, retry one discrete Enter, then fail the spawn instead of
-/// returning a misleading live worker.
+/// require harness evidence that the injected first prompt became a real user turn. later exact native
+/// work also confirms startup when the turn-start row predates the submission clock. if the paste is still
+/// parked in the composer, retry one discrete Enter, then fail the spawn instead of returning a misleading
+/// live worker.
 ///
-/// the evidence includes the harness's own user-message, turn-start and exact
-/// work rows, plus the harness PTY turn marker where one exists
-/// (`Harness::shows_turn_started`). that is the wrong question to ask a
-/// transport that answers for itself. Codex's app-server replies to `turn/start`
-/// with the id of the turn it opened, and `control::send` returns ok only on
-/// that reply, so for [`crate::control::DeliveryTransport::CodexAppServer`] the
-/// delivery already proved the turn started and there is no composer for a paste
-/// to sit in. if its reply fails, the caller requires native turn evidence
-/// before reaching this confirmation. its `user_message` row arrives later,
-/// out of Codex's rollout JSONL, which Codex does not write until the turn is
-/// under way: 2.3 to 3.7s after session creation across the 25 most recent local
-/// rollouts, and 16.9s
-/// for session p24908 on a loaded machine. Polling for that row here proved
-/// nothing and killed live turns. p24908's own rollout recorded
-/// `turn_aborted {reason: interrupted, duration_ms: 3230}` when this gate gave
-/// up and stopped a session Codex had been running for three seconds.
+/// the evidence includes the harness's own user-message, turn-start and exact work rows, plus the harness
+/// PTY turn marker where one exists (`Harness::shows_turn_started`). that is the wrong question for a
+/// transport that answers for itself: Codex's app-server replies to `turn/start` with the id of the turn it
+/// opened, and `control::send` returns ok only on that reply, so for
+/// [`crate::control::DeliveryTransport::CodexAppServer`] the delivery already proved the turn started and
+/// there is no composer for a paste to sit in. if its reply fails, the caller requires native turn evidence
+/// before reaching this confirmation. polling for its `user_message` row, which Codex writes to its rollout
+/// only once the turn is under way (seconds later, longer on a loaded machine), killed live turns.
 pub(crate) fn confirm_spawn_prompt_submission(
     record: &SessionRecord,
     transport: crate::control::DeliveryTransport,
@@ -10489,8 +9871,6 @@ pub(crate) fn confirm_spawn_prompt_submission(
     )
     .with_context(|| format!("retry first-prompt submit Enter for {}", record.id))?;
 
-    // bounded like the ready wait: a loaded machine can take well past 10s to
-    // show a turn, and it is still printing while it does.
     let output_len = || fs::metadata(&record.pty_log_path).map_or(0, |meta| meta.len());
     let mut seen_len = output_len();
     let mut last_output = Instant::now();
@@ -10538,9 +9918,8 @@ fn wait_for_spawn_prompt_event(
             check_for_spawn_failure(record, since_ms)?;
             return Ok(true);
         }
-        // agy writes its first session-log step rows seconds after the turn
-        // visibly starts generating on a cold start, so the PTY marker counts
-        // as turn-start evidence too. without it the gate stops a live worker.
+        // agy writes its first session-log step rows seconds after the turn visibly starts generating, so the
+        // PTY marker counts as turn-start evidence too, or the gate stops a live worker.
         if crate::pty::attempt_shows_turn_started(record, 0) {
             check_for_spawn_failure(record, since_ms)?;
             return Ok(true);
@@ -10620,14 +9999,10 @@ mod tests {
         let marker = dir.path().join(STATE_WORKSPACE_ROLE_MARKER);
         let foreign = "hand-written workspace note\n";
 
-        // the old writer left raw role bytes with no marker; a launch on
-        // another runner retires them instead of loading an older role.
         std::fs::write(&path, role).unwrap();
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Claude).unwrap();
         assert!(!path.exists());
 
-        // agy writes the role and records exactly what it wrote; the next
-        // launch on another runner retires that generated file and marker.
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Agy).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), role.as_bytes());
         assert!(marker.exists());
@@ -10635,8 +10010,6 @@ mod tests {
         assert!(!path.exists());
         assert!(!marker.exists());
 
-        // a hand-written file is left alone by any runner, and a launch that
-        // needs the file there refuses rather than replace the author's bytes.
         std::fs::write(&path, foreign).unwrap();
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Claude).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
@@ -10645,8 +10018,6 @@ mod tests {
         assert!(refusal.to_string().contains("refusing to overwrite"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
 
-        // editing a generated file hands it to its author: the stale marker
-        // no longer proves Team Machine wrote what is there now.
         std::fs::remove_file(&path).unwrap();
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Agy).unwrap();
         std::fs::write(&path, foreign).unwrap();
@@ -10842,7 +10213,6 @@ mod tests {
                 }))
                 .expect("record")
             };
-            // a script executes its argv; the launch brief is never its stdin.
             for command in [
                 vec!["/bin/bash", "-O", "extglob", "-lc", "printf ok"],
                 vec!["/bin/bash", "-o", "pipefail", "-c", "make"],
@@ -10858,7 +10228,6 @@ mod tests {
                     "{command:?} runs its script from argv"
                 );
             }
-            // an interactive shell has no script; its first prompt still injects.
             for command in [
                 vec!["/bin/bash"],
                 vec!["/bin/bash", "-l"],
@@ -10880,9 +10249,7 @@ mod tests {
                     "{command:?} is interactive"
                 );
             }
-            // an empty argv runs nothing from argv; behavior unchanged.
             assert!(!shell_script_runs_from_argv(&record(&[])));
-            // only a terminal shell consults argv at all.
             let mut other = record(&["/bin/bash", "-lc", "make"]);
             other.harness = crate::harness::Harness::Other;
             assert!(!shell_script_runs_from_argv(&other));
@@ -10898,8 +10265,7 @@ mod tests {
 
             crate::test_env::with_temp_team_machine_home(|home| {
                 let id = "ab-shell-prompt-terminal";
-                // load_record normalizes paths to canonical locations, so the fake
-                // socket and pty log must live there, not at custom temp paths.
+                // load_record normalizes paths to canonical locations, so the fake socket and pty log must live there.
                 let socket = paths::socket_path(id).expect("canonical socket");
                 let pty_log = paths::pty_log_path("project", id).expect("canonical pty log");
                 if let Some(parent) = socket.parent() {
@@ -10969,9 +10335,6 @@ mod tests {
                                             );
                                             }
                                             _ => {
-                                                // bytes-carrying requests are the
-                                                // delivery; empty liveness probes
-                                                // stay invisible, as before.
                                                 let b64 = value
                                                     .get("bytes_b64")
                                                     .and_then(|v| v.as_str())
@@ -11008,9 +10371,8 @@ mod tests {
                 assert!(!delivery_file.exists(), "delivery file is consumed");
                 assert!(!marker.exists(), "delivery gate is released");
                 let requests = captured.lock().expect("captured").clone();
-                // one lossless request loads the complete script exactly once.
-                // the old path sent two plain requests (body, CR) through
-                // canonical mode, which truncates long lines.
+                // one lossless request loads the complete script exactly once; two plain requests (body, CR) through
+                // canonical mode truncate long lines.
                 assert_eq!(
                     requests.len(),
                     1,
@@ -11044,7 +10406,6 @@ mod tests {
         }
 
         {
-            // what ONLCR made of `\x89a\nb\r\nc\r`, split mid CR LF.
             let mut newlines = super::PtyNewlines::default();
             let mut out = newlines.push(b"\x89a\r");
             out.extend(newlines.push(b"\nb\r\r"));
@@ -11054,7 +10415,6 @@ mod tests {
         }
 
         {
-            // mixed-fleet compat: an old daemon's page has no bytes_b64.
             let output: crate::transcript::CommandOutput = serde_json::from_value(json!({
                 "machine_id": null,
                 "state": "exited",
@@ -11075,8 +10435,6 @@ mod tests {
         {
             let mut newlines = super::PtyNewlines::default();
             let mut stripper = crate::ansi::Stripper::default();
-            // a poll that lands between CR and LF delivers an empty page; the
-            // held CR waits for the next page's first byte instead of dropping.
             let first = waited_page(b"\xff\r", "", false);
             let poll_gap = waited_page(b"", "", false);
             let rest = waited_page(b"X", "", false);
@@ -11093,7 +10451,6 @@ mod tests {
             ));
             assert_eq!(out, b"\xff\rX");
 
-            // old daemons omit bytes_b64: their pages still strip and normalize.
             let mut newlines = super::PtyNewlines::default();
             let mut stripper = crate::ansi::Stripper::default();
             let mut page = waited_page(b"", "\x1b[31mred\x1b[0m\r\n", false);
@@ -11115,8 +10472,6 @@ mod tests {
             let daemon = std::thread::spawn(move || {
                 let (stream, _) =
                     crate::test_loopback::accept_http_request(&listener, "POST /spawn ");
-                // accepting the launch and losing its response says nothing about
-                // whether the peer's worker has started. never submit it twice.
                 drop(stream);
             });
             let calls = Arc::new(AtomicUsize::new(0));
@@ -11128,10 +10483,7 @@ mod tests {
                 false,
                 move |timeout| -> Result<serde_json::Value> {
                     observed.fetch_add(1, Ordering::SeqCst);
-                    reqwest::blocking::Client::builder()
-                        .no_proxy()
-                        .timeout(timeout)
-                        .build()?
+                    crate::http::loopback_blocking(timeout)?
                         .post(url)
                         .json(&json!({"launch_token": "lt-lost-transport"}))
                         .send()?;
@@ -11163,9 +10515,6 @@ mod tests {
         }
 
         {
-            // the clock expired before the acknowledgement landed: no machine
-            // lookup, read or stop is attempted, and the receipt leaves the
-            // possibly finished command running with its recovery commands.
             let launched_at = Instant::now()
                 .checked_sub(Duration::from_secs(5))
                 .expect("monotonic clock far enough from its origin");
@@ -11208,7 +10557,6 @@ mod tests {
                 render_detached_receipt("p1", Some("mc-1"), &details, false, true, &[]),
                 "p1"
             );
-            // no prompt, env, or account data travels in the receipt.
             assert!(parsed.get("prompt").is_none());
             assert!(parsed.get("env").is_none());
             assert!(parsed.get("account").is_none());
@@ -11226,7 +10574,6 @@ mod tests {
         }
 
         {
-            // settled startup failures may move to the next candidate.
             for error in [
                 crate::commands::federated::daemon_rejection_for_test(
                     422,
@@ -11254,7 +10601,6 @@ mod tests {
                     "a settled startup failure retries: {error:#}"
                 );
             }
-            // caller-fixable refusals and unknown outcomes never auto-retry.
             for error in [
                 anyhow::anyhow!("account `work` is signed out on stowe-64"),
                 anyhow::anyhow!("task `t-1` is claimed by another session"),
@@ -11279,14 +10625,10 @@ mod tests {
         }
 
         {
-            // resume relaunches onto the closed session's id: the previous
-            // attempt's terminal record must not read as the new launch exiting.
             assert!(!exit_is_fresh(Some(100), 200));
             assert!(exit_is_fresh(Some(200), 200));
             assert!(exit_is_fresh(Some(300), 200));
-            // an undated terminal record still fails fast instead of hanging.
             assert!(exit_is_fresh(None, 200));
-            // the legacy wait stamps 0, so every terminal record still bails.
             assert!(exit_is_fresh(Some(0), 0));
             assert!(exit_is_fresh(None, 0));
         }
@@ -11308,7 +10650,6 @@ mod tests {
                             let body = r#"{"error":"target refused the account"}"#;
                             write!(connection, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
                         }
-                        // the other case drops an accepted request's reply.
                     },
                 );
                 let error = spawn_remote("alpha-32", &spawn).expect_err("no started reply");
@@ -11380,7 +10721,6 @@ mod tests {
                 fs::write(&delivery, "pending").unwrap();
                 let body = json!({"session_id": record.id, "pending": true}).to_string();
                 write!(connection, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-                // the delivery owner releases its file only after failure cleanup.
                 fs::remove_file(delivery).unwrap();
             });
             let result = spawn_local_daemon(&spawn);
@@ -11444,7 +10784,6 @@ mod tests {
                     !is_confirmed_startup_failure(&error),
                     "a task refusal or absent request must not retry another machine: {error:#}"
                 );
-                // a delayed or repeated request must never launch under this token.
                 assert!(crate::launch_attempt::begin(&token).is_err());
             }
         }
@@ -11492,8 +10831,6 @@ mod tests {
                     record.exit_reason = Some("first prompt was refused".into());
                 })
                 .unwrap();
-                // a failure is recorded before stop completes. while its delivery
-                // owner remains, that record must not invite a replacement.
                 let error = wait_for_pending_spawn(
                     &record.id,
                     Duration::from_millis(40),
@@ -11523,8 +10860,6 @@ mod tests {
                     .unwrap(),
                     record.id
                 );
-                // a live session still owned by its delivery worker outlasts the
-                // registration grace instead of reading as unconfirmed.
                 fs::write(&delivery, "{}").unwrap();
                 let delivered = std::thread::spawn({
                     let delivery = delivery.clone();
@@ -11599,9 +10934,6 @@ mod tests {
                 serde_json::to_vec(&info).unwrap(),
             )
             .unwrap();
-            // a paired participant launches through the coordinator's peer links
-            // while reading output locally; the coordinator records the owner
-            // binding before it acknowledges the launch.
             crate::federation::Network {
                 network_id: "net-test".into(),
                 name: "test".into(),
@@ -11663,8 +10995,6 @@ mod tests {
             );
             assert!(requests[0].starts_with("GET /health "));
             assert!(requests[1].starts_with("POST /api/machines/peer/spawn "));
-            // the coordinator route authenticates with machine credentials, not
-            // the local daemon's bearer token.
             assert!(
                 requests[1]
                     .to_ascii_lowercase()
@@ -11856,8 +11186,6 @@ mod tests {
                 .expect("record");
                 session::write_record(&record).expect("live record");
                 let ready = record.clone();
-                // the script finished and the wrapper published its code before
-                // the delivery worker reached the closed control socket.
                 crate::session::publish_exit_code(&record.id, 0).expect("publish code");
                 let marker = paths::startup_prompt_marker_path(&record.id).unwrap();
                 fs::write(&marker, "gate").unwrap();
@@ -11877,7 +11205,6 @@ mod tests {
                 let events = fs::read_to_string(home.join("events")).unwrap();
                 assert!(events.contains("\"first_prompt_delivered\":false"));
 
-                // an agent harness that ends before its brief lands did fail to start.
                 record.harness = crate::harness::Harness::Claude;
                 assert!(!command_finished_before_prompt(&record));
             });
@@ -11900,7 +11227,6 @@ mod tests {
                 crate::session::publish_exit_code(&record.id, 0).expect("publish code");
                 let marker = paths::startup_prompt_marker_path(&record.id).unwrap();
                 fs::write(&marker, "gate").unwrap();
-                // the wrapper still answers while it tears down, then goes away.
                 let closing = std::thread::spawn({
                     let socket = socket.clone();
                     move || {
@@ -11952,13 +11278,12 @@ mod tests {
                 Harness::Agy,
                 "? for shortcuts Gemini · high\n>"
             ));
-            // notices from other providers and ordinary text do not grant a keypress.
             assert!(StartupModal::on_screen(Harness::Claude, agy).is_none());
             assert!(StartupModal::on_screen(Harness::Muse, "Muse Code updated 1 -> 2").is_none());
             assert!(StartupModal::on_screen(Harness::Muse, "Update available").is_none());
             assert!(StartupModal::on_screen(Harness::Agy, "esc to dismiss").is_none());
-            // m70253: boot header and cycling model footer paint before the input
-            // box is live; only the composer placeholder counts.
+            // boot header and cycling model footer paint before the input box is live; only the composer
+            // placeholder counts.
             assert!(!startup_composer_is_ready(
                 Harness::OpenCode,
                 "example-app-landing-runtime-membership  shift+tab agents  ctrl+p commands\n2.0.11"
@@ -12329,9 +11654,8 @@ mod tests {
         }
     }
 
-    /// A loopback daemon that reads one `/api/spawn` request, hands its
-    /// launch token and connection to `serve`, which hangs up without
-    /// replying: the lost reply a timed-out local spawn sees.
+    /// a loopback daemon that reads one `/api/spawn` request, hands its launch token and connection to
+    /// `serve`, which hangs up without replying: the lost reply a timed-out local spawn sees.
     fn lost_reply_daemon(
         request_line: &'static str,
         serve: impl FnOnce(String, std::net::TcpStream) + Send + 'static,
@@ -12350,7 +11674,6 @@ mod tests {
         )
         .unwrap();
         std::thread::spawn(move || {
-            // a waited exec reads the fleet view before it submits; list every peer online.
             let (mut stream, mut request) = loop {
                 let (mut stream, request) =
                     crate::test_loopback::accept_http_request(&listener, "");
@@ -12401,8 +11724,6 @@ mod tests {
         spawn.cwd = Some(cwd.path().to_path_buf());
         let (socket_tx, socket_rx) = std::sync::mpsc::channel();
         let daemon = lost_reply_daemon("POST /api/spawn ", move |token, connection| {
-            // the daemon recorded the attempt, then kept preparing after the
-            // caller lost its reply; the session appears only afterwards.
             let attempt = crate::launch_attempt::begin(&token).unwrap();
             drop(connection);
             std::thread::sleep(Duration::from_millis(300));
@@ -12418,7 +11739,6 @@ mod tests {
             record.socket_path = paths::socket_path(&record.id).unwrap();
             let socket = std::os::unix::net::UnixListener::bind(&record.socket_path).unwrap();
             assert!(session::is_record_live(&record), "fixture must be live");
-            // the channel retains the socket until the caller resolves the reply.
             socket_tx.send(socket).unwrap();
             session::write_record(&record).unwrap();
             attempt.finish(&Ok(record.id));
@@ -12441,7 +11761,6 @@ mod tests {
             }))
             .unwrap();
             session::write_record(&record).unwrap();
-            // the wrapper outlives the stop that already hung up its leader
             let mut wrapper = Command::new("sleep").arg("0.5").spawn().unwrap();
             let wrapper_pid = wrapper.id();
             session::mutate_record(&record.id, |record| record.wrapper_pid = Some(wrapper_pid))
@@ -12568,12 +11887,7 @@ mod tests {
         }
 
         {
-            // git and project discovery must not inherit another fixture's PATH.
             let _env = crate::test_env::EnvGuard::new();
-            // t-mv1bzi5o-7pj0: an explicit exec --cwd names a peer path, so no
-            // sender-local Git identity may travel — even when the named path
-            // happens to exist inside a sender repo. Implicit exec and ordinary
-            // run keep deriving it.
             let dir = tempfile::tempdir().expect("tempdir");
             let sub = dir.path().join("only-on-sender");
             std::fs::create_dir_all(&sub).unwrap();
@@ -12617,9 +11931,6 @@ mod tests {
             assert!(plan.into_spec(actor).exec_explicit_cwd);
         }
 
-        // A `!`-indirected option resolves a secret by running a command on the
-        // launching machine. It must be rejected before any URL is built, not
-        // silently dropped.
         {
             let dir = tempfile::tempdir().unwrap();
             let mut spawn = request();
@@ -12635,9 +11946,6 @@ mod tests {
             );
         }
 
-        // Only declared public selectors (enum choices, booleans) may travel in the
-        // preview request. A free-form string — secret or not — is refused before
-        // serialization, and an unknown key is refused rather than dropped.
         {
             use crate::config_engine::{
                 OptionValue, RunnerOptionChoice, RunnerOptionKind, RunnerOptionSchema,
@@ -12885,10 +12193,9 @@ mod tests {
             );
         }
 
-        // Settled failures name their cause with the same words an in-progress
-        // launch uses (`timed out`, `reply was lost`). The outer verdict stays a
-        // refusal: rewriting it as "still starting" strands a retry that is safe
-        // (t-mv796ixb-ext0).
+        // settled failures name their cause with the same words an in-progress launch uses (`timed out`,
+        // `reply was lost`); the outer verdict stays a refusal, since rewriting it as "still starting" strands a
+        // retry that is safe.
         {
             let decision = crate::placement::PlacementDecision {
                 chosen_machine_id: Some("stowe-64".to_string()),
@@ -12934,7 +12241,6 @@ mod tests {
                     "harness startup timed out",
                 ),
             ];
-            // a gateway timeout is still unknown, so it must keep reading as starting.
             let gateway = crate::commands::federated::daemon_rejection_for_test(
                 502,
                 "remote request timed out",
@@ -12979,9 +12285,7 @@ mod tests {
             launch.machine = Some("alpha-32".to_string());
             launch.parent_id = None;
             launch.spawner_id = None;
-            // a human picked this machine by hand
             assert_eq!(explicit_machine_to_validate(&launch), None);
-            // a detached coordinator launch has a spawner and no parent
             launch.spawner_id = Some("coordinator".to_string());
             assert_eq!(
                 explicit_machine_to_validate(&launch).as_deref(),
@@ -13143,8 +12447,6 @@ mod tests {
             let (_home, local, coordinator) = paired_participant_fixture();
 
             let server = std::thread::spawn(move || {
-                // the coordinator is unavailable when the participant selects a
-                // route; the local waiter then reports its signed reconnection.
                 let (stream, _) =
                     crate::test_loopback::accept_http_request(&coordinator, "GET /health ");
                 drop(stream);
@@ -13295,23 +12597,15 @@ mod tests {
         }
     }
 
-    /// `spawn_parenting` belongs to the spawner, so an `independent` operator
-    /// leaves its workers at top level and an `owned` agent adopts them, no
-    /// matter which agent is being launched. Reading it off the requested agent
-    /// instead reverses both, which silently makes every worker a child of the
-    /// long-lived operator that launched it.
-    /// The two halves of the rule compose the way the call sites compose them.
-    ///
-    /// `spawner_detaches_what_it_launches` and `spawn_parent_id` are each
-    /// covered on their own, and both stay green if the `!` joining them is
-    /// dropped at either call site, which is exactly the regression this pair
-    /// exists to catch.
+    /// `spawn_parenting` belongs to the spawner, so an `independent` operator leaves its workers at top level
+    /// and an `owned` agent adopts them, whichever agent is launched. `spawner_detaches_what_it_launches` and
+    /// `spawn_parent_id` are each covered alone and stay green if the `!` joining them is dropped at a call
+    /// site; this pair exists to catch that.
     #[cfg(unix)]
     #[test]
     fn an_independent_spawner_composes_to_no_parent() {
         let mut guard = crate::test_env::EnvGuard::new();
         let home = tempfile::tempdir().expect("isolated state");
-        // safety: EnvGuard serializes process-wide environment mutation.
         guard.set_var("TM_HOME", home.path());
         guard.set_var("TM_SESSION", "operator");
         guard.remove_var("TM_AGENT");
@@ -13372,9 +12666,6 @@ mod tests {
             "an independent spawner's worker must be left at top level"
         );
 
-        // `tm exec` creates a one-shot command session between the operator
-        // and the worker it launches. It cannot carry the operator's agent
-        // binding, so its spawn policy must follow its logical owner too.
         let mut command = operator.clone();
         command.id = "exec-command".to_string();
         command.agent = None;
@@ -13419,7 +12710,6 @@ mod tests {
             "an owned spawner must parent its direct workers"
         );
 
-        // a plain command session, as tm exec runs, hands its spawn to its own parent.
         operator.agent = None;
         operator.parent_id = Some("caller".to_string());
         crate::session::write_record(&operator).expect("command record");
@@ -13471,8 +12761,8 @@ mod tests {
     #[test]
     fn spawned_tasks_resolve_the_project_and_materialize_on_the_owner() {
         {
-            // TempStateHome holds the env lock and points TM_HOME at a
-            // temporary directory, so this cannot write the developer's real one.
+            // TempStateHome holds the env lock and points TM_HOME at a temporary directory, so this cannot write the
+            // developer's real one.
             let _home = crate::machine::TempStateHome::new();
             let project = tempfile::tempdir().expect("project");
 
@@ -13503,14 +12793,11 @@ mod tests {
             let peer_cwd = tempfile::tempdir().expect("peer cwd");
             let record = sample_task_record();
             let carried = crate::tasks::to_file_string(&record).expect("serialize task");
-            // the peer lane is empty: the carried copy lands through the normal
-            // record path, so the spawn resolves and claims it.
             ensure_spawn_task_visible(peer_cwd.path(), &record.id, &carried).expect("materialize");
             let context = resolve_spawn_task(peer_cwd.path(), Some(&record.id))
                 .expect("resolve task")
                 .expect("task context");
             assert_eq!(context.record.title, record.title);
-            // a record the lane already holds wins over the carried copy.
             let mut newer = record.clone();
             newer.title = "Spawner-newer title".to_string();
             let carried_newer = crate::tasks::to_file_string(&newer).expect("serialize task");
@@ -13519,7 +12806,6 @@ mod tests {
                 .expect("resolve task")
                 .expect("task context");
             assert_eq!(context.record.title, record.title);
-            // an id mismatch fails loudly instead of claiming the wrong task.
             assert!(ensure_spawn_task_visible(peer_cwd.path(), "t-other", &carried).is_err());
         }
     }
@@ -13568,7 +12854,6 @@ mod tests {
                 .status
                 .success()
         );
-        // creation has no remote yet, so no detached publisher can race the precondition.
         let dir = crate::tasks::project_dir_for_cwd(project.path());
         let task = crate::tasks::create(
             &dir,
@@ -13597,7 +12882,6 @@ mod tests {
         );
         assert!(crate::tasks::task_publication_pending(&dir, &task.id));
         if !remote_available {
-            // publication must fail before requiring a daemon or contacting a peer.
             assert!(
                 git(
                     project.path(),
@@ -13636,7 +12920,6 @@ mod tests {
             token: None,
             isolated: false,
         };
-        // use the canonical path even if the state-home layout changes.
         fs::write(
             paths::serve_info_path().unwrap(),
             serde_json::to_vec(&info).unwrap(),
@@ -13697,7 +12980,6 @@ mod tests {
         assert!(!crate::tasks::task_publication_pending(&dir, &task.id));
     }
 
-    /// a participant whose daemon and paired coordinator are loopback fixtures.
     fn paired_participant_fixture() -> (impl Sized, std::net::TcpListener, std::net::TcpListener) {
         let home = crate::test_env::EnvGuard::isolated_home();
         let local = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -13735,10 +13017,8 @@ mod tests {
             spawn.cwd = Some(PathBuf::from("/Users/peer/project"));
             spawn.task = Some("t-test-1".to_string());
 
-            // no daemon serves the spawn in the test env, so this fails at
-            // network access — past task handling. the point is the failure is
-            // not a task rejection: the claim rides the POST body and the peer
-            // resolves it in its own lane.
+            // no daemon serves the spawn in the test env, so this fails at network access, past task handling: the
+            // point is that the failure is not a task rejection.
             let error = spawn_remote("peer", &spawn).expect_err("no daemon serves the spawn");
             assert!(
                 !error.to_string().contains("--task"),
@@ -13774,7 +13054,6 @@ mod tests {
                 |_| {},
             )
             .unwrap_err();
-            // clean the fixture group even when the regression leaves a child alive.
             let closed = rx.recv_timeout(Duration::from_secs(1));
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -13829,7 +13108,6 @@ mod tests {
                 agents.insert(record.id.clone(), record.clone());
             }
 
-            // 1. Live immediate parent attaches directly without falling back.
             let direct = resolve_declared_agent_parent_with(
                 &fleet_sync,
                 None,
@@ -13845,7 +13123,6 @@ mod tests {
             .expect("direct lookup");
             assert_eq!(direct.as_deref(), Some("sb-1"));
 
-            // 2. Offline immediate parent falls back up the declared parent chain to a live grandparent.
             let fallback = resolve_declared_agent_parent_with(
                 &fleet_sync,
                 None,
@@ -13878,7 +13155,6 @@ mod tests {
             .unwrap();
             assert_eq!(adopted.as_deref(), Some("coord-1"));
 
-            // 3. Cycle in declared parents terminates cleanly without looping.
             let mut seen = Vec::new();
             let cycle = resolve_declared_agent_parent_with(
                 &cycle_a,
@@ -13913,10 +13189,9 @@ mod tests {
         }
     }
 
-    /// a release published from another machine reaches this one only when its
-    /// lane next fetches, so a held-task refusal must be confirmed against
-    /// origin: the handoff's claim fetches, and refusing from the stale copy
-    /// first turned a published release into a 422.
+    /// a release published from another machine reaches this one only when its lane next fetches, so a
+    /// held-task refusal must be confirmed against origin: refusing from the stale copy first turned a published
+    /// release into a 422.
     #[test]
     fn held_spawn_task_is_confirmed_against_origin_before_refusing() {
         let (_guard, home) = crate::test_env::EnvGuard::isolated_home();
@@ -13969,7 +13244,6 @@ mod tests {
             ],
         );
 
-        // machine A creates, publishes and claims; machine B first sees it held.
         let dir_a = crate::tasks::project_dir_for_cwd(&source);
         let task = crate::tasks::create(
             &dir_a,
@@ -13991,7 +13265,6 @@ mod tests {
             "{refusal:#}"
         );
 
-        // A releases and origin takes it; B's lane has not fetched since.
         crate::tasks::release(&dir_a, &task.id).unwrap();
         crate::tasks::publish(&dir_a, &task.id).unwrap();
         let stale = resolve_spawn_task(&clone, Some(&task.id)).unwrap().unwrap();
@@ -14012,9 +13285,8 @@ mod tests {
     #[test]
     fn spawned_child_scrubs_ambient_privilege_origin_unless_attested() {
         let mut guard = crate::test_env::EnvGuard::new();
-        // a stale or forged ambient origin must not reach the child when the
-        // resolved request carries no attestation; the explicit attested stamp
-        // must survive and replace it. synthetic probe values only.
+        // a stale or forged ambient origin must not reach the child when the resolved request carries no
+        // attestation; the explicit attested stamp must survive and replace it.
         let ambient = r#"{"session":"probe-ambient-stale","model":"synthetic-test"}"#;
         let attested = crate::policy::PrivilegeOrigin {
             session: "probe-attested".to_string(),
@@ -14043,8 +13315,6 @@ mod tests {
             output.lines().any(|line| line.starts_with(prefix))
         }
 
-        // no attestation: the ambient origin, receipt, and provider values are
-        // scrubbed while unrelated ambient env still reaches the child.
         let scrubbed = child_env(&BTreeMap::new());
         assert!(
             !has_line(&scrubbed, "TM_PRIVILEGE_ORIGIN="),
@@ -14069,7 +13339,6 @@ mod tests {
             "unrelated ambient env lost:\n{scrubbed}"
         );
 
-        // explicit attested stamp: survives the scrub and replaces ambient.
         let stamped = child_env(&BTreeMap::from([(
             crate::policy::PRIVILEGE_ORIGIN_ENV.to_string(),
             attested_json.clone(),
@@ -14085,7 +13354,6 @@ mod tests {
             "ambient value survived alongside stamp:\n{stamped}"
         );
 
-        // explicit provider env keeps its existing marker behavior.
         let provided = child_env(&BTreeMap::from([(
             "ANTHROPIC_BASE_URL".to_string(),
             "https://probe-explicit.invalid/anthropic".to_string(),
@@ -14154,13 +13422,11 @@ mod tests {
             spawn.permissions = Some("global:worker".to_string());
             spawn.runner = Some("restricted".to_string());
             spawn.cwd = Some(repo.path().to_path_buf());
-            // an absent caller-supplied spawner cannot impersonate a human.
             spawn.spawner_id = None;
             spawn.env.insert(
                 crate::authorization::LAUNCH_ACTOR_KIND_ENV.to_string(),
                 "\"local_cli\"".to_string(),
             );
-            // model policy must win over a later account selection error.
             spawn.account = Some("missing-account".to_string());
             let error = resolved_spawn_request_for_actor(&spawn, false, &actor, None)
                 .unwrap_err()
@@ -14197,8 +13463,6 @@ mod tests {
                     )
                     .unwrap()
                 );
-                // a launch naming a parent session was started by an agent, so
-                // the parent's own stop is not refused as a human launch.
                 spawn.parent_id = Some("lead".to_string());
                 let child = resolved_spawn_request_for_actor(&spawn, false, &actor, None).unwrap();
                 assert!(
@@ -14261,7 +13525,6 @@ mod tests {
                 team_run_id: None,
             };
 
-            // When group is sm and no explicit permissions: resolves to global:worker-small
             let mut spawn = request();
             spawn.agent = None;
             spawn.permissions = None;
@@ -14284,13 +13547,11 @@ mod tests {
                 crate::events::ActionActor::from(&actor),
             );
 
-            // When explicit permissions are passed with group: explicit wins
             spawn.permissions = Some("global:worker".to_string());
             crate::test_loopback::serve_idle_fleet();
             let resolved = resolved_spawn_request_for_actor(&spawn, false, &actor, None).unwrap();
             assert_eq!(resolved.permissions.as_deref(), Some("global:worker"));
 
-            // When no group and no agent: defaults to global:worker
             spawn.permissions = None;
             spawn.group = None;
             spawn.runner = Some("test-runner".to_string());
@@ -14337,8 +13598,6 @@ mod tests {
             spawn.inline_capture_provider_raw = Some(false);
             spawn.permissions = Some("global:worker".to_string());
             spawn.cwd = Some(repo.path().to_path_buf());
-            // a caller-supplied origin env value is stripped and the daemon
-            // attestation stamped instead.
             spawn.env.insert(
                 crate::policy::PRIVILEGE_ORIGIN_ENV.to_string(),
                 r#"{"session":"forged-lg","model":"gpt-6.1-sol","effort":"high"}"#.to_string(),
@@ -14359,14 +13618,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(stamped, attested);
-            // the shell keeps its own runner identity: empty options, no model.
             assert_eq!(
                 resolved.env.get("TM_RUNNER_OPTIONS").map(String::as_str),
                 Some("{}")
             );
             assert!(!resolved.env.contains_key("TM_RUNNER"));
-            // without an attestation the caller value is stripped and nothing is
-            // stamped: the shell keeps today's deny-unknown behavior.
             spawn.privilege_origin = None;
             let resolved = resolved_spawn_request_for_actor(&spawn, false, &actor, None).unwrap();
             assert!(
@@ -14542,7 +13798,6 @@ mod tests {
         spawn.permissions = Some("global:worker".to_string());
         assert!(resolve(&spawn).is_err(), "a runner alone stays strict");
         spawn.group = Some("spare".to_string());
-        // the same runner/group pair survives the remote launch payload unchanged.
         let wire =
             SpawnPreviewRequest::from_request(&spawn, repo.path().to_path_buf(), None).unwrap();
         let wire =
@@ -14697,9 +13952,6 @@ mod tests {
 
         {
             let path = staged_payload_request(b"staged-payload");
-            // an early post-staging failure (log path, log open, provider or
-            // account env, spawn, session-id wait) returns without handing off:
-            // dropping the guard must leave no staged payload behind.
             drop(StagedExecStdin(Some(path.clone())));
             assert!(
                 !path.exists(),
@@ -14707,9 +13959,6 @@ mod tests {
             );
 
             let path = staged_payload_request(b"staged-payload");
-            // a successful wrapper handoff disarms the guard: the target
-            // shell's unlink-after-open owns the file, so dropping the guard
-            // must not remove input prematurely.
             let mut guard = StagedExecStdin(Some(path.clone()));
             guard.handoff();
             drop(guard);
@@ -14721,9 +13970,8 @@ mod tests {
         }
     }
 
-    /// A controlled caller stdin that fails every read the way a broken
-    /// device does, so input-failure semantics are reproducible without
-    /// sabotaging the test process's own fd 0.
+    /// a controlled caller stdin that fails every read the way a broken device does, so input-failure
+    /// semantics are reproducible without sabotaging the test process's own fd 0.
     struct FailingStdinReader;
     impl std::io::Read for FailingStdinReader {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
@@ -14731,8 +13979,6 @@ mod tests {
         }
     }
 
-    /// A controlled caller stdin that delivers partial input, then fails:
-    /// the case that must never silently become empty input.
     struct PartialThenFailingStdinReader {
         remaining: &'static [u8],
     }
@@ -14748,8 +13994,6 @@ mod tests {
         }
     }
 
-    /// A controlled caller stdin that fails the way a deliberately closed
-    /// fd does, which keeps the empty-input contract.
     struct ClosedStdinReader;
     impl std::io::Read for ClosedStdinReader {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
@@ -14796,8 +14040,6 @@ mod tests {
         }
     }
 
-    /// Stage a real exec-stdin payload the way the launcher does: an
-    /// `sh -c` command carrying base64 input.
     fn staged_payload_request(payload: &[u8]) -> PathBuf {
         use base64::Engine as _;
         let mut spawn = request();
@@ -14816,8 +14058,8 @@ mod tests {
 const RUNNER_EXECUTION_ENV: &str = "TM_RUNNER_EXECUTION";
 const PROVIDER_ROUTE_ENV: &str = "TM_PROVIDER_ROUTE";
 
-// a remote shell keeps only the agent process on its Mac and has its own seats
-// there, so a launch refused for local capacity often fits on a target.
+// a remote shell keeps only the agent process on its Mac and has its own seats there, so a launch refused
+// for local capacity often fits on a target.
 fn remote_shell_hint(request: &SpawnRequest) -> String {
     if request.execution_target.is_some() {
         return String::new();

@@ -374,7 +374,10 @@ export function useAccounts(enabled = true) {
   const providers = frozenDemo ? frozenDemo.accounts?.providers : row?.providers
   const queryError = result.type === 'error' ? result.error.message : undefined
   const groups = useMemo(() => accountGroups(providers ? { providers } : undefined), [providers])
-  const loaded = Boolean(frozenDemo) || row !== undefined || result.type === 'complete'
+  const loaded =
+    Boolean(frozenDemo) ||
+    row !== undefined ||
+    (result.type === 'complete' && (machineId !== undefined || effectiveRows.length === 0))
   // the first sync after launch is still arriving; fixtures and a frozen demo never sync.
   const syncing = !fixtureRows && !frozenDemo && enabled && !loaded
   const loadError = error ?? queryError

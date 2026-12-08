@@ -4,11 +4,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sync_core::{SqlValue, SyncDb};
 
-/// The `session.state` a stop writes the moment it is asked for: the row leaves
-/// the live board at once, and a row still holding it past a short grace is a
-/// stop that has not landed. The daemon's dismiss deletes the row on success,
-/// and a failure restores the recorded state
-/// (`SyncWriter::write_session_stop_failed`).
+/// the `session.state` a stop writes when asked: the row leaves the live board at once.
+/// the daemon's dismiss deletes it on success; a failure restores the recorded state.
 pub const SESSION_STOPPING: &str = "stopping";
 
 pub type MutationTrigger = Arc<
@@ -42,8 +39,6 @@ pub enum DaemonMutation {
 #[serde(rename_all = "camelCase")]
 pub struct InboxRead {
     pub ids: Vec<String>,
-    /// `false` marks it unread again. Read state is user intent, so both
-    /// directions are a real thing to want.
     #[serde(default = "yes")]
     pub read: bool,
 }
@@ -52,13 +47,11 @@ pub struct InboxRead {
 #[serde(rename_all = "camelCase")]
 pub struct InboxAnswer {
     pub id: String,
-    /// Exactly one of `text` or `optionIndex`. `optionIndex` is the inline-pill path
-    /// (one tap from the list row), `text` is what a reply or interactive share carries back.
+    /// exactly one of `text` or `optionIndex`.
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
     pub option_index: Option<usize>,
-    /// Optional structured interactive-share payload (`{ version: 1, shareDigest, answers, note? }`).
     #[serde(default)]
     pub answer_data: Option<serde_json::Value>,
 }
@@ -82,17 +75,14 @@ pub struct SessionSend {
     pub session_id: String,
     pub text: String,
     pub ts_ms: u64,
-    /// Mail delivery priority.
     #[serde(default)]
     pub priority: crate::delivery::SendPriority,
-    /// hold the send for the session's next wake or a deadline.
     #[serde(default)]
     pub hold: Option<crate::delivery::SendHold>,
 }
 
-/// Drop an outgoing row the user no longer wants: a `failed` one at push, or,
-/// once the daemon has authorized and withdrawn it from the session's
-/// mailbox, a `queued` one. A delivered prompt is durable history and stays.
+/// drop an outgoing row: a `failed` one at push, or a `queued` one once withdrawn from the
+/// session's mailbox. a delivered prompt stays.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageDiscard {
@@ -155,7 +145,6 @@ impl SessionChatControls {
 #[serde(rename_all = "camelCase")]
 pub struct SessionAnswer {
     pub id: String,
-    /// Exactly one of these: free text, the option's label, or its index.
     pub text: Option<String>,
     pub option_label: Option<String>,
     #[serde(default)]
@@ -231,7 +220,6 @@ pub struct TaskUpdate {
     pub title: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
-    /// Owner lane report in `STATE: one line` form (working|blocked|needs|landed).
     #[serde(default)]
     pub owner_status: Option<String>,
     #[serde(default)]
@@ -264,7 +252,6 @@ pub struct TaskUpdate {
     pub queue_order: Option<f64>,
 }
 
-// full desired slot rule for a lane; empty strings clear optional fields.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct TaskSetSlots {
     pub id: String,
@@ -294,12 +281,8 @@ pub struct TaskLink {
     pub commit: Option<String>,
 }
 
-/// What a failed mutation has to say about itself so a client can find the
-/// optimistic row it already drew and mark that exact one failed.
-///
-/// The client mints `client_id` (the message/control id it keyed its pending
-/// row on), so echoing it back is what makes the failure addressable rather
-/// than a bare toast the user has to map onto a message themselves.
+/// lets a client find the optimistic row it drew and mark that exact one failed; the
+/// client mints `client_id` and it is echoed back.
 pub struct MutationSubject {
     pub name: &'static str,
     pub session_id: Option<String>,
@@ -307,9 +290,7 @@ pub struct MutationSubject {
 }
 
 impl DaemonMutation {
-    /// Whether running this again after a restart interrupted it cannot repeat
-    /// its effect. Sends deduplicate on their client message id; the others set
-    /// state rather than append it.
+    /// sends deduplicate on their client message id; the others set state.
     pub fn replay_safe(&self) -> bool {
         match self {
             DaemonMutation::SessionSend(_)
@@ -343,9 +324,7 @@ impl DaemonMutation {
                 session_id: None,
                 client_id: Some(input.id.clone()),
             },
-            // stop carries only the session it acts on: the client
-            // draws no per-message row for them, so there is no client id to
-            // echo and the session is the whole address.
+            // stop draws no per-message row, so the session is the whole address.
             DaemonMutation::SessionStop(input) => MutationSubject {
                 name: "session|stop",
                 session_id: Some(input.id.clone()),
@@ -356,9 +335,7 @@ impl DaemonMutation {
                 session_id: Some(input.id.clone()),
                 client_id: None,
             },
-            // answer/command address the session by `id`; the optimistic row
-            // the client drew for them is a local control row it keys by
-            // session + text, so the session id is what it needs back.
+            // the optimistic row is a local control row keyed by session + text.
             DaemonMutation::SessionAnswer(input) => MutationSubject {
                 name: "session|answer",
                 session_id: Some(input.id.clone()),
@@ -369,8 +346,7 @@ impl DaemonMutation {
                 session_id: Some(input.id.clone()),
                 client_id: None,
             },
-            // task mutations belong to no session. They still report, so the
-            // class is visible rather than silently dropped.
+            // task mutations belong to no session but still report.
             DaemonMutation::TaskCreate(_) => MutationSubject {
                 name: "task|create",
                 session_id: None,
@@ -406,8 +382,7 @@ impl DaemonMutation {
                 session_id: None,
                 client_id: Some(input.id.clone()),
             },
-            // inbox mutations belong to no session either: the item names the
-            // session it came FROM, which is not the session being acted on.
+            // the item names the session it came from, not the one acted on.
             DaemonMutation::InboxRead(input) => MutationSubject {
                 name: "inbox_item|read",
                 session_id: None,
@@ -543,18 +518,11 @@ pub fn parse(name: &str, args: &Value) -> Result<DaemonMutation, String> {
     }
 }
 
-/// The rows a mutation owns in the replica, written inside the push transaction
-/// so they survive the client's rebase. Zero drops a client's optimistic write
-/// the moment the push is acknowledged and shows the server's rows instead, so a
-/// send that seeded nothing here would blank out of the feed until the wrapper's
-/// injection row reached the timeline fold, and a held send (question pending,
-/// human attached, provider limit) would vanish for as long as it is held.
-///
-/// The seeded `message` row is the outgoing bubble itself: `status = sending`
-/// until the durable event log says otherwise. The timeline fold later upserts
-/// the same id with its real seq at PTY delivery, and folds each recorded
-/// `send_outcome` onto it as `queued`/`failed`, so Zero holds one row per send
-/// from the keystroke to the settled state and the GUI never draws its own.
+/// the rows a mutation owns in the replica, written inside the push transaction so they
+/// survive the client's rebase: Zero drops a client's optimistic write on ack, so a send
+/// that seeded nothing would blank out of the feed. the seeded `message` row is the
+/// outgoing bubble (`status = sending`); the timeline fold later upserts the same id with
+/// its real seq and folds each `send_outcome` onto it.
 pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), String> {
     match mutation {
         DaemonMutation::MachineAccountStatus(input) => db
@@ -570,8 +538,8 @@ pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), S
             )
             .map_err(|error| error.to_string()),
         DaemonMutation::SessionSend(input) => {
-            // one past the newest row the session already holds keeps the bubble
-            // at the bottom of the window until the real seq replaces it.
+            // one past the newest row keeps the bubble at the bottom until the real seq replaces
+            // it.
             let seq = db
                 .query(
                     "SELECT COALESCE(MAX(\"seq\"), 0) + 1 FROM \"message\" WHERE \"session_id\" = ?",
@@ -600,8 +568,7 @@ pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), S
             )
             .map_err(|error| format!("seed message row: {error}"))
         }
-        // the same write the client's optimistic mutator made, so the rebase
-        // keeps it. An exited row is history and stays as it is.
+        // the same write the client's optimistic mutator made; an exited row stays as is.
         DaemonMutation::SessionStop(input) => {
             let now = SqlValue::Integer(crate::session::now_ms() as i64);
             db.exec(
@@ -614,9 +581,7 @@ pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), S
                 ],
             )
             .map_err(|error| format!("seed session stop: {error}"))?;
-            // the roster follows the session's accepted authority: it moves to
-            // `stopping` exactly when the session seed does, in the same tick,
-            // so a roster reader leaves the live board together with the list.
+            // the roster moves to `stopping` in the same tick as the session seed.
             db.exec(
                 "UPDATE \"session_roster\" SET \"state\" = ?, \"last_state_change_ms\" = ?, \
                  \"metadata\" = json_set(\"metadata\", '$.state', ?, '$.last_state_change_ms', ?) \
@@ -667,9 +632,8 @@ pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), S
             )
             .map_err(|error| format!("seed session roster chat_controls: {error}"))
         }
-        // the client's optimistic answer, so the question leaves every
-        // needs-you surface on the tap instead of after the handler's round
-        // trip. a handler failure re-projects the stored item.
+        // the client's optimistic answer, so the question leaves needs-you surfaces on the tap;
+        // a handler failure re-projects the stored item.
         DaemonMutation::InboxAnswer(input) => {
             let now = SqlValue::Integer(crate::session::now_ms() as i64);
             let (answer_sql, answer_value) = match (&input.text, input.option_index) {
@@ -684,14 +648,12 @@ pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), S
                 Some(data) => SqlValue::Text(data.to_string()),
                 None => SqlValue::Null,
             };
-            // the asking chat's bubble, under the id its delivered mail carries
-            // (`inbox::answer_mail_key`), so delivery replaces it in place.
             db.exec(
                 &format!(
                     "INSERT INTO \"message\" (\"id\", \"session_id\", \"seq\", \"kind\", \"title\", \"body\", \"status\", \"options\", \"ts_ms\") \
                      SELECT 'inbox-answer:' || \"item_id\", \"session_id\", \
                      (SELECT COALESCE(MAX(m.\"seq\"), 0) + 1 FROM \"message\" m WHERE m.\"session_id\" = \"inbox_item\".\"session_id\"), \
-                     'message', 'user', 'inbox answer ' || \"item_id\" || ' (' || \"title\" || '): ' || {answer_sql}, 'sending', NULL, ? \
+                     'message', 'user', 'The user answered your question \"' || \"title\" || '\" (' || \"item_id\" || '): ' || {answer_sql}, 'sending', NULL, ? \
                      FROM \"inbox_item\" WHERE \"item_id\" = ? AND \"answered_at_ms\" IS NULL AND \"session_id\" IS NOT NULL \
                      AND json_extract(\"payload\", '$.secret_request') IS NULL \
                      ON CONFLICT(\"id\") DO NOTHING"
@@ -730,7 +692,6 @@ pub fn seed_rows(db: &mut dyn SyncDb, mutation: &DaemonMutation) -> Result<(), S
     }
 }
 
-// patches the projected json in place so keys this build does not know survive
 pub fn patch_chat_controls_json(raw: &str, patch: &SessionChatControls) -> Option<String> {
     let mut controls: Value = serde_json::from_str(raw).ok()?;
     let object = controls.as_object_mut()?;
@@ -784,10 +745,6 @@ fn empty_task_update() -> TaskUpdate {
 mod subject_tests {
     use super::*;
 
-    // A failure can only be shown against the right optimistic row if the
-    // subject echoes back the id the client minted. A send that reports the
-    // wrong id (or none) is indistinguishable from the silent loss this whole
-    // path exists to end.
     #[test]
     fn mutation_subjects_follow_the_public_action_scope() {
         {
@@ -868,10 +825,4 @@ mod subject_tests {
             assert_eq!(subject.client_id.as_deref(), Some("p-2"));
         }
     }
-
-    // stop/answer/command draw no per-message row, but they still
-    // name their session so the failure lands in that session's feed rather
-    // than the log only.
-    // the task lane has no session. It must still report, so the class stays
-    // visible instead of being dropped for lack of somewhere obvious to put it.
 }

@@ -1,8 +1,5 @@
-//! Antigravity CLI conversation transport.
-//!
-//! Interactive `agy` keeps the TUI. Team Machine tails the on-disk
-//! conversation sqlite the same way Grok tails `updates.jsonl`, and feeds
-//! the same activity sink.
+//! Antigravity CLI conversation transport: tails the on-disk conversation sqlite of interactive `agy`
+//! the way Grok tails `updates.jsonl`, feeding the same activity sink.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,11 +184,9 @@ fn tail_agy_session_log(start: AgySessionLogStart, stop: Arc<AtomicBool>, sink: 
     }
 }
 
-/// Read every step the decoder has not settled yet.
-///
-/// The cursor parks on the LOWEST step that is still in flight rather than on
-/// the last row read. Only the current model draft needs payload reads at the
-/// same status. Older unsettled rows stay eligible for their durable updates.
+/// the cursor parks on the LOWEST step still in flight, not the last row read: only the current model
+/// draft needs payload reads at the same status, and older unsettled rows stay eligible for their
+/// durable updates.
 fn read_new_steps(
     conn: &Connection,
     cursor: &mut i64,
@@ -441,8 +436,6 @@ mod tests {
             let mut state = AgyNativeState::new("p-test");
             let mut cursor = 0_i64;
             let mut draft = AgyDraft::new(events_dir.path().join("draft.jsonl"));
-            // retained reader for the selected conversation: one read-only
-            // handle across passes while a concurrent writer commits.
             let tail = open_readonly(&path).expect("retained tail reader");
             read_new_steps(&tail, &mut cursor, &mut state, &mut draft, &sink);
             let events = crate::events::read_all(&events_path).expect("events");
@@ -478,7 +471,6 @@ mod tests {
             assert_eq!(asst, Some("ACK TMQA-1234"));
             assert_eq!(cursor, 3);
 
-            // an idle pass on the same retained handle emits nothing new.
             let before = crate::events::read_all(&events_path).expect("events").len();
             read_new_steps(&tail, &mut cursor, &mut state, &mut draft, &sink);
             assert_eq!(cursor, 3);
@@ -488,15 +480,12 @@ mod tests {
             );
         }
 
-        // The sequence a live tail sees against the real conversation store: a
-        // model step streams through same-status rewrites before settling.
         {
             let dir = tempfile::tempdir().expect("agy db dir");
             let path = dir.path().join("conv.db");
             let conn = create_conversation_db(&path);
 
-            // a tool call still running, with a later step already appended behind
-            // it — the shape that made a last-row-wins cursor lose the tool.
+            // a tool call still running, with a later step already appended behind it.
             let mut tool_payload = Vec::new();
             encode_str(&mut tool_payload, 1, "call_9");
             encode_str(&mut tool_payload, 2, "run_command");
@@ -545,8 +534,6 @@ mod tests {
             let draft_path = events_dir.path().join("draft.jsonl");
             let mut draft = AgyDraft::new(draft_path.clone());
             let mut draft_tail = streaming_text::DraftTail::default();
-            // one retained read-only handle while the writer rewrites status
-            // and payload in place, exactly the production tailer shape.
             let tail = open_readonly(&path).expect("retained tail reader");
             read_new_steps(&tail, &mut cursor, &mut state, &mut draft, &sink);
             assert_eq!(cursor, 0, "an unsettled tool call holds the cursor");
@@ -594,7 +581,6 @@ mod tests {
                 assert!(assistant_texts(&events_path).is_empty());
             }
 
-            // both rows settle in place, exactly as Antigravity rewrites them.
             conn.execute("UPDATE steps SET status = 3 WHERE idx = 0", [])
                 .expect("settle tool step");
             conn.execute(
@@ -616,7 +602,6 @@ mod tests {
                 "both rows settled, so the cursor moves past them"
             );
 
-            // a settled row is never decoded twice.
             read_new_steps(&tail, &mut cursor, &mut state, &mut draft, &sink);
             assert_eq!(assistant_texts(&events_path).len(), 1);
             assert_eq!(
@@ -632,7 +617,6 @@ mod tests {
                 )]
             );
 
-            // a tool-only model response has usage even without display text.
             conn.execute(
                 "INSERT INTO steps (idx, step_type, status, metadata) VALUES (2, 15, 3, ?1)",
                 params![usage_metadata("model-invocation-2")],

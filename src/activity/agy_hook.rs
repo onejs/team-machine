@@ -1,35 +1,7 @@
 //! agy conversation ownership over `SessionStart` and mail over `PreInvocation`.
-//!
-//! A person typing into the agy TUI never passes through `tm send`, so the
-//! session's held mail (a context-change notice, throttled agent mail) had no
-//! way into that turn. agy's `PreInvocation` hook fires before every model
-//! invocation — print mode and the interactive TUI alike, RAN against agy
-//! 1.5.0 — for a prompt agy already accepted, so drafts and dialogs never
-//! reach it. `invocationNum` counts 0,1.. within one user turn and resets to 0
-//! on the next turn (RAN print mode; TUI inferred from the same contract), so
-//! only the turn's first firing claims the session's entirely held queue
-//! ([`mailbox::claim_ride_along`]) and returns it as one `ephemeralMessage`
-//! inject step, which joins that same turn and is dropped after it. Due mail
-//! arriving mid-turn is also submitted by the wrapper. Team Machine registers it
-//! at launch as a workspace plugin ([`install_session_hooks`] drops a
-//! checkout-lifetime `.agents/plugins/tm-mail/` into the session checkout,
-//! where agy auto-discovers it); without that directory this command never
-//! runs.
-//!
-//! The hook cannot learn whether agy recorded its output: the process may die
-//! first. agy records an injected step in the conversation database as a
-//! step-type-90 row before the next invocation fires, so each firing first
-//! settles the previous firing's ride — recorded means delivered, absent after
-//! a bounded wait goes back to pending with [`mailbox::restore_claimed`] — and
-//! then, on invocation 0 only, claims anew. The whole-context match tells one
-//! batch from another:
-//! batches of equal size open with the same line. A wrapper that dies with a
-//! ride unsettled leaves the rows consumed, as for the other ride-along paths;
-//! a later firing reaps rides whose session is gone.
-//!
-//! Fail-open by contract: the hook must never break a turn. Every error path
-//! (unowned invocation, empty or due queue, lock or db
-//! failure) prints `{}` and exits 0.
+//! a person typing into the agy TUI never passes through `tm send`, so held mail (context-change notices, throttled agent mail) needs another way into that turn. agy's `PreInvocation` hook fires before every model invocation (print mode and TUI; verified on agy 1.5.0) for a prompt agy already accepted. `invocationNum` resets to 0 each user turn, so only the first firing claims the session's whole held queue ([`mailbox::claim_ride_along`]) and returns it as one `ephemeralMessage` inject step that joins and ends with that turn. [`install_session_hooks`] registers it at launch as a workspace plugin (`.agents/plugins/tm-mail/` in the session checkout); without that directory this command never runs.
+//! the hook cannot learn whether agy recorded its output: the process may die first. agy records an injected step as a step-type-90 row before the next invocation, so each firing first settles the previous ride: recorded means delivered, absent after a bounded wait goes back to pending ([`mailbox::restore_claimed`]); then on invocation 0 only, it claims anew. the whole-context match tells batches apart since equal-size batches open with the same line. a wrapper that dies mid-ride leaves the rows consumed, as for other ride-along paths; a later firing reaps rides whose session is gone.
+//! fail-open by contract: every error path (unowned invocation, empty or due queue, lock or db failure) prints `{}` and exits 0.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -39,20 +11,13 @@ use std::time::Duration;
 use anyhow::Context;
 use rusqlite::OpenFlags;
 
-/// agy conversation step types for hook-injected ephemeral messages:
-/// 90 in agy 1.5.0, 101 in agy 1.5.21 (`hook_json_PreInvocation`).
+/// step types for hook-injected ephemeral messages: 90 in agy 1.5.0, 101 in agy 1.5.21 (`hook_json_PreInvocation`).
 const STEP_EPHEMERAL_TYPES: [i64; 2] = [90, 101];
 
-/// How long a firing waits for the previous firing's injected step to appear
-/// in the conversation database before restoring the ride to pending.
 const SETTLE_ATTEMPTS: u32 = 6;
 const SETTLE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
-/// `tm _agy-hook` entry point. Reads the hook payload from stdin, prints the
-/// hook output document to stdout, and always exits 0. stdout carries only
-/// that document: agy parses it as JSON. A `PreToolUse` firing comes from the
-/// [`SHELL_PLUGIN`] and routes the shell command; every other firing is the
-/// [`MAIL_PLUGIN`]'s `PreInvocation` (`injectSteps` or `{}`).
+/// `tm _agy-hook`: reads the hook payload from stdin, prints only the JSON hook output to stdout (agy parses it), always exits 0. a `PreToolUse` firing comes from [`SHELL_PLUGIN`] and routes the shell command; every other firing is [`MAIL_PLUGIN`]'s `PreInvocation`.
 pub fn run_agy_hook() -> i32 {
     let mut payload = Vec::new();
     if std::io::stdin().read_to_end(&mut payload).is_err() {
@@ -82,22 +47,10 @@ pub fn run_agy_hook() -> i32 {
     0
 }
 
-/// Env var naming the session's resolved shell hook executable for its agy
-/// child. agy runs workspace-plugin hooks as its own children, so the hook
-/// inherits the session's value while co-tenants sharing the checkout's
-/// [`SHELL_PLUGIN`] each keep their own.
+/// names the session's shell hook executable for its agy child: agy runs plugin hooks as its own children, so co-tenants sharing the checkout's [`SHELL_PLUGIN`] each keep their own.
 pub(crate) const SHELL_HOOK_ENV: &str = "TM_SHELL_HOOK";
 
-/// Route one agy `run_command` through the session's shell hook.
-///
-/// The shell hook speaks the claude `PreToolUse` shape (a `Bash` tool with
-/// `command` and optional `workdir`), so this translates agy's `toolCall`
-/// into it and the hook's `updatedInput.command` back into agy's
-/// `overwrite.CommandLine`. agy denies a call whose hook answers without a
-/// decision (RAN 1.5.18: `{}` reads as "tool call denied by pre-tool hook"),
-/// so declining to route answers `ask`, which keeps agy's own permission
-/// flow. A session bound to an execution target fails closed: a hook that
-/// cannot run must not let the command run on this machine instead.
+/// translates agy's `toolCall` into the claude `PreToolUse` shape (`Bash` with `command`, optional `workdir`) and `updatedInput.command` back into `overwrite.CommandLine`. agy denies a call whose hook answers without a decision (`{}` reads as denied, verified on 1.5.18), so declining to route answers `ask`. a session bound to an execution target fails closed: it must not run the command here instead.
 fn route_shell_command(
     payload: &serde_json::Value,
     hook: Option<&Path>,
@@ -196,8 +149,6 @@ fn owning_session() -> Option<crate::session::SessionRecord> {
     let record =
         crate::session::load_record_readonly(&crate::authorization::current_session()?).ok()?;
     let parent = crate::process_env::parent_pid(std::process::id())?;
-    // a nested agy can inherit TM_SESSION. only the TUI this wrapper launched
-    // (possibly through the hook command's shell) can select its conversation.
     let from_tui = parent == record.pid
         || (crate::process_env::parent_pid(parent) == Some(record.pid)
             && crate::process_env::process_arguments(parent).is_ok_and(|argv| {
@@ -224,7 +175,6 @@ fn handle_session_hook(
     let session_id = &record.id;
     let new_conversation = parsed["hookEventName"] == "SessionStart";
     let first_invocation = parsed["invocationNum"].as_u64() == Some(0);
-    // a previous conversation can still have model invocations after /clear.
     if (new_conversation
         || (first_invocation && record.harness_session_id.as_deref() == Some(native_id)))
         && let Err(error) = super::agy_transport::publish_conversation(
@@ -264,8 +214,6 @@ fn handle_session_hook(
     inject_steps_output(&context)
 }
 
-/// The hook output document that adds `context` to the turn agy is about to
-/// run. agy records it as an ephemeral conversation step beside the prompt.
 fn inject_steps_output(context: &str) -> serde_json::Value {
     serde_json::json!({
         "injectSteps": [{ "ephemeralMessage": context }],
@@ -276,9 +224,7 @@ fn empty_output() -> serde_json::Value {
     serde_json::json!({})
 }
 
-/// A hook or session id safe to use as a file name. The conversation id comes
-/// from hook stdin, so anything outside a strict key charset is rejected
-/// rather than mapped into the state dir.
+/// the conversation id comes from hook stdin, so anything outside a strict key charset is rejected rather than mapped into the state dir.
 fn safe_file_key(id: &str) -> Option<&str> {
     if !id.is_empty()
         && id.len() <= 128
@@ -298,8 +244,7 @@ fn hook_rides_dir() -> Option<PathBuf> {
         .ok()
 }
 
-/// Held mail claimed to ride an agy turn as hook context, persisted because
-/// the hook is a one-shot process: the next firing settles this one.
+/// persisted because the hook is a one-shot process: the next firing settles this ride.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct HookRide {
     scope: String,
@@ -361,9 +306,6 @@ fn remove_ride_file(session_id: &str) {
     }
 }
 
-/// Settle the session's unsettled ride, if any: a ride agy recorded stays
-/// delivered, one it never recorded goes back to pending. `retry` waits for a
-/// just-injected step to land; a closing settle takes one look.
 fn settle_ride_with_home(session_id: &str, retry: bool, home: &Path) {
     let Some(ride) = read_ride_file(session_id) else {
         return;
@@ -382,16 +324,12 @@ fn settle_ride_with_home(session_id: &str, retry: bool, home: &Path) {
     remove_ride_file(session_id);
 }
 
-/// Settle the session's ride once without waiting, for tailer shutdown: the
-/// session is ending with nobody left to confirm it.
 pub(crate) fn settle_session_ride(session_id: &str) {
     let home = super::agy_transport::agy_home(&BTreeMap::new());
     settle_ride_with_home(session_id, false, &home);
 }
 
-/// Whether agy recorded this exact context as an ephemeral step. Batches of
-/// equal size open with the same line, so only the whole context tells one
-/// batch from another; agy stores it verbatim.
+/// equal-size batches open with the same line, so only the whole context, which agy stores verbatim, tells them apart.
 fn ride_recorded(home: &Path, conversation_id: &str, context: &str) -> bool {
     if context.is_empty() || safe_file_key(conversation_id).is_none() {
         return false;
@@ -420,9 +358,7 @@ fn ride_recorded(home: &Path, conversation_id: &str, context: &str) -> bool {
     })
 }
 
-/// Restore rides whose session is gone: their agy is gone too, so nothing
-/// will ever confirm them. Runs on every firing; the directory is normally
-/// empty.
+/// their agy is gone, so nothing will confirm them. runs every firing; the directory is normally empty.
 fn reap_foreign_rides_with_home(current_session_id: &str, home: &Path) {
     let Some(dir) = hook_rides_dir() else {
         return;
@@ -453,21 +389,15 @@ fn restore_rows(scope: &str, session_id: &str, rows: &[crate::mailbox::Message])
     }
 }
 
-// --- per-session `tm-mail` plugin install ------------------------------------
-
-/// One of Team Machine's agy workspace plugins: a fixed plugin and hook name
-/// (agy merges named hooks across every loaded `hooks.json`, so the entry
-/// coexists with the user's own hooks) registering `tm _agy-hook` on one event.
+/// a fixed plugin and hook name (agy merges named hooks across every `hooks.json`, so it coexists with the user's) registering `tm _agy-hook` on one event.
 pub(crate) struct WorkspacePlugin {
     name: &'static str,
     description: &'static str,
     event: &'static str,
-    /// tool matcher for the grouped tool events; `None` for flat events.
     matcher: Option<&'static str>,
     timeout_secs: u64,
 }
 
-/// Held-mail ride-along. agy waits [`HOOK_TIMEOUT_SECS`] for a firing.
 pub(crate) const MAIL_PLUGIN: WorkspacePlugin = WorkspacePlugin {
     name: "tm-mail",
     description: "Team Machine held-mail ride-along (PreInvocation)",
@@ -484,10 +414,6 @@ const SESSION_PLUGIN: WorkspacePlugin = WorkspacePlugin {
     timeout_secs: HOOK_TIMEOUT_SECS,
 };
 
-/// Shell routing through the session's shell hook ([`route_shell_command`]).
-/// Installed only for a session with a shell hook; its bound on one firing
-/// matches claude's default hook timeout, since the shell hook may resolve a
-/// remote workspace before it answers.
 pub(crate) const SHELL_PLUGIN: WorkspacePlugin = WorkspacePlugin {
     name: "tm-shell",
     description: "Team Machine shell routing (PreToolUse)",
@@ -508,8 +434,6 @@ pub(crate) fn shell_env(cwd: &Path, hook: &Path) -> anyhow::Result<(String, std:
 
 const PLUGINS: [&WorkspacePlugin; 3] = [&MAIL_PLUGIN, &SESSION_PLUGIN, &SHELL_PLUGIN];
 
-/// Whether `relative` (a checkout-relative path) is one of our generated
-/// plugin files holding our own bytes, so cleanliness checks may ignore it.
 pub(crate) fn is_generated_agy_plugin_file(path: &Path, relative: &[u8]) -> bool {
     if !path
         .symlink_metadata()
@@ -540,32 +464,11 @@ pub(crate) fn is_generated_agy_plugin_file(path: &Path, relative: &[u8]) -> bool
     }
 }
 
-/// How long agy waits for one `_agy-hook` firing. The hook settles the
-/// previous ride (at most ~1.2s) and claims under the recipient's lock, so
-/// this only bounds a pathological stall; a timed-out hook fails open.
+/// the hook settles the previous ride (at most ~1.2s) and claims under the recipient's lock, so this only bounds a pathological stall; a timed-out hook fails open.
 const HOOK_TIMEOUT_SECS: u64 = 10;
 
-/// Install `plugin` under `<cwd>/.agents/plugins/<name>/`.
-///
-/// agy offers no per-session hook surface (no env override, no settings key;
-/// RAN 1.5.1), so Team Machine drops a checkout-lifetime plugin directory into
-/// the session's checkout at launch, where agy auto-discovers it. `cwd` must
-/// be agy's working directory. The directory holds only our two files, so
-/// installing never merges into the user's `hooks.json`; files that already
-/// hold our bytes or an earlier hook command are adopted, and anything else
-/// refuses the install rather than overwriting it.
-///
-/// The hook command carries no session id (mail firings route by the
-/// wrapped child process, shell firings read the inherited
-/// [`SHELL_HOOK_ENV`]), so concurrent sessions in one checkout write
-/// identical bytes and converge. Nothing removes the plugin: it is a checkout
-/// singleton, and no exiting session can prove no live co-tenant still fires
-/// it — a session installs before its child spawns, while its record and
-/// control socket appear only after, so a liveness check cannot see a session
-/// that already installed. agy also never rediscovers a deleted hook file
-/// (RAN 1.5.1: deleting the loaded `hooks.json` mid-run silences later turns
-/// even with an identical plugin beside it). The residue answers `{}` (mail)
-/// or `ask` (shell, no hook in a bare agy run).
+/// installs `plugin` under `<cwd>/.agents/plugins/<name>/` (`cwd` is agy's working directory). agy has no per-session hook surface (verified on 1.5.1), so a checkout-lifetime plugin directory is dropped in at launch. it holds only our two files, never merging into the user's `hooks.json`: files already holding our bytes or an earlier hook command are adopted, anything else refuses.
+/// the hook command carries no session id, so concurrent sessions in one checkout write identical bytes. nothing removes the plugin: no exiting session can prove no co-tenant still fires it (a session installs before its record or socket exist), and agy never rediscovers a deleted hook file (verified on 1.5.1). the residue answers `{}` (mail) or `ask` (shell).
 pub(crate) fn install_workspace_plugin(plugin: &WorkspacePlugin, cwd: &Path) -> anyhow::Result<()> {
     let plugin_dir = cwd.join(".agents").join("plugins").join(plugin.name);
     std::fs::create_dir_all(&plugin_dir)
@@ -663,8 +566,7 @@ fn ensure_git_info_exclude(plugin: &WorkspacePlugin, cwd: &Path) -> anyhow::Resu
     Ok(())
 }
 
-/// The plugin manifest. agy enables discovered plugins by default (RAN 1.5.1:
-/// `/hooks` lists the entry enabled with no `config.json` record).
+/// agy enables discovered plugins by default (`/hooks` lists the entry with no `config.json` record, verified on 1.5.1).
 fn plugin_json_text(plugin: &WorkspacePlugin) -> anyhow::Result<String> {
     serde_json::to_string_pretty(&serde_json::json!({
         "name": plugin.name,
@@ -674,9 +576,6 @@ fn plugin_json_text(plugin: &WorkspacePlugin) -> anyhow::Result<String> {
     .with_context(|| format!("serialize {} plugin manifest", plugin.name))
 }
 
-/// The plugin's `hooks.json`: one named entry shelling back out to this
-/// binary, flat for invocation events and matcher-grouped for tool events.
-/// No session id, so every session writes identical bytes.
 fn hooks_json_text(plugin: &WorkspacePlugin) -> anyhow::Result<String> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::paths::BINARY_NAME));
     let command = format!(
@@ -692,12 +591,7 @@ fn hooks_json_text(plugin: &WorkspacePlugin) -> anyhow::Result<String> {
     serde_json::to_string_pretty(&hooks).with_context(|| format!("serialize {} hooks", plugin.name))
 }
 
-/// Create `path` with `ours`, adopting it when it already holds those bytes.
-/// Returns whether this call created the file. `allow_old_hook` (the hooks
-/// file only) also accepts our hook from another binary path without replacing
-/// it; anything else refuses. Every write lands via a temp sibling linked into
-/// place, so a crash leaves at most an ignored temp file, never a partial
-/// target that would refuse every later install.
+/// creates `path` with `ours`, adopting it when it already holds those bytes; returns whether this call created it. `allow_old_hook` (hooks file only) also accepts our hook from another binary path. writes land via a linked temp sibling so a crash never leaves a partial target that refuses later installs.
 fn write_shared_file(
     plugin: &WorkspacePlugin,
     path: &Path,
@@ -732,8 +626,7 @@ fn write_shared_file(
     }
 }
 
-/// Write `ours` to a uniquely named temp sibling of `path`. Crash orphans
-/// match `.tm-mail.*.tmp` and are ignored by every later install.
+/// crash orphans match `.tm-mail.*.tmp` and are ignored by later installs.
 fn write_tmp_sibling(path: &Path, ours: &[u8]) -> anyhow::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -759,9 +652,6 @@ fn write_tmp_sibling(path: &Path, ours: &[u8]) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// Whether `existing` is our own hooks file from another binary path: the
-/// same JSON with only the hook command differing, and that command still
-/// shelling out to a `_agy-hook`. Anything else belongs to its writer.
 fn is_ours_from_another_binary(plugin: &WorkspacePlugin, existing: &[u8], ours: &[u8]) -> bool {
     let (Ok(mut existing_json), Ok(mut ours_json)) = (
         serde_json::from_slice::<serde_json::Value>(existing),
@@ -790,7 +680,6 @@ fn is_ours_from_another_binary(plugin: &WorkspacePlugin, existing: &[u8], ours: 
     existing_json == ours_json
 }
 
-/// The hook commands in one of our hooks documents, when it has our shape.
 fn hook_commands<'a>(
     plugin: &WorkspacePlugin,
     hooks: &'a mut serde_json::Value,
@@ -829,10 +718,7 @@ mod tests {
         })
     }
 
-    /// a live session record: the control socket probe connects, writes, and
-    /// times out on the read, which reads live ("busy, not dead"). the record
-    /// load normalizes the socket to its canonical state-dir path, so the
-    /// listener binds there; it must outlive the hook firing.
+    /// a live session record: the socket probe times out on read, which reads live ("busy, not dead"); the record load normalizes the socket to the state-dir path, so the listener binds there and must outlive the firing.
     fn write_live_record(id: &str, scope: &str, dir: &Path) -> std::os::unix::net::UnixListener {
         let record: crate::session::SessionRecord = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -889,8 +775,7 @@ mod tests {
                 let case = tempfile::tempdir().expect("case dir");
                 let dir = plugin_dir_of(case.path());
                 std::fs::create_dir_all(&dir).expect("plugin dir");
-                // foreign hooks alone: the manifest we would write must not be
-                // left behind claiming a plugin whose hooks are not ours.
+                // foreign hooks alone: the manifest we would write must not be left claiming a plugin whose hooks are not ours.
                 std::fs::write(dir.join("hooks.json"), r#"{"mine": {}}"#).expect("user hooks");
                 assert!(install_workspace_plugin(&MAIL_PLUGIN, case.path()).is_err());
                 assert!(
@@ -902,7 +787,6 @@ mod tests {
                     r#"{"mine": {}}"#,
                     "user hooks untouched"
                 );
-                // foreign manifest: nothing is written at all.
                 std::fs::write(dir.join("plugin.json"), r#"{"name": "mine"}"#)
                     .expect("user manifest");
                 assert!(install_workspace_plugin(&MAIL_PLUGIN, case.path()).is_err());
@@ -924,8 +808,7 @@ mod tests {
                     plugin_json_text(&MAIL_PLUGIN).expect("manifest"),
                 )
                 .expect("manifest");
-                // our hooks shape with a user tweak beyond the binary path: the
-                // upgrade rule must not claim it.
+                // our hooks shape with a user tweak beyond the binary path: the upgrade rule must not claim it.
                 let mut ours: serde_json::Value =
                     serde_json::from_str(&hooks_json_text(&MAIL_PLUGIN).expect("hooks"))
                         .expect("hooks parse");

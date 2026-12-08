@@ -11,6 +11,8 @@ import type {
   PressRowProps,
   SettingsRowProps,
   SettingsSectionProps,
+  SplitAction,
+  SplitRowProps,
 } from './SettingsPresentationTypes'
 import { One, style, systemColor } from 'one'
 import * as UI from 'one/ui'
@@ -24,18 +26,23 @@ import {
 } from '~/interface/skins/skinTokens'
 import { Skinned } from 'one/skin'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
-import { IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
-import { renderPreferenceChoices, SettingsIconBadge, SplitRow } from './SettingsScreenControls'
+import { IS_MOBILE } from '~/features/tm/platform'
+import { SettingsIconBadge } from './SettingsScreenControls'
+import { ActionButton, Select } from '~/interface/tm/shellParts'
 
-export { SettingsIconBadge, SplitRow }
+export { SettingsIconBadge }
 
 const ios = process.env.VXRN_PLATFORM === 'ios'
-const mac = IS_MACOS
-// linux shares the web desktop shell
-const desktop = IS_NON_MAC_DESKTOP
+// mac, web and linux share the compact desktop rows
+export const compactSettings = !IS_MOBILE
+const compact = compactSettings
 const android = One.platform === 'android'
-const SettingsCheck = mac ? CheckIcon : Check
-const SettingsChevron = mac ? CaretRightIcon : ChevronRight
+
+// the app's version, with its build when the host reports one
+export const appVersionLabel = () =>
+  [One.AppInfo.version ?? 'Unknown', One.AppInfo.build && `(${One.AppInfo.build})`].filter(Boolean).join(' ')
+const SettingsCheck = compact ? CheckIcon : Check
+const SettingsChevron = compact ? CaretRightIcon : ChevronRight
 
 function settingsLineHeight(size: 2 | 3 | 5) {
   const token = `var(--f-lineHeight-${size})`
@@ -52,37 +59,35 @@ export const settingsProse = style(textSize[3], {
   color: 'var(--color11)',
   lineHeight: '20px',
   ...(ios && { ...iosSubheadline, color: systemColor.label }),
-  ...(mac && { color: systemColor.label, fontSize: 13, lineHeight: '18px' }),
+  ...(compact && { color: systemColor.label, fontSize: 13, lineHeight: '18px' }),
 })
 export const settingsNote = style(
   settingsProse,
-  ios || mac ? { color: systemColor.secondaryLabel } : { color: 'var(--color10)' },
+  ios || compact ? { color: systemColor.secondaryLabel } : { color: 'var(--color10)' },
 )
-export const settingsError = style(settingsProse, { color: ios || mac ? systemColor.systemRed : 'var(--red10)' })
-export const settingsSuccess = style(settingsProse, { color: ios || mac ? systemColor.systemGreen : 'var(--green10)' })
+export const settingsError = style(settingsProse, { color: ios || compact ? systemColor.systemRed : 'var(--red10)' })
+export const settingsSuccess = style(settingsProse, { color: ios || compact ? systemColor.systemGreen : 'var(--green10)' })
 // native text resolves neither the theme's mono variable nor ui-monospace.
 export const settingsMono = style(
-  ios ? { fontFamily: 'Menlo', fontSize: 14 } : mac ? { fontFamily: 'Menlo', fontSize: 12 } : { fontFamily: 'var(--f-family-mono)' },
+  ios ? { fontFamily: 'Menlo', fontSize: 14 } : compact ? { fontFamily: 'Menlo', fontSize: 12 } : { fontFamily: 'var(--f-family-mono)' },
 )
 export const settingsCode = style(settingsProse, settingsMono, { userSelect: 'text' })
 
 const disabledActionRow = style(row, {
   alignItems: 'center',
-  gap: mac ? 10 : 'var(--c-space-3)',
-  padding: mac ? '8px 14px' : 'var(--c-space-3) var(--c-space-3-5)',
-  minHeight: mac ? 40 : 52,
+  gap: compact ? 10 : 'var(--c-space-3)',
+  padding: compact ? '8px 14px' : 'var(--c-space-3) var(--c-space-3-5)',
+  minHeight: compact ? 40 : 52,
 })
 // a pressed ios cell takes a system gray highlight, as UITableViewCell does.
 const pressedCell = ios ? systemColor.systemGray3 : 'var(--color3)'
 const actionRow = style(disabledActionRow, {
-  ...(mac && { userSelect: 'none' }),
-  backgroundColor: mac
+  ...(compact && { userSelect: 'none' }),
+  backgroundColor: compact
     ? { default: 'transparent', hover: 'light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.05))', active: 'light-dark(rgba(0, 0, 0, 0.065), rgba(255, 255, 255, 0.09))' }
-    : desktop
-      ? { default: 'transparent', hover: 'light-dark(rgba(0, 0, 0, 0.03), rgba(255, 255, 255, 0.04))', active: 'light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08))' }
-      : { active: pressedCell },
+    : { active: pressedCell },
 })
-const choiceRow = style(actionRow, { minHeight: mac ? 40 : 56 })
+const choiceRow = style(actionRow, { minHeight: compact ? 40 : 56 })
 
 const accentDot = style(column, {
   width: MOBILE_CONNECTION_DOT_SIZE,
@@ -90,18 +95,18 @@ const accentDot = style(column, {
   borderRadius: 999,
 })
 
-const section = style(column, { gap: mac ? 6 : 'var(--c-space-2)' })
+const section = style(column, { gap: compact ? 6 : 'var(--c-space-2)' })
 
 // header and footer text share the rows' leading edge.
 const sectionTitle = style(textSize[2], {
   color: 'var(--color10)',
   fontWeight: '600',
-  lineHeight: mac ? '17px' : settingsLineHeight(2),
-  paddingLeft: desktop || mac ? 4 : 'var(--c-space-3-5)',
-  paddingRight: desktop || mac ? 4 : 'var(--c-space-3-5)',
+  lineHeight: compact ? '17px' : settingsLineHeight(2),
+  paddingLeft: compact ? 4 : 'var(--c-space-3-5)',
+  paddingRight: compact ? 4 : 'var(--c-space-3-5)',
   letterSpacing: 0,
   ...(ios && { ...iosBody, color: systemColor.secondaryLabel }),
-  ...(mac && { fontSize: 13, color: systemColor.secondaryLabel }),
+  ...(compact && { fontSize: 13, color: systemColor.secondaryLabel }),
 })
 
 // android groups its rows as material's expressive list: each row a tile on the
@@ -109,107 +114,98 @@ const sectionTitle = style(textSize[2], {
 const sectionContent = style(column, {
   backgroundColor: ios
     ? systemColor.secondarySystemGroupedBackground
-    : mac
-      ? 'light-dark(rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.065))'
-      : desktop
-        ? 'light-dark(#f8f8fa, #141519)'
-        : 'transparent',
-  gap: ios || desktop || mac ? undefined : 2,
-  borderRadius: ios ? 26 : desktop || mac ? 12 : 24,
-  borderWidth: mac ? 0.5 : desktop ? 1 : 0,
-  borderStyle: desktop || mac ? 'solid' : undefined,
-  borderColor: mac
-    ? 'light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.11))'
-    : desktop
-      ? 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))'
-      : undefined,
+    : compact
+      ? 'light-dark(#ffffff, rgba(255, 255, 255, 0.06))'
+      : 'transparent',
+  gap: ios || compact ? undefined : 2,
+  borderRadius: ios ? 26 : compact ? 12 : 24,
   overflow: 'hidden',
 })
 
 const sectionFooter = style(textSize[2], {
   color: 'var(--color10)',
-  lineHeight: mac ? '15px' : '18px',
-  paddingLeft: desktop || mac ? 4 : 'var(--c-space-3-5)',
-  paddingRight: desktop || mac ? 4 : 'var(--c-space-3-5)',
-  paddingTop: mac ? 1 : 'var(--c-space-0-5)',
+  lineHeight: compact ? '15px' : '18px',
+  paddingLeft: compact ? 4 : 'var(--c-space-3-5)',
+  paddingRight: compact ? 4 : 'var(--c-space-3-5)',
+  paddingTop: compact ? 1 : 'var(--c-space-0-5)',
   ...(ios && { ...iosSubheadline, color: systemColor.secondaryLabel }),
-  ...(mac && { fontSize: 11, color: systemColor.secondaryLabel }),
+  ...(compact && { fontSize: 11, color: systemColor.secondaryLabel }),
 })
 
-const choiceCopy = style(column, fill, { minWidth: 0, gap: mac ? 1 : 'var(--c-space-0-5)' })
+const choiceCopy = style(column, fill, { minWidth: 0, gap: compact ? 1 : 'var(--c-space-0-5)' })
 
 // a row's title and the wrapping detail under it, sized like the platform's own settings rows
 export const settingsRowTitle = style(textSize[5], {
   color: 'var(--color12)',
-  lineHeight: mac ? '17px' : settingsLineHeight(5),
+  lineHeight: compact ? '17px' : settingsLineHeight(5),
   ...(ios && { ...iosBody, color: systemColor.label }),
-  ...(mac && { fontSize: 13, color: systemColor.label }),
+  ...(compact && { fontSize: 13, color: systemColor.label }),
 })
 
 export const settingsRowDetail = style(textSize[3], {
   minWidth: 0,
   color: 'var(--color10)',
-  lineHeight: mac ? '16px' : settingsLineHeight(3),
+  lineHeight: compact ? '16px' : settingsLineHeight(3),
   ...(ios && { ...iosSubheadline, color: systemColor.secondaryLabel }),
-  ...(mac && { fontSize: 12, color: systemColor.secondaryLabel }),
+  ...(compact && { fontSize: 12, color: systemColor.secondaryLabel }),
 })
 const choiceSubtitle = style(settingsRowDetail, singleLine)
 
 // ios 26 insets the hairline from both edges of the cell.
 const rowSeparator = style(column, {
-  height: mac ? 0.5 : 'var(--hairline)',
-  marginLeft: mac ? 14 : 'var(--c-space-3-5)',
-  backgroundColor: mac ? 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.09))' : 'var(--color5)',
-  opacity: mac ? 1 : 0.7,
-  ...(mac && { marginRight: 14 }),
+  height: compact ? 0.5 : 'var(--hairline)',
+  marginLeft: compact ? 14 : 'var(--c-space-3-5)',
+  backgroundColor: compact ? 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.09))' : 'var(--color5)',
+  opacity: compact ? 1 : 0.7,
+  ...(compact && { marginRight: 14 }),
   ...(ios && { marginRight: 'var(--c-space-3-5)', backgroundColor: systemColor.separator, opacity: 1 }),
 })
 
 const settingsRow = style(row, {
   alignItems: 'center',
-  gap: mac ? 10 : 'var(--c-space-3)',
-  padding: mac ? '8px 14px' : 'var(--c-space-3) var(--c-space-3-5)',
-  minHeight: mac ? 40 : 56,
+  gap: compact ? 10 : 'var(--c-space-3)',
+  padding: compact ? '8px 14px' : 'var(--c-space-3) var(--c-space-3-5)',
+  minHeight: compact ? 40 : 56,
 })
 
 const actionLabel = style(
   textSize[5],
   fill,
   singleLine,
-  ios ? iosBody : mac ? { fontSize: 13, lineHeight: '17px', fontWeight: '500' } : {},
+  ios ? iosBody : compact ? { fontSize: 13, lineHeight: '17px', fontWeight: '500' } : {},
 )
 
 const infoRow = style(row, {
   alignItems: 'center',
-  justifyContent: mac ? 'space-between' : undefined,
-  gap: mac ? 10 : 'var(--c-space-3)',
-  padding: mac ? '8px 14px' : 'var(--c-space-3) var(--c-space-3-5)',
-  minHeight: mac ? 40 : 52,
+  justifyContent: compact ? 'space-between' : undefined,
+  gap: compact ? 10 : 'var(--c-space-3)',
+  padding: compact ? '8px 14px' : 'var(--c-space-3) var(--c-space-3-5)',
+  minHeight: compact ? 40 : 52,
 })
 
 const infoLabel = style(textSize[5], fill, {
   color: 'var(--color12)',
   ...(ios && { ...iosBody, color: systemColor.label }),
-  ...(mac && { fontSize: 13, lineHeight: '17px', color: systemColor.label }),
+  ...(compact && { fontSize: 13, lineHeight: '17px', color: systemColor.label }),
 })
 
 const infoValue = style(textSize[4], {
   color: 'var(--color10)',
   fontVariant: 'tabular-nums',
   ...(ios && { ...iosBody, color: systemColor.secondaryLabel }),
-  ...(mac && { fontSize: 13, lineHeight: '17px', color: systemColor.secondaryLabel }),
+  ...(compact && { fontSize: 13, lineHeight: '17px', color: systemColor.secondaryLabel }),
 })
 
 const CHROME_SECTION_TITLE_STYLE = {
   fontFamily: CHROME_FONT_UI,
   fontWeight: '700',
-  fontSize: mac ? 12 : 13,
-  lineHeight: mac ? '16px' : '18px',
+  fontSize: compact ? 12 : 13,
+  lineHeight: compact ? '16px' : '18px',
   letterSpacing: 0.8,
   textTransform: 'uppercase',
 } as const
 const CHROME_UI_TEXT_STYLE = { fontFamily: CHROME_FONT_UI } as const
-const CHROME_MONO_TEXT_STYLE = { fontFamily: CHROME_FONT_MONO, fontSize: mac ? 12 : 14 } as const
+const CHROME_MONO_TEXT_STYLE = { fontFamily: CHROME_FONT_MONO, fontSize: compact ? 12 : 14 } as const
 
 function flattenChildren(children: ReactNode): ReactNode[] {
   return Children.toArray(children).flatMap((child) => {
@@ -233,9 +229,9 @@ function childrenWithSeparators(children: ReactNode, retro = false, dark = false
       }
     : undefined
   return items.map((child, i) =>
-    mac ? (
+    compact ? (
       <Fragment key={i}>
-        {i > 0 ? <div {...rowSeparator} style={retroDividerStyle} /> : null}
+        {i > 0 && retro ? <div {...rowSeparator} style={retroDividerStyle} /> : null}
         {child}
       </Fragment>
     ) : (
@@ -262,13 +258,13 @@ export const Section = memo(function Section({
   // static studio reflection angle on scrolling settings cards so gyro never forces full-list redraws.
   const tilt = useDeviceTiltValues(false)
   const items = flattenChildren(children)
-  if (mac && !items.length && !title && !footer) return null
+  if (compact && !items.length && !title && !footer) return null
   const retroTitleStyle = isRetro
     ? {
         color: RETRO_SETTINGS_TITLE[dark ? 'dark' : 'light'],
         fontWeight: '700' as const,
-        fontSize: mac ? 13 : 15,
-        lineHeight: mac ? '17px' : '20px',
+        fontSize: compact ? 13 : 15,
+        lineHeight: compact ? '17px' : '20px',
       }
     : undefined
   const retroFooterStyle = isRetro
@@ -281,7 +277,7 @@ export const Section = memo(function Section({
           {title}
         </span>
       ) : null}
-      {!mac || items.length ? (
+      {!compact || items.length ? (
         <Skinned
           skin="settings.section"
           state={
@@ -335,7 +331,7 @@ export const ChoiceRow = memo(function ChoiceRow({
     <UI.Button
       {...choiceRow}
       data-testid={testID}
-      style={{ opacity: disabled ? (mac ? 0.5 : 0.55) : 1 }}
+      style={{ opacity: disabled ? (compact ? 0.5 : 0.55) : 1 }}
       disabled={disabled}
       onClick={disabled ? undefined : onPress}
       aria-label={subtitle ? `${title}. ${subtitle}` : title}
@@ -353,19 +349,102 @@ export const ChoiceRow = memo(function ChoiceRow({
       </div>
       {selected ? (
         <SettingsCheck
-          size={mac ? 13 : 18}
-          color={isRetro ? RETRO_SETTINGS_ACCENT[dark ? 'dark' : 'light'] : mac ? systemColor.systemBlue : 'accent10'}
+          size={compact ? 13 : 18}
+          color={isRetro ? RETRO_SETTINGS_ACCENT[dark ? 'dark' : 'light'] : compact ? systemColor.systemBlue : 'accent10'}
         />
       ) : null}
     </UI.Button>
   )
 })
 
-export function PreferenceChoices(props: PreferenceChoicesProps) {
-  return renderPreferenceChoices(props, (options) =>
-    childrenWithSeparators(options.map((option) => <ChoiceRow key={option.testID ?? option.title} {...option} />)),
-  )
+const preferenceRow = style(settingsRow, { gap: 12 })
+const preferencePopup = style(row, { justifyContent: 'flex-end', flexShrink: 0 })
+const choiceTiles = style(column, { gap: 2, backgroundColor: 'var(--color2)' })
+
+// desktop picks one option from a trailing popup, as macOS settings do; phones list every option
+export function PreferenceChoices({ label, options }: PreferenceChoicesProps) {
+  const isChrome = useAppSkinId() === 'chrome'
+  if (compact) {
+    const selectedIndex = Math.max(0, options.findIndex((option) => option.selected))
+    const subtitle = options[selectedIndex]?.subtitle
+    const longest = options.reduce((max, option) => Math.max(max, option.title.length), 8)
+    return (
+      <div {...preferenceRow}>
+        <div {...choiceCopy}>
+          <span {...settingsRowTitle} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>{label}</span>
+          {subtitle ? <span {...choiceSubtitle} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>{subtitle}</span> : null}
+        </div>
+        {options.length < 2 ? (
+          <span {...settingsRowDetail} data-testid={options[0]?.testID}>{options[0]?.title}</span>
+        ) : <div {...preferencePopup} style={{ width: Math.min(220, Math.max(126, longest * 7.5 + 46)) }}>
+          <Select
+            label={label}
+            testID={options[selectedIndex]?.testID}
+            options={options.map((option, index) => ({ value: String(index), label: option.title }))}
+            value={String(selectedIndex)}
+            onChange={(index) => options[Number(index)]?.onPress()}
+          />
+        </div>}
+      </div>
+    )
+  }
+  const rows = childrenWithSeparators(options.map((option) => <ChoiceRow key={option.testID ?? option.title} {...option} />))
+  return android ? <div {...choiceTiles}>{rows}</div> : rows
 }
+
+const splitActions = style(row, { alignItems: 'stretch', minHeight: 52 })
+const splitDivider = style(column, {
+  width: 'var(--hairline)',
+  marginTop: 'var(--c-space-2)',
+  marginBottom: 'var(--c-space-2)',
+  backgroundColor: 'var(--color5)',
+  opacity: 0.7,
+  ...(ios && { backgroundColor: systemColor.separator, opacity: 1 }),
+})
+const splitAction = style(row, fill, {
+  alignItems: 'center',
+  justifyContent: 'center',
+  padding: 'var(--c-space-3) var(--c-space-3-5)',
+  backgroundColor: { active: pressedCell },
+})
+const splitActionLabel = style(textSize[5], ios ? iosBody : {})
+const desktopSplitActions = style(settingsRow, { justifyContent: 'flex-end', gap: 8 })
+
+const SplitHalf = memo(function SplitHalf({ testID, label, onPress, danger }: SplitAction) {
+  const isChrome = useAppSkinId() === 'chrome'
+  return (
+    <UI.Button {...splitAction} data-testid={testID} onClick={onPress} aria-label={label}>
+      <span
+        {...splitActionLabel}
+        style={{
+          color: danger ? (ios ? systemColor.systemRed : 'var(--red10)') : 'var(--accent10)',
+          ...(isChrome ? { fontFamily: CHROME_FONT_UI, fontWeight: '600' } : undefined),
+        }}
+      >
+        {label}
+      </span>
+    </UI.Button>
+  )
+})
+
+// desktop puts the pair at the row's end as buttons; phones split the row in two halves
+export const SplitRow = memo(function SplitRow({ left, right }: SplitRowProps) {
+  if (compact) {
+    return (
+      <div {...desktopSplitActions}>
+        <ActionButton label={left.label} primary={!left.danger} onPress={left.onPress} testID={left.testID} />
+        <ActionButton label={right.label} primary={!right.danger} onPress={right.onPress} testID={right.testID} />
+      </div>
+    )
+  }
+  return (
+    <div {...splitActions}>
+      <SplitHalf {...left} />
+      <div {...splitDivider} />
+      <SplitHalf {...right} />
+    </div>
+  )
+})
 
 export const Row = memo(function Row({ testID, children }: SettingsRowProps) {
   return (
@@ -403,10 +482,10 @@ export const PressRow = memo(function PressRow({
         {...actionLabel}
         style={{
           color: danger
-            ? (ios || mac ? systemColor.systemRed : 'var(--red10)')
+            ? (ios || compact ? systemColor.systemRed : 'var(--red10)')
             : isRetro
               ? RETRO_SETTINGS_ACCENT[dark ? 'dark' : 'light']
-              : mac
+              : compact
                 ? systemColor.systemBlue
                 : 'var(--accent10)',
           ...(isChrome ? { fontFamily: CHROME_FONT_UI, fontWeight: '600' } : undefined),
@@ -455,7 +534,7 @@ export const NavRow = memo(function NavRow({
           {value}
         </span>
       ) : null}
-      <SettingsChevron size={mac ? 12 : ios ? 14 : 15} color={ios || mac ? systemColor.tertiaryLabel : 'color10'} />
+      <SettingsChevron size={compact ? 12 : ios ? 14 : 15} color={ios || compact ? systemColor.tertiaryLabel : 'color10'} />
     </UI.Button>
   )
 })

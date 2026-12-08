@@ -1,23 +1,33 @@
-//! `tm session inbox throttle` sets an explicit window for automated messages. The idle
-//! mailbox nudge delivers messages sharing a deadline in a single turn.
-//! Verified human messages arrive immediately. Unset sessions use the inbox
-//! policy described in `docs/message-throttle.md`.
+//! explicit throttle window for automated messages: those sharing a deadline are delivered in one idle-nudge turn; human messages are immediate. policy: `docs/message-throttle.md`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{mailbox, session};
 
-#[derive(Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct ThrottleRequest {
-    /// Session id, slug, or alias whose inbox is being configured (defaults to `$TM_SESSION`).
+    #[arg(
+        value_name = "SESSION",
+        help = "Session id, slug, or alias whose inbox to configure (default: $TM_SESSION)"
+    )]
     pub session: Option<String>,
-    /// Turn coalescing on at this window (`5m`). `None` leaves it unchanged.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        help = "Coalesce inbound agent messages into one delivery per window, e.g. `5m`"
+    )]
     pub interval: Option<String>,
-    /// Turn coalescing off and release anything already queued.
+    #[arg(long, help = "Stop coalescing and release anything already queued")]
     pub off: bool,
-    /// Deliver the queued window now instead of waiting for it to close.
+    #[arg(
+        long,
+        help = "Deliver the queued window now. On your own session this pulls it into the \
+                current turn. On another session it releases the window at that session's \
+                next idle or errored moment."
+    )]
     pub flush: bool,
+    #[arg(long, help = "Emit the throttle state as JSON")]
     pub json: bool,
 }
 
@@ -79,7 +89,6 @@ pub fn run(request: ThrottleRequest) -> Result<i32> {
             .context("no session given and TM_SESSION is not set; pass a session id or slug")?,
     };
     let id = session::resolve_id(&target).unwrap_or(target);
-    // an old id names the agent; the control lands on its current run.
     let id = crate::succession::current(&id)?;
     let self_flush =
         request.flush && crate::authorization::current_session().as_deref() == Some(id.as_str());
@@ -150,20 +159,8 @@ pub(crate) fn apply(
     let mut in_flight = 0;
     if release {
         if self_flush {
-            // Consuming here skips the client-row delivery receipt the wrapper
-            // writes when the nudge submits a batch. That receipt only matters
-            // to an app holding an optimistic row for the message, and no such
-            // row can exist in a throttled queue: a message from the app or the
-            // phone is a human's, so it is `SendOrigin::Direct` and was never
-            // queued in the first place. The ids on the mail here belong to
-            // agent `tm send` invocations, which mint one per run and have no
-            // client listening for it.
-            //
-            // The release and the consume happen under one recipient lock, and
-            // rows the idle nudge already claimed for its in-flight batch are
-            // left for it: releasing then reading then consuming as separate
-            // steps let a nudge snapshot slip between them, so the same bodies
-            // were both injected as a prompt and printed here.
+            // consuming here skips the client-row delivery receipt: a throttled queue only holds agent `tm send` mail, which has no optimistic client row.
+            // release and consume share one recipient lock and leave rows an in-flight idle nudge claimed, so a body is never both injected and printed.
             let (consumed, skipped) = mailbox::release_and_consume_unclaimed(&record.scope, id)?;
             for message in consumed {
                 delivered.push(QueuedMessage {
@@ -190,7 +187,7 @@ pub(crate) fn apply(
     let interval = requested
         .or(record.chat_controls.throttle_ms)
         .or(inbox.as_ref().map(|inbox| inbox.interval))
-        .or(record.throttle_interval_ms)
+        .or(crate::delivery::policy_throttle_interval_ms(&record)?)
         .filter(|ms| *ms > 0);
 
     let status = ThrottleStatus {
@@ -269,9 +266,7 @@ fn print_status(status: &ThrottleStatus, json: bool, self_flush: bool) -> Result
                     crate::commands::format_age(at.saturating_sub(now)),
                     crate::timeutil::format_timestamp_utc(at)
                 ),
-                // pending, but with no window left to wait out: either the
-                // window was released, or these are messages held for one of
-                // the ordinary safety reasons rather than for the throttle.
+                // pending with no window left: released, or held for an ordinary safety reason rather than the throttle.
                 (queued, None) => println!(
                     "     {queued} queued and due now, delivered at this session's next idle or errored moment"
                 ),

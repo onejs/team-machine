@@ -94,11 +94,8 @@ pub fn run(request: SummaryRequest) -> Result<i32> {
     }
     let id = session::resolve_id(&request.session).unwrap_or_else(|_| request.session.clone());
 
-    // An explicit machine target is authoritative. Never inspect the
-    // requester's local records or native Codex store for a session owned by a
-    // peer: external_codex::find lists and JSON-parses every local Codex
-    // transcript, which turned a sub-second federated summary into 10s+ of
-    // requester CPU and I/O on coordinators with large histories.
+    // an explicit machine target is authoritative: `external_codex::find` parses every local Codex
+    // transcript, which made a federated summary cost 10s+ of requester CPU on large histories.
     if request.machine.is_some() {
         return run_remote(request, &id);
     }
@@ -106,18 +103,14 @@ pub fn run(request: SummaryRequest) -> Result<i32> {
     let mut record = match session::load_record(&id) {
         Ok(record) => record,
         Err(err) => {
-            // an explicit native Codex id has a direct filename lookup. use it
-            // before the daemon: the old order spent tens of seconds asking a
-            // peer authority for a local archive id, then scanned the archive.
+            // an explicit native Codex id has a direct filename lookup; use it before asking the daemon.
             if id.starts_with("cx-")
                 && let Some(external) = external_codex::find(&id)?
             {
                 return run_external(request, external);
             }
-            // The daemon is also the authority for peer-owned ids when no
-            // machine was specified. Ask it before falling back to the local
-            // native Codex archive, so a successful peer lookup performs zero
-            // local transcript discovery.
+            // the daemon is also the authority for peer-owned ids when no machine was given; ask it before
+            // the local archive so a peer lookup does zero local transcript discovery.
             return crate::commands::federated::remote_or_local_archive(
                 run_remote(request.clone(), &id),
                 |remote_err| {
@@ -258,9 +251,7 @@ fn run_fleet(request: SummaryRequest) -> Result<i32> {
 
 fn run_remote(request: SummaryRequest, id: &str) -> Result<i32> {
     let client = crate::commands::federated::DaemonClient::load_for_session(id)?;
-    // only consumer cursors need the owner scope before reading chunks. plain
-    // and explicit-sequence summaries already receive the owner record in
-    // context, so they must not depend on a separate SessionView admission.
+    // only consumer cursors need the owner scope before reading chunks; other summaries get the owner record in context.
     let session_view = request
         .consumer
         .as_ref()
@@ -296,7 +287,6 @@ fn run_remote(request: SummaryRequest, id: &str) -> Result<i32> {
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .context("remote summary returned no session id")?;
-    // the coordinator role resolves to its concrete owner in the context response.
     if crate::session_id::is_canonical(id) {
         anyhow::ensure!(
             returned_id == id,
@@ -577,8 +567,6 @@ fn summary_title(session_id: &str, chunks: &[SummaryChunk]) -> String {
         .unwrap_or_else(|| format!("Team Machine summary - {session_id}"))
 }
 
-/// When there are no summary chunks, say why instead of a bare "(no summary
-/// chunks)", and point at the turns that are always readable.
 fn diagnose_empty_summary(record: &session::SessionRecord) -> String {
     let id = &record.id;
     if record.sidecars_off {

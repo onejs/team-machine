@@ -11,6 +11,8 @@ import { effortDisplayLabel, modelFullLabel } from '~/features/tm/spawnModel'
 import { runnerSpeedOptions, sessionServiceTier } from '~/features/tm/sessionSpeed'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { HarnessLogo } from './modelLogos'
+import { HardwareKeycap } from '~/interface/skins/HardwareKeycap'
+import { useIsHardwareSkin } from '~/interface/skins/skinPref'
 import { ChevronDown } from '~/interface/icons/lucide'
 import { RecipeMenu } from './RecipeMenu'
 import { confirmSessionSpeed, SessionSpeedMark } from './SessionSpeedMark'
@@ -72,6 +74,7 @@ export const ComposerModelChip = memo(function ComposerModelChip({
 }) {
   const catalog = useAgentCatalog(session.machine_id ?? undefined, session.project_id ?? undefined)
   const commands = useTeamMachineCommands()
+  const hardwareSkin = useIsHardwareSkin()
   const [updating, setUpdating] = useState(false)
 
   useEffect(() => {
@@ -177,14 +180,11 @@ export const ComposerModelChip = memo(function ComposerModelChip({
   )
 
   if (logo && !hasChoice) return null
-  if (updating || !hasChoice) {
-    return label
-  }
-
-  return (
+  const chip = updating || !hasChoice ? label : (
     <RecipeMenu
       trigger={label}
       triggerClassName="tm-menu-trigger"
+      triggerLabel={effortName ? `Model ${modelName}, ${effortName} effort` : `Model ${modelName}`}
       side="top"
       modelGroups={modelOptions.length > 1 ? [{ label: 'Model', options: modelOptions }] : []}
       model={selectedModel ?? undefined}
@@ -198,4 +198,6 @@ export const ComposerModelChip = memo(function ComposerModelChip({
       actions={actions}
     />
   )
+  // the tactile skins seat the compact chip in a key; it draws only when the chip does
+  return logo && hardwareSkin ? <HardwareKeycap as="div">{chip}</HardwareKeycap> : chip
 })

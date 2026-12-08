@@ -1,5 +1,7 @@
 use std::process::Command;
 
+mod support;
+
 #[path = "support/daemon.rs"]
 mod daemon_support;
 
@@ -20,6 +22,7 @@ impl TaskDaemon {
             "schema: 1\nkind: local_cli\npermissions: global:launcher\n",
         )
         .unwrap();
+        support::tree_fixture::convert(&home.join("config"));
         let log = std::fs::File::create(home.join("test-daemon.log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_tm"));
         for (key, _) in std::env::vars_os() {
@@ -117,10 +120,7 @@ fn offline_task_creation_reuses_the_client_id_when_replayed() {
     assert!(create("Other").status().is_client_error());
 }
 
-/// Await asynchronous lane convergence on the remote: detached and
-/// foreground syncs race for the lane lock, and an explicit `_task-sync`
-/// returns once *a* sync carries the write, so the remote may lag it by
-/// seconds. Polls `cat-file` until the ref carries the marker.
+/// detached and foreground syncs race for the lane lock and `_task-sync` returns once *a* sync carries the write, so the remote may lag: polls `cat-file` until the ref carries the marker.
 fn await_remote_contains(
     isolated: &impl Fn(&str) -> Command,
     remote: &std::path::Path,
@@ -152,9 +152,6 @@ fn await_remote_contains(
     }
 }
 
-/// Ordinary CLI updates return once durable with explicit queued
-/// publication, while claims keep the synchronous receipt against the same
-/// disposable refusing remote.
 #[test]
 fn ordinary_cli_update_queues_while_claims_stay_acked() {
     let fixture = tempfile::tempdir().expect("disposable task lane");
@@ -163,12 +160,7 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
     let remote = fixture.path().join("remote.git");
     std::fs::create_dir(&home).unwrap();
     std::fs::create_dir(&repo).unwrap();
-    std::fs::create_dir_all(home.join("config")).unwrap();
-    std::fs::write(
-        home.join("config/engine.yaml"),
-        "schema: 1\ntasks: {store: git}\n",
-    )
-    .unwrap();
+    std::fs::write(home.join("settings.json"), r#"{"tasks":{"store":"git"}}"#).unwrap();
     let _daemon = TaskDaemon::spawn(&home, &repo, SHARED_TASK_PERMISSIONS);
     let isolated = |program: &str| {
         let mut command = Command::new(program);
@@ -206,7 +198,6 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
     git(&["commit", "-qm", "fixture"]);
     git(&["remote", "add", "origin", remote.to_str().unwrap()]);
     git(&["push", "-qu", "origin", "HEAD:main"]);
-    // `created <id> — <title>`: the id is the second token.
     let created = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["task", "create", "queued cli"])
         .output()
@@ -218,8 +209,6 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
         .expect("created line carries the id")
         .to_string();
     let target = format!("refs/team-machine/tasks/{id}");
-    // creation queues publication; converge once so the refusal below starts
-    // from a published ref.
     let initial = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["_task-sync", "--git-dir"])
         .arg(repo.join(".git"))
@@ -242,7 +231,6 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // an ordinary body update succeeds locally and says it is queued.
     let updated = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["task", "update", &id, "--body", "queued cli body marker"])
         .output()
@@ -269,7 +257,6 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
         String::from_utf8_lossy(&shown.stdout).contains("queued cli body marker"),
         "the queued write is durable locally: {shown:?}"
     );
-    // provenance is durable metadata, not an ownership transition.
     let commit = git(&["rev-parse", "HEAD"]);
     let linked = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["task", "link", &id, "--commit", &commit])
@@ -304,7 +291,6 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
         .contains(&commit),
         "the refused remote must not contain the locally queued commit"
     );
-    // status edits also save locally when the remote refuses publication.
     let blocked = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["task", "update", &id, "--status", "blocked"])
         .output()
@@ -334,7 +320,6 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
         Some("open"),
         "local status success must not imply remote acceptance"
     );
-    // the next normal sync converges everything once origin accepts.
     std::fs::remove_file(&hook).unwrap();
     let synced = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["_task-sync", "--git-dir"])
@@ -357,8 +342,7 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
         "queued cli body marker",
         "origin converges the queued write",
     );
-    // claims keep their synchronous cross-machine contract: the first
-    // holder wins and the stale second claimant is refused by name.
+    // claims keep the synchronous cross-machine contract: first holder wins, the stale claimant is refused by name.
     let first = isolated(env!("CARGO_BIN_EXE_tm"))
         .args([
             "task",
@@ -441,9 +425,7 @@ fn ordinary_cli_update_queues_while_claims_stay_acked() {
     }));
 }
 
-/// `tm task create` returns once durable with the id on stdout (JSON when
-/// requested); a refusing remote queues publication to the detached sync
-/// instead of failing the command with empty stdout (t-mv7yqqk3-1g2c0).
+/// a refusing remote queues publication instead of failing the command with empty stdout.
 #[test]
 fn task_create_returns_durable_id_with_queued_publication() {
     let fixture = tempfile::tempdir().expect("disposable task lane");
@@ -452,12 +434,7 @@ fn task_create_returns_durable_id_with_queued_publication() {
     let remote = fixture.path().join("remote.git");
     std::fs::create_dir(&home).unwrap();
     std::fs::create_dir(&repo).unwrap();
-    std::fs::create_dir_all(home.join("config")).unwrap();
-    std::fs::write(
-        home.join("config/engine.yaml"),
-        "schema: 1\ntasks: {store: git}\n",
-    )
-    .unwrap();
+    std::fs::write(home.join("settings.json"), r#"{"tasks":{"store":"git"}}"#).unwrap();
     let _daemon = TaskDaemon::spawn(&home, &repo, SHARED_TASK_PERMISSIONS);
     let isolated = |program: &str| {
         let mut command = Command::new(program);
@@ -495,8 +472,6 @@ fn task_create_returns_durable_id_with_queued_publication() {
     git(&["commit", "-qm", "fixture"]);
     git(&["remote", "add", "origin", remote.to_str().unwrap()]);
     git(&["push", "-qu", "origin", "HEAD:main"]);
-    // origin refuses every push from here on; creation must still succeed
-    // locally with its id on stdout.
     let hook = remote.join("hooks").join("pre-receive");
     std::fs::write(&hook, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
     #[cfg(unix)]
@@ -504,7 +479,6 @@ fn task_create_returns_durable_id_with_queued_publication() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // JSON creation carries the id on stdout despite the refused publish.
     let created = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["task", "create", "queued create json marker", "--json"])
         .output()
@@ -523,8 +497,7 @@ fn task_create_returns_durable_id_with_queued_publication() {
         !stderr.contains("not published"),
         "queued success must not read as a publication failure: {stderr:?}"
     );
-    // text creation does the same, including with an assignee (ownership at
-    // creation is an initial value, not a contested transition).
+    // text creation does the same, including with an assignee.
     let text = isolated(env!("CARGO_BIN_EXE_tm"))
         .args([
             "task",
@@ -575,7 +548,6 @@ fn task_create_returns_durable_id_with_queued_publication() {
             "the refused remote must not contain the locally queued create"
         );
     }
-    // the next normal sync converges the queued creates once origin accepts.
     std::fs::remove_file(&hook).unwrap();
     let synced = isolated(env!("CARGO_BIN_EXE_tm"))
         .args(["_task-sync", "--git-dir"])
@@ -584,8 +556,7 @@ fn task_create_returns_durable_id_with_queued_publication() {
         .output()
         .unwrap();
     assert!(synced.status.success(), "{synced:?}");
-    // hold background reconciliation so this create must validate the parent
-    // from its own refs, rather than racing a worker that restores the cache.
+    // hold background reconciliation so this create validates the parent from its own refs.
     let lane_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)

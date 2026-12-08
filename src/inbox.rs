@@ -1,21 +1,4 @@
-//! The inbox: everything an agent addresses to the *user*.
-//!
-//! `tm app alert` used to address a SESSION, because addressing the user was not a
-//! thing this system could do, so every alert was delivered as mail to a lane
-//! manager or the coordinator and that agent became a mailbox it never agreed
-//! to be. This module is the missing recipient. Shares, updates, questions, and
-//! alerts all land here as one durable, threaded, read-tracked row.
-//!
-//! Design notes live in `plans/inbox.md`. The two that shape this file:
-//!
-//! - **The body rides Zero**, so the inbox reads offline. That is only
-//!   affordable because an item is capped at one page ([`MAX_BODY_BYTES`]) and
-//!   the store evicts oldest-first at `inbox.max_items`. Unanswered questions
-//!   and shares read within their grace can exceed that cap until the user
-//!   handles them; everything else, unread shares included, yields to it.
-//! - **The sender describes, the reader decides.** An agent sets kind, thread,
-//!   and a severity *hint*. What pushes, what stays silent, and what escalates
-//!   to another agent is the user's policy in [`crate::config::InboxConfig`].
+//! the inbox: everything an agent addresses to the user. shares, updates, questions and alerts land here as one durable, threaded, read-tracked row (design in `plans/inbox.md`). the body rides Zero so the inbox reads offline, which is affordable because an item is capped at one page ([`MAX_BODY_BYTES`]) and the store evicts oldest-first at `inbox.max_items`; unanswered questions and shares within their grace can exceed the cap until handled. the sender describes (kind, thread, a severity hint) and the reader decides in [`crate::config::InboxConfig`] what pushes, stays silent or escalates.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -25,16 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-/// One page of markdown. Roughly 1200 words, which is comfortably a screenful
-/// on a phone and still cheap to replicate 500 times.
-///
-/// Over this, [`post`] fails rather than truncating. A truncated body is a bad
-/// state created at the source, and the boundary it enforces is real: a page is
-/// an update, a document is a `tm share` that an update can link.
+/// one page of markdown (about 1200 words). over this [`post`] fails rather than truncating: a truncated body is a bad state created at the source, and a document is a `tm share` an update can link.
 pub const MAX_BODY_BYTES: usize = 8 * 1024;
 
-/// Images are refs, not bytes (the attachment lane already serves them and the
-/// app prefetches on sync). This caps how many one item can point at.
 pub const MAX_IMAGES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -69,19 +45,14 @@ pub struct InboxImageRef {
     pub mime_type: Option<String>,
 }
 
-/// Kind-specific extras. Mirrors `gui/features/tm/inboxPayload.ts`; everything
-/// a query filters or sorts on is a real column instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct InboxPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_kind: Option<crate::share::ShareKind>,
-    /// SHA-256 hex digest of a shared file's content, verified when recording structured `answer_data`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_digest: Option<String>,
-    /// on an update, true identifies a completed owner-marker message destined
-    /// for the feed. its `replace_key` is the originating timeline message id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_open: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,17 +67,9 @@ pub struct InboxPayload {
     pub images: Vec<InboxImageRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_key: Option<String>,
-    /// whether a caller is still parked on this question. `tm session inbox ask --no-wait`
-    /// posts `false`, and a timed-out wait sets it to `false` on its way out.
-    /// absent means yes, which is what every ordinary `tm session inbox ask` writes.
-    ///
-    /// this controls answer routing and waiter tracking. unanswered questions
-    /// keep their priority and retention regardless of an active waiter;
-    /// only an explicit answer settles the decision.
+    /// whether a caller is still parked on this question: `tm session inbox ask --no-wait` posts `false`, a timed-out wait sets it `false`, absent means yes. it controls answer routing only; unanswered questions keep their priority and retention until an explicit answer settles them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting_answer: Option<bool>,
-    /// `tm app secret`: the phone answers with the named password sealed to this
-    /// one-time key, so the stored answer is useless once the asker exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_request: Option<SecretRequest>,
 }
@@ -114,7 +77,6 @@ pub struct InboxPayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SecretRequest {
     pub name: String,
-    /// base64url X25519 public key.
     pub public_key: String,
 }
 
@@ -136,8 +98,6 @@ impl InboxPayload {
     }
 }
 
-/// A stored inbox item. This is the durable source of truth on the machine that
-/// owns it; the Zero row is a projection of it (`SyncWriter::write_inbox_item_upsert`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxItem {
@@ -165,12 +125,8 @@ pub struct InboxItem {
     pub answered_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Optional structured interactive-share answer payload (`{ version: 1, shareDigest, answers, note? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_data: Option<serde_json::Value>,
-    /// why the asker withdrew the question instead of a human answering it.
-    /// a withdrawal settles the decision (`answered_at_ms` is the settle
-    /// time) with no `answer`, so nothing reads it as the owner's choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,
     #[serde(default)]
@@ -179,40 +135,22 @@ pub struct InboxItem {
     pub repeat_count: u32,
     #[serde(default)]
     pub last_repeat_ms: u64,
-    /// What makes two items "the same item" for repeat collapse. Stored rather
-    /// than recomputed so a change to the digest inputs cannot silently split
-    /// an existing thread's collapsed run.
+    /// what makes two items the same for repeat collapse; stored so a change to the digest inputs cannot split an existing thread's collapsed run.
     #[serde(default)]
     pub digest: String,
-    /// When something CLAIMED this item to hand it to an agent. Store-only, not
-    /// projected: it exists so a rule fires ONCE. Without it, a rule watching
-    /// `after_repeats = 3` would re-send on every repeat past three, which is
-    /// the exact spam the inbox was built to stop.
-    ///
-    /// A claim, not a receipt. Read it with `escalated_ok` or an item whose
-    /// hand-off failed looks owned forever.
+    /// when something claimed this item to hand it to an agent. store-only: it exists so a rule fires once, since `after_repeats = 3` would otherwise re-send on every repeat past three. a claim, not a receipt: read it with `escalated_ok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated_at_ms: Option<u64>,
-    /// Which mechanism holds the claim, so an item still says what happened
-    /// to it then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated_kind: Option<EscalationKind>,
-    /// Whether the hand-off actually landed. `None` while it is in flight,
-    /// `Some(false)` when it failed.
-    ///
-    /// The claim deliberately survives a failure: clearing it would let the
-    /// reconcile loop and the alert handler both send the moment the daemon
-    /// recovered. So a claim alone does not mean anyone was told, and anything
-    /// asking "is somebody on the hook for this" has to read this field too.
+    /// whether the hand-off landed: `None` in flight, `Some(false)` failed. the claim survives a failure, since clearing it would let the reconcile loop and the alert handler both send on recovery, so "is somebody on the hook" must read this field too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated_ok: Option<bool>,
 }
 
-/// What claimed an item's escalation slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationKind {
-    /// An inbox rule addressed an agent that was already running.
     ManagerSend,
 }
 
@@ -221,16 +159,11 @@ impl InboxItem {
         self.read_at_ms.is_none()
     }
 
-    /// whether the human decision is still open, for retention and presentation.
-    /// caller waiting state only determines how the answer is delivered.
-    /// a no-wait ask, timeout, passive read or missing waiter never settles
-    /// the decision; an explicit answer or withdrawal does.
+    /// whether the human decision is still open, for retention and presentation; a no-wait ask, timeout or missing waiter never settles it, an explicit answer or withdrawal does.
     pub fn has_pending_decision(&self) -> bool {
         self.kind == InboxKind::Question && self.answered_at_ms.is_none()
     }
 
-    /// a question another agent is actively parked on. this tracks waiter
-    /// lifecycle; presentation and retention use has_pending_decision instead.
     pub fn is_blocking_question(&self) -> bool {
         self.has_pending_decision()
             && self
@@ -241,8 +174,6 @@ impl InboxItem {
     }
 }
 
-/// What a caller hands [`post`]. Everything the sender legitimately knows;
-/// origin stamping and policy fill the rest.
 #[derive(Debug, Clone, Default)]
 pub struct NewInboxItem {
     pub kind: Option<InboxKind>,
@@ -254,8 +185,6 @@ pub struct NewInboxItem {
     pub project_id: Option<String>,
     pub severity: Option<String>,
     pub payload: InboxPayload,
-    /// `tm session inbox update --key`: replaces the prior item carrying this key in the same
-    /// thread instead of appending, so a long deploy is one row that changes.
     pub replace_key: Option<String>,
 }
 
@@ -291,9 +220,6 @@ impl InboxRetention {
     }
 }
 
-/// Post one item. The single write path: `tm session inbox update`, `tm session inbox ask`,
-/// `tm app alert`, and `tm share` all land here so dedupe, replace, muting, and
-/// eviction have exactly one implementation.
 pub fn post(mut new: NewInboxItem) -> Result<InboxItem> {
     let root = inbox_dir()?;
     post_identified_in(&root, &mut new, InboxRetention::load()?, None)
@@ -390,7 +316,6 @@ fn deliver_final_messages_in(
     use crate::turns::{TimelineKind, TimelineRole};
 
     let session_id = &session.id;
-    // older completed turns predate automatic final-message delivery.
     const FINAL_MESSAGES_INTRODUCED_AT_MS: u64 = 1_795_182_000_000;
     let storage = FinalMessageStorage::new(root, session_id);
     let _lock = crate::session_id::FileLock::acquire(&storage.lock)?;
@@ -427,7 +352,6 @@ fn deliver_final_messages_in(
         let message = closing.remove(&entry.turn_id.as_deref());
         let completed = entry.marker.as_deref() == Some("completed")
             && entry.ts_ms >= FINAL_MESSAGES_INTRODUCED_AT_MS;
-        // keep the message cursor compatible with previously delivered updates.
         let Some(message) = message.filter(|message| completed && message.seq > last) else {
             continue;
         };
@@ -439,7 +363,6 @@ fn deliver_final_messages_in(
             let id = format!("fy-{}", crate::federation::sha256_hex(identity.as_bytes()));
             let oversized = body.len() > MAX_BODY_BYTES;
             if !oversized || !reoffer_legacy_final_share(root, &id, participant)? {
-                // older readers already accept both forms and enforce the same inline budget.
                 let (kind, title, body, payload) = if oversized {
                     let attachment = crate::share::capture_reply_markdown(
                         session,
@@ -507,7 +430,6 @@ fn deliver_final_messages_in(
     Ok(())
 }
 
-// after a restart, a complete delivery from an older writer keeps its original IDs.
 fn reoffer_legacy_final_share(root: &Path, id: &str, participant: bool) -> Result<bool> {
     let items_dir = items_dir_in(root);
     let read_part = |index| -> Result<Option<InboxItem>> {
@@ -607,10 +529,7 @@ fn post_identified_in(
             return Ok(serde_json::from_slice(&fs::read(archived)?)?);
         }
     }
-    // back-to-back posts land in one millisecond and share a clock stamp
-    // (linux ci posted five alerts onto one stamp), which leaves oldest-first
-    // eviction with no oldest: floor the stamp past the stored max, the same
-    // shape as the outbox epoch floor, so posting order is the age order.
+    // back-to-back posts can share a millisecond stamp, leaving oldest-first eviction with no oldest: floor the stamp past the stored max so posting order is the age order.
     let now = crate::session::now_ms().max(
         existing
             .iter()
@@ -620,9 +539,7 @@ fn post_identified_in(
             .saturating_add(1),
     );
 
-    // A replace key wins over repeat collapse: an explicit `--key` says "this
-    // is the same row, it changed", which is a different statement from "this
-    // is the same alert again".
+    // a replace key wins over repeat collapse: an explicit `--key` says the row changed, not that the alert repeated.
     if identity.is_none()
         && let Some(key) = new.replace_key.as_deref()
         && let Some(prior) = existing.iter().find(|item| {
@@ -645,31 +562,17 @@ fn post_identified_in(
             stored.last_repeat_ms = now;
             stored.payload = Some(payload);
             if unchanged {
-                // Same key, same words: the status board is saying nothing
-                // changed. Count it as a repeat and leave read state alone, or
-                // a watcher posting every tick would re-mark itself unread
-                // forever and the row would never settle.
+                // same key, same words: count a repeat and leave read state alone, or a watcher posting every tick re-marks itself unread forever.
                 stored.repeat_count += 1;
             } else {
-                // New content was posted once, whatever the old content had
-                // said. Carrying the count forward would draw `x9` on a line
-                // nobody has said twice, and a rule watching `after_repeats`
-                // would fire on content that never repeated.
+                // new content was posted once whatever the old content said; carrying the count forward would draw `x9` on a line nobody repeated and fire `after_repeats` rules wrongly.
                 stored.repeat_count = 0;
-                // A changed item is new information, so it comes back unread.
-                // That is the whole point of a board that updates in place.
                 stored.read_at_ms = None;
             }
         });
     }
 
-    // Repeat collapse. Identical content from the same thread bumps a counter
-    // rather than inserting, so a watcher that fires every 30 seconds produces
-    // one row that says ×14 instead of fourteen rows. `repeat_count` is also
-    // what an escalation rule watches, so the row shows why a rule will fire
-    // before it fires.
-    //
-    // explicit shares and questions are distinct deliveries.
+    // repeat collapse: identical content from one thread bumps a counter instead of inserting, so a watcher firing every 30 seconds is one row marked ×14. `repeat_count` is also what an escalation rule watches. explicit shares and questions are distinct deliveries.
     if identity.is_none()
         && !matches!(kind, InboxKind::Question | InboxKind::Share)
         && !(kind == InboxKind::Update && new.payload.auto_open == Some(true))
@@ -733,11 +636,7 @@ impl NewInboxItem {
     }
 }
 
-/// Fill in who is posting, where that is knowable: the session record and the
-/// machine identity live on the origin machine, not on whichever machine ends
-/// up rendering the row. Only fills empty fields, so an explicit caller value
-/// survives untouched. Mirrors `alert::stamp_origin` deliberately, because an
-/// alert and the inbox item it becomes must agree about their origin.
+/// fill in who is posting where knowable: the session record and machine identity live on the origin machine. only fills empty fields; mirrors `alert::stamp_origin` so an alert and its inbox item agree about origin.
 fn stamp_origin(new: &mut NewInboxItem) {
     if new.session_id.is_none() {
         new.session_id = crate::authorization::current_session();
@@ -770,9 +669,6 @@ fn stamp_origin(new: &mut NewInboxItem) {
     }
 }
 
-/// "cloud-pull-fix (p12113)" when the thread is a session, the raw key when an
-/// agent named its own thread. This is what the list row shows as the thread's
-/// name, so it resolves where the session record actually lives.
 fn thread_title_for(thread_key: &str, session_id: Option<&str>) -> String {
     if Some(thread_key) == session_id {
         if let Ok(mut record) = crate::session::load_record(thread_key) {
@@ -795,9 +691,7 @@ fn thread_title_for(thread_key: &str, session_id: Option<&str>) -> String {
     thread_key.to_string()
 }
 
-/// What makes two items the same for repeat collapse. Deliberately excludes
-/// severity, so a repeat cannot escape collapse by getting louder, and excludes
-/// timestamps, which is the whole point.
+/// excludes severity (a repeat cannot escape collapse by getting louder) and timestamps.
 fn content_digest(kind: InboxKind, thread_key: &str, title: &str, body: &str) -> String {
     let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for part in [kind.as_str(), thread_key, title.trim(), body.trim()] {
@@ -853,11 +747,7 @@ pub fn list() -> Vec<InboxItem> {
     items
 }
 
-/// the daemon's one shared inbox copy. the store holds thousands of items and
-/// several daemon loops read it every few seconds, the finish sweep once per
-/// idle worker; parsing it per read was a third of an idle daemon's CPU. every
-/// write renames into the items dir, so unchanged generations avoid reading
-/// item files. keyed by dir so test homes never mix.
+/// the daemon's one shared inbox copy: the store holds thousands of items and several loops read it every few seconds, and parsing per read was a third of an idle daemon's CPU. every write renames into the items dir, so unchanged generations skip reading item files; keyed by dir so test homes never mix.
 pub fn snapshot() -> std::sync::Arc<Vec<InboxItem>> {
     let Ok(root) = inbox_dir() else {
         return std::sync::Arc::default();
@@ -899,7 +789,6 @@ fn bulk_item_stamps(items_dir: &Path) -> Option<HashMap<std::ffi::OsString, Item
     let mut buffer = vec![0u64; 8192];
     let mut stamps = HashMap::new();
     loop {
-        // getattrlistbulk returns 4-byte aligned records, not Rust structs.
         let count = unsafe {
             libc::getattrlistbulk(
                 directory.as_raw_fd(),
@@ -954,9 +843,6 @@ fn bulk_item_stamps(items_dir: &Path) -> Option<HashMap<std::ffi::OsString, Item
     }
 }
 
-/// share parsed generations with maintenance reads too, including reads under
-/// the inbox lock. every item write is an atomic rename; directory identity
-/// and nanosecond timestamps also distinguish a replaced store at the same path.
 fn load_items_snapshot_in(items_dir: &Path) -> std::sync::Arc<Vec<InboxItem>> {
     use std::os::unix::fs::MetadataExt;
     type Cached = (
@@ -980,7 +866,6 @@ fn load_items_snapshot_in(items_dir: &Path) -> std::sync::Arc<Vec<InboxItem>> {
             meta.ctime_nsec(),
         )
     };
-    // sample before loading so a write during the read invalidates the next one.
     let dir_stamp = fs::metadata(items_dir).ok().map(|meta| stamp(&meta));
     if let Some((dir, cached, _, items)) = cache.as_ref()
         && dir == items_dir
@@ -1065,18 +950,12 @@ pub fn load(item_id: &str) -> Result<InboxItem> {
     serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))
 }
 
-/// Mark read or unread. Read state is user intent, so it is stored on the item
-/// the user acted on and projected like any other column; phone and desktop
-/// then agree because they read the same row.
 pub fn set_read(item_id: &str, read: bool) -> Result<InboxItem> {
     mutate(item_id, |item| {
         item.read_at_ms = read.then(crate::session::now_ms);
     })
 }
 
-/// Mark a set of items under one inbox lock. Opening a thread can cover many
-/// rows, and read state should reach the daemon as one mutation rather than one
-/// request per card.
 pub fn set_read_many(item_ids: &[String], read: bool) -> Result<()> {
     let root = inbox_dir()?;
     let _lock = lock_inbox(&root)?;
@@ -1088,29 +967,13 @@ pub fn set_read_many(item_ids: &[String], read: bool) -> Result<()> {
     Ok(())
 }
 
-/// Mark every unread inbox delivery for one share read. Opening the share IS
-/// reading its delivery: PiP auto-open never marked read, which is why no
-/// share had ever carried `read_at_ms` and no sender could tell whether the reader
-/// saw it. View paths call this; read then flows to the origin over the
-/// pending-read queue so `tm session inbox list` agrees on both machines.
-/// Mark every unread inbox delivery for one share read, returning the items
-/// this call marked. Callers forward receipts only for these: re-listing the
-/// share's read rows afterwards re-queues deliveries an earlier view already
-/// reported, and every later view re-sends the receipt forever.
+/// mark every unread inbox delivery for one share read, returning the items this call marked. opening the share is reading its delivery. callers forward receipts only for these: re-listing the share's read rows re-queues deliveries an earlier view already reported.
 pub fn mark_read_by_share_id(share_id: &str) -> Result<Vec<InboxItem>> {
     let root = inbox_dir()?;
     mark_read_by_share_id_in(&root, &snapshot(), share_id, crate::session::now_ms())
 }
 
-/// a pending question stays unread when its attached share is viewed: a
-/// preview load is not a person reading the ask, and marking it read dropped
-/// the thread's unread badge while the decision was still open.
-///
-/// every request a share view makes lands here, and after the first one the
-/// share has nothing left to mark. `items` is a recent copy of the store that
-/// only names candidates, so those views skip the store lock and a parse of
-/// thousands of items; under the lock each candidate is reread, since it may
-/// have been read or evicted since the copy.
+/// a pending question stays unread when its attached share is viewed: a preview load is not a person reading the ask. every share view lands here and after the first has nothing left to mark, so `items` is a recent copy that only names candidates; each is reread under the lock, since it may have been read or evicted.
 fn mark_read_by_share_id_in(
     root: &Path,
     items: &[InboxItem],
@@ -1154,7 +1017,6 @@ fn mark_read_by_share_id_in(
     Ok(marked)
 }
 
-/// Clear auto-open on expired share deliveries without marking them read.
 pub fn disarm_stale_auto_open(now_ms: u64) -> Result<usize> {
     let Some(max_age_ms) = InboxRetention::load()?.auto_open_max_age_ms else {
         return Ok(0);
@@ -1197,11 +1059,7 @@ enum WaiterState {
     Dead,
 }
 
-/// Exclusive lock held by a blocking CLI waiter (`tm session inbox ask` / `tm share --question`)
-/// for the lifetime of `wait_for_answer`. Dropping it without [`Self::finish`]
-/// leaves the lock file behind with an unlocked flock so `record_answer` and
-/// `stop_waiting_for_ended_askers` know the waiter died and must fall back to
-/// mailbox delivery.
+/// exclusive lock held by a blocking CLI waiter for the lifetime of `wait_for_answer`. dropping it without [`Self::finish`] leaves the lock file with an unlocked flock, so `record_answer` and `stop_waiting_for_ended_askers` know the waiter died and fall back to mailbox delivery.
 pub struct WaiterLock {
     path: PathBuf,
     lock: Option<crate::session_id::FileLock>,
@@ -1220,16 +1078,6 @@ fn waiter_lock_path_in(root: &Path, item_id: &str) -> Result<PathBuf> {
 
 pub fn acquire_waiter_lock(item_id: &str) -> Result<WaiterLock> {
     acquire_waiter_lock_in(&inbox_dir()?, item_id)
-}
-
-pub(crate) fn acquire_open_waiter(item_id: &str) -> Result<Option<WaiterLock>> {
-    let root = inbox_dir()?;
-    let _lock = lock_inbox(&root)?;
-    let item = load(item_id)?;
-    if item.answered_at_ms.is_some() || origin_is_remote(&item) || waiting_asker(&item)?.is_none() {
-        return Ok(None);
-    }
-    acquire_waiter_lock_in(&root, item_id).map(Some)
 }
 
 fn acquire_waiter_lock_in(root: &Path, item_id: &str) -> Result<WaiterLock> {
@@ -1262,18 +1110,6 @@ fn remove_waiter_lock_in(root: &Path, item_id: &str) {
     }
 }
 
-pub(crate) fn answer_has_live_waiter(message: &crate::mailbox::Message) -> bool {
-    message
-        .client_message_id
-        .as_deref()
-        .and_then(|id| id.strip_prefix("inbox-answer:"))
-        .is_some_and(|item_id| {
-            inbox_dir().is_ok_and(|root| waiter_state_in(&root, item_id) == WaiterState::Live)
-        })
-}
-
-/// stop tracking an active waiter so the answer can reach the caller's mailbox.
-/// the unanswered decision keeps its priority and retention until settled.
 pub fn stop_waiting(item_id: &str) -> Result<InboxItem> {
     mutate(item_id, |item| {
         item.payload
@@ -1282,11 +1118,7 @@ pub fn stop_waiting(item_id: &str) -> Result<InboxItem> {
     })
 }
 
-/// release waiting state once the asking session ends or its waiter dies.
-/// a killed ask or `timeout 90 tm share --question` cannot clear its own flag.
-/// only local askers are judged because their records are authoritative here.
-/// the decision stays pending; returns the changed rows so the caller can
-/// forward them to the reader.
+/// release waiting state once the asking session ends or its waiter dies (a killed ask cannot clear its own flag). only local askers are judged because their records are authoritative here; the decision stays pending.
 pub fn stop_waiting_for_ended_askers(asker_ended: impl Fn(&str) -> bool) -> Result<Vec<InboxItem>> {
     stop_waiting_for_ended_askers_in(&inbox_dir()?, asker_ended)
 }
@@ -1319,17 +1151,7 @@ fn stop_waiting_for_ended_askers_in(
     Ok(released)
 }
 
-/// Record an answer to a question item, so the row stops sorting to the top and
-/// the app can show what was said. blocking callers read the row; a
-/// nonblocking question queues its human answer to the asking session.
-///
-/// The settlement also lands in `settled-answers/`, one tiny record per
-/// answered question, so the decision survives ordinary row eviction: without
-/// it a stale origin retry recreates a pending question after the cap deletes
-/// the answered row. The record holds only identity plus the answer, never a
-/// full row copy, and it never expires: expiring it would reopen the revival.
-/// Cost is one small file per question ever answered, each about the size of
-/// its answer.
+/// record an answer to a question item. the settlement also lands in `settled-answers/`, one tiny identity-plus-answer record per question that never expires, so the decision survives row eviction: otherwise a stale origin retry recreates a pending question after the cap deletes the answered row.
 pub fn record_answer(item_id: &str, answer: &str) -> Result<InboxItem> {
     record_answer_with_data_in(&inbox_dir()?, item_id, answer, None)
 }
@@ -1342,9 +1164,7 @@ pub fn record_answer_with_data(
     record_answer_with_data_in(&inbox_dir()?, item_id, answer, answer_data)
 }
 
-/// Apply a federated human answer on a participant. When the item originated on
-/// another host (such as a remote `--execution-target` shell) and has no local
-/// inbox row here, deliver straight into the owning local session's mailbox.
+/// apply a federated human answer on a participant; when the item originated on another host and has no local row, deliver straight into the owning session's mailbox.
 pub fn record_federated_answer(
     item_id: &str,
     answer: &str,
@@ -1429,16 +1249,7 @@ fn record_answer_with_data_in(
     if let Some(data) = answer_data {
         validate_answer_data(&current, data)?;
     }
-    // A duplicate press or a federation replay of the same answer is not a
-    // new decision: the keyed mailbox write below dedupes (consumed mail
-    // included), so this returns the durable answer without queueing another
-    // copy. A different answer against a settled decision refuses instead:
-    // the mailbox already carries the first answer's words, and silently
-    // disagreeing with that durable message would split the asker from the
-    // inbox.
-    // the asker withdrew it: there is no open decision left to take this
-    // answer, and the reader's replica keeps whatever was said there. an
-    // error here would leave the federated answer retrying forever.
+    // a duplicate press or federation replay is not a new decision: the keyed mailbox write dedupes (consumed mail included), so return the durable answer without queueing another. a different answer against a settled decision refuses, since the mailbox already carries the first answer's words. a withdrawn question has no open decision to take the answer; an error would leave the federated answer retrying forever.
     if current.withdrawn.is_some() {
         return Ok(current);
     }
@@ -1458,9 +1269,7 @@ fn record_answer_with_data_in(
         }
         bail!("inbox item {item_id} is already answered; refusing a different answer");
     }
-    // Mailbox first: durable success is the human answer plus keyed mailbox
-    // responsibility, so a delivery failure errors while the decision is
-    // still pending, never as silent answered-success.
+    // mailbox first: durable success is the human answer plus keyed mailbox responsibility, so a delivery failure errors while the decision is still pending.
     if needs_session_answer_delivery(&current) {
         deliver_answer_to_session(&current, answer, answer_data)?;
     }
@@ -1489,12 +1298,7 @@ fn record_answer_with_data_in(
     Ok(answered)
 }
 
-/// Withdraw an open question its asker no longer needs answered, such as one
-/// the owner superseded by replying elsewhere. It settles the decision with no
-/// answer, so a later ask is not refused, and records why. Only the asking
-/// session or its committed successor may withdraw, and only on the machine
-/// where it asked: that row is the origin, and re-federating it settles the
-/// reader's replica.
+/// withdraw an open question its asker no longer needs answered. it settles the decision with no answer and records why. only the asking session or its committed successor may withdraw, and only on the machine where it asked: that row is the origin, and re-federating it settles the reader's replica.
 pub fn withdraw(item_id: &str, reason: &str, by_session: Option<&str>) -> Result<InboxItem> {
     withdraw_in(&inbox_dir()?, item_id, reason, by_session, false)
 }
@@ -1561,7 +1365,6 @@ fn withdraw_in(
             current.machine_id.as_deref().unwrap_or("another machine")
         );
     }
-    // a respawned asker's current run owns its open questions, as it owns answers.
     if let Some(session) = by_session
         && current
             .session_id
@@ -1588,8 +1391,6 @@ fn withdraw_in(
     Ok(withdrawn)
 }
 
-/// Whether a human answer to this item should always be delivered back into its
-/// owning agent session's mailbox.
 pub(crate) fn wants_session_answer_delivery(item: &InboxItem) -> bool {
     matches!(item.kind, InboxKind::Question | InboxKind::Share)
         && item.session_id.as_deref().is_some_and(|id| !id.is_empty())
@@ -1600,62 +1401,19 @@ pub(crate) fn wants_session_answer_delivery(item: &InboxItem) -> bool {
             .is_none()
 }
 
-/// Whether recording this answer locally must also queue it to the asking
-/// session's mailbox on this host.
 fn needs_session_answer_delivery(item: &InboxItem) -> bool {
     wants_session_answer_delivery(item) && !origin_is_remote(item)
 }
 
-/// Key under which a question's answer is queued to its asking session, so a
-/// retry of the same answer lands once no matter how often it is pressed.
 fn answer_mail_key(item_id: &str) -> String {
     format!("inbox-answer:{item_id}")
 }
 
-fn waiting_asker(item: &InboxItem) -> Result<Option<String>> {
-    let (Some(caller), Some(asker)) = (crate::authorization::current_session(), &item.session_id)
-    else {
-        return Ok(None);
-    };
-    Ok((crate::succession::current(asker)? == caller).then_some(caller))
+/// the sentence that opens every delivery of a person's answer, in chat and on the waiting command's stdout, so a short reply such as "1" is never mistaken for an exit code or a cut-off line.
+pub(crate) fn answer_prefix(item_id: &str, title: &str) -> String {
+    format!("The user answered your question \"{title}\" ({item_id}): ")
 }
 
-pub(crate) fn acknowledge_waited_answer(item: &InboxItem) -> Result<()> {
-    let Some(session_id) = waiting_asker(item)? else {
-        return Ok(());
-    };
-    let record = crate::session::load_record_readonly(&session_id)?;
-    let key = answer_mail_key(&item.item_id);
-    if let Some(message) = crate::mailbox::read_unread(&record.scope, &record.id)?
-        .into_iter()
-        .find(|message| message.client_message_id.as_deref() == Some(key.as_str()))
-    {
-        crate::mailbox::consume_seqs(&record.scope, &record.id, &[message.seq])?;
-        // the blocking waiter received the answer directly via stdout instead of a PTY send;
-        // record the human reply on the session timeline so it still appears in chat.
-        if let Some(answer) = item
-            .answer
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-        {
-            let _ = crate::events::append(
-                &record.events_path,
-                &crate::events::Event::Send {
-                    ts_ms: item.answered_at_ms.unwrap_or_else(crate::session::now_ms),
-                    text: answer_mail_body(item, answer, item.answer_data.as_ref()),
-                    enter: true,
-                    attachment_ids: Vec::new(),
-                    message_id: Some(key),
-                    actor: None,
-                },
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The human answer as the asking session reads it: identity first so the
-/// session can match it to its pending question, then the words themselves.
 fn answer_mail_body_fields(
     item_id: &str,
     title: &str,
@@ -1663,22 +1421,14 @@ fn answer_mail_body_fields(
     answer_data: Option<&serde_json::Value>,
 ) -> String {
     match answer_data.and_then(|value| serde_json::to_string(value).ok()) {
-        Some(json) => format!("inbox answer {item_id} ({title}): {answer}\n\n```json\n{json}\n```"),
-        None => format!("inbox answer {item_id} ({title}): {answer}"),
+        Some(json) => format!(
+            "{}{answer}\n\n```json\n{json}\n```",
+            answer_prefix(item_id, title)
+        ),
+        None => format!("{}{answer}", answer_prefix(item_id, title)),
     }
 }
 
-fn answer_mail_body(
-    item: &InboxItem,
-    answer: &str,
-    answer_data: Option<&serde_json::Value>,
-) -> String {
-    answer_mail_body_fields(&item.item_id, &item.title, answer, answer_data)
-}
-
-/// Queue a human answer directly into a local session's mailbox. Returns
-/// `Ok(false)` when the session does not live on this machine (e.g. a remote
-/// `--execution-target` host whose owning session lives on another peer).
 pub(crate) fn deliver_answer_to_local_session(
     item_id: &str,
     title: &str,
@@ -1713,7 +1463,6 @@ pub(crate) fn deliver_answer_to_local_session(
                 "inbox item {item_id} already has a different queued answer; refusing a conflicting retry"
             );
         }
-        // a human answer is due now and releases coalesced agent mail.
         crate::mailbox::release_pending(&record.scope, &record.id)?;
         Ok(true)
     })?
@@ -1737,11 +1486,7 @@ fn deliver_answer_to_session(
     Ok(())
 }
 
-/// What a settled question leaves behind after its row ages out: enough to
-/// answer a stale origin retry with the recorded decision instead of a new
-/// pending question. Deliberately not the row: options, thread titles, and
-/// delivery state stay with the row's lifetime, while the decision itself is
-/// permanent.
+/// what a settled question leaves behind after its row ages out: enough to answer a stale origin retry with the recorded decision. options, thread titles and delivery state stay with the row's lifetime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettledAnswer {
     pub item_id: String,
@@ -1784,21 +1529,13 @@ fn write_settlement_in(root: &Path, item: &InboxItem) -> Result<()> {
     )
 }
 
-/// The permanent decision record for an answered question whose row has aged
-/// out of `items/`, so `tm session inbox show` can still resolve it.
 pub fn load_settlement(item_id: &str) -> Result<Option<SettledAnswer>> {
     load_settlement_in(&inbox_dir()?, item_id)
 }
 
 fn load_settlement_in(root: &Path, item_id: &str) -> Result<Option<SettledAnswer>> {
     let path = item_path_in(&settled_dir_in(root), item_id)?;
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))?,
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
+    crate::paths::read_json_opt(&path)
 }
 
 pub fn settled_as_item(settled: SettledAnswer) -> InboxItem {
@@ -1867,8 +1604,6 @@ fn find_by_share_id_in(root: &Path, share_id: &str) -> Option<InboxItem> {
     best.map(settled_as_item)
 }
 
-/// Resolve an inbox item or settled answer by either its question `item_id` or
-/// its linked `share_id`.
 pub fn load_item_or_settled(id: &str) -> Result<Option<InboxItem>> {
     let root = inbox_dir()?;
     load_item_or_settled_in(&root, id)
@@ -1892,18 +1627,7 @@ fn load_item_or_settled_in(root: &Path, id: &str) -> Result<Option<InboxItem>> {
     Ok(find_by_share_id_in(root, id))
 }
 
-/// Whether an item of this kind travels the reader lane — the federation
-/// link that puts a row in the inbox the app actually reads.
-///
-/// Questions, shares, and updates all belong there: the user reads ONE inbox,
-/// on one machine, so an item that stays on whichever machine happened to run
-/// the agent is an item the user never sees. That was the whole bug behind
-/// "tm session inbox ask does not work" and "shares from other machines do not show up".
-///
-/// Alerts do NOT travel this lane. They already reach the coordinator over
-/// `FedClientMsg::Alert`, which owns their dedupe, suppression, and retry
-/// budget; accepting them here too would put two rows in the reader's inbox
-/// for one alert.
+/// whether an item of this kind travels the reader lane, the federation link into the inbox the app reads: questions, shares and updates do, since the user reads one inbox on one machine. alerts do not: they already reach the coordinator over `FedClientMsg::Alert`, which owns their dedupe and retry budget, and accepting them here would double the row.
 pub fn federates_to_reader(kind: InboxKind) -> bool {
     matches!(
         kind,
@@ -1911,12 +1635,7 @@ pub fn federates_to_reader(kind: InboxKind) -> bool {
     )
 }
 
-/// Write a replica of a peer's item into this machine's store, keeping the
-/// origin `item_id` and `machine_id` so the reader's copy and the waiting
-/// asker stay the same row.
-///
-/// An already-answered replica wins: a retry from the origin must not un-answer
-/// a question the reader has already handled.
+/// write a replica of a peer's item, keeping the origin `item_id` and `machine_id` so the reader's copy and the waiting asker stay the same row. an already-answered replica wins: an origin retry must not un-answer a handled question.
 pub fn accept_federated(item: InboxItem) -> Result<InboxItem> {
     let root = inbox_dir()?;
     accept_federated_with_policy(&root, item, InboxRetention::load()?)
@@ -1968,10 +1687,7 @@ fn accept_federated_with_policy(
             return Ok(serde_json::from_slice(&fs::read(archived)?)?);
         }
     }
-    // The row is gone but the decision is not: a stale origin retry of a
-    // settled question returns the recorded settlement instead of recreating
-    // a pending decision. No row is written, so the cap and delivery state
-    // are untouched; the caller still acks on Ok, which retires the retry.
+    // the row is gone but the decision is not: a stale origin retry of a settled question returns the recorded settlement instead of recreating a pending decision. no row is written, so the cap and delivery state are untouched.
     if item.kind == InboxKind::Question
         && let Some(settled) = load_settlement_in(root, &item.item_id)?
     {
@@ -1986,8 +1702,6 @@ fn accept_federated_with_policy(
         return Ok(kept);
     }
     write_item_in(&items_dir, &item)?;
-    // An answered replica is itself a settlement: if the cap later evicts
-    // this row, the retry guard above still holds.
     if item.kind == InboxKind::Question && item.answered_at_ms.is_some() {
         write_settlement_in(root, &item)?;
     }
@@ -1999,9 +1713,7 @@ fn accept_federated_with_policy(
             item.item_id
         );
     }
-    // Same tripwire for a pending human decision: eviction refuses
-    // unanswered questions, so losing one here is a regression, and a
-    // question that vanishes on the reader is a question the reader never sees.
+    // eviction refuses unanswered questions, so losing one here is a regression and the reader would never see it.
     if item.has_pending_decision() && !items.iter().any(|kept| kept.item_id == item.item_id) {
         bail!(
             "reader inbox did not retain federated question {}",
@@ -2011,8 +1723,6 @@ fn accept_federated_with_policy(
     Ok(item)
 }
 
-/// Whether this item was posted on another machine, so an answer recorded here
-/// has to travel back to the origin waiter.
 pub fn origin_is_remote(item: &InboxItem) -> bool {
     match (
         item.machine_id.as_deref(),
@@ -2032,10 +1742,6 @@ fn pending_answers_dir() -> Result<PathBuf> {
     Ok(inbox_dir()?.join("pending-answers"))
 }
 
-/// Queue a local item so the participant federation loop can hand it to the
-/// coordinator, where the reader's app reads it. A parked `tm session inbox ask` still polls
-/// the local row; this file is only the durable outbound copy until the
-/// coordinator acks.
 pub fn queue_for_coordinator(item: &InboxItem) -> Result<()> {
     queue_for_coordinator_in(&inbox_dir()?, item)
 }
@@ -2060,9 +1766,6 @@ pub fn acknowledge_coordinator_item(item_id: &str) -> Result<()> {
     remove_pending_file(&pending_dir()?, item_id)
 }
 
-/// An answer that must reach either the machine that posted the question or
-/// the machine owning the asking session (when posted from a remote execution
-/// target).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPeerAnswer {
@@ -2078,7 +1781,6 @@ pub struct PendingPeerAnswer {
     pub title: Option<String>,
 }
 
-/// Queue the reader's answer so the origin waiter unblocks after a reconnect.
 pub fn queue_answer_for_origin(item: &InboxItem) -> Result<()> {
     if !origin_is_remote(item) {
         return Ok(());
@@ -2103,8 +1805,6 @@ pub fn queue_answer_for_origin(item: &InboxItem) -> Result<()> {
     write_json_atomic(&item_path_in(&dir, &pending.item_id)?, &pending)
 }
 
-/// Queue the reader's answer directly for the peer owning the asking session
-/// when that peer differs from the item's origin machine.
 pub fn queue_answer_for_session_owner(item: &InboxItem, owner_machine_id: &str) -> Result<()> {
     if crate::machine::this_machine_id().as_deref() == Some(owner_machine_id)
         || item.machine_id.as_deref() == Some(owner_machine_id)
@@ -2150,10 +1850,7 @@ pub fn acknowledge_origin_answer_for(item_id: &str, machine_id: &str) -> Result<
     Ok(())
 }
 
-/// A read receipt that must reach the machine that posted the item. The
-/// reader's app reads one inbox on the coordinator, so without this the
-/// origin's `tm session inbox list` shows a share unread forever and no sender can
-/// tell whether the reader opened it.
+/// a read receipt that must reach the machine that posted the item; without it the origin's `tm session inbox list` shows a share unread forever.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPeerRead {
@@ -2166,8 +1863,6 @@ fn pending_reads_dir() -> Result<PathBuf> {
     Ok(inbox_dir()?.join("pending-reads"))
 }
 
-/// Queue the reader's read mark for the origin machine. Only remote-origin
-/// rows queue; local rows are already where the sender reads them.
 pub fn queue_read_for_origin(item: &InboxItem) -> Result<()> {
     if !origin_is_remote(item) {
         return Ok(());
@@ -2206,8 +1901,6 @@ fn load_pending_reads() -> Result<Vec<PendingPeerRead>> {
         .collect())
 }
 
-/// Apply a read receipt from the reader. Never un-reads: a newer local mark
-/// wins over a stale receipt.
 pub fn apply_origin_read(item_id: &str, read_at_ms: u64) -> Result<InboxItem> {
     mutate(item_id, |stored| mark_origin_read(stored, read_at_ms))
 }
@@ -2269,14 +1962,7 @@ fn mutate(item_id: &str, apply: impl FnOnce(&mut InboxItem)) -> Result<InboxItem
     mutate_in(&items_dir_in(&root), item_id, apply)
 }
 
-/// Read-modify-write ONE item, re-reading it from disk first. Every in-place
-/// change goes through here so a caller holding a stale copy of the whole store
-/// cannot write back fields it never touched. The case that bites is a repeat
-/// bump landing on top of an answer recorded a millisecond earlier: it would
-/// un-answer a question somebody is parked on, and the poll loop would never
-/// wake up.
-///
-/// The inbox lock must already be held; see [`lock_inbox`].
+/// read-modify-write one item, re-reading it from disk first, so a caller holding a stale store cannot write back fields it never touched (a repeat bump landing on a just-recorded answer would un-answer a question somebody is parked on). the inbox lock must already be held; see [`lock_inbox`].
 fn mutate_in(
     items_dir: &Path,
     item_id: &str,
@@ -2291,20 +1977,11 @@ fn mutate_in(
     Ok(item)
 }
 
-/// One exclusive lock for the whole store, held across every read-modify-write.
-///
-/// Store-wide rather than per item because the reads that matter span items:
-/// collapse scans every item in the thread to decide whether this post is a new
-/// row, and eviction ranks the whole store. A per-item lock would leave both of
-/// those racing. Writes here are a few hundred bytes, so the contention costs
-/// nothing.
+/// one exclusive lock for the whole store, since collapse scans the whole thread and eviction ranks the whole store; a per-item lock would race both. writes are a few hundred bytes, so contention costs nothing.
 fn lock_inbox(root: &Path) -> Result<crate::session_id::FileLock> {
     crate::session_id::FileLock::acquire(&root.join(".lock"))
 }
 
-/// Mute or unmute a thread. Muting is about the badge: a muted thread still
-/// collects items and its escalation rules still fire, because escalation is
-/// about the work rather than about whether the user wants to be pinged.
 pub fn set_thread_muted(thread_key: &str, muted: bool) -> Result<usize> {
     let root = inbox_dir()?;
     let _lock = lock_inbox(&root)?;
@@ -2338,37 +2015,7 @@ fn load_muted_threads_in(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Trim the evictable rows to `max_items`, oldest first within a strict order:
-/// read items, then unread shares and updates, then alerts already handed to
-/// an owner, then the oldest unowned alerts.
-///
-/// An unanswered question (answered_at_ms unset, whatever `awaiting_answer`
-/// says), an unread share inside its delivery window and a share read
-/// within its read grace are never evicted. The cap yields to
-/// undecided work, to shares still on their way to the reader, and to shares
-/// the user has just read; the grace keeps a bulk read-mark (flood disarm,
-/// mark-all-read) from deleting a week of share deliveries on the very next
-/// post.
-/// Structured decision receipts stay with the share through the completed
-/// share window, and with any local share still in the registry after that.
-///
-/// Unread shares past their delivery window spend the cap and yield
-/// oldest-first alongside updates: by then the row is history, and the share
-/// itself stays in the Share tab under its own retention. Exempting every
-/// unread share let one machine reach 2744 against a cap of 500, and every
-/// post parsed every one of those rows; the window bounds them to a day.
-///
-/// Unowned alerts yield only after everything above them has: a lane nobody
-/// triages would otherwise grow without
-/// bound on distinct bodies that never collapse, which is how one machine
-/// reached 2270 items against a cap of 500. Oldest yields first, so the cap
-/// is an age-out for alert noise and the newest alerts always survive. The
-/// aged-out unread alerts move to `evicted/` beside `items/` rather than
-/// being deleted, so content nobody read stays recoverable.
-///
-/// `protect` is the item this call's caller just wrote to disk, if any: it
-/// survives its own post so the poster's federate/notify call can read it
-/// back.
+/// trim evictable rows to `max_items`, oldest first within a strict order: read items, unread shares and updates, alerts already handed to an owner, then the oldest unowned alerts. never evicted: an unanswered question, an unread share inside its delivery window, a share within its read grace (so a bulk read-mark cannot delete a week of deliveries), and structured decision receipts through the completed share window. unread shares past their window yield with updates, since exempting them once let a store reach 2744 against a cap of 500. unowned alerts yield last and oldest first, so the cap is an age-out for noise; aged-out unread alerts move to `evicted/` rather than being deleted. `protect` is the item the caller just wrote, which survives its own post.
 fn evict_to_cap_in(
     items_dir: &Path,
     items: &mut Vec<InboxItem>,
@@ -2411,14 +2058,7 @@ fn evict_to_cap_in(
         if item.kind != InboxKind::Share {
             return true;
         }
-        // An unread share inside its delivery window has not reached the
-        // reader yet: the row is what pops it on the phone, so deleting it
-        // loses the share. On 2026-10-26 a coordinator full of unowned warn
-        // alerts deleted every unread share on the next post, and shares
-        // stopped popping up. Past the window it yields oldest-first with
-        // updates in the ranked pass below, ahead of unowned alerts. A
-        // share just read is still findable: only a share whose read mark
-        // is older than the grace is evictable.
+        // an unread share inside its delivery window has not reached the reader yet: the row is what pops it on the phone, so deleting it loses the share. past the window it yields oldest-first with updates; a share read within the grace stays findable.
         match item.read_at_ms {
             None => retention
                 .auto_open_max_age_ms
@@ -2428,10 +2068,7 @@ fn evict_to_cap_in(
                 .is_none_or(|age| now.saturating_sub(read_at) > age),
         }
     };
-    // Rows the cap never evicts do not spend its budget. Counting them let a
-    // backlog of protected rows leave exactly one evictable row, so each new
-    // alert deleted the one before it, repeat collapse never found its prior
-    // row, and every identical alert came back as a new push.
+    // rows the cap never evicts do not spend its budget: counting them left one evictable row, so each new alert deleted the one before it and repeat collapse never found its prior row.
     let over = items
         .iter()
         .filter(evictable)
@@ -2451,9 +2088,7 @@ fn evict_to_cap_in(
             {
                 return true;
             }
-            // info is a durable activity row with no promised reader. Unknown
-            // and legacy spellings stay protected: deleting an alert because
-            // this binary could not classify it turns version skew into loss.
+            // info is a durable activity row with no promised reader. unknown and legacy spellings stay protected: deleting an alert this binary could not classify turns version skew into loss.
             crate::commands::alert::stored_severity_name(item.severity.as_deref())
                 .and_then(|name| crate::commands::alert::AlertSeverity::parse(name).ok())
                 .is_some_and(|severity| severity < crate::commands::alert::AlertSeverity::Warn)
@@ -2466,10 +2101,6 @@ fn evict_to_cap_in(
         .take(over)
         .map(|item| item.item_id.clone())
         .collect();
-    // A backlog of unowned alerts alone can exceed the cap: nothing above
-    // was evictable, so bound the noise itself, oldest first. Questions with
-    // a pending decision and recently-read shares never reach this pass;
-    // unread shares already yielded in the ranked pass above.
     let ranked = doomed.len();
     if doomed.len() < over {
         let mut oldest_unowned: Vec<&InboxItem> = items
@@ -2488,25 +2119,18 @@ fn evict_to_cap_in(
                 .map(|item| item.item_id.clone()),
         );
     }
-    // an unowned warn or critical alert leaving here was never read by anyone,
-    // so its row moves to `evicted/` beside the items instead of being
-    // deleted: the cap still bounds what every post parses, and the content
-    // stays recoverable rather than a bare count.
+    // an unowned warn or critical alert leaving here was never read, so its row moves to `evicted/` instead of being deleted: the cap still bounds what every post parses and the content stays recoverable.
     let evicted_dir = items_dir.with_file_name("evicted");
     let mut gone = Vec::with_capacity(doomed.len());
     for (index, item_id) in doomed.iter().enumerate() {
         let path = item_path_in(items_dir, item_id)?;
         let left = if index >= ranked || item_id.starts_with("fy-") {
-            // a failed move leaves the row in place for the next post to
-            // retry; it must never fail the post or fall back to deleting.
             fs::create_dir_all(&evicted_dir)
                 .and_then(|()| fs::rename(&path, evicted_dir.join(format!("{item_id}.json"))))
         } else {
             fs::remove_file(&path)
         };
-        // the returned rows must match the store: only a completed op or a
-        // lookup that answers NotFound proves the row left. `exists()` reads
-        // EACCES or any io error as absence and would drop a present row.
+        // only a completed op or a NotFound lookup proves the row left; `exists()` reads EACCES or any io error as absence and would drop a present row.
         let absent = || {
             fs::symlink_metadata(&path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -2524,20 +2148,13 @@ fn eviction_rank(item: &InboxItem) -> u8 {
         return 0;
     }
     match item.kind {
-        // Shares and updates share one rank: the oldest unread delivery
-        // yields first, whatever its kind. Recently-read shares within
-        // their grace never reach this ranking.
         InboxKind::Update | InboxKind::Share => 1,
         InboxKind::Alert => 2,
         InboxKind::Question => 3,
     }
 }
 
-/// Group items into threads, newest activity first, with unanswered questions
-/// pinned above everything and unread shares next: approval shares must stand
-/// apart from alert noise rather than sorting purely by recency into a
-/// thousand-row alert lane. A watcher posting every 30 seconds must not be able
-/// to push a parked agent below the fold.
+/// group items into threads, newest activity first, with unanswered questions pinned above everything and unread shares next, so approval shares stand apart from alert noise and a watcher posting every 30 seconds cannot push a parked agent below the fold.
 pub fn threads(items: &[InboxItem]) -> Vec<InboxThread> {
     let mut by_key: HashMap<&str, Vec<&InboxItem>> = HashMap::new();
     for item in items {
@@ -2594,7 +2211,6 @@ pub struct InboxThread {
     pub project_id: Option<String>,
     pub machine_id: Option<String>,
     pub unread: usize,
-    /// unanswered decisions, including questions without an active waiter; wire name retained.
     pub blocking_questions: usize,
     pub muted: bool,
     pub last_activity_ms: u64,
@@ -2603,11 +2219,7 @@ pub struct InboxThread {
     pub items: Vec<InboxItem>,
 }
 
-/// One rolled-up line per thread: what a fresh coordinator reads instead of
-/// thousands of unread rows. A coordinator that respawns only ever sees new
-/// wake mail, so the backlog it missed is invisible until something counts
-/// it. Built on [`threads`] so the digest and the list can never disagree
-/// about what is where.
+/// one rolled-up line per thread: what a fresh coordinator reads instead of thousands of unread rows. built on [`threads`] so the digest and the list cannot disagree.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxDigestThread {
@@ -2615,7 +2227,6 @@ pub struct InboxDigestThread {
     pub title: String,
     pub total: usize,
     pub unread: usize,
-    /// unanswered decisions, including questions without an active waiter; wire name retained.
     pub blocking_questions: usize,
     pub alerts: usize,
     pub oldest_ms: u64,
@@ -2624,8 +2235,6 @@ pub struct InboxDigestThread {
     pub latest_kind: InboxKind,
 }
 
-/// Roll items up to one row per thread, newest activity first. Pure, so the
-/// CLI and a coordinator prompt can share it without a daemon round trip.
 pub fn digest(items: &[InboxItem]) -> Vec<InboxDigestThread> {
     threads(items)
         .into_iter()
@@ -2656,23 +2265,15 @@ pub fn digest(items: &[InboxItem]) -> Vec<InboxDigestThread> {
         .collect()
 }
 
-/// What the READER's policy decided about an item. The sender never sees this
-/// and never influences it beyond the facts it stated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxDelivery {
     pub notify: crate::config::InboxNotify,
-    /// `Some(target)` when a rule says an agent should be handed this item now.
-    /// `lane_manager` resolves through the same routing an alert already used.
     pub escalate_to: Option<String>,
 }
 
-/// Apply the user's rules to one item. First match wins; no match is silent,
-/// which makes a push something a rule has to ask for rather than something a
-/// sender can take.
+/// apply the user's rules to one item; first match wins and no match is silent, so a push is something a rule must ask for.
 pub fn decide(item: &InboxItem, config: &crate::config::InboxConfig, now_ms: u64) -> InboxDelivery {
-    // Items stored before severity existed hold the TIER in this field, so a
-    // rule written against the severity names would silently skip every one of
-    // them. The two spellings map one-to-one, so read them as what they meant.
+    // items stored before severity existed hold the tier in this field; the spellings map one-to-one, so read them as what they meant.
     let severity = crate::commands::alert::stored_severity_name(item.severity.as_deref());
     let Some(rule) = config.rules.iter().find(|rule| {
         rule.match_on.matches(
@@ -2691,12 +2292,7 @@ pub fn decide(item: &InboxItem, config: &crate::config::InboxConfig, now_ms: u64
     let escalate_to = rule
         .escalate
         .as_ref()
-        // A rule fires once per item. `escalated_at_ms` is what makes
-        // `after_repeats = 3` mean "at the third repeat" instead of "at every
-        // repeat from the third on". The CLAIM, deliberately: a rule whose
-        // send failed does not get retried on every pass forever against a
-        // target that is gone. Something reading `escalated_ok` picks an item
-        // nobody was told about back up instead.
+        // a rule fires once per item: `escalated_at_ms` makes `after_repeats = 3` mean "at the third repeat". it is the claim, deliberately, so a failed send is not retried every pass against a gone target; something reading `escalated_ok` picks up an item nobody was told about.
         .filter(|_| item.escalated_at_ms.is_none())
         .filter(|escalate| escalation_is_due(item, escalate, now_ms))
         .map(|escalate| escalate.to.clone());
@@ -2718,19 +2314,14 @@ fn escalation_is_due(
     let by_age = escalate.or_unresolved_minutes.is_some_and(|minutes| {
         item.is_unread() && now_ms.saturating_sub(item.created_at_ms) >= minutes * 60_000
     });
-    // A rule that names neither condition is asking to hand off immediately.
-    // That is a legitimate thing to want (it is the old always-on alert
-    // delivery), so it must not silently never fire.
+    // a rule naming neither condition asks to hand off immediately (the old always-on alert delivery), so it must not silently never fire.
     if escalate.after_repeats.is_none() && escalate.or_unresolved_minutes.is_none() {
         return true;
     }
     by_repeats || by_age
 }
 
-/// Items whose time-based escalation has come due since they were posted. The
-/// repeat-based condition is answered at post time because a repeat IS a write;
-/// "nobody has looked at this in twenty minutes" only becomes true while
-/// nothing is happening, so something has to come back and ask.
+/// items whose time-based escalation came due: the repeat condition is answered at post time because a repeat is a write, but "nobody has looked in twenty minutes" becomes true while nothing happens, so something must come back and ask.
 pub fn due_escalations_for(items: &[InboxItem], now_ms: u64) -> Vec<(InboxItem, String)> {
     let Ok(config) = crate::config::Config::load() else {
         return Vec::new();
@@ -2745,31 +2336,15 @@ pub fn due_escalations_for(items: &[InboxItem], now_ms: u64) -> Vec<(InboxItem, 
         .collect()
 }
 
-/// Hand one item to an agent, and record that it happened so it happens once.
-///
-/// This is the ONLY path from the inbox to an agent. `tm app alert` used to do this
-/// unconditionally and the supervisor hand-rolled its own copy of the routing;
-/// both now come through here, so "who owns this lane" has one implementation
-/// and escalating is a decision the reader's policy makes.
+/// hand one item to an agent and record it so it happens once. the only path from the inbox to an agent: "who owns this lane" has one implementation and escalating is the reader's policy decision.
 pub fn escalate(item: &InboxItem, target: &str) -> Result<Option<String>> {
-    // Claim the item BEFORE delivering, and treat a failed claim as fatal.
-    //
-    // Two callers reach the same item at the same moment in normal operation:
-    // the alert handler decides on a repeat while the reconcile loop decides on
-    // the age condition. A marker written after delivery lets both send, and a
-    // marker whose write error is swallowed lets a rule fire on every repeat
-    // from now on. Both are the spam this feature exists to end.
+    // claim the item before delivering and treat a failed claim as fatal: the alert handler (on a repeat) and the reconcile loop (on age) can reach one item at once, a marker written after delivery lets both send, and a swallowed marker error lets a rule fire on every repeat.
     let mut already = false;
     mutate(&item.item_id, |stored| {
-        // The CLAIM is what makes a rule fire once, so a failed hand-off is
-        // still claimed and this path will not retry it against a target that
-        // is probably gone. `escalated_ok` is what a later pass reads to find
-        // an item nobody was actually told about.
         already = stored.escalated_at_ms.is_some();
         if !already {
             stored.escalated_at_ms = Some(crate::session::now_ms());
             stored.escalated_kind = Some(EscalationKind::ManagerSend);
-            // In flight. Nothing may read this as delivered until it is.
             stored.escalated_ok = None;
         }
     })
@@ -2778,19 +2353,12 @@ pub fn escalate(item: &InboxItem, target: &str) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    // Bracket the delivery so BOTH outcomes are recorded. An error returned
-    // from here used to leave the claim standing with no receipt, so an item
-    // whose send failed — a wedged daemon, an agent that had already exited —
-    // read as escalated forever and no later pass would pick it up.
+    // bracket the delivery so both outcomes are recorded: a failed send (wedged daemon, exited agent) would otherwise read as escalated forever.
     let delivered = (|| -> Result<String> {
         let client = crate::commands::federated::DaemonClient::load()
             .context("load daemon client to escalate an inbox item")?;
 
-        // `lane_manager` is the only target the daemon resolves; anything else is
-        // taken as an explicit session id the user named in their own config.
         let session_id = if target == "lane_manager" {
-            // scope names are sanitized to `[A-Za-z0-9._-]` where they are derived,
-            // so the lane needs no query escaping here.
             client
                 .get_json::<crate::commands::alert::AlertRoute>(&format!(
                     "/api/alerts/route?project={}",
@@ -2832,8 +2400,6 @@ pub fn escalate(item: &InboxItem, target: &str) -> Result<Option<String>> {
             Ok(Some(session_id))
         }
         Err(error) => {
-            // Best effort: if this write fails too the store is unreachable and
-            // the original error is the one worth reporting.
             let _ = mutate(&item.item_id, |stored| stored.escalated_ok = Some(false));
             Err(error)
         }
@@ -2990,8 +2556,6 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        // a crash after the outbox write but before the cursor re-offers the
-        // same identity, so it cannot reopen a read item.
         fs::remove_file(&storage.cursor).unwrap();
         write_json_atomic(&storage.request, &requests).unwrap();
         assert_eq!(deliver(origin.path(), &rows, false).len(), 2);
@@ -3038,8 +2602,6 @@ pub(crate) mod tests {
             let partial = items_dir.join("partial.json");
             fs::write(&partial, b"{").unwrap();
             assert_eq!(load_items_in(&items_dir).len(), 1);
-            // repairing contents in place does not move the directory generation.
-            // a partial read must never be memoized as a complete snapshot.
             let mut recovered = question;
             recovered.item_id = "partial".to_string();
             fs::write(&partial, serde_json::to_vec(&recovered).unwrap()).unwrap();
@@ -3062,7 +2624,6 @@ pub(crate) mod tests {
 
             let mut legacy_share = item(InboxKind::Share, "legacy share", "s-legacy");
             legacy_share.payload.share_id = Some("share-legacy".into());
-            // no auto_open key: the app defaults it to true, so it is armed.
             let legacy_share = post_in(root.path(), legacy_share, 500).unwrap();
             backdate_created_in(root.path(), &legacy_share.item_id, day_ago - 1);
 
@@ -3100,9 +2661,6 @@ pub(crate) mod tests {
         }
 
         {
-            // a `tm session inbox ask --no-wait` row keeps its priority and retention even
-            // though no caller is parked on it. only an explicit answer settles
-            // the decision, so the cap must yield instead of deleting it.
             let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
             let root = tempfile::tempdir().unwrap();
             let mut no_wait = item(InboxKind::Question, "create and store keys?", "creds");
@@ -3153,9 +2711,6 @@ pub(crate) mod tests {
         }
 
         {
-            // The reader's answered row is ordinary cap fodder, but the decision
-            // is not: after eviction deletes the answered row, a stale origin
-            // retry must come back settled, never as a new pending decision.
             let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
             let root = tempfile::tempdir().unwrap();
             let question = InboxItem {
@@ -3211,7 +2766,6 @@ pub(crate) mod tests {
                 "stale replay preserves settlement while the row exists"
             );
 
-            // Cap pressure evicts the answered row like any other settled row.
             let filler = post_in(
                 root.path(),
                 item(InboxKind::Update, "replay finished", "soot"),
@@ -3228,8 +2782,6 @@ pub(crate) mod tests {
                 "the fresh row survives"
             );
 
-            // The stale retry after eviction: settled, not pending, and stored
-            // nowhere as a new decision.
             let revived = accept_federated_in(root.path(), question.clone(), 1).unwrap();
             assert_eq!(
                 revived.answer.as_deref(),
@@ -3355,9 +2907,6 @@ pub(crate) mod tests {
         }
 
         {
-            // The reader's answer to a remote-origin question travels the
-            // federation answer queue back to the origin; delivering here would
-            // land in whatever local session happens to share the id.
             let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
             write_answer_test_session("ask-sess-shared-1", "ask-scope-shared");
             let root = tempfile::tempdir().unwrap();
@@ -3414,9 +2963,6 @@ pub(crate) mod tests {
         }
 
         {
-            // t-mv258313-1c1e0 RED: a no-wait ask has no blocking reader, so the
-            // canonical record_answer must durably queue exactly one human answer
-            // message to the asking session, keyed by item id.
             let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
             write_answer_test_session("ask-sess-red-1", "ask-scope-red");
             let root = tempfile::tempdir().unwrap();
@@ -3451,10 +2997,6 @@ pub(crate) mod tests {
         }
 
         {
-            // Duplicate phone presses and federation replays of the same answer
-            // dedupe through the item-id key, including after the wrapper has
-            // consumed the first message. A different retried answer refuses: the
-            // durable message already carries the first answer's words.
             let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
             write_answer_test_session("ask-sess-dedupe-1", "ask-scope-dedupe");
             let root = tempfile::tempdir().unwrap();
@@ -3466,7 +3008,6 @@ pub(crate) mod tests {
             .unwrap();
             record_answer_in(root.path(), &item.item_id, "Create and store keys").unwrap();
 
-            // A duplicate press of the same answer: no second copy.
             let again =
                 record_answer_in(root.path(), &item.item_id, "Create and store keys").unwrap();
             assert_eq!(again.answer.as_deref(), Some("Create and store keys"));
@@ -3478,7 +3019,6 @@ pub(crate) mod tests {
                 "a duplicate press must not enqueue another copy"
             );
 
-            // The wrapper consumes the first message; a replay still lands once.
             let dir = answer_test_mailbox_dir("ask-scope-dedupe", "ask-sess-dedupe-1");
             std::fs::create_dir_all(dir.join("consumed")).expect("consumed dir");
             std::fs::rename(
@@ -3505,7 +3045,6 @@ pub(crate) mod tests {
                 Some(format!("inbox-answer:{}", item.item_id).as_str())
             );
 
-            // A different answer against the settled decision is a real conflict.
             let conflict = record_answer_in(root.path(), &item.item_id, "I will provide keys");
             assert!(
                 conflict.is_err(),
@@ -3527,12 +3066,6 @@ pub(crate) mod tests {
         }
 
         {
-            // Remote execution-target flow (e.g. session owned by a Mac posting
-            // a --no-wait share question from a remote Linux host):
-            // 1) On the remote shell host without the session record, recording the
-            //    answer succeeds instead of failing ENOENT.
-            // 2) On the session's owning host without the inbox item row, federated
-            //    delivery carrying session_id writes directly to the session mailbox.
             let (_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
             let remote_exec_root = tempfile::tempdir().unwrap();
             let item = post_in(
@@ -3567,14 +3100,9 @@ pub(crate) mod tests {
     }
 
     fn answer_in(root: &Path, item_id: &str, answer: &str) {
-        // Through the real settlement path, so the settled-answers record
-        // exists exactly as production writes it.
         record_answer_in(root, item_id, answer).unwrap();
     }
 
-    /// A synthetic local session behind an isolated home, so the mailbox the
-    /// answer must reach resolves exactly as production resolves it: scope
-    /// from the canonical session record, never a cwd guess.
     fn write_answer_test_session(id: &str, scope: &str) {
         let record: crate::session::SessionRecord = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -3595,8 +3123,6 @@ pub(crate) mod tests {
         crate::session::write_record(&record).expect("persist test session record");
     }
 
-    /// A no-wait ask as `run_ask` posts it: options for the human, nobody
-    /// parked on the row.
     fn no_wait_question(session_id: &str, title: &str) -> NewInboxItem {
         NewInboxItem {
             kind: Some(InboxKind::Question),
@@ -3616,8 +3142,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The mailbox recipient dir for a test session, so a test can simulate
-    /// the wrapper consuming the answer or the disk refusing the write.
     fn answer_test_mailbox_dir(scope: &str, session_id: &str) -> std::path::PathBuf {
         crate::paths::scope_dir(scope)
             .expect("scope dir")

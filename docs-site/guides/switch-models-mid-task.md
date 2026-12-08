@@ -29,22 +29,23 @@ Team Machine finds the earlier Claude thread in the session's succession chain, 
 
 ## Move a live session to another machine
 
-To move an idle, detached session to another paired machine:
+Move an idle, detached session to another paired machine (or move an entire lead-and-worker tree with `--tree`):
 
 ```sh
 tm session respawn <session> --resume --machine desk
 tm session respawn <session> --resume --machine desk --tree   # move its child workers too
 ```
 
-The session keeps its ID and parent. If the target machine has the same account and provider version, the next turn can reuse the provider's prompt cache.
+The move recreates the session's managed Git worktree on the destination from its branch and commit, transfers staged, unstaged and untracked files, and keeps the session's ID, parent, logs and mailbox. When the target machine has the same account and provider version, the next turn reuses the provider's warm prompt cache instead of paying for a cold start.
 
 ## Keep the agent here, run shell commands elsewhere
 
-To get faster compiles or Linux tooling without moving the session, give it a remote execution target instead:
+To get faster compiles or Linux tooling without moving the session, bind a remote execution target instead:
 
 ```sh
 tm run --group lg --execution-target linux-builder --prompt "Profile the sync writer"
 tm session shell linux-builder    # switch an already-running session's shell target
+tm session shell local            # switch shell execution back to this machine
 ```
 
-The session's shell commands run on the remote builder while the chat stays where you launched it.
+The agent, its provider login and its file tools stay on your launch machine, while every shell command runs on the remote builder against a live-synced worktree.

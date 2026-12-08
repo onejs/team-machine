@@ -1,14 +1,5 @@
-//! `tm session respawn <session> --resume --cwd <tree>`: continue an idle detached
-//! session's own native thread from another, already prepared, managed
-//! worktree on the same machine.
-//!
-//! Relocation reuses native-resume respawn, so the Team Machine id, native id,
-//! slug, parent, children, account, runner options and group carry over exactly
-//! as they do for any resume. All this module adds is the preflight that runs
-//! before anything stops: the target must be an active managed tree of the same
-//! repository, the session must have nothing in flight, and the thread must
-//! be present to carry. It copies no repository and creates no tree, and the
-//! source tree stays on disk for its ordinary lifetime rules.
+//! `tm session respawn <session> --resume --cwd <tree>`: continue an idle detached session's native thread from another prepared managed worktree on the same machine.
+//! reuses native-resume respawn; this module only adds the preflight before anything stops: same repository, nothing in flight, thread present.
 
 use std::path::{Path, PathBuf};
 
@@ -17,20 +8,13 @@ use anyhow::{Context, Result, bail};
 use crate::commands::respawn::RespawnDaemonRequest;
 use crate::session::SessionRecord;
 
-/// A path with repeated separators, trailing separators and `.` folded away,
-/// without touching the filesystem: the recorded source may be on an
-/// unavailable volume, so equivalent spellings of it have to compare equal by
-/// text alone. `..` is kept, since folding it across a symlink names a
-/// different directory; such a path never matches a ledger path.
+/// folds repeated separators, trailing separators and `.` by text alone: the recorded source may be on an unavailable volume. `..` is kept, since folding it across a symlink names a different directory.
 fn lexical_path(path: &Path) -> std::path::PathBuf {
     path.components()
         .filter(|component| *component != std::path::Component::CurDir)
         .collect()
 }
 
-/// The canonical target tree for a relocating request, or `None` when the
-/// request keeps the session where it is. Fails, without side effects, when
-/// the session cannot move or the target cannot receive it.
 pub(crate) fn preflight(
     record: &SessionRecord,
     request: &RespawnDaemonRequest,
@@ -45,8 +29,6 @@ pub(crate) fn preflight(
     if !request.resume {
         bail!("--cwd continues the session's native thread; add --resume");
     }
-    // the session keeps its recorded runner, account and options: a relocation
-    // changes where it works and nothing else.
     if request.agent.is_some()
         || request.runner.is_some()
         || request.group.is_some()
@@ -85,11 +67,7 @@ pub(crate) fn preflight(
         );
     }
     if crate::session::is_record_live(record) {
-        // an idle record is not a stable gate: mail, a send, or a wake can
-        // start the next turn in the milliseconds between observing idle and
-        // reaching the daemon (s181520 lost a 231ms window to a disk-status
-        // send). --stop-first skips the race by stopping the session first,
-        // through the same teardown a plain resume uses.
+        // an idle record is not a stable gate: mail, a send or a wake can start the next turn before the request reaches the daemon. --stop-first avoids the race by stopping first.
         if record.state != crate::state::State::Idle && !request.stop_first {
             bail!(
                 "session `{id}` is {}; relocate it once it is idle, or pass --stop-first to stop it and relocate now",
@@ -109,12 +87,7 @@ pub(crate) fn preflight(
     let target = std::fs::canonicalize(target)
         .with_context(|| format!("target workspace {requested} does not exist"))?;
     crate::worktree_lifecycle::active_managed_root(&target)?;
-    // the same repository. the target repository's own managed ledger is read
-    // first, as plain records: a source it lists by its recorded path is proven
-    // to belong to this repository, and that path is then never touched (it may
-    // be on an unavailable volume, and even a failed canonicalize reaches it).
-    // only a source the ledger does not list is read from disk, and compared by
-    // root commit.
+    // the target repository's managed ledger is read first as plain records: a source it lists is proven to belong, and its path is never touched (it may be on an unavailable volume). only unlisted sources are read from disk and compared by root commit.
     let machine = crate::machine::this_machine_id();
     let project = crate::projects::ProjectRecord::derive(&target, machine.as_deref());
     let project_id = project.project_id.clone();
@@ -136,9 +109,7 @@ pub(crate) fn preflight(
     } else if !Path::new(&record.cwd).exists()
         && record.project_id.as_deref() == Some(project_id.as_str())
     {
-        // the workspace is gone (an unplugged volume). the recorded project id
-        // keys on the repository's root commit, so a matching id proves the
-        // same repository without reading the old path.
+        // workspace gone (unplugged volume): the project id keys on the root commit, so a match proves the same repository without reading the old path.
     } else {
         let source = std::fs::canonicalize(&record.cwd).with_context(|| {
             format!(
@@ -150,10 +121,7 @@ pub(crate) fn preflight(
         if target == source {
             bail!("session `{id}` already runs in {}", target.display());
         }
-        // the target is a tree root, so a source inside a repository has to be
-        // one too or its position inside the repository would be lost. a
-        // workspace outside any repository (a scratch folder) has no such
-        // position, so it moves into any managed tree.
+        // the target is a tree root, so a source inside a repository must be one too or its position is lost. a workspace outside any repository moves into any managed tree.
         if crate::git::toplevel(&source).is_some() {
             let identity = |path: &Path| {
                 crate::git::toplevel(path)

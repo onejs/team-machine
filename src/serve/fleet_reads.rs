@@ -1,7 +1,5 @@
 use super::*;
 
-// --- GET /api/machines -----------------------------------------------------
-
 #[derive(Clone, Serialize, utoipa::ToSchema)]
 pub(crate) struct MachineInfo {
     pub(crate) machine_id: String,
@@ -37,7 +35,6 @@ pub(super) struct FleetSnapshotQuery {
     pub(super) ended: bool,
     #[serde(default)]
     pub(super) recent_exited: usize,
-    /// See `SessionsQuery::recent_exited_since_ms`.
     #[serde(default)]
     pub(super) recent_exited_since_ms: Option<u64>,
     #[serde(default)]
@@ -135,8 +132,7 @@ pub(super) fn projected_session_record(mut row: Json) -> Result<SessionRecord, A
     for path in ["socket_path", "pty_log_path", "events_path", "summary_path"] {
         object.insert(path.to_string(), Json::String(String::new()));
     }
-    // a cloud row its owner published before roster_hidden existed holds
-    // null (or lacks the column): the flag is unknown, not visible
+    // a row published before roster_hidden existed holds null or lacks the column: the flag is unknown, not visible.
     if object.get("roster_hidden").is_none_or(Json::is_null) {
         object.insert("roster_hidden".to_string(), Json::Null);
     }
@@ -183,7 +179,6 @@ pub(super) fn projected_session_record(mut row: Json) -> Result<SessionRecord, A
 
 fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineLoad> {
     let row = row?.as_object()?;
-    // a row without the load and core count has no sample to project.
     let load_1m = row.get("load_1m").and_then(Json::as_f64)?;
     let cores = row
         .get("cores")
@@ -224,8 +219,7 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
         .get("sampled_at_ms")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)));
 
-    // the row carries only the quantized 1m load, so the 5m and 15m averages
-    // repeat it rather than invent a trend.
+    // the row carries only the quantized 1m load, so 5m and 15m repeat it rather than invent a trend.
     Some(crate::machine::MachineLoad {
         operating_system: None,
         os_version: None,
@@ -249,22 +243,18 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
             .and_then(|storage| storage.get("volumes"))
             .filter(|value| !value.is_null())
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
-        // placement reads peers over federation; the row carries no count.
         stalled_volumes: Vec::new(),
         io_stalled_processes: None,
         live_sessions,
         live_remote_sessions: None,
         simulator_claims: None,
-        // the zero machine row carries no activity count; placement reads
-        // peers over federation, never from this projection.
         active_sessions: None,
         active_remote_sessions: None,
         remote_sessions_by_host: None,
         sampled_at_ms,
         heavy_command_refusals: None,
         windows,
-        // the zero row carries no route report; a cloud-projected machine's
-        // routes are unknown, never lost.
+        // a cloud-projected machine's routes are unknown, never lost.
         routes: None,
     })
 }
@@ -297,7 +287,6 @@ pub(super) fn projected_machine_info(
         } else {
             "peer"
         },
-        // cloud rows predate placement reporting; none keeps them covered.
         placement: None,
         projection_state: Some(completeness.state),
         context_status: row
@@ -337,11 +326,7 @@ pub(super) async fn cloud_fleet_snapshot(
         })
         .await?;
 
-    // this machine's rows get the same per-machine bound the peers' rows above
-    // get: every live session plus the newest ended ones. an unbounded ended
-    // read enriched every archive on the machine (65k on the hub, 55 CPU
-    // seconds per snapshot); one machine's full history is
-    // `machine_sessions_handler`, which still reads it all.
+    // same per-machine bound as the peers' rows: every live session plus the newest ended ones; an unbounded ended read enriched every archive on the machine. `machine_sessions_handler` still reads the full history.
     let (recent_exited, recent_exited_since_ms) = if query.ended {
         (crate::fleet::MAX_SESSIONS_PER_MACHINE, None)
     } else {
@@ -420,9 +405,7 @@ pub(super) async fn cloud_fleet_snapshot(
     };
 
     if let Some(selected) = selected_machine_id {
-        // health describes the requested scope, just like the rows below.
-        // self was read from the authoritative local store above, so its
-        // cloud writer lease cannot make this local listing incomplete.
+        // self was read from the authoritative local store, so its cloud writer lease cannot make this local listing incomplete.
         snapshot
             .machines
             .retain(|machine| machine.completeness.machine_id == selected);
@@ -453,8 +436,6 @@ pub(super) async fn cloud_fleet_snapshot(
             worktrees.extend(machine.worktrees.clone());
         }
         for projected in &machine.sessions {
-            // a single undecodable row (unknown enum variant, schema drift)
-            // must never take the whole fleet list away from every reader.
             let record = match projected_session_record(projected.row.clone()) {
                 Ok(record) => record,
                 Err(error) => {
@@ -705,15 +686,7 @@ async fn cloud_projected_machines(state: &AppState) -> Result<Vec<MachineInfo>, 
         .await
         .map_err(|error| ApiError::internal(format!("context status join: {error}")))?
         .map_err(ApiError::from)?;
-    // This daemon's own state — itself, plus (on a coordinator) every peer
-    // holding a live authenticated federation connection right now. That is
-    // strictly better evidence of liveness than the cloud projection, which
-    // describes REPLICATION completeness, not whether a machine is up. Keeping
-    // it is what stops a stopped cloud writer from reporting a fully connected
-    // fleet as `online=false last_seen=0`: `projection_state=missing` means
-    // "the projection has no row", and rendering that as "the machine is down"
-    // turned "I could not ask the cloud" into "they are all down", which also
-    // made `tm machine network update` refuse with "no online peers connected".
+    // this daemon's own state (itself, plus live federation peers on a coordinator) is better liveness evidence than the cloud projection, which describes replication completeness. without it a stopped cloud writer reported a connected fleet as `online=false`.
     let mut direct = build_machines(state).await;
     let local_index = direct
         .iter()
@@ -727,14 +700,7 @@ async fn cloud_projected_machines(state: &AppState) -> Result<Vec<MachineInfo>, 
     ))
 }
 
-/// Fold the cloud projection over what this daemon already knows first-hand.
-///
-/// `direct` carries the machines this daemon can speak for without asking
-/// anyone: itself, plus (on a coordinator) every peer holding a live
-/// authenticated federation connection. Its liveness wins over the
-/// projection's, which reports REPLICATION completeness rather than whether a
-/// machine is up. `projection_state` still reports the projection's own view,
-/// so a degraded read stays visible without being mistaken for a dead fleet.
+/// `direct` is what this daemon can speak for without asking anyone; its liveness wins over the projection's, while `projection_state` still reports the projection's own view.
 pub(super) fn merge_projected_machines(
     projected: Vec<crate::fleet::ProjectedMachine>,
     mut direct: Vec<MachineInfo>,
@@ -753,10 +719,7 @@ pub(super) fn merge_projected_machines(
                 self_machine_id,
             ),
         };
-        // Context health for a PEER only ever travels in its projection row —
-        // the peer table carries liveness, not context. Keep the row's copy so
-        // preferring direct liveness does not blank `[CTX:...]` for a peer that
-        // is both connected and projected.
+        // a peer's context health only travels in its projection row; keep it so direct liveness does not blank `[CTX:...]`.
         if info.context_status.is_none() {
             info.context_status = projected
                 .machine
@@ -771,8 +734,6 @@ pub(super) fn merge_projected_machines(
         info.projection_state = Some(projected.completeness.state);
         machines.push(info);
     }
-    // Directly-known machines the projection never listed still belong in the
-    // fleet view, carrying their real liveness rather than being dropped.
     for mut known in direct {
         known.projection_state = Some(crate::fleet::ProjectionState::Missing);
         machines.push(known);
@@ -832,10 +793,7 @@ pub(super) async fn cloud_machine_projection(
 }
 
 pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
-    // resolve every record's placement class from the same engine snapshot so
-    // readers (notably the phone probe, which skips excluded machines that
-    // host nothing) agree with the scheduler on what "excluded" means. an
-    // unreadable engine resolves nothing and every record stays covered.
+    // resolve every record's placement class from one engine snapshot so readers agree with the scheduler on "excluded"; an unreadable engine leaves every record covered.
     let engine = crate::config_engine::runtime_global_engine().ok();
     let placement_for = |machine_id: &str, label: &str| {
         engine
@@ -890,11 +848,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
                 launch_admission: None,
             });
         }
-        // A dropped link deregisters the peer, but its rows must stay: Zero
-        // prunes every machine outside this set (and their sessions with it),
-        // so omitting a flap-down peer erased whole lanes from the phone.
-        // Paired-but-unconnected peers report offline from the pairing record
-        // until they reconnect or are unpaired (which prunes them for real).
+        // a dropped link deregisters the peer but its rows must stay: Zero prunes every machine outside this set. paired-but-unconnected peers report offline until reconnect or unpair.
         let connected: std::collections::HashSet<String> = peers.keys().cloned().collect();
         drop(peers);
         let paired = tokio::task::spawn_blocking(crate::federation::PeerRecord::load_all)
@@ -909,7 +863,6 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
                 continue;
             }
             let placement = placement_for(&record.machine_id, &record.label);
-            // the link's drop is when this daemon last saw the peer.
             let last_seen_ms = state
                 .peer_drops
                 .lock()
@@ -952,9 +905,7 @@ pub(crate) async fn current_machine_load(state: &AppState) -> Option<crate::mach
             async move { read.await.ok().flatten() }
         })
         .await?;
-    // window transitions rewrite windows/state.json atomically; refresh only
-    // the cheap window summary so pooled placement sees a release at once
-    // without re-sampling CPU/disk/sessions on every poll.
+    // refresh only the cheap window summary so pooled placement sees a release at once.
     let stamp = crate::windows::current_state_stamp();
     if stamp != sampled_stamp {
         let fresh = current_local_windows(state, stamp).await;
@@ -1023,7 +974,6 @@ fn sample_local_windows(
         windows_config.narrow_grants_per_slot,
         paused_jobs,
     );
-    // placement and the gate both lend reservations with recent idle evidence.
     let now_ms = events::now_ms();
     let lent = windows.lent_to_heavy(
         now_ms,
@@ -1063,8 +1013,6 @@ pub(super) fn sample_machine_load_for(
 ) -> Option<crate::machine::MachineLoad> {
     let refusals = paths::read_heavy_refusals();
     let refusal_count = (refusals > 0).then_some(refusals);
-    // placement tests steer ranking with a fixed load; debug builds only, and
-    // only under a disposable state home.
     #[cfg(debug_assertions)]
     if let (Some(home), Ok(raw)) = (
         std::env::var_os("TM_HOME"),
@@ -1087,7 +1035,6 @@ pub(super) fn sample_machine_load_for(
     load.stalled_volumes = crate::storage_admission::read(&policy);
     crate::storage_admission::apply_fallback(&mut policy, &load.stalled_volumes).ok()?;
     if load.stalled_volumes.is_empty() || policy.storage_fallback_root.is_some() {
-        // a missing configured volume cannot admit work using home's capacity.
         let work_volume = crate::windows::job_volume(&policy).ok()?;
         load.disk_free_bytes = Some(crate::machine::disk_free_bytes_at(&work_volume)?);
         load.work_disk_is_home = std::env::var_os("HOME")
@@ -1098,12 +1045,8 @@ pub(super) fn sample_machine_load_for(
         load.disk_free_bytes = None;
         load.work_disk_is_home = None;
     }
-    // every load reader uses current owner records, including starts hydrating
-    // their checkout and exits that precede the next fanout reconciliation.
     let active_window_ms = engine.placement.active_window_ms;
-    // an unreadable owner directory (a record mid-rewrite on a busy host)
-    // leaves the session counts unknown; it never drops the whole sample, since
-    // a machine with no sample is refused as capacity.
+    // an unreadable owner directory leaves session counts unknown; it never drops the sample, since a machine with no sample is refused as capacity.
     let counts = session::list_stored_live_records(ScopeFilter {
         scope: None,
         all_scopes: true,
@@ -1152,8 +1095,7 @@ pub(super) fn sample_machine_load_for(
     load.windows = crate::windows::load_snapshot(&policy, &engine.windows)
         .ok()
         .and_then(|windows| sample_local_windows(windows, &policy, &engine.windows));
-    // Fake-load hook: debug builds only, so no production code path can fake
-    // load samples. The endpoint writer additionally requires an isolated daemon.
+    // debug builds only, so no production path can fake load; the endpoint writer also requires an isolated daemon.
     #[cfg(debug_assertions)]
     if let Some(mock_idle) = _mock_cpu_idle {
         load.cpu_idle_percent = Some(mock_idle);
@@ -1226,15 +1168,7 @@ pub(super) async fn machines_handler(
     Ok(axum::Json(observed_machines(&state).await?).into_response())
 }
 
-/// The machine list placement ranks. A launch that names its machine is a
-/// requirement, and a peer whose link closed in the last minute is
-/// reconnecting (its own daemon restarting for a deploy, a stalled write torn
-/// down), not gone: t-mvgnqr3o-1zvp0 refused `--machine primary-64` as offline in
-/// the 2s between its deploy restart and its second reconnect, and an
-/// immediate retry launched. So an explicit machine inside that window gets
-/// [`PEER_RECONNECT_GRACE`] to register before it is called offline, the same
-/// grace commands to a session on a reconnecting peer already take. A
-/// machine gone longer, or never connected, is refused at once.
+/// a launch naming its machine is a requirement, and a peer whose link closed in the last minute is reconnecting (for example a deploy restart), not gone. an explicit machine gets [`PEER_RECONNECT_GRACE`] to register before it is called offline; a machine gone longer, or never connected, is refused at once.
 async fn build_machines_awaiting_reconnect(
     state: &AppState,
     explicit: Option<&str>,
@@ -1250,8 +1184,6 @@ async fn build_machines_awaiting_reconnect(
         };
         match explicit_peer_verdict(state, &machines, explicit).await {
             ExplicitPeerVerdict::Settled => return machines,
-            // a registration landed after the snapshot read this peer: the
-            // snapshot is the stale side, so read it again.
             ExplicitPeerVerdict::Rebuild => {}
             ExplicitPeerVerdict::Reconnecting => {
                 if tokio::time::Instant::now() >= deadline {
@@ -1265,19 +1197,12 @@ async fn build_machines_awaiting_reconnect(
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ExplicitPeerVerdict {
-    /// the snapshot's row for the named machine stands.
     Settled,
-    /// the named peer is live now although the snapshot shows it offline.
     Rebuild,
-    /// the named peer's link closed recently and has not registered again.
     Reconnecting,
 }
 
-/// Judge the named machine's offline row against the registry as it is now,
-/// never against the snapshot alone: `build_machines` releases the peer lock
-/// before it awaits the paired records, so a peer can register while the
-/// snapshot is still being built. A connected peer that went silent is not
-/// reconnecting; only a deregistered link, closed recently, is.
+/// judge against the registry as it is now, not the snapshot: `build_machines` releases the peer lock before awaiting paired records, so a peer can register mid-build. a connected peer that went silent is not reconnecting; only a deregistered link closed recently is.
 pub(super) async fn explicit_peer_verdict(
     state: &AppState,
     machines: &[MachineInfo],
@@ -1312,9 +1237,6 @@ pub(super) fn peer_link_dropped_recently(state: &AppState, machine_id: &str) -> 
     })
 }
 
-/// Return checkout and runner eligibility from the cached inventory, ranked
-/// with the current engine placement policy. The target remains
-/// the authority at launch time; this is a measured, explainable decision.
 pub(super) async fn placement_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1326,9 +1248,7 @@ pub(super) async fn placement_handler(
             message: "fleet placement requires the coordinator's live machine and checkout inventory; a participant cannot rank local pairing records".into(),
         });
     }
-    // Project inventory stores canonical Git paths. Normalize an existing
-    // caller path for comparison (macOS /tmp -> /private/tmp) while the spawn
-    // request keeps the caller's original cwd for the target to validate.
+    // inventory stores canonical Git paths; normalize for comparison (macOS /tmp -> /private/tmp) while the request keeps the caller's cwd.
     if let Ok(canonical) = std::fs::canonicalize(&request.cwd) {
         request.cwd = canonical.to_string_lossy().into_owned();
     }
@@ -1353,10 +1273,7 @@ pub(super) async fn placement_handler(
         observation
     };
     let local_machine_id = state.machine.id().to_string();
-    // the local rows come from the same background-built snapshot peers
-    // answer from. rebuilding them here ran a git process per project and a
-    // config resolution per checkout on every launch, which stalled `tm run`
-    // for seconds to minutes on a loaded host.
+    // local rows come from the background-built snapshot peers answer from; rebuilding here ran git per project and stalled `tm run` on a loaded host.
     let (local_projects, local_worktrees, local_catalogs, local_catalog_error) =
         tokio::task::spawn_blocking({
             let machine_id = local_machine_id.clone();
@@ -1377,8 +1294,6 @@ pub(super) async fn placement_handler(
                             Some(format!("local inventory: {error:#}")),
                         ),
                     };
-                // an unreadable checkout is not a placement target; the plain
-                // request cwd pushed below keeps its own contract.
                 worktrees.retain(|worktree| {
                     !projects.iter().any(|project| {
                         project.is_unreadable_checkout()
@@ -1433,8 +1348,6 @@ pub(super) async fn placement_handler(
                         .filter(|project| !project.is_unreadable_checkout())
                         .cloned()
                         .collect::<Vec<_>>();
-                    // drop only the trees of the unreadable rows; trees of other
-                    // projects, including ones this inventory has no row for, stay.
                     peer_worktrees = inventory
                         .worktrees
                         .iter()
@@ -1466,10 +1379,7 @@ pub(super) async fn placement_handler(
                     };
                 };
             let requested_cwd = std::path::Path::new(&request.cwd);
-            // The caller cwd lives on another machine's disk, so with a
-            // project identity the same-project checkout is found by root
-            // commit (never by path prefix); without one, keep the legacy
-            // literal-path match for older callers and non-repo cwds.
+            // the caller cwd lives on another machine, so with a project identity the checkout is found by root commit, never by path prefix; without one, keep the literal-path match.
             let mapped = request
                 .project
                 .as_ref()
@@ -1596,8 +1506,6 @@ pub(super) async fn placement_ranking_handler(
         .map_err(ApiError::not_found)
 }
 
-/// Start a background fetch of the coordinator's ranking once the last attempt
-/// is older than [`COORDINATOR_PLACEMENT_TTL`]; the tick never waits on it.
 async fn refresh_coordinator_placement(state: &AppState) {
     if !state.participant {
         return;
@@ -1801,8 +1709,6 @@ pub(super) async fn update_cached_placement_ranking(state: &AppState) {
             projects: candidate_projects,
         });
     }
-    // a participant knows only itself; peers come from the coordinator's view,
-    // while the fresh rows above replace the coordinator's copies of them.
     if let Some(ranking) = state
         .coordinator_placement
         .read()
@@ -1876,9 +1782,7 @@ pub(super) async fn load_status_handler(
     Ok(axum::Json(state.load_governor.status(&state).await))
 }
 
-// Fake-load hook for isolated governor integration tests. Compiled out of
-// release builds entirely; the handler additionally refuses non-isolated
-// daemons, so a debug binary can never fake load on live state either.
+// isolated governor tests only; compiled out of release, and the handler refuses non-isolated daemons.
 #[cfg(debug_assertions)]
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct MockLoadBody {
@@ -2127,33 +2031,18 @@ pub(super) async fn fleet_waits_open(
     }
 }
 
-/// Which machine owns `session_id` for wait-store coverage, and whether this
-/// answer consulted its store. A wait is armed where its command runs, which
-/// is the owner's machine in every flow except an explicit cross-machine
-/// `--session` arm, so `open: false` proves nothing when the owner's store
-/// went unconsulted — an offline or unknown owner must read as unanswered,
-/// never as proven none (t-mv0gbuf5-1vq30: reply watchers woke managers for
-/// children whose waits lived on an unreachable owner).
-///
-/// Coverage first consults live evidence (a move record, this daemon's own
-/// registry, a peer mirror — a retained mirror from a dropped link still
-/// names the owner) and falls back to the id prefix compact ids mint from.
-/// `owner` is the owning machine id, or null when nothing names one;
-/// `owner_covered` is true only when that store answered.
+/// a wait is armed where its command runs, normally the owner's machine, so `open: false` proves nothing when the owner's store went unconsulted: an offline or unknown owner reads as unanswered, never as none. coverage consults live evidence (move record, own registry, peer mirror) and falls back to the id prefix.
 async fn waits_open_owner_coverage(
     state: &AppState,
     checked: &[String],
     session_id: &str,
 ) -> (Option<String>, bool) {
     let self_id = state.machine.id().to_string();
-    // A `tm session respawn --resume --machine` import keeps its original id; the move record is
-    // the proof of who owns it now, ahead of every naming signal.
     if let Some(owner) = crate::session_move::moved_owner(session_id) {
         let covered = owner == self_id || checked.iter().any(|machine| machine == &owner);
         return (Some(owner), covered);
     }
-    // This daemon holds the record: its own jobs dir was just probed (a
-    // failed read pins open, never reports none), so the owner is covered.
+    // its own jobs dir was just probed (a failed read pins open), so the owner is covered.
     let owned_locally = {
         let session_id = session_id.to_string();
         tokio::task::spawn_blocking(move || crate::session::load_record(&session_id).is_ok())
@@ -2163,9 +2052,7 @@ async fn waits_open_owner_coverage(
     if owned_locally {
         return (Some(self_id), true);
     }
-    // A mirrored row names its reporting peer as owner. A flap-down peer's
-    // rows stay mirrored after its link deregisters, so this still names an
-    // offline owner — which then correctly reads as uncovered.
+    // a flap-down peer's rows stay mirrored, so this can name an offline owner, which correctly reads as uncovered.
     let peers = state.peers.read().await;
     for peer in peers.values() {
         if peer.sessions.read().await.contains_key(session_id) {
@@ -2174,9 +2061,7 @@ async fn waits_open_owner_coverage(
             return (Some(owner), covered);
         }
     }
-    // Id-prefix fallback for compact ids, which mint from the owner's
-    // machine prefix. A prefix this daemon minted but holds no record for
-    // was still covered: its own (empty) store was consulted.
+    // a prefix this daemon minted but holds no record for was still covered: its own empty store was consulted.
     if let Some(prefix) =
         crate::session_id::parse(session_id).map(|compact| compact.machine_prefix.to_string())
     {
@@ -2191,18 +2076,9 @@ async fn waits_open_owner_coverage(
             }
         }
     }
-    // Nothing names an owner: no store can vouch for this session, so a
-    // `false` open answer carries no proof of none.
     (None, false)
 }
 
-// ===========================================================================
-// projects + local servers (remote.md §4b)
-// ===========================================================================
-
-/// Gather every live session this daemon knows: local (all scopes, not
-/// exited) plus, on a coordinator, each peer's mirrored sessions. The
-/// project inventory and server→project mapping derive from this set.
 pub(super) async fn gather_live_session_records(
     state: &AppState,
 ) -> (Vec<SessionRecord>, Vec<SessionRecord>) {

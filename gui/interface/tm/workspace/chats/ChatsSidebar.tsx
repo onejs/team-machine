@@ -1,6 +1,7 @@
-import { useCallback, useRef, useState } from 'react'
+import { memo, useCallback, useRef, useState } from 'react'
 import { style, useRouter } from 'one'
 import { Android } from 'one/android'
+import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { IS_ANDROID, IS_MACOS } from '~/features/tm/platform'
 import { isLive } from '~/features/tm/sessionView'
 import { useTeamMachineConnection, useTeamMachineSessions } from '~/features/tm/store'
@@ -18,16 +19,26 @@ import { useNeedsAttention } from '../../useNeedsAttention'
 import { MessageSearchResults } from '../../MessageSearchResults'
 import { useWorkspaceWindow } from '~/interface/tm/useWorkspaceWindow'
 import type { MenuAction } from '../../menuActions'
+import { useStableCallback } from '../../useStableCallback'
 import { useSessionMenuActionsBuilder } from '../../SessionMenu'
+import { SIDEBAR_HEADER_BACKGROUND } from '../appearance'
 import { useWorkspaceInsets } from '../insets'
 import type { SectionProps } from '../sections'
 import { openInSideSplit } from '../splitState'
-import { useWorkspaceChat } from './state'
+import { activeChatRouteId, activeChatSelection, setChatScrubbing } from '../workspaceSignals'
 import type { RetroRefreshHandle } from '../../RetroTimelineRefresh'
 
 const chatSearchWrap = style(column, {
   padding: IS_MACOS ? '0 10px 8px' : '0 12px 8px',
   flexShrink: 0,
+})
+const webOverlaySearchWrap = style(chatSearchWrap, {
+  position: 'absolute',
+  left: 0,
+  right: 0,
+  zIndex: 5,
+  backgroundColor: SIDEBAR_HEADER_BACKGROUND,
+  backdropFilter: 'blur(16px)',
 })
 
 // docked cleanly at the foot of the Mac sidebar without live-resize glass refraction overhead
@@ -49,9 +60,6 @@ const macChatSearchBox = style(chatSearchRow, {
   height: MAC_SEARCH_HEIGHT,
   borderRadius: 15,
   backgroundColor: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.07))',
-  borderWidth: 0.5,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.10), rgba(255, 255, 255, 0.10))',
 })
 
 const webChatSearchBox = style(chatSearchRow, {
@@ -83,10 +91,9 @@ const chatSearchInput = style(fill, {
 const chatPane = style(column, fill, { position: 'relative', minHeight: 0 })
 const chatListFrame = style(column, fill, { minHeight: 0, overflow: 'hidden' })
 
-export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
-  const { selectedId, requestedId } = useWorkspaceChat()
+export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
   const { cards, recentlyClosedCards } = useShellOverviewCards()
-  const { wide, nativeSplit, top } = useWorkspaceInsets()
+  const { wide, nativeSplit, top, active: focused = true } = useWorkspaceInsets()
   const retro = useAppSkinId() === 'retro'
   const { reconnect } = useTeamMachineConnection()
   const refreshRef = useRef<RetroRefreshHandle>(null)
@@ -97,8 +104,9 @@ export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
   const searchOnDemand = wide && !nativeSplit && !IS_ANDROID
   const router = useRouter()
   const openWindow = useWorkspaceWindow()
-  const { rows } = useTeamMachineSessions()
-  const { tasks, lanes: slotLanes } = useStaffedLanes(rows)
+  const startupSettled = useMacStartupSettled()
+  const { rows } = useTeamMachineSessions(focused)
+  const { tasks, lanes: slotLanes } = useStaffedLanes(rows, focused && startupSettled)
   const [slotsEditor, setSlotsEditor] = useState<{ laneId: string; seatNumber?: number }>()
   const slotLane = slotsEditor && tasks.find((task) => task.id === slotsEditor.laneId)
   const openSlotsEditor = useCallback((laneId: string, seatNumber?: number) => {
@@ -106,9 +114,8 @@ export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
   }, [])
   const openDetachedChat = useCallback((id: string) => openWindow({ kind: 'chat', id }), [openWindow])
   const live = cards.filter((card) => isLive(card.session)).length
-  const selectedSessionId = (requestedId ?? selectedId) || undefined
   const pointerInListRef = useRef(false)
-  const attention = useNeedsAttention(cards, selectedSessionId, pointerInListRef)
+  const attention = useNeedsAttention(cards, activeChatSelection, pointerInListRef)
   const flushHeldAttention = attention.flushHeld
   const handleListPointerEnter = useCallback(() => {
     pointerInListRef.current = true
@@ -119,7 +126,7 @@ export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
   }, [flushHeldAttention])
   const attentionMenuActions = attention.getMenuActions
   const buildSessionMenuActions = useSessionMenuActionsBuilder()
-  const getSidebarMenuActions = useCallback((session: Parameters<typeof buildSessionMenuActions>[0]): MenuAction[] => {
+  const getSidebarMenuActions = useStableCallback((session: Parameters<typeof buildSessionMenuActions>[0]): MenuAction[] => {
     const actions: MenuAction[] = []
     const triage = attentionMenuActions(session)
     if (triage?.length) actions.push({ kind: 'section', id: 'attention', items: triage })
@@ -143,26 +150,34 @@ export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
     if (windowActions.length) actions.push({ kind: 'section', id: 'window-actions', items: windowActions })
     actions.push(...buildSessionMenuActions(session))
     return actions
-  }, [attentionMenuActions, buildSessionMenuActions, openDetachedChat, wide])
+  })
+  const webOverlaySearch = searchOnDemand && (searchOpen || !!searchQuery)
+  const listTopInset = !retro && (nativeSplit || wide) ? top + (webOverlaySearch ? 38 : 0) : 0
   return (
     <div {...chatPane}>
       {(retro || (showHeader && !IS_MACOS)) && (
         <ChatsHeader live={live} top={retro && nativeSplit ? top : undefined} onRefresh={retro ? () => refreshRef.current?.start() : undefined} />
       )}
       {!nativeSplit && (!searchOnDemand || searchOpen || searchQuery) && (
-        <div {...chatSearchWrap} style={!wide && top ? { paddingTop: top + 4 } : undefined}>
+        <div
+          {...(webOverlaySearch ? webOverlaySearchWrap : chatSearchWrap)}
+          style={webOverlaySearch ? { top } : !wide && top ? { paddingTop: top + 4 } : undefined}
+        >
           <ChatSearchField autoFocus={searchOnDemand} />
         </div>
       )}
-      {!cards.length && <EmptyListNotice inset={nativeSplit ? top : 0} />}
-      <MessageSearchResults query={searchQuery} onOpenSession={onSelect} />
+      {!cards.length && <EmptyListNotice inset={listTopInset} />}
+      <MessageSearchResults query={searchQuery} topInset={webOverlaySearch ? listTopInset : 0} onOpenSession={onSelect} />
       <div {...chatListFrame} onPointerEnter={handleListPointerEnter} onPointerLeave={handleListPointerLeave}>
         <OverviewGrid
+          active={focused}
           cards={cards}
           recentlyClosedCards={recentlyClosedCards}
           attention={attention.entries}
           getSessionMenuActions={getSidebarMenuActions}
-          selectedSessionId={selectedSessionId}
+          selection={activeChatSelection}
+          committedSelection={activeChatRouteId}
+          onScrubActiveChange={setChatScrubbing}
           onSelectSession={onSelect}
           onOpenSession={onSelect}
           onDoubleTapSession={IS_MACOS ? openDetachedChat : undefined}
@@ -170,7 +185,7 @@ export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
           searchQuery={searchQuery}
           slotLanes={slotLanes}
           onConfigureSlots={openSlotsEditor}
-          topInset={nativeSplit && !retro ? top : 0}
+          topInset={listTopInset}
           bottomInset={0}
           onRefresh={retro ? reconnect : undefined}
           refreshRef={retro ? refreshRef : undefined}
@@ -198,7 +213,7 @@ export function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
       ) : null}
     </div>
   )
-}
+})
 
 function ChatSearchField({ autoFocus = false }: { autoFocus?: boolean }) {
   const query = useChatSearch()

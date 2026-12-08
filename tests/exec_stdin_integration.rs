@@ -1,10 +1,4 @@
-//! `tm exec` with closed caller input is noninteractive.
-//!
-//! A remote prompt must see EOF instead of hanging until the command
-//! deadline: the exec session owns a PTY, so a `read` on an open-but-empty
-//! terminal blocks even when the caller launched with stdin at /dev/null.
-//! Every case below runs with caller stdin at null through an isolated
-//! daemon and must finish well before its `--timeout`.
+//! verifies tm exec sees EOF on closed stdin instead of blocking on an empty pty.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -17,7 +11,7 @@ mod daemon_support;
 mod support;
 
 fn command_home() -> tempfile::TempDir {
-    // command wrappers bind unix sockets; nested build tmpdirs can exceed SUN_LEN.
+    // nested build tmpdirs can exceed SUN_LEN for unix sockets.
     let home = tempfile::Builder::new()
         .prefix("xo-exec-stdin-")
         .tempdir_in("/tmp")
@@ -140,10 +134,6 @@ fn local_machine_id(home: &Path) -> String {
     value["id"].as_str().expect("machine id").to_string()
 }
 
-/// Run `tm exec` with `stdin` as the caller input and require it to finish
-/// well before the deadline: anything that hangs on input fails here instead
-/// of at the 10s command timeout. The pipe is closed before waiting, so the
-/// remote command always sees EOF after the given bytes.
 fn exec_with_stdin(
     home: &Path,
     machine: &str,
@@ -183,9 +173,6 @@ fn exec_with_stdin(
     output
 }
 
-/// Run `tm exec` with caller stdin at null and require it to finish well
-/// before the deadline: anything that hangs on input fails here instead of
-/// at the 10s command timeout.
 fn exec_case(home: &Path, machine: &str, args: &[&str]) -> std::process::Output {
     let start = Instant::now();
     let mut command = isolated_command(home);
@@ -217,7 +204,6 @@ fn exec_with_closed_stdin_sees_eof_and_preserves_exit_and_quoting() {
     let machine = local_machine_id(home.path());
     let diag = || startup_diagnostics(home.path());
 
-    // the refuting observation: a prompt read sees EOF at once.
     let result = exec_case(
         home.path(),
         &machine,
@@ -232,7 +218,6 @@ fn exec_with_closed_stdin_sees_eof_and_preserves_exit_and_quoting() {
     );
     assert_eq!(result.stdout, b"got=\n");
 
-    // stdin is not a terminal and holds nothing to read.
     let result = exec_case(
         home.path(),
         &machine,
@@ -251,7 +236,6 @@ fn exec_with_closed_stdin_sees_eof_and_preserves_exit_and_quoting() {
     );
     assert_eq!(result.stdout, b"tty=False\ndata=''\n");
 
-    // ordinary exit codes pass through untouched.
     for (argv, code) in [(vec!["true"], 0), (vec!["false"], 1)] {
         let result = exec_case(home.path(), &machine, &argv);
         assert_eq!(
@@ -263,7 +247,6 @@ fn exec_with_closed_stdin_sees_eof_and_preserves_exit_and_quoting() {
         );
     }
 
-    // multi-word arguments keep their quoting through the fix.
     let result = exec_case(home.path(), &machine, &["printf", "%s|%s\\n", "a b", "c'd"]);
     assert_eq!(
         result.status.code(),
@@ -274,8 +257,6 @@ fn exec_with_closed_stdin_sees_eof_and_preserves_exit_and_quoting() {
     );
     assert_eq!(result.stdout, "a b|c'd\n".as_bytes());
 
-    // explicit empty positional arguments survive with position, count, and
-    // content intact, alongside spaces and apostrophes.
     let result = exec_case(
         home.path(),
         &machine,
@@ -310,7 +291,6 @@ fn exec_with_piped_stdin_delivers_bytes_exactly_and_sees_eof() {
     let machine = local_machine_id(home.path());
     let diag = || startup_diagnostics(home.path());
 
-    // the defect's heredoc case: a script on stdin runs, then sees EOF.
     let result = exec_with_stdin(
         home.path(),
         &machine,
@@ -326,10 +306,7 @@ fn exec_with_piped_stdin_delivers_bytes_exactly_and_sees_eof() {
     );
     assert_eq!(result.stdout, b"stdin-works\n");
 
-    // bytes cross exactly: the remote command hashes its own stdin and the
-    // digest must match the bytes the caller piped. hashing on the target
-    // proves input exactness through the ascii-only exec output lens, which
-    // renders carriage returns like a terminal would.
+    // hash stdin on the target because exec output normalizes carriage returns.
     let input: &[u8] =
         b"price: $5 `tick` \"quoted\" 'sq' back\\slash\ttab\x01\x7f\nsecond line\r\n";
     use sha2::Digest as _;
@@ -360,8 +337,6 @@ fn exec_with_piped_stdin_delivers_bytes_exactly_and_sees_eof() {
         diag()
     );
 
-    // shell metacharacters, quotes, a tab and control bytes echo back
-    // untouched, and `cat` exits at once on EOF instead of hanging.
     let echo: &[u8] = b"price: $5 `tick` \"quoted\" 'sq' back\\slash\ttab\x01\x7f\n";
     let result = exec_with_stdin(home.path(), &machine, echo, &["cat"]);
     assert_eq!(
@@ -373,7 +348,6 @@ fn exec_with_piped_stdin_delivers_bytes_exactly_and_sees_eof() {
     );
     assert_eq!(result.stdout, echo);
 
-    // an empty pipe is still EOF, not a refusal and not a hang.
     let result = exec_with_stdin(
         home.path(),
         &machine,
@@ -396,9 +370,7 @@ fn run_with_piped_brief_still_refuses_instead_of_launching() {
     let _daemon = boot_isolated_daemon(home.path());
     let diag = || startup_diagnostics(home.path());
 
-    // the prompt guard `tm exec` bypasses still applies to `tm run`: bytes
-    // waiting on stdin are a brief nobody receives, so the launch is refused
-    // before anything starts instead of booting a worker with no prompt.
+    // tm run refuses piped stdin that no session reads.
     let mut child = isolated_command(home.path())
         .arg("run")
         .arg("claude")

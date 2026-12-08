@@ -18,45 +18,113 @@ const CONFIG_VERSION: u8 = 1;
 const SETUP_VERSION: u8 = 1;
 const TELEGRAM_SETUP_TTL_MS: u64 = 15 * 60 * 1000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MessengerRequest {
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum MessengerSetupRequest {
+    #[command(about = "Connect a Slack bot to a session or configured agent")]
     AddSlack {
+        #[arg(value_name = "ID")]
         id: String,
+        #[arg(
+            long,
+            value_name = "TARGET",
+            help = "Live session ID or slug, or a configured agent"
+        )]
         session: String,
+        #[arg(
+            long = "team-id",
+            value_name = "TEAM_ID",
+            help = "Require the bot to belong to this Slack workspace"
+        )]
         team_id: Option<String>,
+        #[arg(
+            long,
+            value_name = "MEMBER_ID",
+            help = "Use one private Slack DM with this member for messages, questions and shares"
+        )]
         owner: Option<String>,
+        #[arg(
+            long = "allow-channel-posts",
+            help = "Allow explicit top-level channel posts without an inbound thread"
+        )]
         allow_channel_posts: bool,
+        #[arg(
+            long = "tokens-stdin",
+            help = "Read Slack botToken and appToken as JSON from stdin"
+        )]
         tokens_stdin: bool,
     },
+    #[command(about = "Start pairing a Telegram bot")]
     AddTelegram {
+        #[arg(
+            long,
+            value_name = "TARGET",
+            help = "Live session ID or slug, or a configured agent"
+        )]
         session: String,
+        #[arg(long, help = "Read the Telegram bot token from stdin")]
         token_stdin: bool,
     },
-    ConfirmTelegram {
-        id: String,
-    },
-    CancelTelegram {
-        id: String,
-    },
+    #[command(about = "Complete pairing after sending the Telegram connection command")]
+    ConfirmTelegram { id: String },
+    #[command(about = "Cancel a pending Telegram pairing")]
+    CancelTelegram { id: String },
+}
+
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum MessengerRequest {
+    #[command(about = "Post a message through a configured messenger account")]
     Post {
+        #[arg(value_name = "ID")]
         id: String,
+        #[arg(
+            long,
+            value_name = "MESSAGE_ID",
+            help = "Accepted inbound route to reply to in its own channel thread"
+        )]
         route: Option<String>,
+        #[arg(
+            long,
+            value_name = "CHANNEL_ID",
+            conflicts_with = "route",
+            help = "Channel for a top-level post (needs allowChannelPosts)"
+        )]
         channel: Option<String>,
-        text: Option<String>,
+        #[arg(long = "text-stdin", help = "Read post text from stdin")]
         text_stdin: bool,
+        #[arg(
+            value_name = "TEXT",
+            required_unless_present = "text_stdin",
+            conflicts_with = "text_stdin",
+            help = "Message text to post"
+        )]
+        text: Vec<String>,
     },
+    #[command(about = "Change the Team Machine target for a configured bot")]
     Bind {
+        #[arg(value_name = "ID")]
         id: String,
+        #[arg(value_name = "SESSION")]
         session: String,
+        #[arg(
+            long,
+            value_name = "CHANNEL",
+            help = "Bind only this Slack channel to SESSION; other channels keep the account's binding"
+        )]
         channel: Option<String>,
     },
+    #[command(about = "List configured messenger identities without secrets")]
     List {
+        #[arg(long, help = "Emit JSON")]
         json: bool,
     },
+    #[command(about = "Remove a configured messenger identity")]
     Remove {
+        #[arg(value_name = "ID")]
         id: String,
     },
+    #[command(about = "Show bridge and account connection state")]
     Status {
+        #[arg(long, help = "Emit JSON")]
         json: bool,
     },
 }
@@ -319,9 +387,9 @@ impl Default for MessengerConfig {
     }
 }
 
-pub fn run(request: MessengerRequest) -> Result<i32> {
+pub fn run_setup(request: MessengerSetupRequest) -> Result<i32> {
     match request {
-        MessengerRequest::AddTelegram {
+        MessengerSetupRequest::AddTelegram {
             session,
             token_stdin,
         } => {
@@ -347,7 +415,7 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
             println!("Then run tm setup messenger confirm-telegram {}", setup.id);
             Ok(0)
         }
-        MessengerRequest::ConfirmTelegram { id } => {
+        MessengerSetupRequest::ConfirmTelegram { id } => {
             let result = messenger_runtime()?.block_on(poll_telegram_setup(&id))?;
             if let Some(account) = result
                 .account
@@ -365,12 +433,12 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
                 "No pending Telegram pairing for `{id}`. Run tm setup messenger add-telegram to start again"
             );
         }
-        MessengerRequest::CancelTelegram { id } => {
+        MessengerSetupRequest::CancelTelegram { id } => {
             cancel_telegram_setup(&id)?;
             crate::tm_println!("Canceled Telegram pairing for {id}");
             Ok(0)
         }
-        MessengerRequest::AddSlack {
+        MessengerSetupRequest::AddSlack {
             id,
             session,
             team_id,
@@ -427,6 +495,11 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
             crate::tm_println!("added Slack account {id} bound to {session}");
             Ok(0)
         }
+    }
+}
+
+pub fn run(request: MessengerRequest) -> Result<i32> {
+    match request {
         MessengerRequest::Post {
             id,
             route,
@@ -440,8 +513,8 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
                     .read_to_string(&mut buf)
                     .context("read post text from stdin")?;
                 buf
-            } else if let Some(text) = text {
-                text
+            } else if !text.is_empty() {
+                text.join(" ")
             } else {
                 bail!("messenger post text required via argument or --text-stdin");
             };

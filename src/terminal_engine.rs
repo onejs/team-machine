@@ -1,5 +1,3 @@
-//! Safe wrapper around the vendored libghostty-vt terminal model.
-
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::Write;
@@ -37,8 +35,6 @@ pub struct TerminalEngineSnapshot {
     pub ansi: Vec<u8>,
     pub screen_text: String,
     pub screen_rows: Vec<String>,
-    // written for snapshot consumers; the HTTP terminal snapshot does not
-    // project them yet.
     #[allow(dead_code)]
     pub cursor: (u16, u16),
     #[allow(dead_code)]
@@ -55,11 +51,8 @@ pub struct TerminalEngineRehydrate {
 
 #[derive(Debug, Clone)]
 pub struct TerminalEngineScrollbackChunk {
-    /// Oldest retained history row included in this chunk.
     pub start_row: usize,
-    /// Exclusive history row bound.
     pub end_row: usize,
-    /// VT-formatted rows in display order (oldest to newest within the chunk).
     pub ansi: Vec<u8>,
 }
 
@@ -67,8 +60,7 @@ pub struct TerminalEngineScrollbackChunk {
 pub struct TerminalEngineScrollbackState {
     pub screen: i32,
     pub rows: usize,
-    /// Monotonic number of rows moved into scrollback. This lets a caller
-    /// keep stable row identities while the byte budget evicts old rows.
+    /// monotonic count of rows moved into scrollback, so callers keep stable row identities while eviction runs.
     pub generation: u64,
 }
 
@@ -166,10 +158,8 @@ impl TerminalEngine {
         unsafe { ghostty_terminal_scroll_viewport(self.terminal, behavior) };
     }
 
-    /// Emit both initialized screen buffers and the terminal state required to
-    /// resume a raw VT stream. History is deliberately excluded so attach
-    /// latency is O(screen); callers page it separately with
-    /// [`Self::scrollback_chunk`].
+    /// both initialized screen buffers plus the state needed to resume a raw VT stream. history is
+    /// excluded so attach latency is O(screen); page it with [`Self::scrollback_chunk`].
     pub fn rehydrate(&mut self) -> Option<TerminalEngineRehydrate> {
         let scrollback_rows = self.scrollback_state().ok()?.rows;
         let active_screen = self.active_screen()?;
@@ -198,9 +188,8 @@ impl TerminalEngine {
         let terminal_modes =
             self.format_terminal_state(GhosttyFormatterTerminalExtra::terminal_before())?;
         let mut terminal_before = Vec::with_capacity(terminal_modes.len().saturating_add(64));
-        // Terminal palettes are global rather than alternate-screen state. Only
-        // replay application overrides so an attach cannot replace the outer
-        // terminal's theme with Ghostty's engine defaults.
+        // palettes are global, not alternate-screen state: replay only application overrides so an
+        // attach cannot replace the outer terminal's theme.
         for (index, (current, default)) in current_palette
             .iter()
             .zip(default_palette.iter())
@@ -225,9 +214,8 @@ impl TerminalEngine {
             Ok(None) | Err(()) => return None,
         };
 
-        // RIS makes reconnect idempotent. Both buffers are O(screen), and
-        // restoring the inactive one prevents a later alternate-screen switch
-        // in the raw PTY stream from revealing a blank client-only buffer.
+        // RIS makes reconnect idempotent; restoring the inactive buffer keeps a later alternate-screen
+        // switch from revealing a blank client-only buffer.
         let mut ansi = Vec::with_capacity(
             terminal_before
                 .len()
@@ -244,9 +232,7 @@ impl TerminalEngine {
                     Ok(None) | Err(()) => return None,
                 };
                 ansi.extend(primary);
-                // Keep the primary formatter's final cursor CUP immediately
-                // before terminal modes. DECSET 1049 then saves the same
-                // primary cursor that the authoritative terminal saved.
+                // keep the primary formatter's final CUP right before terminal modes so DECSET 1049 saves the authoritative cursor.
             }
             GHOSTTY_TERMINAL_SCREEN_PRIMARY => {
                 let alternate = match self.format_screen(GHOSTTY_TERMINAL_SCREEN_ALTERNATE) {
@@ -263,10 +249,8 @@ impl TerminalEngine {
             _ => return None,
         }
         ansi.extend(terminal_before);
-        // DECOM makes CUP coordinates relative to the scrolling region. The
-        // screen formatter emits viewport coordinates, so restore content
-        // with origin mode temporarily reset and put the source mode back
-        // after DECSTBM/DECSLRM have established its margins.
+        // DECOM makes CUP relative to the scrolling region but the formatter emits viewport
+        // coordinates: reset origin mode while restoring content, then restore it after the margins.
         if origin_mode {
             ansi.extend_from_slice(b"\x1b[?6l");
         }
@@ -277,10 +261,8 @@ impl TerminalEngine {
             ansi.extend_from_slice(b"\x1b[?6h");
         }
 
-        // Ghostty's formatter restores cursor position, visibility and active
-        // SGR state. Terminal-level extras move the cursor afterward, and
-        // visual shape lives only in render state, so write the final cursor
-        // last. Under DECOM, CUP is relative to both active margins.
+        // visual cursor shape lives only in render state, so write the final cursor last. under DECOM,
+        // CUP is relative to both active margins.
         let meta = self.update_render_state()?;
         let cursor = if origin_mode {
             CursorState {
@@ -393,12 +375,9 @@ impl TerminalEngine {
         }
     }
 
-    /// Export at most `max_rows` ending before `end_row`, suitable for
-    /// newest-to-oldest background paging. The payload itself remains in
-    /// display order so a terminal client can prepend it as one coherent page.
-    ///
-    /// Grid references are resolved and consumed entirely within this call;
-    /// Ghostty invalidates them after any subsequent terminal mutation.
+    /// at most `max_rows` ending before `end_row`, payload in display order so a client can prepend
+    /// it as one page. grid references are consumed within this call; ghostty invalidates them
+    /// after any later mutation.
     pub fn scrollback_chunk(
         &self,
         end_row: usize,
@@ -536,11 +515,9 @@ impl TerminalEngine {
             .collect())
     }
 
-    /// Format one initialized screen buffer without switching or otherwise
-    /// mutating the authoritative terminal. `Ok(None)` means the alternate
-    /// screen has never been initialized. Screen-local kitty-keyboard and
-    /// charset state are included for both buffers; the active payload is
-    /// emitted last, so emulators with global state still finish correctly.
+    /// format one initialized screen buffer without mutating the authoritative terminal; `Ok(None)`
+    /// means the alternate screen was never initialized. the active payload is emitted last so
+    /// emulators with global state finish correctly.
     fn format_screen(&self, screen: c_int) -> Result<Option<Vec<u8>>, ()> {
         let mut formatter = std::ptr::null_mut();
         let options = GhosttyFormatterTerminalOptions {
@@ -603,11 +580,9 @@ impl TerminalEngine {
         result
     }
 
-    /// Restore the active screen state after an outer-terminal overlay painted
-    /// outside the child viewport. This deliberately avoids DECSC/DECRC: their
-    /// one saved-cursor slot belongs to the child application. The overlay
-    /// temporarily clears origin mode so row 1 is the physical top row; restore
-    /// it before placing the cursor back with origin-relative coordinates.
+    /// restore the active screen after an outer-terminal overlay painted outside the child viewport.
+    /// avoids DECSC/DECRC (their one saved-cursor slot belongs to the child) and clears origin mode
+    /// so row 1 is the physical top row.
     pub fn overlay_restore_state(&mut self) -> Option<Vec<u8>> {
         let origin_mode = self.mode_enabled(6, false)?;
         let scrolling_region = self.scrolling_region()?;
@@ -1715,8 +1690,6 @@ mod tests {
         enabled
     }
 
-    // count final-screen cells that carry a non-default fg or bg, via the vt100
-    // reference parser.
     fn vt100_colored_cells(raw: &[u8], rows: u16, cols: u16) -> (usize, usize) {
         let mut p = vt100::Parser::new(rows, cols, 0);
         p.process(raw);
@@ -1737,11 +1710,8 @@ mod tests {
         (fg, bg)
     }
 
-    // the synthesized terminal snapshot must carry
-    // the same per-cell colors as the agent's raw output. this guards the color
-    // path through the ghostty cell extraction + SGR synthesis: feed a real
-    // session fixture, render the daemon's synthesized frame back through the
-    // reference parser, and assert every colored cell survived.
+    // the synthesized snapshot must carry the same per-cell colors as the raw output (guards ghostty
+    // cell extraction + SGR synthesis).
 
     #[test]
     fn terminal_replay_preserves_modes_bounds_and_redraws() {
@@ -1833,8 +1803,6 @@ mod tests {
             for index in 0..25_000 {
                 engine.feed(format!("bounded-{index}\r\n").as_bytes());
             }
-            // Ghostty bounds by allocated bytes and rounds to whole pages, so a
-            // tiny non-zero limit still retains several thousand narrow rows.
             assert!(
                 engine
                     .scrollback_state()

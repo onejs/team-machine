@@ -1,15 +1,6 @@
-//! Durable desired runtime state per managed agent.
-//!
-//! Definitions express the configured default; this state expresses what the
-//! user wants now: `running` or `stopped`, keyed by agent id + machine
-//! (`plans/agents-and-teams.md` "Runtime controls"). An explicit stop records
-//! `stopped` before terminating; the daemon reconciler never launches a
-//! `stopped` agent, including after a restart. The store lives beside the
-//! definitions, never inside them, so editing or deleting a definition cannot
-//! erase the user's stop decision.
-//!
-//! Only explicit CLI controls (`tm profile start|stop|restart`) write here. Internal reconciler stops (idle restart, auth-gate
-//! restart, inactive-agent teardown) leave it alone.
+//! durable desired runtime state (`running`|`stopped`) per managed agent id + machine (`plans/agents-and-teams.md` "Runtime controls").
+//! stored beside the definitions so editing one cannot erase a stop decision; the reconciler never launches a stopped agent, even after a restart.
+//! only explicit CLI controls (`tm profile start|stop|restart`) write here, not internal reconciler stops.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -23,8 +14,6 @@ use serde::{Deserialize, Serialize};
 pub enum DesiredRuntimeState {
     Running,
     Stopped,
-    /// the session stays alive and idle while nothing automated reaches it;
-    /// no launcher starts a replacement.
     Paused,
 }
 
@@ -54,7 +43,6 @@ struct DesiredStateEntry {
 struct DesiredStateFile {
     #[serde(default = "default_schema")]
     schema: u16,
-    /// machine id -> qualified agent id -> entry.
     #[serde(default)]
     entries: BTreeMap<String, BTreeMap<String, DesiredStateEntry>>,
 }
@@ -93,8 +81,7 @@ fn load_file() -> Result<DesiredStateFile> {
     }
 }
 
-/// The desired state for one agent on one machine. Absent means `running`:
-/// only an explicit stop creates a record.
+/// absent means `running`: only an explicit stop creates a record.
 pub fn get(agent_id: &str, machine_id: &str) -> Result<DesiredRuntimeState> {
     let file = load_file()?;
     Ok(file
@@ -105,8 +92,6 @@ pub fn get(agent_id: &str, machine_id: &str) -> Result<DesiredRuntimeState> {
         .unwrap_or(DesiredRuntimeState::Running))
 }
 
-/// Every agent in one desired state on one machine, so a reconciler or a
-/// projection reads the file once per tick instead of once per agent.
 pub fn agents_in_state(machine_id: &str, desired: DesiredRuntimeState) -> Result<HashSet<String>> {
     let file = load_file()?;
     Ok(file
@@ -122,14 +107,9 @@ pub fn agents_in_state(machine_id: &str, desired: DesiredRuntimeState) -> Result
         .unwrap_or_default())
 }
 
-/// Record one agent's desired state. Fails closed on a corrupt store rather
-/// than dropping other agents' decisions; callers record the stop before
-/// terminating, so a failure here must abort the stop.
+/// fails closed on a corrupt store rather than dropping other agents' decisions; callers record the stop before terminating, so a failure must abort it.
 pub fn set(agent_id: &str, machine_id: &str, desired: DesiredRuntimeState) -> Result<()> {
-    // Two writers share this file: concurrent `tm profile stop` invocations for
-    // different agents. A plain load-modify-persist lets one writer's persist
-    // silently drop the other's decision, so the lock spans the whole
-    // read-modify-write (same shape as `Network::update_locked`).
+    // concurrent `tm profile stop` invocations share this file, so the lock spans the whole read-modify-write (same shape as `Network::update_locked`).
     let lock = fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -173,8 +153,6 @@ pub fn set(agent_id: &str, machine_id: &str, desired: DesiredRuntimeState) -> Re
     crate::paths::atomic_write_private(&path, &json)
 }
 
-/// This machine's id for desired-state keys. Identity is minted on first use,
-/// so this only fails when the state dir itself is unusable.
 pub fn this_machine_id() -> Result<String> {
     crate::machine::this_machine_id().context("machine identity is unavailable")
 }

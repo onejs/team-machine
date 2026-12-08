@@ -20,11 +20,7 @@ struct CompiledPatterns {
     patterns: Vec<CompiledPattern>,
 }
 
-/// the pattern set with a fixed number of lazy DFA caches. the regex crate
-/// keeps one cache per concurrent caller and never frees it, and each grows to
-/// the limit below on token-like text (measured ~35 MB per thread), so the
-/// daemon's response threads pinned gigabytes. callers share `SET_CACHES`
-/// caches instead, taking a free one or waiting on their own slot.
+/// shares bounded `SET_CACHES` slots across callers so lazy DFA caches do not pin gigabytes per thread
 struct SetMatcher {
     regex: meta::Regex,
     caches: Vec<std::sync::Mutex<(Cache, PatternSet)>>,
@@ -105,8 +101,7 @@ impl SetMatcher {
     }
 }
 
-/// shortest match across [`PATTERNS`] (`ya29.a` is 6 bytes); shorter strings
-/// cannot match any pattern and skip the regex engine altogether.
+/// shortest pattern length across `PATTERNS` (`ya29.a`)
 const MIN_PATTERN_LEN: usize = 6;
 
 struct CompiledPattern {
@@ -114,20 +109,7 @@ struct CompiledPattern {
     regex: Regex,
 }
 
-// Ported from agentlogs' generated secret-patterns corpus:
-// - exact high-signal provider prefixes are preserved directly;
-// - connection strings, private-key headers, JWTs, bearer tokens, and
-//   sensitive assignment shapes cover the generic corpus families;
-// - the generated service-name-near-token rules are intentionally collapsed
-//   into these provider/generic forms to avoid thousands of hot-path regexes;
-// - no reference pattern in the corpus grep required lookaround/backrefs, so
-//   there are no `SKIPPED (needs lookaround)` entries here.
-// - every `\b` is ascii-only `(?-u:\b)`: unicode boundaries force the
-//   PikeVM engine (~2 MB/s over the whole set), ascii ones run the lazy DFA
-//   (~600 MB/s). ascii matches are a superset of unicode matches (a
-//   non-ascii word char reads as a boundary), so this only ever redacts
-//   MORE — the fail-closed direction for a secret scrubber. do not restore
-//   bare `\b`: it costs ~40% of a core on a busy daemon.
+// use ascii `(?-u:\b)` everywhere; unicode `\b` forces PikeVM (~2 MB/s vs ~600 MB/s DFA) and only over-redacts
 const PATTERNS: &[PatternSpec] = &[
     PatternSpec {
         kind: "openai-project-key",
@@ -319,9 +301,7 @@ const PATTERNS: &[PatternSpec] = &[
     },
     PatternSpec {
         kind: "database-url",
-        // credentials stay in the authority; retain JSON's escaped closing quote.
-        // a bounded scheme made every word start a counted candidate, which cut
-        // the whole set's lazy DFA to ~20 MB/s; unbounded it runs ~115 MB/s.
+        // unbounded scheme keeps lazy DFA at ~115 MB/s instead of ~20 MB/s
         regex: r#"(?i)(?-u:\b)[a-z][a-z0-9+.-]{2,}://[^\s'"<>:@/]{1,80}:[^\s'"<>:@/]{3,80}@[^\s'"<>\\]+"#,
     },
     PatternSpec {
@@ -345,14 +325,7 @@ const PATTERNS: &[PatternSpec] = &[
         regex: r#"(?im)(?P<keep>(?-u:\b)[A-Z0-9_-]*(?:API[_-]?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CLIENT[_-]?SECRET|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?TOKEN|DATABASE[_-]?URL|REDIS[_-]?URL|WEBHOOK)[A-Z0-9_-]*["']?\s*[:=]\s*["']?)(?P<value>[^\s"'{}\[\]]{8,})"#,
     },
     PatternSpec {
-        // shell `export`/`env`/`declare -x` lines: `NAME=value` with no quote or
-        // colon before the name, so JSON fields stay with the pattern below. the
-        // value may be single-quoted, zsh `$'...'`, double-quoted (or escaped
-        // double-quoted inside raw JSON text) and may hold spaces; the
-        // generic pattern would stop at the first space or quote. a bare
-        // KEY/PAT/DSN name must be uppercase, or code (`key=lambda`) matches.
-        // zsh and bash write an embedded apostrophe as adjacent fragments
-        // (`'a'\''b'`, `'a'"'"'b'`), so the value is the whole run of them.
+        // supports single/double/escaped quotes, `$'...'`, and adjacent shell quote fragments; bare KEY/PAT/DSN require uppercase
         kind: "shell-env-assignment",
         regex: r#"(?i)(?P<keep>(?-u:\b)(?:[A-Z0-9_]*(?:API[_-]?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|DATABASE[_-]?URL|REDIS[_-]?URL|WEBHOOK|CREDENTIALS?|COOKIE|BEARER)[A-Z0-9_]*|(?-i:(?:[A-Z0-9_]*_)?(?:KEY|PAT|DSN)(?:_[A-Z0-9_]*)?))=)(?P<value>(?:\$'(?:[^'\\\n]|\\{1,2}'|\\.)*'|'[^'\n]+'|"[^"\\\n,]+"|\\"[^"\\]+\\"|["']?(?:[^\s"'\\;&|)`]|\\{1,2}'){6,})(?:'[^'\n]*'|\\{1,2}'|"'"|[^\s"'\\;&|)`]+)*)"#,
     },
@@ -361,12 +334,7 @@ const PATTERNS: &[PatternSpec] = &[
 fn compiled() -> &'static CompiledPatterns {
     static COMPILED: OnceLock<CompiledPatterns> = OnceLock::new();
     COMPILED.get_or_init(|| {
-        // the combined set thrashes the default 2 MB lazy DFA cache on long
-        // token-like runs (base64 in codex rollouts), and the regex crate then
-        // gives up on the DFA for the PikeVM: 0.1 MB/s, which kept one
-        // `artifacts final-sync` of a 283 MB rollout spinning for 20+ minutes.
-        // a 32 MB cache holds ~20 MB/s on that file. it only grows as far as
-        // an input needs, so ordinary transcripts still use a few MB.
+        // 32 MB avoids PikeVM fallback thrash on long base64 runs; grows on demand
         let set = SetMatcher::new(
             &PATTERNS
                 .iter()
@@ -384,18 +352,15 @@ fn compiled() -> &'static CompiledPatterns {
     })
 }
 
-/// Redact secrets from arbitrary text. Returns the redacted string.
 pub fn redact(input: &str) -> String {
     redact_counted(input).0
 }
 
-/// Same but reports how many matches were redacted (for telemetry/tests).
 pub fn redact_counted(input: &str) -> (String, usize) {
     redact_with_origin(input, false)
 }
 
-/// for explicitly requested source files read directly from an authorized workspace.
-/// never select this for shell output, transcripts, shares, or logs.
+/// for direct authorized workspace source reads only; preserves code expressions
 pub(crate) fn redact_source_file(input: &str) -> String {
     redact_with_origin(input, true).0
 }
@@ -437,16 +402,11 @@ fn redact_matched(
             continue;
         }
         let replacement = format!("[REDACTED:{}]", pattern.kind);
-        // only a direct source-file read may preserve expression operands.
-        // identical text in shell output can contain a credential assignment.
         let haystack: &str = &output;
         output = pattern
             .regex
             .replace_all(&output, |caps: &regex::Captures<'_>| {
-                // an assignment keeps its key and quotes so redacted JSON and
-                // env lines still parse; a digit-only value is a count such
-                // as `"input_tokens": 19676900`, unless the key itself is a
-                // credential field (`TOKEN=123456789012`).
+                // keep keys/quotes intact for valid JSON/env; exempt numeric counts unless key is credential
                 let Some(value) = caps.name("value") else {
                     count += 1;
                     return replacement.clone();
@@ -457,7 +417,7 @@ fn redact_matched(
                     .bytes()
                     .all(|byte| byte.is_ascii_digit())
                     && !credential_field(
-                        // a trailing numeric index (`PASSWORD_1`) is still the credential field
+                        // strip trailing numeric index (`PASSWORD_1`) before checking
                         assignment_key(&caps["keep"])
                             .trim_end_matches(|cell: char| cell.is_ascii_digit())
                             .trim_end_matches(['_', '-']),
@@ -465,8 +425,7 @@ fn redact_matched(
                 {
                     return caps[0].to_string();
                 }
-                // source provenance comes from the file reader, never from
-                // these expression shapes. literals still redact in source.
+                // literals still redact in source files
                 if source_file
                     && is_code_operand(&caps["keep"], value.as_str())
                     && (continues_expression(haystack, caps.get(0))
@@ -475,7 +434,7 @@ fn redact_matched(
                     return caps[0].to_string();
                 }
                 let bare = value.as_str().trim_matches(['\'', '"']);
-                // `${expr}` and `$name` refer to a value held elsewhere
+                // `${expr}` / `$name` references are not literal secrets
                 let reference = bare.starts_with("${")
                     || bare.strip_prefix('$').is_some_and(|name| {
                         name.starts_with(|cell: char| cell.is_ascii_alphabetic() || cell == '_')
@@ -487,9 +446,7 @@ fn redact_matched(
                     return caps[0].to_string();
                 }
                 count += 1;
-                // statement punctuation is not part of the secret: a value
-                // the pattern glued to a trailing `,` or `;` (unquoted
-                // `TOKEN=secret; cmd`) keeps that punctuation visible.
+                // preserve trailing statement punctuation (e.g. `TOKEN=secret; cmd`)
                 let body = value.as_str().trim_end_matches([',', ';']);
                 let punct = &value.as_str()[body.len()..];
                 format!("{}{replacement}{punct}", &caps["keep"])
@@ -539,8 +496,6 @@ fn redact_json_value_with(
 ) -> usize {
     match value {
         Json::String(text) => {
-            // every string of every API response passes through here; most
-            // match nothing, and `redact_with_cache` copies its input either way.
             if !compiled.set.is_match_with(cache, matched, text) {
                 return 0;
             }
@@ -555,9 +510,7 @@ fn redact_json_value_with(
             .map(|item| redact_json_value_with(item, compiled, cache, matched))
             .sum(),
         Json::Object(map) => {
-            // a command-output page carries its bytes twice: the lossy text
-            // lens (redacted, for old clients) and the exact base64 channel
-            // (never redacted: exec output is byte-exact or loudly failed).
+            // keep exact `bytes_b64` channel unredacted while scrubbing the lossy `text` field
             let exact_bytes = map.contains_key("bytes_b64") && map.contains_key("text");
             map.iter_mut()
                 .map(|(key, value)| {
@@ -577,10 +530,7 @@ fn redact_json_value_with(
     }
 }
 
-/// Serialize `value` directly to redacted JSON bytes in one pass without
-/// allocating an intermediate `serde_json::Value` tree or round-tripping
-/// through `from_value`. Caller must not pass command-output pages that rely on
-/// the `bytes_b64` + `text` sibling exemption.
+/// streams serialized JSON through redaction; omits the `bytes_b64`+`text` sibling exemption
 pub(crate) fn redact_to_json_bytes<T: Serialize>(value: &T) -> serde_json::Result<Vec<u8>> {
     let compiled = compiled();
     let mut out = Vec::with_capacity(1024);
@@ -1186,7 +1136,6 @@ impl<M: serde::ser::SerializeMap> serde::ser::SerializeMap for RedactingMap<'_, 
     }
 }
 
-/// recognizes operands only after the caller has established source provenance.
 fn is_code_operand(keep: &str, value: &str) -> bool {
     if keep.ends_with('"') || keep.ends_with('\'') {
         return false;
@@ -1198,14 +1147,7 @@ fn is_code_operand(keep: &str, value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphabetic() || byte == b'_')
 }
 
-/// true when the text right after an assignment match continues with a
-/// complete arithmetic operation on the same line (`frameToken + 1`): the
-/// value feeds an expression in an explicitly requested source file.
-/// punctuation alone never authenticates code: the operator spacing must
-/// be symmetric (`x + 1` or `x+1`, never shell `secret /path` or `secret
-/// --flag`) and the right-hand side must open a real operand. only
-/// arithmetic operators count: `|` and `&` also pipe and background
-/// shell commands, so a secret before them keeps redacting (fail closed).
+/// true when an assignment continues with symmetric arithmetic on the same line (fails closed on `|`/`&`)
 fn continues_expression(haystack: &str, matched: Option<regex::Match<'_>>) -> bool {
     let Some(whole) = matched else {
         return false;
@@ -1220,7 +1162,7 @@ fn continues_expression(haystack: &str, matched: Option<regex::Match<'_>>) -> bo
         return false;
     }
     let rest = &trimmed[1..];
-    // `//` and `/*` open comments, never division.
+    // comments are not division
     if *operator == b'/' && rest.starts_with(['/', '*']) {
         return false;
     }
@@ -1240,9 +1182,7 @@ fn continues_expression(haystack: &str, matched: Option<regex::Match<'_>>) -> bo
     {
         width += 1;
     }
-    // a finished operation ends the statement, closes it, chains another
-    // operator, or pipes onward. the peek consumes nothing, so a skipped
-    // operand can never hide a later secret on its line.
+    // peek does not advance input, so trailing secrets still redact
     match operand[width..]
         .trim_start_matches([' ', '\t'])
         .as_bytes()
@@ -1257,26 +1197,18 @@ fn continues_expression(haystack: &str, matched: Option<regex::Match<'_>>) -> bo
     }
 }
 
-/// the key of a generic-secret-assignment `keep` capture, without its
-/// quotes, separator or surrounding whitespace.
 fn assignment_key(keep: &str) -> &str {
     keep.trim_matches(|cell: char| {
         cell == '=' || cell == ':' || cell == '"' || cell == '\'' || cell.is_whitespace()
     })
 }
 
-/// true when a generic-secret-assignment key names a token count
-/// (`tokenCount`, `token_count`): counts hold numbers, matching the
-/// existing digit-only value guard and the `token_count` exclusion in
-/// the credential-field tests. words split on `_`/`-` and camel humps,
-/// so `TOKEN_ACCOUNT` (whose `COUNT` comes from `ACCOUNT`) is not a
-/// count and keeps redacting. never matches plain `token`/`count`.
+/// matches token-count keys (`tokenCount`, `token_count`) split on `_`/`-`/camel humps; skips `TOKEN_ACCOUNT`
 fn is_token_count_key(keep: &str) -> bool {
     let bytes = assignment_key(keep).as_bytes();
     if bytes.is_empty() || !bytes[bytes.len() - 1].is_ascii_alphabetic() {
         return false;
     }
-    // the last word starts after the final separator or camel hump.
     let mut start = bytes.len() - 1;
     while start > 0
         && bytes[start - 1].is_ascii_alphabetic()
@@ -1287,7 +1219,6 @@ fn is_token_count_key(keep: &str) -> bool {
     if !bytes[start..].eq_ignore_ascii_case(b"count") {
         return false;
     }
-    // some earlier word must be exactly `token`.
     let head = &bytes[..start];
     let mut index = 0;
     while index < head.len() {
@@ -1311,8 +1242,6 @@ fn is_token_count_key(keep: &str) -> bool {
 }
 
 fn credential_field(key: &str) -> bool {
-    // lowercase with `-` read as `_`, compared in place: this runs for every
-    // string-valued key of every redacted response.
     let normalize = |byte: u8| {
         if byte == b'-' {
             b'_'
@@ -1361,12 +1290,7 @@ fn credential_field(key: &str) -> bool {
     })
 }
 
-/// Redact secret values from an environment variable map.
-///
-/// Keys identified as credential fields (e.g. tokens, API keys, secrets, passwords)
-/// have their values masked with `[REDACTED:credential-field]`.
-/// Non-credential keys have any embedded secret patterns masked via [`redact`],
-/// leaving normal environment values unchanged. All keys are preserved.
+/// masks credential-field values with `[REDACTED:credential-field]` and scrubs other values via `redact`
 pub fn redact_env_map(
     env: &std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
@@ -1400,9 +1324,6 @@ mod tests {
     #[test]
     fn text_redaction_covers_urls_json_and_environment_without_losing_shape() {
         {
-            // the waited-output byte channel must survive secret-looking
-            // content: exec output is byte-exact or the command fails loudly.
-            // the lossy text lens keeps its redaction for old clients.
             let secret = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
             let mut value = serde_json::json!({
                 "raw": {
@@ -1615,7 +1536,6 @@ mod tests {
                 "GITHUB_TOKEN".to_string(),
                 "ghp_123456789012345678901234567890123456".to_string(),
             );
-            // Non-credential keys:
             env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
             env.insert("HOME".to_string(), "/Users/test".to_string());
             env.insert(
@@ -1630,7 +1550,6 @@ mod tests {
             );
             env.insert("MAX_TOKENS".to_string(), "8192".to_string());
             env.insert("TOKEN_EXPIRY".to_string(), "1726159200".to_string());
-            // Non-credential key with embedded secret:
             env.insert(
                 "CUSTOM_AUTH_HEADER".to_string(),
                 "Bearer sk-proj-12345678901234567890".to_string(),

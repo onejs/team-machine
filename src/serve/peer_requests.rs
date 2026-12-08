@@ -1,25 +1,7 @@
 use super::*;
 
-/// Route a UI command targeting a remote session to its peer over
-/// `/federation`. Returns `Ok` once the peer acks, an error otherwise.
-/// Coordinator-only — `proxy_control` calls this when the session id is
-/// not local.
-/// Find the connected, online peer that owns `session_id`.
-///
-/// Ownership is a property of the id, not of the session's liveness. A compact
-/// id carries the machine prefix the coordinator permanently assigned to the
-/// machine that minted it, and `mirror_remote_session` refuses any id outside
-/// its peer's namespace, so the prefix names exactly one owner. Routing on it
-/// keeps a session reachable over its owner's federation link after it ends and
-/// drops out of the live mirror — the mirror is a liveness cache, never the
-/// record of who owns an id. Legacy `ab-` ids carry no prefix, so for those the
-/// mirror is the only ownership evidence that exists.
-///
-/// A link that closed in the last minute is reconnecting (a daemon restart, a
-/// stalled write torn down), so a command for a session there waits up to
-/// [`PEER_RECONNECT_GRACE`] for it instead of failing: r47318's `tm send` and
-/// s939's `tm stop` both failed inside a reconnect that finished seconds later.
-/// A machine gone longer fails at once.
+/// find the connected peer owning `session_id` by its machine prefix (or live mirror for unprefixed ids).
+/// waits up to [`PEER_RECONNECT_GRACE`] if the link dropped recently.
 pub(super) async fn peer_for_session(
     state: &AppState,
     session_id: &str,
@@ -45,10 +27,6 @@ pub(super) async fn peer_for_session(
 pub(super) const PEER_RECONNECT_GRACE: Duration = Duration::from_secs(15);
 pub(crate) const PEER_RECENT_DROP_MS: u64 = 60_000;
 
-/// The online peer for a machine id. A link that closed in the last minute is
-/// reconnecting, so a launch there waits up to [`PEER_RECONNECT_GRACE`] for it
-/// instead of failing with "no connected machine" inside a reconnect that
-/// finishes seconds later. A machine gone longer fails at once.
 async fn online_peer_within_reconnect_grace(
     state: &AppState,
     machine_id: &str,
@@ -75,10 +53,7 @@ async fn online_peer_within_reconnect_grace(
     }
 }
 
-/// A coordinator that just booted has seen no peer drop, yet every peer link
-/// is reconnecting to it, so its first minute counts as a recent drop for all.
-/// Only a coordinator accepts peer links; any other daemon waiting here would
-/// stall every peer lookup for the full grace after each restart.
+/// true during a coordinator's first minute so it waits out peers reconnecting after boot.
 pub(super) fn booted_recently(state: &AppState) -> bool {
     state.coordinator
         && crate::session::now_ms().saturating_sub(
@@ -91,8 +66,6 @@ pub(super) fn booted_recently(state: &AppState) -> bool {
 fn owner_link_dropped_recently(state: &AppState, session_id: &str) -> bool {
     let owner_prefix = crate::session_id::parse(session_id).map(|compact| compact.machine_prefix);
     let moved_to = crate::session_move::moved_owner(session_id);
-    // only a session a paired peer owns waits out a fresh coordinator's
-    // reconnects; a local or ownerless id would stall every read for the grace.
     if booted_recently(state) {
         return match (&moved_to, owner_prefix) {
             (Some(owner), _) => owner.as_str() != state.machine_id.as_ref(),
@@ -121,8 +94,7 @@ pub(super) async fn owning_peer(
 ) -> Result<Arc<federation::PeerFanout>, String> {
     let owner_prefix = crate::session_id::parse(session_id).map(|compact| compact.machine_prefix);
     let moved_to = crate::session_move::moved_owner(session_id);
-    // resolved unprefixed ids have no machine namespace; use the verified owner
-    // binding instead of requiring that session in the peer's live mirror.
+    // unprefixed ids have no machine namespace, so fall back to the verified owner binding.
     let resolved_owner = if owner_prefix.is_none() {
         state
             .fleet_session_authorization
@@ -159,9 +131,7 @@ pub(super) async fn owning_peer(
     Ok(peer)
 }
 
-/// Coordinator → peer writer. Control frames (stop/move/spawn) go first at
-/// each frame boundary so a bulk snapshot flush cannot stall a lifecycle
-/// request the CLI is waiting on.
+/// control frames preempt bulk snapshots at each boundary so flushes cannot stall CLI waits.
 pub(super) async fn federation_peer_writer_loop<S>(
     mut control_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
     mut bulk_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
@@ -191,15 +161,7 @@ where
     FedWriterClose::Drained
 }
 
-/// Send one request frame to a peer and await its `CommandAck`. `make_frame`
-/// is handed the fresh request id and returns the frame to send. Bounded by
-/// `timeout` — a 503-shaped failure if the peer never answers (remote.md §7
-/// offline semantics). On success returns the ack's structured result fields.
-///
-/// The deadline covers enqueue as well as the ack. A full bulk queue used to
-/// block `outbound.send` for tens of seconds *before* the ack timer started,
-/// so `tm stop` of a remote session hung past 45s with no output while the
-/// owner never received the frame.
+/// send a peer request frame with a deadline covering both enqueue and ack (remote.md §7).
 pub(super) async fn peer_request(
     peer: &Arc<federation::PeerFanout>,
     timeout: Duration,
@@ -411,11 +373,7 @@ pub(super) async fn peer_context_propose(
     }
 }
 
-/// A federated data request that did not return a body.
-///
-/// The owner is the only daemon that can say whether a session exists, so its
-/// answer has to survive the trip back instead of being flattened into one
-/// opaque transport string. `not_found` carries that answer.
+/// preserves owner-reported not-found vs transport failure.
 pub(super) struct RemoteDataError {
     pub(super) message: String,
     pub(super) not_found: bool,
@@ -423,9 +381,6 @@ pub(super) struct RemoteDataError {
 }
 
 impl RemoteDataError {
-    /// The link itself failed, so the owner never got to answer. Worth a
-    /// bounded resend: reads are side-effect free, so a duplicate delivery
-    /// just re-renders the same answer instead of double-applying anything.
     pub(super) fn transport(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -434,18 +389,11 @@ impl RemoteDataError {
         }
     }
 
-    /// Only a transport failure earns another attempt. A peer that processed
-    /// the request and refused it will refuse it identically.
     pub(super) fn is_retryable(&self) -> bool {
         self.retryable
     }
 
-    /// Render this at the HTTP boundary.
-    ///
-    /// `context` names the operation that failed, which is what a caller needs
-    /// when the link or the owner broke. A not-found is not a failure of the
-    /// operation: the owner ran it and answered that the session does not
-    /// exist, so it becomes a plain 404 carrying the owner's own words.
+    /// maps owner not-found to 404 and transport failures to `transport_status`.
     pub(super) fn api(self, transport_status: StatusCode, context: &str) -> ApiError {
         if self.not_found {
             ApiError::not_found(self.message)
@@ -464,8 +412,7 @@ impl std::fmt::Display for RemoteDataError {
     }
 }
 
-// raw transcript pages include completion and read at most 64 KiB. keep them
-// out of the queues and worker slots used by full transcript rendering.
+// raw transcript pages are capped at 64 KiB and use a separate lane from full renders.
 pub(super) fn federated_command_output(kind: DataRequestKind, params: &Json) -> bool {
     kind == DataRequestKind::Transcript && params.get("raw") == Some(&Json::Bool(true))
 }
@@ -483,16 +430,7 @@ pub(super) fn federated_data_inflight_key(
     format!("{session_id}\u{1}{kind:?}{suffix}")
 }
 
-/// How long the coordinator waits for one peer data answer. Every heavy kind
-/// names its own budget; the default is the fast-lane 10s. A spawn preview
-/// runs the target's full actor-aware launch resolution (config snapshot,
-/// account reads, placement mapping), so it gets the same 30s the cloud
-/// capability lane grants it (`fetch_remote_body`): a loaded peer that
-/// resolves in ~5s dry-runs fine, and the CLI's 45s end-to-end preview budget
-/// (`SPAWN_PREVIEW_TIMEOUT`) still holds the whole stack with margin for the
-/// requester's own validation and HTTP hops. t-muzcqbcz-9jw0: the 10s default
-/// timed out healthy-but-loaded peer previews as 502s while `--here` answered
-/// in 0.15s.
+/// per-kind peer data timeout; spawn previews get 30s to match the cloud capability lane.
 fn data_request_timeout(kind: DataRequestKind) -> Duration {
     match kind {
         DataRequestKind::Search => crate::commands::search::SEARCH_TIMEOUT,
@@ -508,15 +446,7 @@ fn data_request_timeout(kind: DataRequestKind) -> Duration {
         | DataRequestKind::Diff
         | DataRequestKind::SessionGit => Duration::from_secs(60),
         DataRequestKind::SpawnPreview => Duration::from_secs(30),
-        // Terminal snapshots are polled ~once/second by mobile and the GUI. A
-        // snapshot the owning peer can't render in a few seconds is useless for
-        // a live poll and, worse, holds the client's scarce HTTP connection
-        // open for the full timeout — starving the shared pool that
-        // /api/version, the overview, and Zero sync also need (this is the
-        // observed mobile-starvation mode when one huge remote terminal on a
-        // busy peer runs slow). Fail fast so the connection frees and the next
-        // poll proceeds. The owner render itself reads only a bounded ≤1MiB
-        // tail, so a healthy peer answers well inside this window.
+        // fail fast on slow snapshots so ~1/s UI polls do not pin the shared connection pool.
         DataRequestKind::TerminalSnapshot => Duration::from_secs(3),
         _ => Duration::from_secs(10),
     }
@@ -613,17 +543,11 @@ pub(super) async fn peer_data_request_with_timeout(
             ..
         })) => {
             let message = error.unwrap_or_else(|| "remote data request failed".into());
-            // a rotation in progress is transient: the owner answers the same
-            // read once its manifest settles, so it resends like a transport
-            // failure instead of failing a large-output wait mid-rotation.
-            // a substring match so future context wrapping the owner's words
-            // still resends.
+            // rotation in progress is transient; match by substring so wrapped errors still retry.
             let rotation_retry = message.contains(crate::transcript::PTY_ROTATION_RETRY_MESSAGE);
             Err(RemoteDataError {
                 message,
                 not_found: error_code == Some(federation::DataErrorCode::SessionNotFound),
-                // The owner ran the request and answered. Resending collects the
-                // same refusal, so this stays loud on the first attempt.
                 retryable: rotation_retry,
             })
         }
@@ -663,12 +587,7 @@ pub(super) fn federated_mutation_kind(kind: DataRequestKind) -> bool {
     )
 }
 
-/// Bounded resend for one federated session-data read: a single transient
-/// transport failure must not escape as a 503 that kills a fleet watcher,
-/// while a permanent refusal stays loud on the first attempt. Same attempts
-/// and backoff shape as `route_remote_command`. Reads need no dedup id
-/// because they are side-effect free: a duplicate delivery re-renders the
-/// same answer instead of double-applying a command.
+/// retry transient transport failures on side-effect-free reads.
 pub(super) async fn retry_remote_data_request<F, Fut>(mut send: F) -> Result<Json, RemoteDataError>
 where
     F: FnMut() -> Fut,
@@ -681,8 +600,6 @@ where
         }
         match send().await {
             Ok(payload) => return Ok(payload),
-            // Only a transport failure earns another attempt. A peer that
-            // processed the request and refused it will refuse it identically.
             Err(error) if error.is_retryable() => {
                 last_err = error;
                 continue;
@@ -700,8 +617,6 @@ pub(super) async fn route_remote_data_request(
     kind: DataRequestKind,
     params: Json,
 ) -> Result<Json, RemoteDataError> {
-    // participant daemons have no peer link to the owner. these reads use the
-    // same verified capability lane as status, with bodies rendered by the owner.
     let cloud_kind = match kind {
         DataRequestKind::Turns => Some(crate::fleet::CapabilityFetchKind::SessionTurns),
         DataRequestKind::Output => Some(crate::fleet::CapabilityFetchKind::SessionOutput),
@@ -733,16 +648,8 @@ pub(super) async fn route_remote_data_request(
             retryable: false,
         });
     }
-    // Mutations are not side-effect free. A timeout after the owner applied
-    // the first send would double-apply on retry (mail, respawn, workflow).
     let send = || async {
-        // Bound how many identical federated reads for one remote session we hold
-        // open at once. A slow peer + a ~1/s poll storm would otherwise stack
-        // requests and pin the shared client connection pool. Attachment uploads
-        // are distinct writes, including the mobile picker's bounded multi-select
-        // batch, so shedding one as a duplicate would lose user data. Their bytes
-        // are bounded at the HTTP endpoint and owner execution remains behind the
-        // federation data semaphore.
+        // dedupe concurrent identical reads per session, except distinct attachment uploads.
         let _inflight = if kind == DataRequestKind::AttachmentUpload {
             None
         } else {
@@ -757,8 +664,7 @@ pub(super) async fn route_remote_data_request(
                 )?,
             )
         };
-        // Re-resolve the owner on every attempt: a flap that drops the peer
-        // between attempts must not pin the resend to a dead connection.
+        // re-resolve owner each attempt so a link flap does not pin retries to a dead socket.
         let peer = peer_for_session(state, session_id)
             .await
             .map_err(RemoteDataError::transport)?;
@@ -791,8 +697,6 @@ pub(super) async fn peer_machine_request(
         | federation::MachineAction::CodexRefresh { .. } => Duration::from_secs(30),
         federation::MachineAction::Inventory { .. } => Duration::from_secs(15),
         federation::MachineAction::TaskSlotPreview { .. } => Duration::from_secs(30),
-        // background reconcile fetch — keep it short so one slow/old peer
-        // can't stall the mirror tick.
         federation::MachineAction::Endpoints
         | federation::MachineAction::ConfigStatus { .. }
         | federation::MachineAction::Runners { .. }
@@ -865,15 +769,7 @@ pub(super) async fn route_remote_machine_request(
     peer_machine_request(&peer, actor, action).await
 }
 
-/// Apply `action` here when the target is this machine, otherwise route it to the
-/// connected peer that owns the id.
-///
-/// Every `/api/machines/{id}/…` handler needs this. A caller's roster lists the
-/// coordinator among its peers, so the coordinator is routinely asked to act on
-/// itself: `tm account … --fleet` from a participant, or
-/// `tm machine network restart-daemon <coordinator-id>`. Routing alone answers
-/// `no connected peer <our own id>`, because a machine holds no peer socket back
-/// to itself.
+/// run locally when target is this machine, since a machine holds no peer socket to itself.
 pub(super) async fn apply_local_or_route_machine_action(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -923,9 +819,7 @@ pub(super) async fn route_remote_command(
     actor: &crate::authorization::Actor,
     command: FedCommand,
 ) -> Result<Option<Json>, String> {
-    // One identity for the whole logical command, reused by every attempt, so
-    // the peer can recognize a retry as the same injection it already ran. A
-    // fresh id per attempt is what made a flapping link deliver a message twice.
+    // reuse one command_id across retries so the peer deduplicates re-sent injections.
     let command_id = federation::random_hex(16);
     let mut last_err = String::new();
     for attempt in 0..3 {
@@ -949,8 +843,6 @@ pub(super) async fn route_remote_command(
         .await
         {
             Ok(ack) => return Ok(ack.payload),
-            // Only a transport failure earns another attempt. A peer that
-            // processed the command and refused it will refuse it identically.
             Err(error) if error.is_retryable() => {
                 last_err = error.to_string();
                 continue;
@@ -961,31 +853,20 @@ pub(super) async fn route_remote_command(
     Err(last_err)
 }
 
-/// Route a lifecycle action (stop/interrupt/continue) to the peer that owns
-/// `session_id` (roles.md §7).
 pub(super) async fn route_remote_lifecycle(
     state: &AppState,
     session_id: &str,
     actor: &crate::authorization::Actor,
     action: federation::LifecycleAction,
 ) -> Result<(), PeerRequestError> {
-    // A stop is idempotent (an already-stopped session acks success), so a
-    // transport failure (the owner restarting under a deploy) earns a resend
-    // after re-resolving the peer, within the same teardown budget.
-    // Interrupt, Finish and Continue carry side effects that must not run
-    // twice, so they keep single-attempt semantics.
+    // stop is idempotent and resends on transport drop; interrupt/finish/continue run once.
     let resendable = matches!(
         action,
         federation::LifecycleAction::Stop
             | federation::LifecycleAction::StopPreservingChildren
             | federation::LifecycleAction::StopWithIntent { .. }
     );
-    // The owner acks a lifecycle op only after its teardown ladder has actually
-    // finished, so the deadline here has to cover that ladder's own bound. A
-    // shorter constant made every remote `tm stop` expire: the owner measured
-    // ~11.5s for a local stop of a live session against a 10s deadline, so the
-    // coordinator reported "remote request timed out" for a stop that was
-    // working, and could only answer 204 through `remote_session_already_stopped`.
+    // deadline covers the owner's teardown ladder bound before reporting timeout.
     let budget = crate::pty::SESSION_TEARDOWN_WORST_CASE;
     let started = Instant::now();
     loop {
@@ -1014,9 +895,6 @@ pub(super) async fn route_remote_lifecycle(
         match result {
             Ok(()) => return Ok(()),
             Err(error) if resendable && error.is_retryable() && started.elapsed() < budget => {
-                // The link dropped mid-stop, most often the owner's deploy
-                // restart. Re-resolve (which waits out a reconnecting peer and
-                // fails fast on one gone long) and resend the same stop.
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -1025,12 +903,7 @@ pub(super) async fn route_remote_lifecycle(
     }
 }
 
-/// Route a continuation to the peer that owns `session_id` and return the
-/// owner's structured receipt payload. Unlike `route_remote_lifecycle` this
-/// must not discard the ack: a queued owner answers success-with-reason,
-/// and only that payload tells the caller it started no turn. A missing
-/// payload is an error, never a default success — an owner that never
-/// confirmed anything must not read back as continued.
+/// route continue and require the owner's structured receipt; missing payload is an error.
 pub(super) async fn route_remote_lifecycle_continue(
     state: &AppState,
     session_id: &str,
@@ -1061,8 +934,6 @@ enum DirectSpawn {
         session_id: String,
         reply_lost: bool,
     },
-    /// The target is still preparing. The caller prints this receipt and
-    /// stops; it does not relaunch.
     Pending {
         launch_token: String,
         machine_id: String,
@@ -1205,20 +1076,12 @@ async fn request_remote_spawn(
     }
 }
 
-/// Route a spawn from either a coordinator or a participant. Participants
-/// have no peer map, so they send the request up the authenticated coordinator
-/// link and let the coordinator choose the local machine or sibling peer.
-/// a relaying daemon's refusal of a cloud launch for another machine's
-/// caller; the client retries it through that caller's own daemon.
+/// refusal sentinel when a relaying daemon cannot attest another machine's caller.
 pub(crate) const CLOUD_ATTESTATION_NEEDS_CALLER: &str =
     "a cloud launch needs attestation by the caller's machine";
 
 pub(super) enum RemoteSpawnError {
     Fleet(crate::fleet::FleetError),
-    /// The machine that would run the spawn refused the request itself, so the
-    /// caller has to change something (a different account, a runner that
-    /// offers the requested option). Distinct from `Route` because the caller,
-    /// not the fleet, is what is wrong.
     Rejected(String),
     Route(String),
 }
@@ -1245,9 +1108,6 @@ impl From<PeerRequestError> for RemoteSpawnError {
                 Self::Rejected(message)
             }
             PeerRequestError::Unreachable(message) => Self::Route(message),
-            // a preparing launch is a receipt, converted before this. if one
-            // still arrives here the message names the token and the resolve
-            // command instead of a bare gateway failure.
             PeerRequestError::StillPreparing {
                 machine_id,
                 launch_token,
@@ -1263,10 +1123,6 @@ impl From<PeerRequestError> for RemoteSpawnError {
     }
 }
 
-/// Mirrors `fleet_error_to_api` for the spawn routing errors: whose problem the
-/// failure is decides the class. A peer that answered and refused is the
-/// caller's request to fix (4xx); a peer that could not be reached is ours
-/// (502).
 pub(super) fn remote_spawn_error_to_api(error: RemoteSpawnError) -> ApiError {
     match error {
         RemoteSpawnError::Fleet(error) => fleet_error_to_api(error),
@@ -1281,13 +1137,7 @@ pub(super) fn remote_spawn_error_to_api(error: RemoteSpawnError) -> ApiError {
     }
 }
 
-/// Whether a failed cloud spawn may still have started on the target, so the
-/// caller must ask the target by launch token instead of answering 502.
-/// Mirrors the direct peer path (`request_remote_spawn`), which reconciles
-/// every transport-unknown failure and propagates only answered refusals: a
-/// timeout or a send the sidecar may have received says nothing about what
-/// the target did, while a verdict from the cloud side (refused, unroutable,
-/// ran and failed, owner-rejected stale delivery) is definitive.
+/// reconcile via launch token on unknown transport failures, not on definitive cloud verdicts.
 fn cloud_spawn_failure_needs_reconcile(error: &crate::fleet::FleetError) -> bool {
     use crate::fleet::FleetErrorCode as Code;
     matches!(
@@ -1306,10 +1156,7 @@ fn cloud_spawn_failure_needs_reconcile(error: &crate::fleet::FleetError) -> bool
             != Some(true))
 }
 
-/// A cloud refusal issued before any send is definitive: nothing reached the
-/// target, so the caller drops its pending receipt and a fresh launch cannot
-/// duplicate. Only the locally built writer-off refusal qualifies; a route
-/// failure from the sidecar says nothing about what was sent.
+/// only local writer-off refusals are definitive before dispatch.
 fn cloud_spawn_refused_before_dispatch(error: &crate::fleet::FleetError) -> bool {
     error.code == crate::fleet::FleetErrorCode::RouteUnavailable
         && error
@@ -1320,9 +1167,6 @@ fn cloud_spawn_refused_before_dispatch(error: &crate::fleet::FleetError) -> bool
             == Some(true)
 }
 
-/// Classify a cloud spawn dispatch failure that needs no reconcile: a refusal
-/// before dispatch answers what the caller treats as definitive (422), while
-/// every other failure stays a gateway error with the pending receipt kept.
 fn cloud_spawn_dispatch_error(error: crate::fleet::FleetError) -> RemoteSpawnError {
     if cloud_spawn_refused_before_dispatch(&error) {
         RemoteSpawnError::Rejected(format!("{}; nothing was sent", error.message))
@@ -1338,8 +1182,6 @@ fn cloud_spawn_reconcile_error(
     resend_id: &str,
     resend_error: Option<&crate::fleet::FleetError>,
 ) -> PeerRequestError {
-    // settlement decides the outcome; retain dispatch evidence without
-    // turning an answered resend refusal into proof about the first attempt.
     let evidence = serde_json::json!({
         "dispatch": { "command_id": dispatch_id, "error": dispatch_error },
         "resend": { "command_id": resend_id, "error": resend_error },
@@ -1380,7 +1222,6 @@ mod cloud_spawn_reconcile_tests {
                     acknowledged_at_ms,
                 };
                 let error = response.require_applied().unwrap_err();
-                // the daemon error envelope preserves the sidecar's acknowledgement proof.
                 let error: FleetError =
                     serde_json::from_value(serde_json::to_value(error).unwrap()).unwrap();
                 assert_eq!(error.code.cli_exit(), 12);
@@ -1404,9 +1245,7 @@ mod cloud_spawn_reconcile_tests {
             }
         }
 
-        // Only failures that leave the target's outcome unknown earn a launch
-        // token lookup: answering 502 for a spawn that landed makes the caller
-        // retry into a duplicate session.
+        // only reconcile unknown outcomes so landed launches are not retried into duplicates.
         {
             for code in [
                 Code::DeadlineExceeded,
@@ -1441,17 +1280,7 @@ mod cloud_spawn_reconcile_tests {
     }
 }
 
-/// Attest the privilege facts a federated shell borrows for the target's
-/// root gate. Only inline commands (no agent, runner, or group selector)
-/// borrow: agent launches carry their own model. A verified session actor
-/// resolves against this daemon's own records; anything else must name a
-/// live session mirrored from the actor's own machine, so a caller can never
-/// borrow another machine's size. A service actor naming a local session
-/// attests nothing: the loopback bypass authenticates the uid, not the
-/// session, so resolving it would let any local process borrow any local
-/// session's size. Human actors attest nothing. Every failure fails closed
-/// to `None`, which keeps today's deny-unknown behavior on the target. The
-/// wire bodies carry no origin field, so client input can never inject one.
+/// attest caller size for inline shells only; fails closed for human or unverified service actors.
 pub(super) async fn resolve_spawn_privilege_origin(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -1466,17 +1295,13 @@ pub(super) async fn resolve_spawn_privilege_origin(
         return None;
     }
     if actor.kind == crate::authorization::ActorKind::AgentSession {
-        // verified against the local record by the actor middleware, so this
-        // daemon owns the session and its record is authoritative.
         let record = crate::session::load_record(&actor.id).ok()?;
         return crate::session::privilege_origin_from_record(&record);
     }
     let spawner = spec.spawner_id.as_deref()?;
     let machine = actor.machine_id.as_deref()?;
     if machine == state.machine_id.as_ref() {
-        // a service actor's machine is this one, but its session is only
-        // asserted, never verified: resolving it locally would upgrade any
-        // uid process to any local session's size.
+        // service actors do not attest local sessions since loopback only authenticates the uid.
         return None;
     }
     let peers = state.peers.read().await;
@@ -1524,8 +1349,6 @@ pub(super) async fn route_remote_spawn_any(
         }
     }
     let peers = machine_reference_candidates(state).await;
-    // refused before dispatch: an unresolvable reference names no target,
-    // so nothing was sent and the caller retries safely with a fresh launch.
     let resolved = resolve_spawn_machine_reference(
         machine,
         state.machine.id(),
@@ -1555,12 +1378,7 @@ pub(super) async fn route_remote_spawn_any(
                 });
             }
             Err(error) => {
-                // answer what the local spawn endpoint would answer for the
-                // same failure: a settled refusal (admission, provider,
-                // startup verdict) stays definitive so the caller drops its
-                // pending receipt and retries safely with a fresh launch
-                // instead of holding an unconfirmed receipt that hides the
-                // reason. only an unconfirmed outcome stays a gateway failure.
+                // keep settled refusals definitive so callers drop pending receipts and retry cleanly.
                 let api = session_start_api_error(error);
                 if api.status.is_client_error() {
                     return Err(RemoteSpawnError::Rejected(api.message));
@@ -1592,8 +1410,6 @@ pub(super) async fn route_remote_spawn_any(
             }
         }
     } else if spec.actor.machine_id.as_deref() != Some(state.machine.id()) {
-        // a cloud launch must be attested by the caller's own machine, which
-        // this daemon is not. its own daemon has the cloud lane for it.
         return Err(RemoteSpawnError::Rejected(format!(
             "{CLOUD_ATTESTATION_NEEDS_CALLER}: no live link from this daemon to `{machine_id}`; nothing was sent, so a retry is safe"
         )));
@@ -1624,16 +1440,10 @@ pub(super) async fn route_remote_spawn_any(
             resolve_projected_machine_reference(machine, &snapshot)
                 .map_err(RemoteSpawnError::Fleet)?
         };
-        // the sidecar's cloud "spawn" command applies by posting this payload
-        // straight to the target's `/api/spawn`, so the payload must be
-        // exactly that endpoint's `LocalSpawnBody`. the internal
-        // `SpawnSpec` carries source-only fields (`actor`, policy, ...) the
-        // sidecar's allow-list rejects (see `cloud_spawn_body`). resuming
-        // uses the same endpoint with the original `adopt_session_id`.
+        // sidecar posts verbatim to target /api/spawn, so send LocalSpawnBody without internal SpawnSpec fields.
         let payload = {
             let mut body = cloud_spawn_body(&spec).map_err(RemoteSpawnError::Route)?;
-            // only the daemon owning the authenticated session can attest it.
-            // mirrored sessions from another machine never become our claims.
+            // only the owning daemon can attest a session, never mirrored records.
             if body.inline_exec()
                 && spec.actor.kind == crate::authorization::ActorKind::AgentSession
                 && let Some(origin) = spec.privilege_origin.clone()
@@ -1665,14 +1475,8 @@ pub(super) async fn route_remote_spawn_any(
             serde_json::to_value(&body)
                 .map_err(|error| format!("encode cloud spawn request: {error}"))?
         };
-        // the token is already minted above and already rides the payload
-        // (`cloud_spawn_body` carries it), so a reply lost after the target
-        // started is answered from the target's record, never relaunched.
         let launch_token = spec.launch_token.clone();
         let exit_completes = spec.inline_mode == Some(crate::config_engine::RunnerMode::Terminal);
-        // the first attempt moves the payload; keep a copy for the resend
-        // below, which carries the same launch token under a fresh command
-        // id and lifetime.
         let resend_payload = payload.clone();
         let dispatch_id = crate::fleet::new_command_id(crate::session::now_ms());
         match cloud_command(
@@ -1689,13 +1493,7 @@ pub(super) async fn route_remote_spawn_any(
                 let Some(launch_token) = launch_token else {
                     return Err(RemoteSpawnError::Fleet(dispatch_error));
                 };
-                // the queue may have eaten the first command (expiry before
-                // the target's intake saw it, a lost wait): resend once
-                // under the same launch token before concluding the outcome
-                // is unknown. the target's begin() refuses a second launch
-                // on one token, so the resend reconciles instead of
-                // duplicating; anything but a session still falls through
-                // to the reconcile below, which observes either delivery.
+                // resend once with the same launch_token on expiry/unknown outcome; target deduplicates by token.
                 let resend_id = crate::fleet::new_command_id(crate::session::now_ms());
                 let resent = cloud_command(
                     state,
@@ -1791,8 +1589,6 @@ pub(super) async fn route_remote_spawn_any(
                 ) {
                     (Some(session_id), _) => (session_id, false, cloud_machine_id),
                     (None, Some(launch_token)) => {
-                        // applied but the ack carries no session: the same lost
-                        // reply, answered the same way.
                         let session_id = match follow_reconcile(
                             reconcile_lost_spawn_token(
                                 state,
@@ -1829,22 +1625,15 @@ pub(super) async fn route_remote_spawn_any(
         let peers = state.peers.read().await;
         peers.get(machine_id).map(Arc::clone)
     } {
-        // refused before dispatch: nothing reached the target, so the caller
-        // drops its pending receipt and a fresh launch cannot duplicate.
         return Err(RemoteSpawnError::Rejected(format!(
             "peer {} is offline; nothing was sent",
             peer.machine_id
         )));
     } else if state.participant && crate::cloud_outbox::is_disabled().unwrap_or(false) {
-        // a participant reaches peers only through the cloud writer, so a
-        // deliberately stopped writer is the cause, not a missing peer.
-        // refused before dispatch: nothing was sent.
         return Err(RemoteSpawnError::Rejected(format!(
             "cannot reach `{machine_id}`: this participant's cloud writer is stopped, so it has no route to other machines; `tm app relay writer start` re-enables it; nothing was sent"
         )));
     } else {
-        // refused before dispatch: nothing reached the target, so the caller
-        // drops its pending receipt and a fresh launch cannot duplicate.
         return Err(RemoteSpawnError::Rejected(format!(
             "no connected machine `{machine_id}`; nothing was sent"
         )));
@@ -1933,10 +1722,7 @@ pub(super) fn resolve_projected_machine_reference(
     }
 }
 
-/// Every machine identity this routing hop knows: the union of the durable peer
-/// records and the live peer sockets, latest label winning. Shared by the
-/// spawn route and the read-only cwd preview so both resolve a reference the
-/// same way.
+/// union of durable peers and live sockets, latest label winning, shared by spawn and preview.
 pub(super) async fn machine_reference_candidates(state: &AppState) -> Vec<(String, String)> {
     let mut peers = tokio::task::spawn_blocking(|| {
         let mut peers = crate::federation::PeerRecord::load_all()
@@ -1969,10 +1755,7 @@ pub(super) async fn machine_reference_candidates(state: &AppState) -> Vec<(Strin
     peers
 }
 
-/// Resolve a machine reference the read-only preview was asked about. A name
-/// known to this hop resolves locally; an unknown friendly name is resolved
-/// against the cloud machine projection. The preview never invents a target:
-/// an unresolved reference is an error, not a silent local fallback.
+/// resolve machine reference via local hop or cloud projection; never silently fall back to local.
 pub(super) async fn resolve_preview_machine_reference(
     state: &AppState,
     reference: &str,
@@ -1997,9 +1780,6 @@ pub(super) async fn resolve_preview_machine_reference(
     }
 }
 
-/// resolve a machine reference using the identities known at this routing hop.
-/// `None` leaves an unknown friendly name for the cloud projection resolver;
-/// without cloud configuration the caller reports it as unknown.
 pub(super) fn resolve_spawn_machine_reference(
     query: &str,
     local_id: &str,

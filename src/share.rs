@@ -1,15 +1,4 @@
-//! Share — file, folder, URL, and dev-server sharing across workspaces.
-//!
-//! Evolved from [`crate::sites`]: URL/dev-server sharing (the old "sites"
-//! feature) is one kind of share item; file/folder and session cross-link
-//! items are the others. The daemon builds a unified `/api/share` view from
-//! site records, retained explicit shares, and workspace file listings.
-//!
-//! A share item is one of:
-//! - `Url`, a dev server or external URL (a live site, via `tm share <port>`)
-//! - `File` — a workspace file that can be previewed (markdown, image, code, html)
-//! - `Folder` — a workspace directory, browseable by drilling in
-//! - `Session` — a cross-link to a session's shared resources
+//! share items (url, file, folder, session cross-link) unified into the `/api/share` view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -88,7 +77,6 @@ pub struct ShareItem {
     pub auto_open: bool,
 }
 
-/// Durable per-session share record created by `tm share`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplicitShareRecord {
@@ -97,12 +85,10 @@ pub struct ExplicitShareRecord {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    /// The sharing agent's own note (`tm share -m`). Rides as the inbox
-    /// body; the subtitle stays the auto-derived secondary info.
+    /// the sharing agent's own note; rides as the inbox body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
-    /// Display path. For project-local paths this is relative to the session
-    /// cwd; for external explicit shares it is the absolute path.
+    /// relative to the session cwd for project-local paths, absolute for external shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,8 +103,7 @@ pub struct ExplicitShareRecord {
     pub scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
-    /// Canonical local path used by the daemon for on-demand file/folder reads.
-    /// This stays server-side; clients use `/api/share/item/{id}/...`.
+    /// canonical local path for daemon-side reads; never sent to clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
     pub created_at_ms: u64,
@@ -136,18 +121,14 @@ pub(crate) struct PendingAttachment {
     expires_at_ms: Option<u64>,
 }
 
-/// File payload produced by the one explicit-share read path. Local HTTP
-/// handlers and federated data requests both use this so path confinement,
-/// MIME inference, and text redaction cannot drift.
+/// one read path for local http and federated requests so confinement, mime inference and redaction cannot drift.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareFileContent {
     pub mime_type: String,
     pub bytes: Vec<u8>,
 }
 
-/// bounded slice of a shared file. used by the federated share-view proxy so
-/// peer-hosted binaries can cross the federation link incrementally instead of
-/// as one giant base64 blob.
+/// bounded slice of a shared file so peer-hosted binaries cross federation incrementally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareFileChunk {
     pub mime_type: String,
@@ -184,10 +165,6 @@ impl ExplicitShareRecord {
     }
 }
 
-// ── workspace file scanner ──────────────────────────────────────────────
-
-/// MIME type inference from file extension. Covers the preview types
-/// the Share GUI knows how to render.
 pub fn mime_from_extension(path: &Path) -> &'static str {
     match path
         .extension()
@@ -239,7 +216,6 @@ pub fn mime_from_extension(path: &Path) -> &'static str {
     }
 }
 
-/// Is this a source-code MIME that should be syntax-highlighted?
 pub fn mime_is_code(mime: &str) -> bool {
     matches!(
         mime,
@@ -259,7 +235,6 @@ pub fn mime_is_code(mime: &str) -> bool {
     )
 }
 
-/// Ignored directories when scanning workspaces for shareable files.
 const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -281,13 +256,7 @@ const IGNORED_DIRS: &[&str] = &[
     ".pnp.js",
 ];
 
-/// Resolve a project to a local root that is safe to enumerate implicitly.
-///
-/// The share catalog is polled by GUI clients, so this path must never turn a
-/// broad session cwd such as `$HOME` into a recurring filesystem crawl. Exact
-/// privacy roots are excluded, while repositories or session directories
-/// nested beneath them remain available. Explicit `tm share <path>`
-/// records use their separate, user-directed path and are unaffected.
+/// the polled share catalog must never crawl a broad cwd such as `$HOME`: exact privacy roots are excluded, repos nested beneath them stay available.
 pub fn implicit_workspace_root(project: &ProjectRecord, local_machine_id: &str) -> Option<PathBuf> {
     if project
         .machine_id
@@ -326,8 +295,6 @@ fn canonical_implicit_workspace_root(path: &Path, home: Option<&Path>) -> Option
     Some(root)
 }
 
-/// Scan a directory whose children live under `relative_prefix` from the
-/// workspace root.
 pub fn scan_directory_with_prefix(dir: &Path, relative_prefix: &str) -> Result<Vec<ShareItem>> {
     let mut items = Vec::new();
     let mut entries: Vec<_> = match std::fs::read_dir(dir) {
@@ -344,14 +311,12 @@ pub fn scan_directory_with_prefix(dir: &Path, relative_prefix: &str) -> Result<V
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy().to_string();
-        // Skip hidden files (dotfiles) and ignored dirs.
         if name_str.starts_with('.') || IGNORED_DIRS.contains(&name_str.as_str()) {
             continue;
         }
         let path = entry.path();
-        // `DirEntry::metadata` follows symlinks. An implicit workspace listing
-        // must stay inside its root, so skip symlinks and other special files
-        // before reading metadata or descending for child counts.
+        // `DirEntry::metadata` follows symlinks; an implicit listing must stay inside its root,
+        // so skip symlinks and special files first.
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(_) => continue,
@@ -359,7 +324,6 @@ pub fn scan_directory_with_prefix(dir: &Path, relative_prefix: &str) -> Result<V
         let item_path = join_relative_path(relative_prefix, &name_str);
 
         if file_type.is_dir() {
-            // Count non-ignored children for a "N items" subtitle.
             let child_count = count_visible_children(&path);
             let modified_ms = entry
                 .metadata()
@@ -501,8 +465,6 @@ fn count_visible_children(dir: &Path) -> usize {
         .count()
 }
 
-// ── explicit agent shares ─────────────────────────────────────────────────
-
 pub(crate) fn completed_share_retention_ms() -> Option<u64> {
     crate::config::Config::load()
         .ok()?
@@ -592,9 +554,7 @@ fn read_share_records_at(path: &Path) -> Result<Arc<Vec<ExplicitShareRecord>>> {
     })
 }
 
-/// Read the durable explicit-share surface without probing session sockets or
-/// mutating it. The daemon's reconcile loop is the sole garbage-collection
-/// owner, so file and range requests remain cheap and side-effect free.
+/// does not probe session sockets or mutate: the reconcile loop is the sole gc owner.
 pub fn read_all_explicit() -> Vec<ExplicitShareRecord> {
     with_all_explicit(|records| {
         records
@@ -657,9 +617,7 @@ fn scan_all_explicit() -> Vec<ExplicitShareRecord> {
     out
 }
 
-/// Prune the durable explicit-share surface and return what remains. Only the
-/// daemon reconcile loop calls this mutation path. Writers in other processes
-/// take the same advisory lock before their read-modify-write transaction.
+/// only the daemon reconcile loop calls this; other-process writers take the same advisory lock.
 pub fn reconcile_explicit() -> Result<Vec<ExplicitShareRecord>> {
     reconcile_explicit_at(events::now_ms())
 }
@@ -674,13 +632,7 @@ pub fn explicit_store_generation() -> Option<u128> {
         .map(|duration| duration.as_nanos())
 }
 
-/// What this machine knows about the session a share belongs to.
-///
-/// `Unknown` is the case that matters. A share can name a session on another
-/// machine (`tm share <file> --session <a peer's session>`), and this machine
-/// holds no record for it, so liveness is unanswerable here. Reading that as
-/// "exited" retired every url share addressed to a peer's session seconds
-/// after it was made, while the session it named was alive.
+/// `Unknown`: a share can name a peer's session this machine has no record of, so liveness is unanswerable and must not read as exited.
 #[derive(Clone, Copy)]
 enum ShareOwnerState {
     Live,
@@ -690,9 +642,8 @@ enum ShareOwnerState {
 
 fn reconcile_explicit_at(now_ms: u64) -> Result<Vec<ExplicitShareRecord>> {
     let retention_ms = completed_share_retention_ms();
-    // an exited owner stays exited until a resume writes its live record
-    // again, so its verdict holds while no live record exists. loading every
-    // exited owner's archived record on each pass was most of a reconcile.
+    // an exited owner stays exited until a resume writes its live record again; reloading
+    // archived records each pass dominated reconcile.
     static EXITED_OWNERS: std::sync::OnceLock<Mutex<HashMap<PathBuf, u64>>> =
         std::sync::OnceLock::new();
     let mut exited_owners = EXITED_OWNERS
@@ -1192,7 +1143,6 @@ pub(crate) fn attachment_references_missing_from<'a>(text: &'a str, preview: &st
         .collect()
 }
 
-/// image files a message references as staged `[image N]` attachments.
 pub(crate) fn staged_image_paths(text: &str) -> Vec<PathBuf> {
     if !text.contains("/attachments/att-") {
         return Vec::new();
@@ -1288,8 +1238,6 @@ fn recover_held_attachment_sends(
         if attachment_ids.is_empty() {
             continue;
         }
-        // old nudge wrappers only stored the mailbox receipt. the consumed
-        // row's mtime is already the durable delivery time used by throttling.
         events::append(
             &session.events_path,
             &Event::Send {
@@ -1908,9 +1856,7 @@ fn explicit_url_record(
     })
 }
 
-/// The share inbox is for people. Raw json, logs and archives are agent data;
-/// they belong in `tm finish --handoff` or the task body. Prepared plaintext
-/// (.txt, .md), images, video and PDFs stay shareable.
+/// raw json, logs and archives are agent data for `tm finish --handoff` or the task body; plaintext, images, video and pdfs stay shareable.
 fn reject_raw_data_file(path: &Path) -> Result<()> {
     const RAW_DATA_EXTENSIONS: &[&str] = &[
         "json", "jsonl", "ndjson", "log", "zip", "tar", "tgz", "gz", "bz2", "xz", "zst", "7z",
@@ -2089,12 +2035,8 @@ fn explicit_path_record(
             rand::random::<u64>().max(1),
         )
     });
-    // A file share is an artifact, so take its bytes now. Recording only the
-    // path made the share depend on a file the sharing agent is free to delete
-    // the moment its run ends, and most of them are: screenshots and reports
-    // written into a scratch or `test-results` directory that the next run
-    // wipes. A folder share stays a pointer because browsing one is a read of
-    // a live tree.
+    // a file share is an artifact: capture its bytes now, since the source is often a scratch
+    // file wiped by the next run. folders stay pointers to a live tree.
     let source_path = match kind {
         ShareKind::File => match rewritten_markdown.as_deref() {
             Some(markdown) => capture_share_blob_bytes(&share_id, content, markdown.as_bytes())?,
@@ -2161,10 +2103,7 @@ fn read_image_dimensions(path: &Path) -> Option<ShareImageDimensions> {
     Some(ShareImageDimensions { width, height })
 }
 
-/// Copy a shared file into the daemon-owned blob store and return the stored
-/// path. The original file name is kept so MIME inference and the download
-/// name stay the same as the source. On APFS this is a clone, so it costs
-/// close to nothing until the source changes or goes away.
+/// copy into the daemon-owned blob store, keeping the file name so mime inference and download name match (an apfs clone, so near free).
 fn capture_share_blob(share_id: &str, source: &Path) -> Result<PathBuf> {
     let file_name = source
         .file_name()
@@ -2193,8 +2132,6 @@ fn capture_share_blob_bytes(share_id: &str, source: &Path, bytes: &[u8]) -> Resu
         .with_context(|| format!("resolve {}", stored.display()))
 }
 
-/// Delete a share's captured bytes. Called when the reconcile loop retires the
-/// record, so the store follows the same 30-day retention as the registry.
 fn discard_share_blob(share_id: &str) {
     unlink_share_from_library(share_id);
     let Ok(dir) = paths::share_blob_dir(share_id) else {
@@ -2207,10 +2144,7 @@ fn discard_share_blob(share_id: &str) {
     }
 }
 
-/// The stored bytes file in a blob dir, if any. Dotfiles and partial downloads
-/// are never the payload, an empty file is a failed capture rather than
-/// content, and a real file name wins over the `share.bin` fallback so MIME
-/// inference and the download name match the source.
+/// the stored payload: dotfiles and partials are never it, an empty file is a failed capture, and a real name wins over `share.bin`.
 pub(crate) fn nonempty_blob_file(dir: &Path) -> Option<PathBuf> {
     let mut fallback = None;
     let entries = fs::read_dir(dir).ok()?;
@@ -2237,10 +2171,7 @@ pub(crate) fn nonempty_blob_file(dir: &Path) -> Option<PathBuf> {
     fallback
 }
 
-/// What the serving daemon records next to bytes it hydrated from a peer. The
-/// federation mirror normally supplies all of this, but the hydrated fallback
-/// runs exactly when the mirror has no entry, so the blob carries what that
-/// branch needs to authorize and type the response.
+/// recorded next to hydrated peer bytes: the mirror-miss fallback has no mirror entry to authorize and type the response.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct HydratedShareOwner {
     pub session_id: String,
@@ -2249,19 +2180,14 @@ pub(crate) struct HydratedShareOwner {
 
 const HYDRATED_OWNER_FILE: &str = ".owner.json";
 
-/// Bytes for a remote share this daemon fetched through federation and kept.
-/// `session_id`/`mime_type` are `None` for blobs `tm share get` wrote before
-/// the sidecar existed; those still serve while the mirror is up (it carries
-/// the same metadata) but cannot authorize a mirror-miss fallback.
+/// bytes of a remote share kept after federation fetch. `None` fields mark older blobs that cannot authorize a mirror-miss fallback.
 pub(crate) struct HydratedShareBytes {
     pub bytes: Vec<u8>,
     pub mime_type: Option<String>,
     pub session_id: Option<String>,
 }
 
-/// File name for hydrated root bytes: the advertised base name when it has
-/// one, so inference and the download name match the source. Same layout
-/// `tm share get` writes, so either path can serve the other's bytes.
+/// advertised base name when present; same layout as `tm share get` so either path serves the other's bytes.
 pub(crate) fn hydrated_blob_file_name(item_path: Option<&str>) -> String {
     item_path
         .and_then(|path| Path::new(path).file_name())
@@ -2271,10 +2197,7 @@ pub(crate) fn hydrated_blob_file_name(item_path: Option<&str>) -> String {
         .to_string()
 }
 
-/// Keep a copy of a remote share's bytes after a successful federation fetch,
-/// so later views survive the owning peer going slow or offline. The write is
-/// atomic: readers only ever see complete bytes. Only file shares hydrate;
-/// folders stay live-tree reads and never take this path.
+/// keep remote file bytes so later views survive the peer going slow or offline; atomic write. folders never hydrate.
 pub(crate) fn store_hydrated_share_blob(
     share_id: &str,
     item_path: Option<&str>,
@@ -2324,9 +2247,6 @@ pub(crate) fn store_hydrated_share_blob(
     Ok(())
 }
 
-/// Read back bytes `store_hydrated_share_blob` (or `tm share get`) kept. A
-/// copy expires with the owner's own retention window; every served read
-/// re-arms the configured idle window.
 pub(crate) fn read_hydrated_share_blob(share_id: &str) -> Option<HydratedShareBytes> {
     let dir = paths::share_blob_dir(share_id).ok()?;
     let file = nonempty_blob_file(&dir)?;
@@ -2363,9 +2283,7 @@ struct LibraryIndex {
     files: BTreeMap<String, String>,
 }
 
-/// Rebuild the Finder library from local explicit shares and return its path.
-/// Local file shares are linked (no extra copy). URL shares become `.webloc`
-/// files. Remote bodies are not downloaded.
+/// local file shares are linked, url shares become `.webloc`; remote bodies are not downloaded.
 pub fn rebuild_share_library() -> Result<PathBuf> {
     let shares = read_all_explicit();
     rebuild_share_library_from(&shares)
@@ -2412,8 +2330,6 @@ fn link_share_into_library(record: &ExplicitShareRecord) -> Result<PathBuf> {
     })
 }
 
-/// Put a captured file into the Finder library under `share_id`. Remote
-/// hydrates use this after the bytes land in the blob store.
 pub fn link_captured_file_into_library(
     share_id: &str,
     title: &str,
@@ -2690,10 +2606,7 @@ fn read_library_index(dir: &Path) -> LibraryIndex {
         .unwrap_or_default()
 }
 
-/// Read, change, and write the library index under an exclusive lock.
-/// Concurrent `tm get`/share calls each rewrote it through one shared temp
-/// name, so one rename lost its file (os error 2) and the other's changes
-/// could vanish between read and write.
+/// exclusive lock: concurrent writers sharing one temp name lost renames.
 fn update_library_index<T>(
     dir: &Path,
     change: impl FnOnce(&mut LibraryIndex) -> Result<T>,
@@ -2722,8 +2635,6 @@ fn write_library_index(dir: &Path, index: &LibraryIndex) -> Result<()> {
     fs::rename(&tmp, &path).with_context(|| format!("rename into {}", path.display()))
 }
 
-/// Parse the kind, session ID, and timestamp from an explicit share ID.
-/// Returns `Some((kind, session_id, created_at_ms))` if valid.
 pub fn parse_explicit_share_id(share_id: &str) -> Option<(ShareKind, String, u64)> {
     let mut parts = share_id.rsplitn(4, '-');
     let nonce = parts.next()?;
@@ -2750,8 +2661,7 @@ pub fn parse_explicit_share_id(share_id: &str) -> Option<(ShareKind, String, u64
     Some((kind, session_id.to_string(), created_at_ms))
 }
 
-/// Explicit `tm share` ids carry a trailing hash, timestamp, and nonce. Derived
-/// workspace, site, and session rows in `/api/share` do not.
+/// explicit ids carry a trailing hash, timestamp and nonce; derived rows do not.
 pub fn is_explicit_share_id(share_id: &str) -> bool {
     parse_explicit_share_id(share_id).is_some()
 }
@@ -2874,12 +2784,7 @@ fn write_shares_at(path: &Path, shares: &[ExplicitShareRecord]) -> Result<()> {
     Ok(())
 }
 
-/// Build the unified `/api/share` view: site URLs + workspace files +
-/// live sessions.
-///
-/// `workspace_cwds` maps `project_id → cwd` for projects whose files should
-/// be included (typically the "current" workspace and any session-bound ones).
-/// `sessions` are live records shown as cross-link session share items.
+/// unified `/api/share` view: explicit shares, site urls, workspace files and live sessions.
 pub fn build_share_view(
     sites: &[SiteRecord],
     explicit_shares: &[ExplicitShareRecord],
@@ -2890,7 +2795,6 @@ pub fn build_share_view(
     let mut items = Vec::new();
     let mut explicit_url_keys = HashSet::new();
 
-    // 1. Explicit agent shares created by `tm share`.
     for share in explicit_shares {
         if share.kind == ShareKind::Url
             && let Some(url) = share.url.as_deref()
@@ -2900,9 +2804,7 @@ pub fn build_share_view(
         items.push(share.as_item());
     }
 
-    // 2. Sites as URL share items. When `tm share <localhost-url>`
-    // registered a backing site for proxying, prefer the explicit share item
-    // and suppress this derived duplicate.
+    // a backing site registered by `tm share <localhost-url>` is already an explicit item; skip the derived duplicate.
     for site in sites {
         if explicit_url_keys.contains(&format!("{}\0{}", site.session_id, site.url)) {
             continue;
@@ -2927,8 +2829,6 @@ pub fn build_share_view(
         });
     }
 
-    // 3. Workspace files (shallow — top-level items only; folders are
-    //    navigated into via `/api/share/workspace/{project_id}?path=...`).
     for (project_id, cwd) in workspace_cwds {
         let Ok(scanned) = scan_workspace_directory(cwd, project_id, "") else {
             continue;
@@ -2936,7 +2836,6 @@ pub fn build_share_view(
         items.extend(scanned);
     }
 
-    // 4. Live sessions as Session share items.
     for session in sessions {
         let title = session.title.as_deref().unwrap_or(&session.id).to_string();
         items.push(ShareItem {
@@ -2963,7 +2862,6 @@ pub fn build_share_view(
         });
     }
 
-    // Sort by kind group, then case-insensitive title.
     items.sort_by(|a, b| {
         let ak = a.kind_sort_key();
         let bk = b.kind_sort_key();
@@ -3059,9 +2957,6 @@ mod tests {
         result
     }
 
-    /// `tm share <url> --session <a session on another machine>` writes a
-    /// record this machine cannot resolve a session for. It used to be retired
-    /// on the next reconcile pass, seconds after it was made.
     #[cfg(unix)]
     #[test]
     fn share_for_an_unresolvable_session_is_not_retired() -> Result<()> {
@@ -3152,10 +3047,7 @@ mod tests {
 
         {
             let dir = tempfile::tempdir().expect("tempdir");
-            // `add_explicit_share` records the canonicalized source path, and the
-            // reader refuses a root that no longer resolves to what was recorded.
-            // A macOS temp dir sits under a symlinked `/var`, so a fixture that
-            // stores the raw path is not a record production could ever write.
+            // the reader requires the canonicalized source path; macOS temp dirs sit under a symlinked `/var`.
             let shared = dir.path().join("shared");
             std::fs::create_dir(&shared).expect("shared dir");
             let shared = shared.canonicalize().expect("canonical shared dir");
@@ -3310,7 +3202,6 @@ mod tests {
                 format!("See ![Inline](tm-share://{})", inbox_images[0].share_id)
             );
 
-            // remove original sources to prove both the markdown and images were captured into share-blobs
             fs::remove_file(&abs_img)?;
             fs::remove_file(&rel_img)?;
             fs::remove_file(&md_path)?;

@@ -1,40 +1,13 @@
-//! codex app-server activity adapter — the JSON-RPC notification decoder
-//! kept for fixture coverage of the historical app-server protocol.
-//!
-//! Current Codex TUI builds no longer expose the old `--remote` path, so
-//! the runtime transport tails Codex session JSONL instead. This decoder
-//! still maps one app-server frame value to zero-or-more [`Activity`]
-//! events for recorded fixtures and for any future app-server client.
-//!
-//! ## notification → activity mapping
-//!
-//! codex's per-item lifecycle is always `item/started` → item deltas →
-//! `item/completed`. The mapping (notification `method` → activity):
-//!
-//! - `item/started`   with a tool item → `tool_call` (`running`)
-//! - `item/completed` with a tool item → `tool_call` (`done`)
-//! - `item/completed` with an agent-message item → `assistant_message`
-//! - `item/tool/requestUserInput` (a `ToolRequestUserInput` server
-//!   request) → `question`, with structured `{label, description?}`
-//!   `options[]` mapped 1:1.
-//!
-//! best-effort: an unrecognized notification yields no activity.
+//! codex app-server activity decoder, kept for fixture coverage of the historical app-server protocol: current Codex TUI builds no longer expose `--remote`, so the runtime tails Codex session JSONL instead. it maps one JSON-RPC frame to zero or more [`Activity`] events: `item/started`/`item/completed` with a tool item → `tool_call` (`running`/`done`), a completed agent-message item → `assistant_message`, and `item/tool/requestUserInput` (a server request) → `question` with `options[]` mapped 1:1. unrecognized notifications yield nothing.
 
 use serde_json::Value as Json;
 
 use super::{Activity, ToolResult, ToolStatus};
 
-/// Pure decoder for codex app-server notifications. Holds no transport —
-/// `serve.rs` / `pty.rs` own the JSON-RPC client and feed frames here.
 pub struct CodexNativeAdapter;
 
 impl CodexNativeAdapter {
-    /// Decode one JSON-RPC message into activity events. Both server
-    /// *notifications* (`method` + `params`, no `id`) and server
-    /// *requests* (`method` + `params` + `id`) are accepted — codex's
-    /// item lifecycle arrives as notifications, but the user-input prompt
-    /// is a server *request* (`item/tool/requestUserInput`). Unknown
-    /// methods produce an empty vec.
+    /// accepts server notifications (`method` + `params`) and server requests (also `id`): the user-input prompt is a request, the item lifecycle notifications.
     pub fn decode_notification(value: &Json) -> Vec<Activity> {
         let method = value.get("method").and_then(Json::as_str).unwrap_or("");
         let params = value.get("params").unwrap_or(&Json::Null);
@@ -43,20 +16,13 @@ impl CodexNativeAdapter {
                 .into_iter()
                 .collect(),
             "item/completed" => decode_item(params, ToolStatus::Done).into_iter().collect(),
-            // the structured user-input prompt. `item/tool/requestUserInput`
-            // is the real app-server method (a server *request*);
-            // `request_user_input` is the name the generated schema's
-            // description uses — accept both.
+            // `item/tool/requestUserInput` is the real app-server method; `request_user_input` is the name the generated schema's description uses.
             "item/tool/requestUserInput" | "request_user_input" => decode_question(params),
             _ => Vec::new(),
         }
     }
 }
 
-/// Decode an `item/started` | `item/completed` notification. The `item`
-/// is a typed `ThreadItem`: a tool variant → `tool_call`; an
-/// agent-message variant (only meaningful on completion) →
-/// `assistant_message`.
 fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
     let item = params.get("item").unwrap_or(params);
     let item_type = item
@@ -66,7 +32,6 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
         .unwrap_or("");
 
     match item_type {
-        // command execution: { command, cwd, exitCode, status, ... }
         "commandExecution" | "command_execution" => {
             let cmd = item
                 .get("command")
@@ -81,7 +46,6 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
                 result: tool_result_for_item(item, status),
             })
         }
-        // file change: { changes, status }
         "fileChange" | "file_change" => {
             let target = item
                 .get("changes")
@@ -99,7 +63,6 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
                 result: tool_result_for_item(item, status),
             })
         }
-        // MCP tool call: { server, tool, arguments, status, result }
         "mcpToolCall" | "mcp_tool_call" | "toolCall" | "tool_call" | "dynamicToolCall"
         | "dynamic_tool_call" => {
             let tool = item
@@ -128,8 +91,6 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
                 result: tool_result_for_item(item, status),
             })
         }
-        // an assistant prose item — only emit on completion (a `started`
-        // agent-message is an empty shell; deltas fill it in).
         "agentMessage" | "agent_message" => {
             if !matches!(status, ToolStatus::Done) {
                 return None;
@@ -197,8 +158,6 @@ fn tool_result_for_item(item: &Json, status: ToolStatus) -> Option<ToolResult> {
     None
 }
 
-/// Decode an `item/tool/requestUserInput` params object → one `question`
-/// per `ToolRequestUserInputQuestion { header, question, options[] }`.
 fn decode_question(params: &Json) -> Vec<Activity> {
     let questions = params
         .get("questions")
@@ -263,9 +222,6 @@ mod tests {
         }
 
         {
-            // the live app-server delivers the prompt as a server *request*
-            // named `item/tool/requestUserInput` carrying an `id` — the
-            // transport feeds it to the decoder the same as a notification.
             let req = serde_json::json!({
                 "id": 7,
                 "method": "item/tool/requestUserInput",

@@ -1,18 +1,5 @@
-// the Zero schema, and the SQLite DDL derived from it.
-//
-// `gui/features/tm/zeroSchema.ts` is the single source of truth for the
-// data model. `gui/scripts/generate-team-machine-zero-schema.ts` serializes it into
-// `zero-schema.json` next to this file, and BOTH the engine's table metadata
-// (`Tables::from_zero_schema`) and every `CREATE TABLE` / `ADD COLUMN` below
-// are derived from that one document. No column name is restated in Rust, so
-// the two cannot drift.
-//
-// key order in that file is load-bearing: `sync-native` enables serde_json's
-// `preserve_order` and cargo unifies features across the build, so a
-// `serde_json::Value` object iterates in FILE order, and `Tables` preserves
-// that order deliberately for snapshot row and column emission. Sorting the
-// generated file would silently reorder every table and column away from the
-// TypeScript declaration order.
+// zero-schema.json (generated from zeroSchema.ts) drives both metadata and sqlite ddl;
+// key order is load-bearing via serde_json's preserve_order feature.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -61,12 +48,7 @@ struct CloudColumnRoles {
 static CLOUD_COLUMN_ROLES: OnceLock<Result<HashMap<String, CloudColumnRoles>, String>> =
     OnceLock::new();
 
-/// Classify one projected column from the generated copy of
-/// `TEAM_MACHINE_CLOUD_COLUMNS`.
-///
-/// The TypeScript manifest stays the only handwritten list. The daemon reads
-/// its generated copy here so local-only fields never enter the outbox or its
-/// published-row hash, while an unknown producer column fails closed.
+/// classify a projected column from zero-schema.json; unknown columns fail closed.
 pub(super) fn cloud_column_role(table: &str, column: &str) -> Result<CloudColumnRole, String> {
     let roles = CLOUD_COLUMN_ROLES
         .get_or_init(parse_cloud_column_roles)
@@ -135,19 +117,8 @@ fn parse_cloud_column_roles() -> Result<HashMap<String, CloudColumnRoles>, Strin
         .collect()
 }
 
-/// The schema's identity, handed to the engine as its `initialize_version`.
-///
-/// The engine keeps this in a durable `_zsync_app_init` row and re-runs
-/// `install` exactly when it changes, so a table or column added to
-/// `zeroSchema.ts` can never be silently skipped on an existing store. That is
-/// the failure mode of the abandoned `6ca50ac0` attempt, whose
-/// `install_app_tables` returned early whenever the `session` table already
-/// existed.
-///
-/// Hashes only the local schema id and tables from the parsed document. Cloud
-/// column roles share the generated artifact with Rust but do not change local
-/// SQLite DDL, so editing those roles must not rerun local store installation.
-/// Reformatting the generated file also does not look like a schema change.
+/// schema identity used as initialize_version; hashes only local ddl fields so
+/// cloud metadata or reformatting does not rerun store installation.
 pub fn fingerprint(schema: &Value) -> String {
     let install_schema = serde_json::json!({
         "schemaID": schema.get("schemaID"),
@@ -195,13 +166,7 @@ pub fn health_payload() -> Result<Value, String> {
     }))
 }
 
-/// Bring one namespace's application tables up to the declared schema.
-///
-/// Runs inside the engine's initialize transaction, before it installs its own
-/// `_zsync_*` schema and the change-log triggers. Creates whatever is missing
-/// and adds whatever columns a table has gained. It never drops or rewrites a
-/// column. Most of the sync store is a derived read model, but pending account
-/// actions in its journal must survive any rebuild.
+/// create missing tables and columns inside the initialize transaction; never drops columns.
 pub fn install(db: &mut dyn SyncDb, schema: &Value) -> Result<(), String> {
     exec(db, EXITED_TIMELINE_DDL)?;
     exec(db, MUTATION_JOURNAL_DDL)?;
@@ -232,9 +197,7 @@ pub fn install(db: &mut dyn SyncDb, schema: &Value) -> Result<(), String> {
                 )))
                 .collect::<Vec<_>>()
                 .join(", ");
-            // deliberately not `IF NOT EXISTS`: this branch already proved the
-            // table is absent, so a collision here is a real surprise and
-            // should fail loudly rather than be swallowed.
+            // omit IF NOT EXISTS so an unexpected collision fails loudly.
             exec(db, &format!("CREATE TABLE {} ({body})", quoted(table)))?;
             continue;
         }
@@ -329,8 +292,7 @@ fn declared_columns<'a>(table: &str, spec: &'a Value) -> Result<Vec<Column<'a>>,
                 ty: column.get("type").and_then(Value::as_str).ok_or_else(|| {
                     format!("zero-schema.json: column `{table}.{name}`.type must be a string")
                 })?,
-                // an absent `optional` means required, matching Zero's own
-                // column builder default.
+                // absent `optional` defaults to required, matching zero's builder.
                 optional: column
                     .get("optional")
                     .and_then(Value::as_bool)
@@ -356,12 +318,7 @@ fn primary_key<'a>(table: &str, spec: &'a Value) -> Result<Vec<&'a str>, String>
     Ok(key)
 }
 
-// one renderer for both `CREATE TABLE` and `ALTER TABLE ADD COLUMN`. the
-// `DEFAULT` is what makes them the same statement fragment: SQLite refuses to
-// add a NOT NULL column without one, and the type's zero value matches the
-// convention the durable projection uses (`not null default ''`).
-// a row that lands on a default is re-projected by the daemon on its next
-// write, because the daemon is the write authority and this store is derived.
+// shared renderer for CREATE/ALTER; NOT NULL needs a default and the daemon re-projects rows on next write.
 fn column_ddl(column: &Column<'_>) -> String {
     let mut ddl = format!("{} {}", quoted(column.name), sqlite_type(column.ty));
     if !column.optional {
@@ -371,9 +328,7 @@ fn column_ddl(column: &Column<'_>) -> String {
     ddl
 }
 
-// unknown types fall to TEXT on purpose: `ZeroColumnType::from_type_str` maps
-// anything it does not recognise to String, and the DDL has to agree with the
-// engine's own reading of the same column rather than reject it separately.
+// unknown types map to TEXT to match ZeroColumnType::from_type_str.
 fn sqlite_type(ty: &str) -> &'static str {
     match ty {
         "number" | "boolean" => "INTEGER",
@@ -409,9 +364,7 @@ fn exec(db: &mut dyn SyncDb, sql: &str) -> Result<(), String> {
         .map_err(|error| format!("{sql}: {}", error.0))
 }
 
-// `Tables::from_zero_schema` rejects any name that is not a plain SQL
-// identifier, and `SyncEngine::open` runs it before this module reaches any
-// DDL. quoting is the barrier that does not depend on that ordering holding.
+// always quote identifiers even though Tables::from_zero_schema already validates them.
 pub(super) fn quoted(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }

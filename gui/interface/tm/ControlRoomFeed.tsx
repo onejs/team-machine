@@ -1,6 +1,6 @@
 import { nowMs } from '~/features/tm/now'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
-import { One, Stack, style, useRouter, type VirtualListHandle } from 'one'
+import { One, Stack, style, useCommand, useRouter, type VirtualListHandle } from 'one'
 import * as UI from 'one/ui'
 import { Android } from 'one/android'
 import { macOS } from 'one/macos'
@@ -12,7 +12,7 @@ import { useFeedCleared } from '~/features/tm/feed/cleared'
 import { isFeedCleared, type FeedEntry } from '~/features/tm/feed/model'
 import { setFeedPinned } from '~/features/tm/feed/pins'
 import { sharedMarkdownIds } from '~/features/tm/feed/sharedMarkdown'
-import { clearFeedEntry, saveFeedEntry, useFeed } from '~/features/tm/feed/useFeed'
+import { clearFeedEntry, saveFeedEntry, useFeedState } from '~/features/tm/feed/useFeed'
 import { answerInboxItem } from '~/features/tm/inbox/inboxActions'
 import { IS_ANDROID, IS_LINUX, IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
@@ -143,12 +143,12 @@ function feedGridRowKey(gridRow: FeedCardGridRow) {
 }
 
 export function FeedSidebar({ onOpenSession }: SectionProps) {
-  const { top } = useWorkspaceInsets()
+  const { top, active: tabActive } = useWorkspaceInsets()
   const [selectedKey, setSelectedKey] = useFeedFocus()
-  const { entries } = useFeed()
+  const { entries } = useFeedState(tabActive)
   const cleared = useFeedCleared()
   const filter = useWorkspaceFeedFilter()
-  const now = useNowTick(30_000, true)
+  const now = useNowTick(30_000, tabActive)
   const overscan = useMacListOverscan(2)
   const listRef = useRef<VirtualListHandle | null>(null)
   const [sidebarWidth, setSidebarWidth] = useState(320)
@@ -213,17 +213,80 @@ export function FeedSidebar({ onOpenSession }: SectionProps) {
 
   const empty = <SidebarEmpty text={filter === 'all' ? 'Nothing yet' : `Nothing in ${activeFilterLabel}`} />
 
+  const filterHeader = (
+    <div {...sidebarFilterWrap} style={top ? { paddingTop: top + 2 } : { paddingTop: 6 }}>
+      <Segmented
+        stretch
+        accessibilityLabel="Filter Feed"
+        options={FILTERS}
+        value={filter}
+        onChange={(value) => workspaceFeedFilter.set(value as FeedFilter)}
+      />
+    </div>
+  )
+
+  const sidebarElRef = useRef<HTMLDivElement | null>(null)
+  const attachSidebar = useCallback((node: HTMLDivElement | null) => {
+    sidebarElRef.current = node
+    measureSidebar(node)
+  }, [measureSidebar])
+
+  const stepFeed = useCallback((offset: number, focusCard = false) => {
+    if (!shown.length) return
+    const currentIndex = activeEntry ? shown.findIndex((entry) => entry.key === activeEntry.key) : -1
+    const nextIndex = currentIndex < 0
+      ? (offset >= 0 ? 0 : shown.length - 1)
+      : Math.max(0, Math.min(shown.length - 1, currentIndex + offset))
+    const target = shown[nextIndex]
+    if (!target) return
+    setSelectedKey(target.key)
+    const rowIndex = gridRows.findIndex((row) => row.items.some((item) => item.key === target.key))
+    if (rowIndex >= 0) listRef.current?.scrollToIndex?.({ index: rowIndex, animated: false })
+    if (focusCard) {
+      requestAnimationFrame(() => {
+        const cards = sidebarElRef.current?.querySelectorAll('[data-feed-key]')
+        if (!cards) return
+        for (const card of Array.from(cards)) {
+          if (card.getAttribute('data-feed-key') === target.key) {
+            ;(card as HTMLElement).focus?.()
+            break
+          }
+        }
+      })
+    }
+  }, [activeEntry, gridRows, setSelectedKey, shown])
+
+  useCommand('chat.previous', () => stepFeed(-1), { enabled: tabActive && shown.length > 1 })
+  useCommand('chat.next', () => stepFeed(1), { enabled: tabActive && shown.length > 1 })
+
+  const handleSidebarKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (target?.matches('input, textarea, select, [contenteditable="true"]')) return
+    if (target?.closest('[role="radiogroup"]')) return
+    const { key } = event
+    if (key === 'ArrowRight') {
+      event.preventDefault()
+      stepFeed(1, true)
+    } else if (key === 'ArrowLeft') {
+      event.preventDefault()
+      stepFeed(-1, true)
+    } else if (key === 'ArrowDown') {
+      event.preventDefault()
+      stepFeed(columns, true)
+    } else if (key === 'ArrowUp') {
+      event.preventDefault()
+      stepFeed(-columns, true)
+    } else if (key === 'Home' && shown.length) {
+      event.preventDefault()
+      stepFeed(-shown.length, true)
+    } else if (key === 'End' && shown.length) {
+      event.preventDefault()
+      stepFeed(shown.length, true)
+    }
+  }, [columns, shown.length, stepFeed])
+
   return (
-    <div {...sidebarRoot} ref={measureSidebar} data-testid="feed-sidebar">
-      <div {...sidebarFilterWrap} style={top ? { paddingTop: top + 2 } : { paddingTop: 6 }}>
-        <Segmented
-          stretch
-          accessibilityLabel="Filter Feed"
-          options={FILTERS}
-          value={filter}
-          onChange={(value) => workspaceFeedFilter.set(value as FeedFilter)}
-        />
-      </div>
+    <div {...sidebarRoot} ref={attachSidebar} data-testid="feed-sidebar" onKeyDown={handleSidebarKeyDown}>
       <UI.VirtualList
         ref={listRef}
         items={gridRows}
@@ -234,6 +297,7 @@ export function FeedSidebar({ onOpenSession }: SectionProps) {
         overscan={overscan}
         style={SIDEBAR_LIST_STYLE}
         contentStyle={SIDEBAR_LIST_CONTENT}
+        header={filterHeader}
         empty={empty}
       />
     </div>
@@ -270,7 +334,7 @@ const stageHeaderOverlay = style(row, {
   paddingLeft: 20,
   paddingRight: 20,
   userSelect: 'none',
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07))',
+  backdropFilter: 'blur(16px)',
 })
 
 const stageHeaderTitles = style(column, fill, { minWidth: 0, gap: 1 })
@@ -285,9 +349,8 @@ const stageHeaderSubtitle = style(singleLine, {
   lineHeight: '14px',
   color: 'var(--color10)',
 })
-const stageHeaderSubtitleAlert = style(stageHeaderSubtitle, {
-  color: 'var(--orange10)',
-})
+// only the state reads as an alert; the facts after it keep the quiet colour
+const stageHeaderNeedsYou = style({ color: 'var(--orange10)' })
 const stageHeaderActions = style(row, {
   alignItems: 'center',
   gap: 4,
@@ -327,9 +390,10 @@ const messageColumn = style(column, {
   gap: 12,
 })
 
+// a stage sets the lead's width to its own content column; a document reads at 760
 const leadWrap = style(column, {
   width: '100%',
-  maxWidth: 760,
+  maxWidth: 'var(--share-lead-width, 760px)',
   marginLeft: 'auto',
   marginRight: 'auto',
   gap: 8,
@@ -338,7 +402,6 @@ const leadCaptionBox = style(column, {
   paddingInline: 24,
   paddingTop: 12,
   paddingBottom: 14,
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07))',
 })
 
 const floatingDockFrame = style(column, {
@@ -561,13 +624,12 @@ const FeedDetailStage = memo(function FeedDetailStage({
   const pathMeta = activeItem
     ? (activeItem.kind === 'url' ? activeItem.url : displayPath(activeItem.path).trim())
     : undefined
-  const subtitleParts = [
-    needsReply ? 'Needs you' : undefined,
+  const subtitleFacts = [
     originLabel && originLabel !== title ? originLabel : undefined,
     age,
     pathMeta && pathMeta !== title ? pathMeta : undefined,
-  ].filter(Boolean)
-  const subtitle = subtitleParts.join(', ')
+  ].filter(Boolean).join(', ')
+  const subtitle = [needsReply ? 'Needs you' : undefined, subtitleFacts].filter(Boolean).join(', ')
 
   const copyValue = useMemo(() => {
     if (chrome?.copyText) return chrome.copyText
@@ -830,7 +892,11 @@ const FeedDetailStage = memo(function FeedDetailStage({
           <div {...stageHeaderTitles}>
             <span {...stageHeaderTitle}>{title}</span>
             {subtitle ? (
-              <span {...(needsReply ? stageHeaderSubtitleAlert : stageHeaderSubtitle)}>{subtitle}</span>
+              <span {...stageHeaderSubtitle}>
+                {needsReply ? <span {...stageHeaderNeedsYou}>Needs you</span> : null}
+                {needsReply && subtitleFacts ? ', ' : null}
+                {subtitleFacts}
+              </span>
             ) : null}
           </div>
           <div {...stageHeaderActions}>
@@ -877,6 +943,11 @@ const FeedDetailStage = memo(function FeedDetailStage({
               value={replyDraft}
               onChange={(event) => setReplyDraft(event.currentTarget.value)}
               onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setReplyOpen(false)
+                  return
+                }
                 if (event.key === 'Enter' && !event.shiftKey) {
                   event.preventDefault()
                   void handleReply(replyDraft.trim())
@@ -1147,11 +1218,11 @@ function FeedFilterChips({ value, onChange }: { value: FeedFilter; onChange: (va
 }
 
 export function FeedTab({ onOpenSession }: SectionProps) {
-  const { top, wide } = useWorkspaceInsets()
+  const { top, wide, active: tabActive } = useWorkspaceInsets()
   const [focusKey] = useFeedFocus()
   const topInset = wide ? top : 0
   const showMacHeader = IS_MACOS && !wide
-  const { entries } = useFeed()
+  const { entries } = useFeedState(tabActive)
   const cleared = useFeedCleared()
   const [localFilter, setLocalFilter] = useState<FeedFilter>('all')
   const sharedFilter = useWorkspaceFeedFilter()

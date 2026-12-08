@@ -1,19 +1,6 @@
-//! One-shot daemon-startup recovery after a machine reboot.
+//! one-shot daemon-startup recovery after a machine reboot.
 //!
-//! A reboot kills every wrapper and provider process, so the next boot sees
-//! live-dir records whose control socket is dead and whose recorded leader is
-//! gone. The normal listing path archives those records and the sessions
-//! vanish from `tm list`, requiring a manual native-context resume each.
-//!
-//! This pass runs once per boot, after the listener is up, and resumes every
-//! session that was actually running under its exact Team Machine id through
-//! the owned native-resume recipe (`resume_spawn_request` adopts the same id,
-//! keeps the recorded runner/options/account/environment, and relaunches via
-//! the harness's own resume argv for the recorded provider-native thread id).
-//! It never revives finished, exited, coordinator, lifecycle-managed, or
-//! desired-stopped sessions, never rotates accounts, and never touches a
-//! session that still has a live socket or leader (the daemon-restart case,
-//! where the survivor keeps running untouched).
+//! a reboot leaves live-dir records with dead sockets and gone leaders, which the listing path would archive. this pass runs once per boot after the listener is up and resumes each session that was actually running under its exact id via the native-resume recipe. it never revives finished, exited, coordinator, lifecycle-managed or desired-stopped sessions, never rotates accounts, and never touches a session with a live socket or leader (a plain daemon restart).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,34 +11,21 @@ use anyhow::{Context, Result};
 use crate::session::{ScopeFilter, SessionKind, SessionRecord};
 use crate::state::State;
 
-/// Marker env carried only by automatic reboot-recovery launches. It lets the
-/// adoption boundary tell a recovery resume (which must not revive a lane
-/// that finished or stopped while the resume was in flight) from an explicit
-/// manual resume (which keeps its existing semantics).
+/// marker env on automatic recovery launches, so the adoption boundary can refuse one whose lane finished or stopped in flight while explicit manual resumes keep their semantics.
 pub(crate) const RECOVERY_AUTO_RESUME_ENV: &str = "TM_RECOVERY_AUTO_RESUME";
 
-/// Test-only override for the OS boot clock, as epoch millis. Isolated
-/// fixtures simulate a reboot without rebooting the machine.
+/// test-only override for the OS boot clock (epoch millis), to simulate a reboot.
 #[cfg(debug_assertions)]
 const TEST_OS_BOOT_OVERRIDE_ENV: &str = "TM_TEST_RECOVERY_OS_BOOT_MS";
 
-/// What one boot's recovery pass did.
 #[derive(Debug, Default)]
 pub struct RecoveryReport {
-    /// ids resumed under their exact pre-reboot Team Machine id.
     pub resumed: Vec<String>,
-    /// (id, error) for candidates whose resume launch failed. their records
-    /// stay on disk for the normal reconcile and manual resume paths.
+    /// (id, error) for failed resume launches; their records stay for reconcile and manual resume.
     pub failed: Vec<(String, String)>,
 }
 
-/// Milliseconds since epoch when this machine's OS booted. `None` when the
-/// platform clock cannot be read. Searched utilities first: the tree has
-/// daemon invocation times and simulator boot times but no OS boot identity,
-/// so this reads the platform source directly (`kern.boottime` on macOS,
-/// `/proc/stat btime` on Linux, following the existing `sysctlbyname` and
-/// `/proc` readers in `crates/tm-machine`). Missing boot evidence authorizes
-/// nothing, so callers recover zero sessions when this is `None`.
+/// when this machine's OS booted (`kern.boottime` on macOS, `/proc/stat btime` on Linux); no other boot identity exists in the tree. `None` authorizes nothing, so no sessions are recovered.
 pub(crate) fn os_boot_time_ms() -> Option<u64> {
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var(TEST_OS_BOOT_OVERRIDE_ENV)
@@ -112,9 +86,7 @@ fn parse_proc_stat_btime(contents: &str) -> Option<u64> {
     None
 }
 
-/// A dispatch-time selection stashed for the boot hook below. `run()` selects
-/// before any in-process reader can archive a dead-but-unrecovered record;
-/// the hook takes it instead of selecting again.
+/// selection stashed by `run()` before any in-process reader can archive a dead-but-unrecovered record.
 type Preselection = Mutex<Option<Vec<(SessionRecord, String)>>>;
 
 fn boot_preselection() -> &'static Preselection {
@@ -122,34 +94,26 @@ fn boot_preselection() -> &'static Preselection {
     PRESELECTED.get_or_init(|| Mutex::new(None))
 }
 
-/// Stash a dispatch-time selection for the boot hook to take.
 pub fn stash_boot_preselection(candidates: Vec<(SessionRecord, String)>) {
     if let Ok(mut slot) = boot_preselection().lock() {
         *slot = Some(candidates);
     }
 }
 
-/// Take the stashed dispatch-time selection, if any.
 pub fn take_boot_preselection() -> Option<Vec<(SessionRecord, String)>> {
     boot_preselection().lock().ok()?.take()
 }
 
-/// Select the sessions lost to this boot while their records are still live
-/// on disk. Blocking; call before the first reconcile pass, which archives
-/// unreachable records and would otherwise win the race and leave nothing to
-/// select. The returned clones carry everything the resume needs, so a later
-/// archive cannot strand them.
+/// select sessions lost to this boot while their records are still live on disk. call before the first reconcile pass, which would archive them; the clones carry everything the resume needs.
 pub fn select_boot_candidates(boot_started_at_ms: u64) -> Vec<(SessionRecord, String)> {
     let progress = |detail| {
         crate::startup_progress::publish(crate::startup_progress::Phase::Starting, Some(detail));
     };
     progress("reading OS boot time for reboot recovery".into());
-    // boot identity first: without it a same-boot unobserved death is
-    // indistinguishable from a reboot loss, and a guess recovers nothing.
+    // boot identity first: without it a same-boot unobserved death looks like a reboot loss.
     let os_boot_ms = match os_boot_time_ms() {
         Some(boot_ms) if boot_ms <= boot_started_at_ms => boot_ms,
-        // stderr, not tracing: dispatch-time selection runs before the
-        // tracing subscriber exists, and a silent refusal is unauditable.
+        // stderr, not tracing: dispatch-time selection runs before the tracing subscriber exists.
         Some(boot_ms) => {
             eprintln!(
                 "startup recovery: OS boot {boot_ms} postdates this daemon boot; selecting nothing"
@@ -167,8 +131,7 @@ pub fn select_boot_candidates(boot_started_at_ms: u64) -> Vec<(SessionRecord, St
     }
     progress("reading machine identity for reboot recovery".into());
     let local_machine = crate::machine::this_machine_id();
-    // stop intent second: an unreadable desired state is unknown intent, and
-    // unknown intent authorizes zero recovery launches.
+    // stop intent second: unreadable desired state is unknown intent and authorizes no recovery.
     progress("reading agent stop intent for reboot recovery".into());
     let stopped_agents = match load_stopped_agents(local_machine.as_deref()) {
         Ok(stopped) => stopped,
@@ -198,7 +161,6 @@ pub fn select_boot_candidates(boot_started_at_ms: u64) -> Vec<(SessionRecord, St
             return Vec::new();
         }
     };
-    // recovery needs the resume id, not display usage or pricing policy.
     let stored_count = stored.len();
     let mut enriched = Vec::with_capacity(stored_count);
     for (index, mut record) in stored.into_iter().enumerate() {
@@ -223,10 +185,7 @@ pub fn select_boot_candidates(boot_started_at_ms: u64) -> Vec<(SessionRecord, St
         &stopped_agents,
         &liveness,
     );
-    // Own the candidates before the first reconcile runs: a resume that has
-    // not finished yet must not lose its record to the archiver. The resume
-    // pass releases every id when it ends; resumed ids are live again under
-    // their exact ids, failed ones return to the normal archive path.
+    // own the candidates before the first reconcile so an unfinished resume does not lose its record to the archiver; the resume pass releases every id when it ends.
     let claimed = crate::session::claim_sessions_for_recovery(
         &candidates
             .iter()
@@ -244,16 +203,13 @@ pub fn select_boot_candidates(boot_started_at_ms: u64) -> Vec<(SessionRecord, St
     candidates
 }
 
-// both selection and dispatch recover a missing id without deriving display state.
 fn recover_native_identity(record: &mut SessionRecord) {
     if record.harness_session_id.is_none() {
         record.harness_session_id = crate::session::durable_harness_session_id(record);
     }
 }
 
-/// Read the durable stop intent once for a recovery pass. An absent machine
-/// identity keeps the historical empty set; an unreadable store is an error
-/// so the caller recovers nothing instead of guessing at intent.
+/// an absent machine identity keeps the empty set; an unreadable store is an error so nothing is recovered on a guess.
 fn load_stopped_agents(local_machine: Option<&str>) -> Result<HashSet<String>> {
     match local_machine {
         Some(machine) => crate::agent_desired_state::agents_in_state(
@@ -264,14 +220,7 @@ fn load_stopped_agents(local_machine: Option<&str>) -> Result<HashSet<String>> {
     }
 }
 
-/// Resume previously selected candidates under their exact ids. Releases
-/// every claimed id when the pass ends, so failed resumes return to the
-/// normal archive path instead of lingering under recovery ownership.
-///
-/// Every candidate is re-proven against current durable state immediately
-/// before dispatch: selection clones go stale, and a finish, exit, or
-/// desired stop that lands after selection must not be revived. A refused
-/// candidate launches nothing, so its markers stay exactly as found.
+/// resume selected candidates under their exact ids, releasing every claimed id at the end. each is re-proven against current durable state before dispatch, since selection clones go stale; a refused candidate launches nothing and leaves its markers as found.
 pub fn resume_candidates(candidates: Vec<(SessionRecord, String)>) -> RecoveryReport {
     let mut report = RecoveryReport::default();
     let claimed: Vec<String> = candidates
@@ -398,13 +347,7 @@ pub fn resume_candidates(candidates: Vec<(SessionRecord, String)>) -> RecoveryRe
     report
 }
 
-/// Re-prove a selected candidate against current durable state immediately
-/// before dispatch. Reads the stored record fresh (never the selection
-/// clone), re-runs the full eligibility proof including boot identity and
-/// stop intent, and re-probes liveness. Anything short of fully eligible is
-/// an error and the caller launches nothing, so on-disk markers are
-/// preserved untouched. The live-socket exclusion holds here too: a survivor
-/// that appeared after selection owns the session.
+/// re-prove a candidate immediately before dispatch against a fresh stored record (never the selection clone): full eligibility, boot identity, stop intent and liveness, so a survivor that appeared after selection owns the session. anything short is an error and markers stay untouched.
 pub(crate) fn reauthorize_candidate(
     stale: &SessionRecord,
     boot_started_at_ms: u64,
@@ -443,11 +386,7 @@ pub(crate) fn reauthorize_candidate(
     Ok((fresh, native_id))
 }
 
-/// Adoption-time refusal for an automatic recovery resume that went stale
-/// between dispatch and record creation. Only recovery launches carry the
-/// marker env; explicit manual resumes keep their existing semantics. A
-/// refusal bails before any record is written, so finish and stop markers
-/// survive. An unreadable desired state refuses rather than guesses.
+/// refuses an automatic recovery resume that went stale between dispatch and record creation; manual resumes are unaffected. bails before any record is written so finish and stop markers survive, and unreadable desired state refuses.
 pub(crate) fn refuse_stale_auto_adoption(record: &SessionRecord) -> Result<()> {
     if record.finished_at_ms.is_some() {
         anyhow::bail!(
@@ -473,15 +412,12 @@ pub(crate) fn refuse_stale_auto_adoption(record: &SessionRecord) -> Result<()> {
     Ok(())
 }
 
-/// Probed liveness for one stored record.
 pub(crate) struct RecordLiveness {
     pub socket_live: bool,
     pub leader_live: bool,
 }
 
-/// The reboot signature plus the durable evidence authorizing a resume, in
-/// selection order: still-alive sessions (the daemon-restart case) are left
-/// running, everything else must prove it ran and is resumable.
+/// selection order: survivors (daemon restart) are left running, everything else must prove it ran and is resumable.
 pub(crate) fn select_for_recovery(
     records: Vec<SessionRecord>,
     boot_started_at_ms: u64,
@@ -502,8 +438,7 @@ pub(crate) fn select_for_recovery(
             continue;
         };
         let live = liveness(&record);
-        // a live socket or leader means the session survived this restart
-        // (plain daemon restart): never resume past a survivor.
+        // a live socket or leader means the session survived (plain daemon restart).
         if live.socket_live || live.leader_live {
             continue;
         }
@@ -512,10 +447,7 @@ pub(crate) fn select_for_recovery(
     out
 }
 
-/// The durable evidence authorizing recovery of one record, returning the
-/// preserved provider-native thread id. `None` means leave the record to its
-/// existing owner (still-running session, coordinator/lifecycle reconciler,
-/// desired-state stop, or the normal archive path).
+/// the evidence authorizing recovery of one record, returning its provider-native thread id; `None` leaves the record to its existing owner.
 pub(crate) fn recovery_native_id(
     record: &SessionRecord,
     boot_started_at_ms: u64,
@@ -526,26 +458,21 @@ pub(crate) fn recovery_native_id(
     if !matches!(record.kind, SessionKind::Worker) {
         return None;
     }
-    // inconsistent clocks authorize nothing: the OS boot must not postdate
-    // the daemon invocation that claims to follow it.
+    // inconsistent clocks authorize nothing: the OS boot must not postdate the invocation.
     if os_boot_ms > boot_started_at_ms {
         return None;
     }
-    // only sessions that predate this boot; anything spawned after it belongs
-    // to the normal startup race windows, not to the reboot.
+    // only sessions that predate this boot; later ones belong to the normal startup race windows.
     if record.started_at_ms >= boot_started_at_ms {
         return None;
     }
-    // only sessions that started before this OS boot: a dead record from the
-    // same boot died unobserved under a live machine (an ordinary daemon
-    // restart), not in a reboot, so the normal archive path owns it.
+    // a dead record from the same boot died unobserved under a live machine (daemon restart), not in a reboot.
     if record.started_at_ms >= os_boot_ms {
         return None;
     }
     if record.exited_at_ms.is_some() || matches!(record.state, State::Exited) {
         return None;
     }
-    // never revive a finished lane; a human or the finish backstop closed it.
     if record.finished_at_ms.is_some() {
         return None;
     }
@@ -567,8 +494,7 @@ pub(crate) fn recovery_native_id(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    // the session must have a captured runner and a native resume command for
-    // its harness, otherwise the owned resume recipe cannot relaunch it.
+    // needs a captured runner and a native resume command or the recipe cannot relaunch it.
     if record
         .runner
         .as_deref()
@@ -580,13 +506,9 @@ pub(crate) fn recovery_native_id(
     Some(native_id.to_string())
 }
 
-/// Relaunch one reboot-lost session through the owned native-resume recipe,
-/// adopting its exact Team Machine id. No account rotation, no option
-/// changes, no pre-stop: candidacy already proved nothing is live.
+/// relaunch through the native-resume recipe under its exact id; no account rotation, option changes or pre-stop.
 fn resume_one(record: &SessionRecord, native_id: &str, awaiting_answer: bool) -> Result<String> {
-    // a live holder would park the new process in a resume picker instead of
-    // the conversation; candidacy proved socket and leader dead, so a held
-    // lock here only refuses rather than stopping anything.
+    // a live holder would park the process in a resume picker; candidacy proved socket and leader dead, so a held lock only refuses.
     if crate::commands::respawn::resume_needs_pre_stop(record.harness, true) {
         crate::commands::respawn::ensure_no_muse_holder(&record.id, record.harness, true)?;
     }
@@ -602,9 +524,7 @@ fn resume_one(record: &SessionRecord, native_id: &str, awaiting_answer: bool) ->
     if awaiting_answer || record.awaiting_answer || crate::pause::is_paused(record)? {
         request.prompt_override = None;
     }
-    // mark this launch as an automatic recovery so the adoption boundary can
-    // refuse it if the lane finished or stopped while the resume was in
-    // flight. explicit manual resumes never carry this marker.
+    // mark an automatic recovery so adoption can refuse it if the lane finished or stopped in flight.
     request
         .env
         .insert(RECOVERY_AUTO_RESUME_ENV.to_string(), "1".to_string());
@@ -616,7 +536,6 @@ fn resume_one(record: &SessionRecord, native_id: &str, awaiting_answer: bool) ->
         &cwd,
         crate::session::now_ms(),
     )?;
-    // recovery keeps the configured local authority without claiming a person requested it.
     actor.kind = crate::authorization::ActorKind::Service;
     actor
         .grants
@@ -726,19 +645,14 @@ mod tests {
         }
 
         {
-            // end-to-end selection through the same stored-live listing,
-            // event enrichment, and socket/leader probes the daemon runs: a
-            // worker that ran (native id, runner) and died with the machine
-            // comes back as a candidate instead of vanishing into the archive.
+            // end-to-end selection through the same listing, enrichment and probes the daemon runs.
             crate::test_env::with_temp_team_machine_home(|home| {
                 let sessions = home.join("sessions");
                 std::fs::create_dir_all(&sessions).unwrap();
                 let mut stored = record(serde_json::json!({
                     "id": "ab-persist",
-                    // pid 0 is never live; the socket path never answers.
                     "pid": 0,
-                    // predates every real OS boot, so the boot-identity proof
-                    // holds without depending on this machine's boot time.
+                    // predates every real OS boot.
                     "started_at_ms": 1,
                     "socket_path": home.join("ab-persist.sock").to_string_lossy(),
                     "events_path": home.join("ab-persist.events.jsonl").to_string_lossy(),
@@ -812,7 +726,7 @@ mod tests {
                 crate::session::consume_shutdown_snapshot_before(boot);
                 assert!(!snapshot_path.exists());
                 let retained: crate::session::RebootShutdownSnapshot = serde_json::from_slice(
-                    &std::fs::read(home.join("reboot-shutdown.json")).unwrap(),
+                    &std::fs::read(crate::paths::reboot_shutdown_path().unwrap()).unwrap(),
                 )
                 .unwrap();
                 assert_eq!(retained.os_boot_ms, os_boot);
@@ -835,7 +749,7 @@ mod tests {
                 .unwrap();
                 crate::session::retain_reboot_shutdown_snapshot(os_boot).unwrap();
                 let unchanged: crate::session::RebootShutdownSnapshot = serde_json::from_slice(
-                    &std::fs::read(home.join("reboot-shutdown.json")).unwrap(),
+                    &std::fs::read(crate::paths::reboot_shutdown_path().unwrap()).unwrap(),
                 )
                 .unwrap();
                 assert_eq!(unchanged.shutdown.alive_ids, vec!["ab-persist"]);
@@ -867,7 +781,6 @@ mod tests {
                     fresh.title.is_none(),
                     "recovery leaves display identity to its owner"
                 );
-                // selection claims; release so no other lib test inherits it.
                 crate::session::release_sessions_from_recovery(&["ab-persist".to_string()]);
             });
         }

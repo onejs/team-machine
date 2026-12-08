@@ -1,13 +1,4 @@
-//! Muse Code TUI activity transport.
-//!
-//! Interactive muse keeps the TUI and writes framed records to
-//! `~/.local/share/muse/sessions/YYYY/MM/DD/<uuid>/session.jsonl`. This
-//! transport tails that log the same way Grok tails `updates.jsonl`:
-//! snapshot the session dirs present at spawn, claim the newcomer whose
-//! early `metadata` / `route_facts` records name our cwd (or the resumed
-//! native id directly), and feed the unwrapped records into the same
-//! activity sink. `muse exec --json` is a separate one-shot path and is
-//! never tailed.
+//! tails muse's interactive session.jsonl (muse exec --json is one-shot and not tailed).
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -37,9 +28,6 @@ use super::session_log_tail::{
 };
 
 const CLAIM_DIRECTORY: &str = "muse-session-log-claims";
-/// How many head bytes of a newcomer log the cwd match may scan. The
-/// `metadata` and `route_facts` records land in the first frames at
-/// startup, so a bounded head read keeps discovery cheap.
 const CWD_MATCH_HEAD_BYTES: u64 = 128 * 1024;
 
 pub struct MuseSessionLogTransport(TailThread);
@@ -121,13 +109,7 @@ fn select_session_path(
     let discovered = collect_muse_session_dirs(sessions_dir);
     existing_dirs.retain(|dir| discovered.contains(dir));
     let mut newcomers: Vec<PathBuf> = discovered.difference(existing_dirs).cloned().collect();
-    // never bulk-forget newcomers here. a session dir appears before its
-    // session.jsonl names the workspace: metadata lands about 170ms after the
-    // team machine session_start (p48745), while the first discovery poll can
-    // see the dir without it. forgetting at that point blinds the transport
-    // for good: run.started hits disk and the TUI shows working/thinking, but
-    // no turnstart is ever emitted and the spawn gate kills a live turn. only
-    // dirs with a decisive outcome join existing; the rest stay candidates.
+    // never bulk-forget newcomers without workspace metadata; the dir appears before metadata is written.
     newcomers.sort_by_key(|dir| {
         std::fs::metadata(dir)
             .and_then(|meta| meta.created().or_else(|_| meta.modified()))
@@ -148,17 +130,12 @@ fn select_session_path(
             existing_dirs.insert(dir);
             return Some(path);
         }
-        // claim lost (a live other owns this log, or a transient claim io
-        // error): stay a candidate so a transient failure can still bind on
-        // the next poll. the loser's own newcomer is still unclaimed, so the
-        // next poll binds there instead of spinning here.
+        // keep candidate on lost claim so transient failures retry and another dir can still bind.
     }
     None
 }
 
-/// Locate `<uuid>/session.jsonl` under the date-sharded sessions root.
-/// Newest day first so a resumed id that somehow exists twice binds the
-/// latest log.
+/// newest day first so duplicate native ids bind the latest log.
 fn find_session_path_by_native_id(sessions_dir: &Path, native_id: &str) -> Option<PathBuf> {
     let mut years = sorted_dir_entries(sessions_dir);
     years.reverse();
@@ -192,7 +169,6 @@ fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Every muse session uuid dir under the date-sharded root.
 fn collect_muse_session_dirs(sessions_dir: &Path) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
     for year in sorted_dir_entries(sessions_dir) {
@@ -220,9 +196,6 @@ fn is_uuid_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
     name.len() == 36 && name.bytes().filter(|&byte| byte == b'-').count() == 4
 }
 
-/// Whether the newcomer's log belongs to `cwd`. Only the head is scanned:
-/// `metadata` (workspace root) and `route_facts` (cwd) are written at
-/// startup, before any model traffic.
 fn session_dir_matches_cwd(path: &Path, cwd: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -254,10 +227,7 @@ fn session_dir_matches_cwd(path: &Path, cwd: &Path) -> bool {
     }
 }
 
-/// Whether the log already names any workspace, regardless of match.
-/// A newcomer without identity is undecided (metadata not yet written) and
-/// must be retried; one with identity for another workspace is decisive and
-/// can be forgotten.
+/// distinguishes undecided newcomers (no metadata yet) from another workspace's dir.
 fn session_log_has_workspace_identity(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -302,9 +272,6 @@ fn paths_match(recorded: &str, cwd: &Path) -> bool {
     }
 }
 
-/// Unwrap one `session.jsonl` line into the inner records the decoder
-/// consumes: transaction frames fan out through `children[].record_json`,
-/// bare records pass through as-is.
 pub(crate) fn unwrap_session_records(line: &str) -> Vec<Json> {
     let Ok(value) = serde_json::from_str::<Json>(line.trim_end()) else {
         return Vec::new();
@@ -331,7 +298,6 @@ fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Muse subcommands that never produce an interactive session log.
 const MUSE_NON_SESSION_SUBCOMMANDS: &[&str] = &[
     "auth",
     "config",
@@ -350,8 +316,6 @@ const MUSE_NON_SESSION_SUBCOMMANDS: &[&str] = &[
     "trace",
 ];
 
-/// Root options that consume the following argv element, so it is never a
-/// subcommand position.
 const MUSE_VALUE_FLAGS: &[&str] = &[
     "--agents",
     "--approval-mode",
@@ -376,8 +340,6 @@ pub(crate) fn command_supports_muse_session_log(command: &[std::ffi::OsString]) 
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let mut rest = args.iter().peekable();
-    // Skip the program itself: the first element, or a leading run of
-    // elements resolving to the muse binary.
     while rest.peek().is_some_and(|arg| {
         Path::new(arg).file_name().and_then(|name| name.to_str()) == Some("muse")
     }) {
@@ -395,17 +357,12 @@ pub(crate) fn command_supports_muse_session_log(command: &[std::ffi::OsString]) 
             }
             continue;
         }
-        // The first positional is the subcommand slot (`resume`, `exec`,
-        // …) or the interactive prompt itself. Anything else is prompt
-        // text, never a subcommand.
+        // first positional is either a subcommand or the interactive prompt itself.
         return !MUSE_NON_SESSION_SUBCOMMANDS.contains(&arg.as_str());
     }
-    // No positional at all: a bare interactive launch.
     true
 }
 
-/// Muse subcommands that only perform configuration, auth, inspection, or setup
-/// and never execute agent tools.
 const MUSE_NON_AGENT_SUBCOMMANDS: &[&str] = &[
     "auth",
     "config",
@@ -422,8 +379,6 @@ const MUSE_NON_AGENT_SUBCOMMANDS: &[&str] = &[
     "trace",
 ];
 
-/// Returns true when `command` can execute agent tool calls and needs the pre-tool
-/// policy hook. Subcommands that only inspect, authenticate, or print help are skipped.
 pub(crate) fn command_supports_muse_policy_hook(command: &[std::ffi::OsString]) -> bool {
     let args: Vec<String> = command
         .iter()
@@ -458,15 +413,7 @@ pub(crate) fn command_supports_muse_policy_hook(command: &[std::ffi::OsString]) 
     true
 }
 
-/// Merge Team Machine's pre-tool policy hook into a base settings document (if present),
-/// preserving user options and existing hooks.
-///
-/// `model` is the launch's `--model` and is pinned into the settings. Muse 1.4.0
-/// treats a settings file with no `model` key as a first run: a few seconds after
-/// boot the TUI switches to the catalog default (`muse-spark-1.3-contributor`,
-/// "Model set to ...") and saves it, overriding `--model`. With any `model` key
-/// present, `--model` wins. RAN: pty probes on primary-128 with `--model
-/// muse-spark-1.3` switched with no key and stayed put with the key.
+/// muse treats a settings file without a `model` key as first-run and overrides `--model` with its default; pin `model` when given.
 pub(crate) fn merge_muse_hook_settings(
     base: Option<serde_json::Value>,
     exe: &Path,
@@ -500,9 +447,7 @@ pub(crate) fn merge_muse_hook_settings(
     serde_json::Value::Object(root)
 }
 
-/// Append one matcher-less command group for `event` unless that exact
-/// command is already registered: re-merging never duplicates, and the
-/// user's own groups for the event keep firing untouched.
+/// idempotent append preserving existing hook groups.
 fn ensure_hook_group(
     hooks_map: &mut serde_json::Map<String, serde_json::Value>,
     event: &str,
@@ -532,15 +477,7 @@ fn ensure_hook_group(
     }
 }
 
-/// Write a per-session Muse config directory containing `muse/settings.json`
-/// configured with Team Machine's pre-tool policy hook (plus the
-/// `UserPromptSubmit` mail hook when `mail_hook_session` names the session
-/// the mail bridge serves), and symlinks to base credentials/configuration.
-///
-/// Top-level entries from the base config directory (`~/.config` and any active
-/// account config dir) are mirrored into the session config root (except `muse/`),
-/// so tools spawned by Muse (like `gh`, `git`, `uv`, `mise`) resolve their
-/// configs normally under inherited `$XDG_CONFIG_HOME`.
+/// write per-session muse settings.json and mirror non-muse XDG config entries so child tools (gh, git, etc.) keep their configs.
 pub(crate) fn write_muse_hook_settings(
     exe: &Path,
     session_id: &str,
@@ -562,7 +499,6 @@ pub(crate) fn write_muse_hook_settings(
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from));
 
-    // Mirror user config dir entries into session config root, skipping muse/.
     if let Some(ref user_dir) = user_config_dir
         && user_dir.is_dir()
         && let Ok(entries) = std::fs::read_dir(user_dir)
@@ -578,7 +514,6 @@ pub(crate) fn write_muse_hook_settings(
         }
     }
 
-    // Overlay account config dir entries if distinct from user config dir.
     if let Some(ref acct_dir) = account_config_dir
         && acct_dir.is_dir()
         && user_config_dir.as_ref() != Some(acct_dir)
@@ -596,12 +531,10 @@ pub(crate) fn write_muse_hook_settings(
         }
     }
 
-    // Create session muse/ directory.
     let session_muse_dir = session_config_dir.join("muse");
     std::fs::create_dir_all(&session_muse_dir)
         .with_context(|| format!("failed to create {}", session_muse_dir.display()))?;
 
-    // Determine base muse directory (preferring account config dir over user config dir).
     let base_muse_dir = account_config_dir
         .as_ref()
         .map(|d| d.join("muse"))
@@ -627,7 +560,6 @@ pub(crate) fn write_muse_hook_settings(
         }
     }
 
-    // Symlink auth.json if not already present.
     let session_auth_path = session_muse_dir.join("auth.json");
     if !session_auth_path.exists()
         && std::fs::symlink_metadata(&session_auth_path).is_err()
@@ -668,81 +600,38 @@ fn remove_symlink_or_entry(path: &Path) {
     }
 }
 
-/// Remove the per-session Muse config directory (best-effort, on exit).
 pub(crate) fn cleanup_muse_hook_settings(session_id: &str) {
     if let Ok(path) = crate::paths::muse_session_config_dir(session_id) {
         let _ = std::fs::remove_dir_all(path);
     }
 }
 
-// --- the per-session muse mail bridge -------------------------------------
-
-/// Settle cadence for pending rides.
 const RIDE_SETTLE_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Marker line the shim prints to hook stderr next to the context: muse
-/// records hook stderr verbatim in `hook_run_terminal` (hook stdout is
-/// dropped on success), so the marker is the ride's durable identity.
-/// RAN: muse 1.4.14 TUI.
+/// muse drops hook stdout on success and records stderr verbatim in hook_run_terminal.
 const RIDE_MARKER_PREFIX: &str = "tm-mail-ride:";
 
-/// Held mail claimed to ride a typed prompt as hook context.
-///
-/// A person typing into muse's TUI never passes through `tm send`, so the
-/// session's held mail (a context-change notice, throttled agent mail) had no
-/// way into that turn. The `UserPromptSubmit` hook fires for the prompt muse
-/// has already accepted, so drafts and dialogs never reach it, and its
-/// `additionalContext` joins that same turn without touching the prompt text.
-/// RAN: a TUI turn answered a marker word that appeared only in hook context.
-///
-/// The claim is the one `serve.rs` takes for every other submitted prompt
-/// ([`mailbox::claim_ride_along`]): only an entirely held queue rides, so due
-/// mail, its order and the idle nudge are unchanged, and the rows are consumed
-/// under the recipient's lock so no other consumer delivers them twice.
-///
-/// The hook cannot report whether muse used its output: it may time out or
-/// the shim may die first (a submit hook cannot block the turn: muse 1.4.14
-/// rejects `decision` in `UserPromptSubmit` output and runs the turn
-/// anyway). The rows stay claimed until the session log shows both the
-/// ride's stderr marker on a completed context-effect hook record and the
-/// turn the prompt opened, and go back to the queue if it never does. A
-/// process crash inside that window leaves them in `consumed/`, as for the
-/// other ride-along paths.
+/// mail claimed via UserPromptSubmit hook; kept until session log shows both the stderr marker and opened turn.
+/// UserPromptSubmit cannot block in muse (rejects `decision`), so unconfirmed rides restore to pending.
 struct MusePendingRide {
     scope: String,
     session_id: String,
     rows: Vec<mailbox::Message>,
     context: String,
-    /// unique stderr marker line for this ride.
     marker: String,
-    /// the hook invocation's turn id: muse writes it as the outer
-    /// `payload.run_id` on that turn's hook records and its `started`
-    /// record alike (RAN: 1.4.14 exec + TUI, single- and multi-hook).
-    /// both confirmation records must carry it, so an abandoned prompt
-    /// can never be confirmed by a same-text prompt in another run.
+    /// outer payload.run_id matching both hook and started records so an abandoned prompt cannot match another run.
     run_id: String,
-    /// verbatim invocation prompt; the turn it opened must follow the marker.
     prompt: String,
     native_session_id: String,
     sessions_dir: PathBuf,
     log_path: Option<PathBuf>,
-    /// log bytes already scanned for the confirmation.
     scanned: u64,
-    /// file offset of the marker record, once seen.
     marker_offset: Option<u64>,
     deadline: Instant,
 }
 
 impl PendingRide for MusePendingRide {
-    /// Whether muse has recorded this exact ride and opened its turn: scans
-    /// the log bytes appended since the last look for the ride's stderr
-    /// marker on a completed context-effect `UserPromptSubmit` record plus a
-    /// later `run.started` carrying the invocation prompt verbatim. The
-    /// marker is unique per ride, so equal-sized batches can never confirm
-    /// each other; the turn edge keeps a recorded-but-never-opened prompt
-    /// from reading as delivered. Both records must also carry the ride's
-    /// outer run id, so a same-text prompt in another run cannot confirm
-    /// an abandoned one.
+    /// confirms both the stderr marker on a completed context hook and a subsequent run.started with matching run_id and prompt.
     fn recorded(&mut self) -> bool {
         if self.log_path.is_none() {
             self.log_path =
@@ -778,10 +667,7 @@ impl PendingRide for MusePendingRide {
                 let kind = event
                     .and_then(|event| event.get("kind"))
                     .and_then(Json::as_str);
-                // the outer run id is the turn's identity: the hook payload's
-                // `turn_id` arrives as this value on both confirmation
-                // records. (the inner `event.run_id` on hook records is the
-                // hook-key path, not the turn.)
+                // outer payload.run_id identifies the turn; inner event.run_id is the hook-key path.
                 let run_matches = payload
                     .and_then(|payload| payload.get("run_id"))
                     .and_then(Json::as_str)
@@ -844,8 +730,6 @@ impl PendingRide for MusePendingRide {
 
 type MuseMailRides = Rides<MusePendingRide>;
 
-/// The identity a mail verdict needs: mailbox scope, session, and the
-/// sessions root the confirmation scans.
 #[derive(Clone)]
 struct MuseMailCtx {
     session_id: String,
@@ -853,7 +737,6 @@ struct MuseMailCtx {
     sessions_dir: PathBuf,
 }
 
-/// One unique stderr marker line per ride.
 fn new_ride_marker() -> String {
     let mut bytes = [0_u8; 16];
     rand::rng().fill_bytes(&mut bytes);
@@ -866,11 +749,7 @@ fn new_ride_marker() -> String {
     )
 }
 
-/// Claim the session's held mail for the prompt a `UserPromptSubmit` hook
-/// announces. Anything but a main-turn submit leaves the queue alone:
-/// subagent turns never fire the hook (RAN: a spawned subagent's turn
-/// produced no invocation), and a payload without the verbatim prompt, the
-/// native session id or the turn id could never be confirmed.
+/// claim held mail for main-turn prompts only (subagents do not fire UserPromptSubmit).
 fn claim_muse_prompt_mail(ctx: &MuseMailCtx, payload: &Json) -> Option<MusePendingRide> {
     if payload.get("hook_event_name").and_then(Json::as_str) != Some("UserPromptSubmit") {
         return None;
@@ -912,12 +791,9 @@ fn claim_muse_prompt_mail(ctx: &MuseMailCtx, payload: &Json) -> Option<MusePendi
     Some(ride)
 }
 
-/// Serve one mail-hook connection: read the payload the shim forwards,
-/// answer the verdict line, and track the claimed ride — or restore it at
-/// once when the answer never reaches the shim.
 fn handle_muse_mail_stream(mut stream: UnixStream, ctx: &MuseMailCtx, rides: &MuseMailRides) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    // the complete json object frames the request; do not wait for a later half-close.
+    // frame by complete json object instead of waiting for half-close.
     let Some(Ok(payload)) = serde_json::Deserializer::from_reader(BufReader::new(&mut stream))
         .into_iter::<Json>()
         .next()
@@ -929,24 +805,18 @@ fn handle_muse_mail_stream(mut stream: UnixStream, ctx: &MuseMailCtx, rides: &Mu
         "context": ride.as_ref().map(|ride| ride.context.as_str()),
         "token": ride.as_ref().map(|ride| ride.marker.as_str()),
     });
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let answered = writeln!(stream, "{response}").and_then(|()| stream.flush());
+    // pending before the answer leaves, so a settle racing the reply still restores it; an unanswered ride is never recorded and restores at its deadline.
     if let Some(ride) = ride {
-        if answered.is_ok() {
-            rides.add(ride);
-        } else {
-            // the shim never saw the context.
-            ride.restore();
-        }
+        rides.add(ride);
     }
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = writeln!(stream, "{response}").and_then(|()| stream.flush());
 }
 
-/// The per-session muse mail bridge. Owns a unix socket the
-/// `_muse-mail-hook` shim posts to; the session-log tailer keeps owning
-/// activity, so the bridge only serves verdicts and settles rides.
+/// per-session unix socket bridge serving UserPromptSubmit mail verdicts and settling rides.
 pub struct MuseMailBridge {
     socket_path: PathBuf,
-    // the same lock `start` holds, so cleanup cannot unlink a successor's socket
+    // shared lock with start prevents cleanup from unlinking a successor's socket.
     lock_path: PathBuf,
     socket_identity: (u64, u64),
     rides: Arc<MuseMailRides>,
@@ -956,10 +826,7 @@ pub struct MuseMailBridge {
 }
 
 impl MuseMailBridge {
-    /// Bind the bridge socket and start the listener and settle threads.
-    /// `session_cwd` is the session's own directory, the one `run` resolves
-    /// its scope from; nothing may consult the session record here, because
-    /// the transport starts before `create_record`.
+    /// bind bridge socket using session_cwd directly since transport starts before create_record.
     pub fn start(
         session_id: &str,
         session_cwd: &Path,
@@ -982,7 +849,6 @@ impl MuseMailBridge {
                 ) => {}
             Err(error) => return Err(error).context("check existing muse mail bridge"),
         }
-        // a stale socket from a crashed prior run would block the bind.
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind mail socket {}", socket_path.display()))?;
@@ -1034,13 +900,10 @@ impl MuseMailBridge {
             .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.socket_identity)
     }
 
-    /// Stop the threads, settle what muse recorded, queue the rest again,
-    /// and remove the bridge socket.
     pub fn cleanup(&self) {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // wake accept before retiring this attempt's endpoint.
         let owns_socket = self.owns_socket();
         if owns_socket {
             let _ = UnixStream::connect(&self.socket_path);
@@ -1062,8 +925,6 @@ impl MuseMailBridge {
         {
             let _ = thread.join();
         }
-        // nothing is left to confirm mail riding the last prompts: keep what
-        // muse recorded and queue the rest again.
         self.rides.settle(true);
         if let Ok(_lock) = crate::session_id::FileLock::acquire(&self.lock_path)
             && self.owns_socket()
@@ -1073,15 +934,7 @@ impl MuseMailBridge {
     }
 }
 
-/// `tm _muse-mail-hook <id>` entry point. Reads the muse hook payload from
-/// stdin, forwards it to the session's mail-bridge socket, and reads back
-/// the verdict. Held mail the bridge claimed rides the submitted turn as
-/// hook `additionalContext`, with the ride's marker on stderr for the
-/// session log to confirm by.
-///
-/// Fail-open by contract: the shim must never block or fail a prompt. Every
-/// error path (no bridge, timeout, parse failure, no held mail) prints
-/// nothing and exits 0, which muse reads as "no opinion".
+/// `tm _muse-mail-hook <id>` shim; fail-open (prints nothing, exits 0) so a dead or slow bridge never blocks prompts.
 pub fn forward_muse_mail_payload(session_id: &str) -> i32 {
     let mut payload = Vec::new();
     if std::io::stdin().read_to_end(&mut payload).is_err() {
@@ -1105,7 +958,6 @@ pub fn forward_muse_mail_payload(session_id: &str) -> i32 {
     let Ok(socket_path) = crate::paths::hook_socket_path(session_id) else {
         return 0;
     };
-    // best-effort, short-bounded — a slow or dead bridge never stalls muse.
     let Ok(mut stream) = UnixStream::connect(&socket_path) else {
         return 0;
     };
@@ -1115,7 +967,6 @@ pub fn forward_muse_mail_payload(session_id: &str) -> i32 {
         return 0;
     }
 
-    // read one verdict line; fail-open on any error/timeout.
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return 0;
@@ -1130,8 +981,6 @@ pub fn forward_muse_mail_payload(session_id: &str) -> i32 {
     ) else {
         return 0;
     };
-    // a failed write must not panic the hook: the bridge restores the mail
-    // when muse's session log never records it.
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "UserPromptSubmit",
@@ -1162,9 +1011,6 @@ mod tests {
     #[test]
     fn muse_transport_preserves_native_binding_and_user_hooks() {
         {
-            // p48745/p48751: the dir appears before metadata names the workspace.
-            // a first poll that sees the bare log must retry it, not blind the
-            // transport for good.
             use std::io::Write as _;
 
             let _home = crate::machine::TempStateHome::new();
@@ -1224,7 +1070,6 @@ mod tests {
                 }
             });
             let merged = merge_muse_hook_settings(Some(base), exe, None, Some("ab-mail-1"));
-            // the user's own submit group survives, ours is appended.
             let submit = merged["hooks"]["UserPromptSubmit"].as_array().unwrap();
             assert_eq!(submit.len(), 2);
             assert_eq!(submit[0]["hooks"][0]["command"], "echo prompt");
@@ -1233,14 +1078,12 @@ mod tests {
                 mail_command.contains("_muse-mail-hook ab-mail-1"),
                 "mail cmd: {mail_command}"
             );
-            // the policy hook is untouched.
             assert!(
                 merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
                     .as_str()
                     .unwrap()
                     .contains("_policy-check --muse-hook")
             );
-            // re-merging duplicates neither hook.
             let re_merged = merge_muse_hook_settings(Some(merged), exe, None, Some("ab-mail-1"));
             assert_eq!(
                 re_merged["hooks"]["UserPromptSubmit"]
@@ -1253,7 +1096,6 @@ mod tests {
                 re_merged["hooks"]["PreToolUse"].as_array().unwrap().len(),
                 1
             );
-            // one-shot commands register no mail hook at all.
             let plain = merge_muse_hook_settings(None, exe, None, None);
             assert!(
                 plain
@@ -1295,7 +1137,6 @@ mod tests {
             let session_cfg = write_muse_hook_settings(exe, session_id, &provider_env, None, None)
                 .expect("write muse hook settings");
 
-            // Verify mirrored entries exist and resolve
             assert!(session_cfg.join("gh/hosts.yml").is_file());
             assert!(session_cfg.join("git/ignore").is_file());
             assert_eq!(
@@ -1309,13 +1150,10 @@ mod tests {
             assert!(session_cfg.join("muse/settings.json").is_file());
             assert!(session_cfg.join("muse/auth.json").is_file());
 
-            // Perform cleanup
             cleanup_muse_hook_settings(session_id);
 
-            // Verify session config dir was removed
             assert!(!session_cfg.exists());
 
-            // Verify original target files in fake config dir were NEVER deleted or modified
             assert!(fake_gh.is_dir());
             assert!(gh_hosts.is_file());
             assert_eq!(
@@ -1333,12 +1171,8 @@ mod tests {
             );
         }
 
-        // A typed prompt carries the held queue as hook context; anything else
-        // leaves the queue alone. An oversized queue stays held rather than
-        // riding half-read.
         {
             let fx = MailBridgeFixture::new("claim");
-            // a queue with a due row keeps its order for the idle nudge.
             fx.hold("DUE-ROW", None);
             fx.hold("HELD-ROW", Some(mailbox::NEXT_WAKE));
             assert_eq!(fx.prompt(serde_json::json!({})), (None, None));
@@ -1350,7 +1184,6 @@ mod tests {
                 .collect();
             mailbox::consume_seqs(&fx.ctx.scope, &fx.ctx.session_id, &seqs).unwrap();
 
-            // other events and unconfirmable payloads never claim.
             fx.hold("NOTICE-ONE", Some(mailbox::NEXT_WAKE));
             assert_eq!(
                 fx.prompt(serde_json::json!({ "hook_event_name": "PreToolUse" })),
@@ -1370,7 +1203,6 @@ mod tests {
             );
             assert_eq!(fx.unread(), 1);
 
-            // the prompt carries the held mail with a unique marker.
             let (context, token) = fx.prompt(serde_json::json!({}));
             let (context, token) = (context.expect("held mail rides"), token.expect("marker"));
             assert!(context.contains("NOTICE-ONE"), "{context}");
@@ -1378,7 +1210,6 @@ mod tests {
             assert_eq!(fx.unread(), 0, "a claimed row cannot ride a second prompt");
             assert_eq!(fx.prompt(serde_json::json!({})), (None, None));
 
-            // an oversized queue stays held.
             fx.rides.settle(true);
             assert_eq!(fx.unread(), 1, "unrecorded mail is queued again");
             let seqs: Vec<u64> = mailbox::read_unread(&fx.ctx.scope, &fx.ctx.session_id)
@@ -1387,17 +1218,12 @@ mod tests {
                 .map(|message| message.seq)
                 .collect();
             mailbox::consume_seqs(&fx.ctx.scope, &fx.ctx.session_id, &seqs).unwrap();
-            // bodies truncate to 8,000 chars each in the nudge text, so two
-            // full rows overflow the 9,000-char ride bound together.
             fx.hold(&"N".repeat(8_000), Some(mailbox::NEXT_WAKE));
             fx.hold(&"M".repeat(8_000), Some(mailbox::NEXT_WAKE));
             assert_eq!(fx.prompt(serde_json::json!({})), (None, None));
             assert_eq!(fx.unread(), 2, "oversized mail stays held");
         }
 
-        // A ride is delivered only once the session log shows its marker on a
-        // completed context-effect record plus the turn its prompt opened;
-        // anything else returns the mail to the queue.
         {
             let fx = MailBridgeFixture::new("confirm");
             fx.hold("NOTICE-ONE", Some(mailbox::NEXT_WAKE));
@@ -1405,26 +1231,21 @@ mod tests {
             let (context, token) = (context.expect("held mail rides"), token.expect("marker"));
             assert!(context.contains("NOTICE-ONE"));
 
-            // a failed hook run plus the turn is not a delivery.
             fx.append_log(&fx.terminal_row("", "failed", false));
             fx.append_log(&fx.started_row());
             fx.rides.settle(false);
             assert_eq!(fx.unread(), 0, "failed hook keeps the ride pending");
 
-            // neither is another ride's marker.
             fx.append_log(&fx.terminal_row("tm-mail-ride:other", "completed", true));
             fx.append_log(&fx.started_row());
             fx.rides.settle(false);
             assert_eq!(fx.unread(), 0, "another marker cannot confirm this ride");
 
-            // the ride's own marker plus its turn delivers it.
             fx.append_log(&fx.terminal_row(&token, "completed", true));
             fx.append_log(&fx.started_row());
             fx.rides.settle(false);
             assert_eq!(fx.unread(), 0, "recorded mail stays delivered");
 
-            // a turn that opened before the marker does not count: the next
-            // ride needs its own later turn.
             fx.hold("NOTICE-TWO", Some(mailbox::NEXT_WAKE));
             let (_, token2) = fx.prompt(serde_json::json!({}));
             let token2 = token2.expect("marker");
@@ -1467,8 +1288,6 @@ mod tests {
             }
         }
 
-        /// Post one hook payload over the real socket wire; returns the
-        /// verdict's context and marker, if the bridge claimed mail.
         fn prompt(&self, extra: serde_json::Value) -> (Option<String>, Option<String>) {
             let mut payload = serde_json::json!({
                 "hook_event_name": "UserPromptSubmit",
@@ -1483,8 +1302,7 @@ mod tests {
             let raw = serde_json::to_string_pretty(&payload).unwrap();
             let (mut client, server) = UnixStream::pair().unwrap();
             client.write_all(raw.as_bytes()).unwrap();
-            // keep the write side open to exercise json framing. finish the handler
-            // before settling so its verdict and pending ride are both available.
+            // keep write side open to test json framing; finish handler before settling.
             handle_muse_mail_stream(server, &self.ctx, &self.rides);
             let mut line = String::new();
             BufReader::new(client).read_line(&mut line).unwrap();

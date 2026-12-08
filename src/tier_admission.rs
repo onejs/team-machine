@@ -6,8 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config_engine::{EffectiveConfigSnapshot, OptionValue};
 
-/// The configured size ladder plus the caller agent session's rung on it,
-/// as enforce sees them. `NO_TIER_CALLER` is the empty ladder with no rung.
+/// configured size ladder and caller session rung; NO_TIER_CALLER is empty.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TierCaller<'a> {
     pub sizes: &'a [crate::policy::ModelSize],
@@ -20,15 +19,6 @@ pub(crate) const NO_TIER_CALLER: TierCaller<'static> = TierCaller {
     caller_size: None,
 };
 
-/// Refuse an explicit xl-tier launch before it plans. `models` are the
-/// effective serving candidates (command model, runner ids, option model);
-/// `effort` is the effective `effort` option when the runner exposes one.
-/// Human callers bypass rules with `except_human`; launches through
-/// `tm run --agent` whose definition explicitly names the runner bypass rules
-/// with `allow_named_agent`. A rule with no `effort_regex` matches the model
-/// at every effort. `caller` carries the configured ladder and the caller
-/// agent session's rung: a rule with `authority_sizes_above_caller` lets
-/// documented authority through only within that many rungs above it.
 pub(crate) fn enforce_tier_rules(
     rules: &[crate::policy::TierRule],
     models: &[String],
@@ -119,8 +109,6 @@ pub(crate) fn enforce_tier_rules(
     Ok(())
 }
 
-/// The tier rules configured for `cwd` that bind this caller, with the
-/// configured size ladder and the caller agent session's own rung on it.
 #[derive(Debug, Default)]
 pub(crate) struct CallerTierContext {
     pub rules: Vec<crate::policy::TierRule>,
@@ -145,7 +133,7 @@ pub(crate) fn tier_context_for_caller(
     })
 }
 
-// a runner launch records its effort only in its command, not `effort`.
+// runner launches record effort only in command, not record.effort.
 pub(crate) fn caller_effort(record: &crate::session::SessionRecord) -> Option<&str> {
     record
         .effort
@@ -153,15 +141,6 @@ pub(crate) fn caller_effort(record: &crate::session::SessionRecord) -> Option<&s
         .or_else(|| crate::session::efforts_from_command(&record.command).next())
 }
 
-/// Drop the rules that do not bind this caller: a rule with
-/// `agent_caller_except_regex` binds only agent sessions whose agent id
-/// misses the regex, and a rule with `unless_large_caller` binds
-/// only agent sessions whose own model and effort are not large. An
-/// unreadable caller record stays bound. A rule's
-/// `authority_sizes_above_caller` cap binds only local agent sessions: for
-/// other callers it is cleared, since a remote caller's home daemon already
-/// applied it against the real record. Returns the caller session's rung on
-/// `sizes` alongside the kept rules.
 fn filter_tier_rules_for_caller(
     rules: Vec<crate::policy::TierRule>,
     large_models: &[crate::policy::ModelEffortRule],
@@ -175,8 +154,7 @@ fn filter_tier_rules_for_caller(
     }) {
         return Ok((rules, None));
     }
-    // a caller on another machine has no record here; its home daemon already
-    // enforced these rules against its real record before forwarding.
+    // remote callers have no local record; their home daemon already enforced caller rules.
     let local_agent = actor.kind == crate::authorization::ActorKind::AgentSession
         && !actor.machine_id.as_deref().is_some_and(|machine| {
             crate::machine::this_machine_id().is_some_and(|this| this != machine)
@@ -219,7 +197,6 @@ fn filter_tier_rules_for_caller(
     Ok((kept, caller_size))
 }
 
-/// Pick the highest supported lower effort if the inherited pair needs a downgrade.
 pub(crate) fn normalize_respawn_options(
     snapshot: &EffectiveConfigSnapshot,
     runner_id: &str,
@@ -240,10 +217,7 @@ pub(crate) fn normalize_respawn_options(
         return Ok(inherited.clone());
     };
     let models = [model.to_string()];
-    // normalization only ever probes the inherited pair and efforts below it,
-    // so the relative cap is measured from the predecessor's own rung: an
-    // unchanged successor continues an admission that already happened, and
-    // a smaller caller restarting it is not an escalation.
+    // measure relative caps from the predecessor's rung so keeping or lowering effort is not escalation.
     let probe_caller = TierCaller {
         sizes: &context.sizes,
         caller_size: crate::policy::model_size_index(&context.sizes, Some(model), Some(effort))
@@ -277,7 +251,7 @@ pub(crate) fn normalize_respawn_options(
             OptionValue::Boolean(_) => None,
         })
         .collect();
-    // runner choices are ordered by their author, from lower to higher effort.
+    // runner effort choices are ordered lowest to highest.
     let Some(current) = supported.iter().position(|value| value == &effort) else {
         bail!("runner `{runner_id}` inherited unknown effort `{effort}`");
     };
@@ -385,7 +359,6 @@ mod tests {
                 },
             )
         };
-        // small caller: one rung up passes with the quote, two refuse.
         run("beta", quote, Some(0)).expect("one size above the caller");
         let error = run("gamma", quote, Some(0)).expect_err("two sizes above the caller");
         assert!(
@@ -396,12 +369,9 @@ mod tests {
             error.to_string().contains("target size `large`"),
             "{error:#}"
         );
-        // medium caller reaches large; unknown caller size stays bound.
         run("gamma", quote, Some(1)).expect("one size above a medium caller");
         run("gamma", quote, None).expect_err("unknown caller size keeps the cap");
-        // the quote is still required at every rung.
         run("beta", None, Some(0)).expect_err("one size up still needs the quote");
-        // without a ladder entry the target has no size and stays bound.
         run("gamma", quote, Some(0)).expect_err("covered above");
         enforce_tier_rules(
             &rules,
@@ -416,7 +386,6 @@ mod tests {
             },
         )
         .expect_err("no configured ladder means no relative bypass");
-        // an uncapped rule keeps the previous reading: any rung with a quote.
         let uncapped = vec![tier_rule("(?i)(beta|gamma)", None)];
         enforce_tier_rules(
             &uncapped,
@@ -436,7 +405,6 @@ mod tests {
     #[test]
     fn documented_authority_admits_xl_and_owner_requested_models() {
         let rules = default_rules();
-        // xhigh-tier (but not max/ultra) admits documented authority.
         for (model, effort) in [("alpha", "xhigh"), ("beta", "high"), ("beta", "xhigh")] {
             for authority in [None, Some(""), Some(" \n ")] {
                 let error = enforce(
@@ -465,7 +433,6 @@ mod tests {
                 .expect("documented direction authorizes this tier");
             }
         }
-        // separate max/ultra rules deny these models without any bypass.
         for (model, effort, expected_rule) in [
             ("alpha", "max", "example-no-max-effort"),
             ("alpha", "ultra", "example-no-ultra-effort"),
@@ -548,7 +515,6 @@ mod tests {
                 )
                 .expect("human must bypass {model} {effort}");
             }
-            // approved agent recipe bypasses alpha/beta xl
             enforce(
                 &rules,
                 &["gpt-6.1-alpha".to_string()],
@@ -567,7 +533,6 @@ mod tests {
                 None,
             )
             .expect("named agent must allow beta xhigh");
-            // but never gamma/delta
             enforce(
                 &rules,
                 &["gpt-6-gamma".to_string()],
@@ -589,8 +554,6 @@ mod tests {
         }
 
         {
-            // a federated target enforces the source daemon's tier rules after its
-            // own resolution; only a human actor bypasses there.
             let command = vec![
                 "codex".to_string(),
                 "-m".to_string(),
@@ -626,8 +589,6 @@ mod tests {
                 false,
             )
             .expect("remote human xl must allow on target");
-            // the target resolved a named agent whose definition names this
-            // runner, so the source's alpha-xhigh rule admits it like a local launch
             crate::launch_plan::enforce_tier_rules_for_resolved(
                 &rules,
                 crate::tier_admission::NO_TIER_CALLER,
@@ -638,8 +599,6 @@ mod tests {
                 true,
             )
             .expect("target-verified named agent must allow");
-            // epsilon at xhigh passes the same federated gate while epsilon at max
-            // stays fleet-denied there too
             let epsilon_xhigh_env = BTreeMap::from([
                 ("TM_RUNNER".to_string(), "codex".to_string()),
                 (

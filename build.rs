@@ -76,14 +76,11 @@ fn embed_web_assets(out_dir: &Path) {
     .expect("write embedded web asset manifest");
 }
 
-// the web build writes <file>.br and <file>.gz beside each file worth compressing
 fn is_encoded_sibling(path: &Path) -> bool {
     matches!(path.extension().and_then(OsStr::to_str), Some("br" | "gz"))
         && path.with_extension("").is_file()
 }
 
-// the `team-machine` package and the default tree it ships, laid out as the
-// node_modules/team-machine directory every tree resolves its imports from.
 fn embed_default_tree(manifest_dir: &str, out_dir: &Path) {
     let manifest = Path::new(manifest_dir);
     let package = "node_modules/team-machine";
@@ -167,15 +164,12 @@ fn git(manifest_dir: &str, args: &[&str]) -> Option<String> {
     Some(text.trim().to_string())
 }
 
-// zig build otherwise takes every core; hold it to the jobs cargo granted.
+// keep zig within cargo's NUM_JOBS budget.
 fn zig_jobs() -> String {
     format!("-j{}", env::var("NUM_JOBS").expect("NUM_JOBS"))
 }
 
-/// The zig version this build requires, read from the vendored
-/// `build.zig.zon`. That file is the one place the requirement is stated, and
-/// `build.zig` already asserts it, so parsing it here keeps the two in step
-/// instead of pinning the same number twice.
+// read from build.zig.zon so rust and zig share one pinned version.
 fn required_zig_version(source_dir: &Path) -> String {
     let manifest = source_dir.join("build.zig.zon");
     let text = std::fs::read_to_string(&manifest)
@@ -194,10 +188,7 @@ fn required_zig_version(source_dir: &Path) -> String {
         })
 }
 
-/// the pinned compiler to invoke: a version-matching zig outside the mise
-/// shims, else mise's install of that exact version, else bare `zig` and the
-/// mismatch refusal below. mise.toml pins several zig versions and its shim
-/// only dispatches the first, so the install dir is the one place the others live.
+// prefer a matching zig outside mise shims, since mise shims only dispatch the first pinned version.
 fn zig_program(required: &str) -> PathBuf {
     let path = env::var_os("PATH").unwrap_or_default();
     let home = env::var_os("HOME")
@@ -216,13 +207,7 @@ fn zig_program(required: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("zig"))
 }
 
-/// Fail before invoking zig when the zig on PATH is not the required version.
-///
-/// The version is exact, not a floor. A daemon deployment's artifact key hashes
-/// the zig version, so a machine on a different zig computes a different key and
-/// rebuilds a commit the rest of the fleet already built. It also just breaks:
-/// ci-64 picked up zig 0.16.0 and `build.zig` aborted deep inside a zig build
-/// with an error nobody could place.
+// exact version match: artifact keys hash zig's version.
 fn require_zig_version(source_dir: &Path) -> PathBuf {
     let required = required_zig_version(source_dir);
     let program = zig_program(&required);
@@ -287,9 +272,7 @@ fn use_configured_zig_global_cache(command: &mut Command) {
     }
 }
 
-/// Zig verifies and caches every package it fetches, so rerunning after a
-/// flaky download (504s and dropped connections from deps.files.ghostty.org on
-/// a cold runner) resumes with only the missing packages left to fetch.
+// retry flaky package fetches; zig resumes from its verified cache.
 fn run_zig_build(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     let mut status = command.status()?;
     for _ in 1..ZIG_BUILD_ATTEMPTS {
@@ -433,8 +416,7 @@ fn source_scoped_zig_cache(
     source_dir: &Path,
     name: &str,
 ) -> PathBuf {
-    // zig manifests retain absolute imported paths, so shared cargo outputs
-    // must not reuse a local zig cache across different source roots.
+    // zig manifests retain absolute paths, so isolate caches by source root.
     let root = source_dir
         .canonicalize()
         .unwrap_or_else(|err| panic!("resolve native source {}: {err}", source_dir.display()));
@@ -834,10 +816,7 @@ fn build_fx_core(manifest_dir: &str) {
     println!("cargo:rustc-link-lib=static=fx-core");
 }
 
-/// Zig 0.16 can emit a Darwin archive whose large Mach-O member begins at an
-/// offset Apple ld rejects as not 8-byte aligned. Extracting and recreating the
-/// archive through Apple's libtool preserves the objects and normalizes member
-/// alignment. Keep this at the build boundary rather than altering fx code.
+// repack zig's darwin archive with apple libtool to fix 8-byte Mach-O member alignment for ld.
 fn repack_zig_archive(source: &Path, destination: &Path, out_dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
 

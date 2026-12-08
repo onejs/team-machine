@@ -1,7 +1,6 @@
 use super::*;
 
-/// Loop forever: every 2s, list live sessions and ensure each has a running
-/// fanout. Drops fanouts for sessions that have gone away.
+/// reconciles live sessions every 2s and manages per-session fanouts
 pub(super) async fn session_manager_loop(state: AppState) {
     let mut interval = time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -25,12 +24,7 @@ async fn reconcile_fanouts(
         let now = Instant::now();
         *next <= now
     };
-    // The exited backfill waits for a tick that has already put the live set in
-    // the outbox. Cold bootstrap no longer feeds the cloud at all, so this pass
-    // is the first cloud producer, and enumerating the archive here would put
-    // 24h of finished sessions ahead of the ones someone has open — the shape
-    // that left alpha-24's only live session unreadable behind 159MB of history.
-    // Deferring costs one 2s tick and keeps the 24h window the phone renders.
+    // defer exited backfill by one tick so live sessions enter the outbox first
     let reconcile_exited = state
         .live_sessions_seeded
         .load(std::sync::atomic::Ordering::Acquire)
@@ -43,9 +37,7 @@ async fn reconcile_fanouts(
             all_scopes: true,
             include_exited: false,
         };
-        // lifecycle probing owns archiving unreachable records, but it does not
-        // need a two-second cadence. The fast path only reads the live records
-        // that wrappers already maintain; the repair pass probes their sockets.
+        // fast path reads wrapper-maintained records; repair pass probes sockets
         let mut versions = HashMap::new();
         let records = if refresh_references {
             session::list_records(filter)?
@@ -123,11 +115,7 @@ async fn reconcile_fanouts(
     }
     let mut live_sources = HashMap::with_capacity(live.len());
 
-    // enrich read-time fields before mirroring to Zero. The source files are
-    // append-only or atomically replaced, so unchanged fingerprints mean the
-    // prior enriched record is still exact. The repair pass checks unstable
-    // Git identity so a repository initialized after session launch can move
-    // from its path-derived ids to its committed project ids.
+    // enrich before mirroring; repair refreshes git identity for repos initialized post-launch
     for record in &mut live {
         let durable_record = if let Some(stamp) = versions.get(&record.id) {
             SessionRecordVersion::File(*stamp)
@@ -182,29 +170,24 @@ async fn reconcile_fanouts(
                 );
         }
     }
-    // Newest first, so the session someone is watching is at the FRONT of the
-    // outbox rather than behind every other session's rows.
+    // newest first so active sessions land at the front of the outbox
     crate::sync::writer::order_newest_first(&mut live);
 
     let live_ids: std::collections::HashSet<String> = live.iter().map(|r| r.id.clone()).collect();
 
-    // the enrichment cache is keyed by session id and only ever inserted; with
-    // ~1.4k sessions exiting a day it would otherwise retain every dead
-    // session's enriched record for the daemon's whole lifetime.
+    // prune exited sessions so the enrichment cache cannot grow unboundedly
     state
         .session_enrichment_cache
         .lock()
         .expect("session enrichment cache lock poisoned")
         .retain(|id, _| live_ids.contains(id));
 
-    // Spawn fanouts for new sessions. Staged respawn candidates stay hidden
-    // until custody commits and the real slug transfers from the predecessor.
+    // defer staged respawn candidates until custody commits and the real slug transfers
     for record in &live {
         if crate::commands::respawn::staged_candidate_pending(record).unwrap_or(false) {
             continue;
         }
         install_local_fanout(state, record.clone()).await;
-        // Project session metadata into the embedded read model.
         let enriched = live_sources.get(&record.id);
         write_session_to_sync_if_changed(state, record, enriched.map(|(_, digest)| *digest)).await;
         let mirror_current = match enriched {
@@ -224,10 +207,7 @@ async fn reconcile_fanouts(
         .live_sessions_seeded
         .store(true, std::sync::atomic::Ordering::Release);
 
-    // Recently-exited sessions, once, after the live set is in the outbox. They
-    // are still worth sending — the client's 24h window renders them, and
-    // sessions finish while serve is down — but they are never the ones being
-    // waited on, so they go behind.
+    // backfill recently-exited sessions once after live sessions enter the outbox
     if reconcile_exited {
         let parked = state.sync_writer.parked_keep_sessions().await?;
         let mut known: HashSet<_> = exited.iter().map(|record| record.id.clone()).collect();
@@ -249,8 +229,6 @@ async fn reconcile_fanouts(
                     .exited_at_ms
                     .is_none_or(|exited_at| exited_at >= cutoff)
         });
-        // most recently finished first — "even if you wanted the entire
-        // history you would want to start from the latest".
         crate::sync::writer::order_newest_first(&mut exited);
         for record in &mut exited {
             enrich_session_for_zero_mirror(record, state);
@@ -266,7 +244,6 @@ async fn reconcile_fanouts(
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    // Drop fanouts whose sessions are gone.
     let to_drop: Vec<(SessionRecord, EventFileCursor)> = {
         let guard = state.fanouts.read().await;
         guard
@@ -309,8 +286,7 @@ async fn reconcile_fanouts(
                 cache.remove(&record.id);
             }
         }
-        // final pass from the durable event log, then mark stopped so
-        // exited-session detail exists in zero after the live fanout is gone.
+        // flush durable events before marking exited so detail survives fanout drop
         let now = crate::events::now_ms();
         for (record, cursor) in &to_drop {
             let events_path = record.events_path.clone();
@@ -333,9 +309,7 @@ async fn reconcile_fanouts(
                     "final event cursor task failed"
                 ),
             }
-            // the wrapper records the reaped exit before it leaves the live
-            // set, so the stop and the archived record publish one exit. the
-            // tick clock stands in only for a session that died without one.
+            // prefer the wrapper's archived exit timestamp; fall back to tick clock if absent
             let id = record.id.clone();
             let durable = tokio::task::spawn_blocking(move || session::load_record_readonly(&id))
                 .await
@@ -365,19 +339,13 @@ async fn reconcile_fanouts(
 
     reconcile_agent_activation(state, &live).await;
 
-    // Refresh the small fleet catalogs concurrently over the same bounded
-    // authenticated machine-request lane. Both are TTL-gated, and a failure
-    // keeps their respective last-good entry. Peer inventories feed placement
-    // and refresh on their own clock (`peer_inventory_loop`).
+    // refresh TTL-gated fleet catalogs concurrently; failures keep last good snapshots
     tokio::join!(
         refresh_fleet_endpoint_catalog(state),
         refresh_fleet_mirror(state)
     );
     update_cached_placement_ranking(state).await;
 
-    // Peer session state stays change-driven like local state. The remaining
-    // machine/project/worktree reconciliation scans Git and the 8k-row session
-    // table, so it runs on the coarser presence clock.
     let peer_sessions = peer_sessions_for_zero_mirror(state).await;
     for record in &peer_sessions {
         write_session_to_sync_if_changed(state, record, None).await;
@@ -428,9 +396,7 @@ pub(super) async fn write_session_to_sync_if_changed(
 ) -> bool {
     use std::hash::{Hash, Hasher};
 
-    // a record placed on a peer names the peer's socket, which never exists
-    // here: probing it reads dead anyway and costs a lookup every tick, an
-    // automount one when the peer's home is under /home.
+    // skip socket probes for peer-owned records whose sockets do not exist locally
     let owned = record
         .machine_id
         .as_deref()
@@ -443,10 +409,7 @@ pub(super) async fn write_session_to_sync_if_changed(
         )
         .hash(&mut hasher);
     }
-    // the record can stay byte-identical across target finalize or rollback;
-    // the move marker still changes whether the cloud lane may publish it.
-    // the record serializes an unknown roster flag and a visible one alike,
-    // but the writer projects them differently, so the flag hashes on its own.
+    // move markers and unknown-roster visibility alter cloud projection even when record JSON is identical
     let Ok(digest) = cached_digest.map_or_else(|| session_record_digest(record), Ok) else {
         return state.sync_writer.write_session_upsert(record).await;
     };
@@ -501,13 +464,10 @@ async fn install_local_fanout(state: &AppState, record: SessionRecord) {
     tracing::info!("fanout spawned for {} ({})", id, kind.as_str());
 }
 
-/// What a local session's activity fanout is after [`ensure_local_fanout`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LocalFanout {
     Running,
-    /// an exited session has nothing to stream, so it gets no fanout
     Exited,
-    /// no local record, or a shadowed shim wrapper
     Absent,
 }
 
@@ -568,9 +528,7 @@ pub(super) async fn project_retired_predecessor_immediately(state: &AppState, se
 }
 
 pub(super) fn enrich_session_for_zero_mirror(record: &mut SessionRecord, state: &AppState) {
-    // the zero mirror and rest must agree on local identity. otherwise stale
-    // machine ids written into older records are upserted, then immediately
-    // deleted by the same reconcile tick as unknown-machine rows.
+    // normalize local machine_id so Zero upserts and presence reconcile agree
     normalize_local_record_identity(record, state);
     session::enrich_latest_summary_read_only(record);
     session::enrich_session_list_from_events(record);
@@ -579,12 +537,8 @@ pub(super) fn enrich_session_for_zero_mirror(record: &mut SessionRecord, state: 
     }
 }
 
-/// Refresh the participant's fleet mirror from the signed cloud projection
-/// when the last attempt is older than [`FLEET_MIRROR_TTL`]. A participant
-/// owns no peer sockets, so this is its only fleet row source; the
-/// coordinator path (peer sockets + inventories) is untouched. Failures keep
-/// the last good mirror and still bump the attempt clock, so a down cloud
-/// costs one bounded request per TTL instead of stalling every 2s tick.
+/// refreshes participant fleet mirror from signed cloud projection on `FLEET_MIRROR_TTL`;
+/// failures retain the last good mirror and still bump the TTL clock
 async fn refresh_fleet_mirror(state: &AppState) {
     if !state.reads_fleet_from_cloud() {
         return;
@@ -614,8 +568,7 @@ async fn refresh_fleet_mirror(state: &AppState) {
                 Some(entry) => {
                     entry.attempted_at = now;
                 }
-                // cold boot with a down cloud still starts the TTL clock, or
-                // every 2s tick would pay for another fetch that fails.
+                // start TTL clock on cold-boot failure too
                 None => {
                     *cache = Some(FleetMirrorCache {
                         data: FleetMirrorData::default(),
@@ -628,18 +581,14 @@ async fn refresh_fleet_mirror(state: &AppState) {
     }
 }
 
-/// Serve the cached fleet mirror, if it is fresh enough to trust. Readers
-/// never fetch: an expired or missing cache reads as local-only, which is
-/// exactly today's participant behavior.
+/// returns cached fleet mirror when fresh; missing or expired reads as local-only
 pub(super) async fn fleet_mirror_cached(state: &AppState) -> Option<FleetMirrorData> {
     let cache = state.fleet_mirror.read().await;
     let entry = cache.as_ref()?;
     if Instant::now().duration_since(entry.fetched_at) > FLEET_MIRROR_STALE_MAX {
         return None;
     }
-    // the mirror is small (tens of session rows); cloning under the read lock
-    // keeps the borrow out of the callers' awaits, the way the peer loops
-    // clone out of their mirrors.
+    // clone out of read lock so callers do not hold it across awaits
     Some(FleetMirrorData {
         sessions: entry.data.sessions.clone(),
         projected_machines: entry.data.projected_machines.clone(),
@@ -672,9 +621,7 @@ async fn fetch_fleet_mirror(state: &AppState) -> Result<FleetMirrorData, String>
     Ok(decode_fleet_mirror(snapshot, state.machine_id.as_ref()))
 }
 
-/// Decode one fleet snapshot into mirror rows. Self rows are skipped outright
-/// — the reconcile's local path owns them — and a single undecodable row
-/// never takes the whole fleet list away from every reader.
+/// decodes a fleet snapshot into mirror rows, skipping self and corrupt entries
 pub(super) fn decode_fleet_mirror(
     snapshot: crate::fleet::SnapshotResponse,
     self_machine_id: &str,
@@ -696,8 +643,7 @@ pub(super) fn decode_fleet_mirror(
         } = machine;
         let machine_id = completeness.machine_id.clone();
         let local = machine_id == self_machine_id;
-        // every machine keeps its projected shell, self included —
-        // merge_projected_machines prefers the direct row where it has one.
+        // retain projected shell for all machines; merge prefers direct rows
         projected_machines.push(crate::fleet::ProjectedMachine {
             completeness,
             machine: machine_row,
@@ -724,16 +670,9 @@ pub(super) fn decode_fleet_mirror(
             if matches!(record.state, crate::state::State::Exited) {
                 continue;
             }
-            // the machine id is authoritative from the projection envelope,
-            // not the row: rows must attribute to the machine they came over,
-            // the way the peer loop stamps record.machine_id from its peer.
+            // attribute row to the envelope's machine_id
             record.machine_id = Some(machine_id.clone());
-            // a stale/expired lease is the cloud's version of an offline peer:
-            // the row's recorded state is frozen at whatever it claimed when
-            // it was last observed. drop it: rows this mirror wrote on an
-            // earlier tick flip to exited through the reconcile's mark-exited
-            // pass (they leave live_ids), the same way locally-gone sessions
-            // do, instead of lingering as phantom live rows.
+            // drop stale-lease rows so reconcile transitions existing ones to exited
             let live = matches!(
                 projected.liveness.state,
                 crate::fleet::LivenessState::Live | crate::fleet::LivenessState::Fresh
@@ -794,12 +733,7 @@ pub(super) fn decode_fleet_mirror(
     }
 }
 
-/// Resolve updated catalogs and digest for a peer inventory payload.
-///
-/// If `catalogs_unchanged` is true, the held catalog is preserved only when
-/// the coordinator actually has a cached catalog and the digests match. If the
-/// coordinator holds no catalog, has a mismatched digest, or has no record of
-/// the peer, the digest is cleared so the next pull requests full catalogs.
+/// keeps held peer catalogs only when `catalogs_unchanged` and digests match; else forces full pull
 pub(super) fn resolve_peer_inventory_catalogs(
     machine_id: &str,
     payload: &MachineInventoryPayload,
@@ -860,12 +794,7 @@ pub(super) fn resolve_peer_inventory_catalogs(
     }
 }
 
-/// Keep a coordinator's peer inventories current on their own clock, and
-/// fetch one the moment its peer connects. Placement maps a launch onto each
-/// peer's checkout from these, so they never wait behind the session
-/// reconcile tick and its Zero writes: right after a coordinator restart that
-/// left every peer refused as "no checkout of the project" until the first
-/// slow tick finished.
+/// keeps coordinator peer inventories current on connect and TTL independently of slow reconcile ticks
 pub(super) async fn peer_inventory_loop(state: AppState) {
     if !state.coordinator {
         return;
@@ -882,12 +811,7 @@ pub(super) async fn peer_inventory_loop(state: AppState) {
     }
 }
 
-/// Refresh each online peer's project + worktree inventory over federation
-/// when its cached copy is older than [`PEER_INVENTORY_TTL`]. Fetches run
-/// concurrently with a 15s per-peer timeout (see `peer_machine_request`).
-/// Failures keep the last good inventory and still bump the TTL clock, so a
-/// pre-Inventory peer binary costs one bounded timeout per TTL, not a stall
-/// every tick.
+/// refreshes stale peer project/worktree inventories concurrently; failures keep last good state and bump TTL
 async fn refresh_peer_inventories(state: &AppState) {
     if !state.coordinator {
         return;
@@ -963,9 +887,7 @@ async fn refresh_peer_inventories(state: &AppState) {
                     config.policies = None;
                     config
                 });
-                // the peer id is authoritative here regardless of what the
-                // peer stamped — rows must attribute to the connection they
-                // came over.
+                // attribute rows to the connection's peer machine_id
                 for project in &mut projects {
                     project.machine_id = Some(machine_id.clone());
                 }
@@ -987,11 +909,6 @@ async fn refresh_peer_inventories(state: &AppState) {
                 );
             }
             Err(message) => {
-                // a peer whose inventory never answers contributes no projects
-                // and no worktrees, so every checkout it owns disappears from
-                // the machine picker and the trees sidebar. that used to be a
-                // debug line, which meant the fleet lost two machines' entire
-                // inventory with no signal anywhere.
                 tracing::warn!("peer inventory refresh failed for {machine_id}: {message}");
                 match inventories.get_mut(&machine_id) {
                     Some(existing) => {
@@ -1019,9 +936,6 @@ async fn refresh_peer_inventories(state: &AppState) {
     }
 }
 
-/// Mirror combined projects + machines + derived worktrees so Zero
-/// clients can subscribe instead of REST-polling /api/projects + /api/machines
-/// + /api/worktrees.
 #[derive(serde::Deserialize)]
 struct DashboardMetrics {
     updated_at_ms: u64,
@@ -1045,9 +959,7 @@ async fn mirror_projects_and_machines_to_sync(
             .await;
     }
     mirror_accounts_to_sync(state).await;
-    // a participant owns no peer sockets, so build_machines sees only itself:
-    // fold the cloud projection over it, the way /api/machines already does.
-    // a missing or expired cache reads as local-only — today's behavior.
+    // fold cloud projection over self row on participants
     let machines = if state.reads_fleet_from_cloud() {
         match fleet_mirror_cached(state).await {
             Some(mirror) => merge_projected_machines(
@@ -1138,10 +1050,7 @@ async fn mirror_projects_and_machines_to_sync(
     resources
         .reconcile(&state.sync_writer, &machines, now_ms)
         .await;
-    // prune machine rows the daemon no longer knows (self + connected peers is
-    // authoritative). Without this, every dead ephemeral machine_id — e.g. test
-    // / sb-eval serves that minted a fresh id but connected to this store
-    // lingers "online" forever and multiplies every project in the trees picker.
+    // prune machine rows no longer in self + connected peers
     let keep_machines: Vec<String> = machines.iter().map(|m| m.machine_id.clone()).collect();
     state.sync_writer.write_machines_prune(&keep_machines).await;
 
@@ -1226,13 +1135,7 @@ async fn mirror_projects_and_machines_to_sync(
         .await;
     });
 
-    // Reconcile the session table to reality: drop dead-machine garbage and
-    // flag this machine's non-live leftovers exited, so the overview shows the
-    // ~live set instead of a flood of phantom "warming up" sessions.
-    // Machines with no fresh data this tick — paired peers whose link is down
-    // or has not resynced since reconnecting — keep their last-known rows untouched (no delete, no mark-exited), or
-    // every few-minute flap erases whole lanes from the phone. They prune for
-    // real on unpair, and authoritative rows return on reconnect.
+    // preserve rows for disconnected/unsynced paired peers until unpair or reconnect
     let mut live_ids: Vec<String> = live.iter().map(|r| r.id.clone()).collect();
     let peer_sessions = peer_sessions_for_zero_mirror(state).await;
     for record in &peer_sessions {
@@ -1267,19 +1170,14 @@ async fn mirror_projects_and_machines_to_sync(
             })
             .await;
     }
-    // prune the project table to the current combined set — the upsert above
-    // never deletes, so stale project_ids (changed derivation, dead machine)
-    // otherwise accumulate as duplicates.
+    // prune stale project_ids because upserts never delete
     let keep_projects: Vec<String> = projects.iter().map(|p| p.project_id.clone()).collect();
     state
         .sync_writer
         .write_projects_prune(&keep_projects, &unreported)
         .await;
 
-    // Derived worktrees: LOCAL projects walk `git worktree list` here (blocking,
-    // off the runtime thread); PEER worktrees come from each peer's federation-
-    // reported inventory (refresh_peer_inventories), so the picker/trees sidebar
-    // sees a peer's checkouts without any local filesystem coincidence.
+    // walk local git worktrees off-runtime; peer worktrees come from federation inventories
     let local_projects: Vec<crate::projects::ProjectRecord> = projects
         .into_iter()
         .filter(|p| p.machine_id.as_deref().is_none_or(|m| m == self_machine))
@@ -1304,9 +1202,7 @@ async fn mirror_projects_and_machines_to_sync(
         for inventory in inventories.values() {
             worktrees.extend(inventory.worktrees.iter().filter(|wt| wt.listed()).cloned());
         }
-        // same for a participant: the cloud projection carries peer checkouts.
-        // upserts are by id, so a dual-role overlap with the loop above is a
-        // harmless second write of the same row.
+        // fold cloud-projected peer checkouts on participants
         if state.reads_fleet_from_cloud()
             && let Some(mirror) = fleet_mirror_cached(state).await
         {
@@ -1317,8 +1213,6 @@ async fn mirror_projects_and_machines_to_sync(
         for wt in &worktrees {
             state.sync_writer.write_worktree_upsert(wt).await;
         }
-        // prune stale worktree rows (same dead-machine / changed-id accumulation
-        // as projects). Only when we actually derived a set this tick.
         let keep_worktrees: Vec<String> =
             worktrees.iter().map(|wt| wt.worktree_id.clone()).collect();
         state
@@ -1327,9 +1221,6 @@ async fn mirror_projects_and_machines_to_sync(
             .await;
     }
 
-    // Mirror passively-detected local dev servers so the Zero `local_server`
-    // table is reactive (a server starting/stopping reflects without a poll).
-    // Prune rows whose server is no longer in the scan set.
     let local_servers = state.local_servers.read().await.clone();
     let keep: Vec<String> = local_servers.iter().map(|s| s.server_id.clone()).collect();
     for s in &local_servers {
@@ -1338,15 +1229,7 @@ async fn mirror_projects_and_machines_to_sync(
     state.sync_writer.write_local_servers_prune(&keep).await;
 }
 
-/// Paired federation peers with no live connection right now. Their Zero rows
-/// are last-known snapshots, not authoritative state: reconcile must neither
-/// delete nor mark-exited them, or every link flap erases their lanes from
-/// every client reading this daemon. Empty on participants (nothing paired)
-/// and when every peer is connected, so those paths behave exactly as before.
-/// Paired peers whose mirror is not a complete picture: the link is down, or
-/// it came back and has not yet delivered its first `SessionSync`. A fresh
-/// connection starts with an empty mirror, and treating that as authoritative
-/// marked every one of a reconnecting peer's rows exited for a tick.
+/// paired peers offline or awaiting their first `SessionSync`; reconcile preserves their rows
 pub(super) async fn paired_machine_ids_without_fresh_rows(state: &AppState) -> Vec<String> {
     if !state.coordinator {
         return Vec::new();
@@ -1440,19 +1323,13 @@ pub(super) async fn peer_sessions_for_zero_mirror(
         for record in mirror.values() {
             let mut record = record.clone();
             record.machine_id = Some(peer.machine_id.clone());
-            // A stalled link must not rewrite the peer's rows. The last-known
-            // state stays in Zero until the peer reconnects and reports
-            // otherwise; flipping live rows to exited here is what flattened
-            // the phone's lane trees on every few-minute federation flap.
             records.push(record);
         }
     }
     if state.reads_fleet_from_cloud()
         && let Some(mirror) = fleet_mirror_cached(state).await
     {
-        // a dual-role daemon (joined upstream, serving its own peers)
-        // can see one session twice: the live socket wins over the lease,
-        // or the row flaps between the two sources every tick.
+        // prefer live socket rows over cloud lease rows on dual-role daemons
         let peer_ids: HashSet<String> = records.iter().map(|record| record.id.clone()).collect();
         records.extend(
             mirror

@@ -17,7 +17,7 @@ import { useTeamMachineConnection } from '~/features/tm/store'
 import { ConnectSheet } from '~/interface/tm/mobile/ConnectSheet'
 import { InfoRow, PressRow, Row, Section, settingsCode, settingsMono, settingsNote, settingsProse } from './SettingsScreenRows'
 import { MOBILE_CONNECTION_DOT_SIZE } from '~/interface/tm/mobile/mobileVisualTokens'
-import { SettingsScreenChrome, isMacSettings } from './SettingsScreenChrome'
+import { SettingsScreenChrome, isMacSettings, settingsGround } from './SettingsScreenChrome'
 import { endpointAuthority } from '~/interface/tm/endpointDisplay'
 import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext'
 import { column, fill, lines, row, singleLine, textSize } from '~/interface/layout'
@@ -26,7 +26,7 @@ const ios = process.env.VXRN_PLATFORM === 'ios'
 
 const statusDot = style(column, { width: MOBILE_CONNECTION_DOT_SIZE, height: MOBILE_CONNECTION_DOT_SIZE, borderRadius: 999 })
 
-const cloudSyncScreen = style(column, fill, { backgroundColor: isMacSettings ? 'transparent' : 'var(--color1)' })
+const cloudSyncScreen = style(column, fill, { backgroundColor: settingsGround })
 
 const cloudStatusDetails = style(column, fill, { gap: 'var(--c-space-0-5)' })
 

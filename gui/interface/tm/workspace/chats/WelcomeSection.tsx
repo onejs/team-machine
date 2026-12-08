@@ -146,7 +146,7 @@ export function WelcomeSection({
                 ? provider.signed_in === false ? 'Signed out' : 'Sign in to check'
                 : 'Not installed'
             return (
-              <div key={provider.id} {...providerRow} style={index > 0 ? rowDivider : undefined}>
+              <div key={provider.id} {...providerRow}>
                 <div {...providerInfo}>
                   <span {...providerName}>{provider.label}</span>
                   {statusLabel ? <span {...providerStatus}>{statusLabel}</span> : null}
@@ -251,18 +251,9 @@ const ghostButtonText = style(textSize[2], {
 
 const providerList = style(column, {
   borderRadius: 10,
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color4)',
-  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.02), rgba(255, 255, 255, 0.03))',
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.05))',
   overflow: 'hidden',
 })
-
-const rowDivider = {
-  borderTopWidth: 1,
-  borderTopStyle: 'solid' as const,
-  borderTopColor: 'var(--color4)',
-}
 
 const providerRow = style(row, {
   alignItems: 'center',

@@ -160,9 +160,6 @@ fn task_merge_preserves_latest_revisions_and_claim_authority() {
         }
     }
 
-    // An unlinked commit stays unlinked when a stale copy that still lists
-    // it merges back in, concurrent unrelated links survive the same merge,
-    // and a link made after the unlink wins again.
     {
         let dir = tempfile::tempdir().unwrap();
         let created = create(
@@ -227,12 +224,9 @@ fn task_merge_preserves_latest_revisions_and_claim_authority() {
                 .as_deref(),
             Some("s-first")
         );
-        // the holder reclaiming its own task is a no-op, and a release frees it
         claim_unheld(tmp.path(), &task.id, "s-first", None).unwrap();
         release(tmp.path(), &task.id).unwrap();
         claim_unheld(tmp.path(), &task.id, "s-second", None).unwrap();
-        // a spawner hands its own claim to the session it launches, and
-        // no other spawner can hand over a claim it does not hold
         claim_unheld(tmp.path(), &task.id, "s-child", Some("s-second")).unwrap();
         let error =
             claim_unheld(tmp.path(), &task.id, "s-other-child", Some("s-other")).unwrap_err();
@@ -365,7 +359,6 @@ fn task_lookup_resolves_canonical_id_and_rejects_ambiguous_prefixes() {
         assert_eq!(blocked.state, OwnerState::Blocked);
         assert_eq!(blocked.text, "waiting on CI");
         assert!(blocked.updated_at > 0);
-        // the colon is optional; case does not matter.
         let needs = OwnerStatus::parse("Needs review from Alex").expect("parse");
         assert_eq!(needs.state, OwnerState::Needs);
         assert_eq!(needs.text, "review from Alex");
@@ -451,7 +444,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
         assert_eq!(created.status, TaskStatus::Open);
         assert_eq!(created.project.as_deref(), Some("proj-x"));
 
-        // the file exists and scan finds exactly it.
         let scanned = scan(dir.path(), Some("proj-x"));
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].id, created.id);
@@ -462,7 +454,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
         assert_eq!(remote[0].origin_project.as_deref(), Some("proj-x"));
         assert!(!remote[0].is_cloud_authority());
 
-        // update mutates and persists.
         let updated = apply_patch(
             dir.path(),
             &created.id,
@@ -474,7 +465,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
         )
         .expect("update");
         assert_eq!(updated.status, TaskStatus::Blocked);
-        // "infra" was already present — union dedupes.
         assert_eq!(
             updated.labels,
             vec!["infra".to_string(), "urgent".to_string()]
@@ -498,8 +488,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
         )
         .expect("create");
         let id = created.id.clone();
-        // every writer goes through the real load + mutate + write under the
-        // task lock, so no append may drop another's paragraph.
         let handles: Vec<_> = (0..8)
             .map(|n| {
                 let (lane, id) = (Arc::clone(&lane), id.clone());
@@ -529,9 +517,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
         assert_eq!(paragraphs, expected);
     }
 
-    // The full lease matrix on the pure decision: live always keeps, dead
-    // releases only its own machine's sessions, unknown keeps unless its
-    // attributed machine is revoked.
     {
         let revoked = |machine: &str| machine == "mc-gone";
         let live = HolderLiveness::Live;
@@ -546,7 +531,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
             machine_id: Some("mc-gone".to_string()),
         };
         let unknown = HolderLiveness::Unknown;
-        // live holders keep their claim whatever the attribution says.
         assert!(!claim_should_release(
             Some("mc-self"),
             &live,
@@ -559,7 +543,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
             Some("mc-self"),
             &revoked
         ));
-        // dead holders release when the session is ours.
         assert!(claim_should_release(
             Some("mc-self"),
             &dead_self,
@@ -572,7 +555,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
             Some("mc-self"),
             &revoked
         ));
-        // a dead record owned elsewhere is that machine's verdict to make.
         assert!(!claim_should_release(
             Some("mc-foreign"),
             &dead_foreign,
@@ -585,7 +567,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
             Some("mc-self"),
             &revoked
         ));
-        // unknown holders keep the claim: absence is not death.
         assert!(!claim_should_release(
             None,
             &unknown,
@@ -604,15 +585,13 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
             Some("mc-self"),
             &revoked
         ));
-        // unless the attributed machine is positively gone.
         assert!(claim_should_release(
             Some("mc-gone"),
             &unknown,
             Some("mc-self"),
             &revoked
         ));
-        // without a self identity the home comparison degrades to keeping,
-        // but the revoked fallback still releases true orphans.
+        // without self id, home comparison degrades to keeping while revoked fallback still releases
         assert!(!claim_should_release(
             Some("mc-self"),
             &dead_self,
@@ -628,7 +607,6 @@ fn task_storage_keeps_updates_and_recovers_concurrent_publication() {
     }
 }
 
-// claim-only view of the shared ownership transfer, for receipt tests.
 fn transfer_claim(
     dir: &Path,
     task_id: &str,
@@ -636,7 +614,6 @@ fn transfer_claim(
     successor: &str,
     transfers: &mut Vec<ClaimTransfer>,
 ) -> Result<()> {
-    // the census saw the predecessor's claim; the writer re-checks it.
     let mut observed = load_record(dir, task_id)?;
     observed.claimed_by = Some(predecessor.to_string());
     transfer_ownership(
@@ -763,11 +740,7 @@ fn archive_test_lanes(temp: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (source, remote, clone)
 }
 
-/// Converge one task's ref onto the remote through the real engine, then
-/// assert it landed. Deterministic in a single call: test triggers spawn
-/// this test binary (which no-ops), so nothing races the inline sync,
-/// and the engine's own refresh-merge-retry converges the lease races a
-/// test step can construct.
+/// deterministic because test triggers spawn this test binary as a no-op
 fn sync_push_and_expect_landed_for_test(dir: &Path, task_id: &str) {
     let lane = git_lane(dir).expect("git lane marker");
     let remote = lane.remote.clone().expect("test lane remote");
@@ -842,7 +815,6 @@ fn locate_for_cwd_fetches_a_task_pushed_from_another_clone() {
     .unwrap();
     sync_push_and_expect_landed_for_test(&source_lane, &task.id);
 
-    // a fresh lane snapshot cannot contain a task published after that fetch.
     assert!(!fetch_due(&clone_lane, "origin"));
     assert!(find_cached(std::slice::from_ref(&clone_dir), &task.id).is_none());
     let (found, resolved_id) = locate_for_cwd(&clone, &task.id)
@@ -857,10 +829,7 @@ thread_local! {
 
 static HOLE_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// a loopback endpoint whose caller controls when pending Git requests end.
-/// the path is unique per hole, so a test can tell its own Git's request
-/// apart from any foreign connection the box delivers to the same port.
-/// returns the listener, the remote url, and the request prefix our Git sends.
+/// loopback endpoint with unique path per hole to ignore unrelated probes
 fn black_hole() -> (std::net::TcpListener, String, String) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind black hole");
     let port = listener.local_addr().expect("black hole port").port();
@@ -870,15 +839,7 @@ fn black_hole() -> (std::net::TcpListener, String, String) {
     (listener, url, format!("GET {path}/info/refs?"))
 }
 
-/// wait, bounded by `budget`, for our own Git's request on a black hole.
-/// the first accepted connection is not necessarily Git's: the daemon's
-/// local-server scan silently gates every listening loopback port
-/// (connect + close, zero bytes), so a foreign first connection is routine
-/// rather than a failure. skip anything that is not our exact request and
-/// keep waiting; exhausting the budget fails loudly with what was seen, so
-/// a Git that never sends still fails instead of hanging. a connection
-/// silent past a few seconds is not our Git (it sends on connect), so each
-/// read is capped well inside the remaining budget to keep draining.
+/// skips foreign loopback connections (e.g. daemon local-server probes) while waiting for git
 async fn accept_git_request(
     listener: &tokio::net::TcpListener,
     expected_prefix: &str,
@@ -956,7 +917,6 @@ fn task_write_returns_without_waiting_on_a_stalled_remote() {
             let listener = tokio::net::TcpListener::from_std(hole).unwrap();
             accept_git_request(&listener, &expected_prefix, Duration::from_secs(10)).await
         });
-        // the listener is gone, so subsequent requests fail instead of hanging.
         assert!(
             request.starts_with(&expected_prefix),
             "our git's request: {request}"
@@ -988,8 +948,7 @@ fn task_write_returns_without_waiting_on_a_stalled_remote() {
         let back = load_record(&lane, &task.id).unwrap();
         assert_eq!(back.status, TaskStatus::InProgress);
         assert!(back.sessions.contains(&"ab-fast-1".to_string()));
-        // drop, not shutdown: shutdown fails with ENOTCONN on macos once git
-        // has closed its end, while dropping still sends git EOF.
+        // drop sends git EOF; shutdown returns ENOTCONN on macos once git closes
         drop(stalled);
         assert_eq!(worker.join().unwrap(), 1, "closed remote must fail sync");
     });
@@ -1020,9 +979,7 @@ fn sync_worker_delivers_a_detached_write() {
         },
     )
     .unwrap();
-    // The write returned after local IO (its trigger spawned this test
-    // binary, which no-ops). Running the worker body — the same code the
-    // detached production worker runs — converges the ref.
+    // test triggers no-op, so invoke the sync worker directly
     let git_lane = git_lane(&lane).expect("lane marker");
     let code = task_sync_worker(
         &git_lane.git_dir,
@@ -1079,8 +1036,6 @@ fn claim_receipt_binds_canonical_requested_identity() {
         );
         let hook = hooks.join("pre-receive");
         let requests = remote.join("requests");
-        // this competing writer publishes the received candidate before the
-        // original receive-pack commits its old-value transaction.
         fs::write(&hook, format!(r#"#!/usr/bin/env python3
 import os, pathlib, re, subprocess, sys
 mode = {mode:?}
@@ -1177,7 +1132,6 @@ for line in sys.stdin:
     }
 }
 
-/// two real replicas of one remote, with a published task each can address.
 struct RequestFixture {
     _temp: tempfile::TempDir,
     a: PathBuf,
@@ -1244,7 +1198,6 @@ fn remote_record(fixture: &RequestFixture) -> TaskRecord {
     .unwrap()
 }
 
-/// run both replicas' closures at once, returning their results.
 fn race<T: Send>(left: impl FnOnce() -> T + Send, right: impl FnOnce() -> T + Send) -> (T, T) {
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
@@ -1267,8 +1220,6 @@ fn racing_replicas_apply_one_request_once_and_refuse_a_reused_id() {
     }
     let (_guard, _home) = crate::test_env::EnvGuard::isolated_home();
     let f = request_fixture();
-    // the same request from two replicas at once: one landed append, and
-    // both callers are told it succeeded.
     for round in 0..3 {
         let id = format!("same-{round}");
         let (left, right) = race(
@@ -1280,8 +1231,6 @@ fn racing_replicas_apply_one_request_once_and_refuse_a_reused_id() {
         let body = remote_record(&f).body;
         assert_eq!(body.matches("once").count(), round + 1, "{body}");
     }
-    // the same id with different payloads: exactly one wins, the other
-    // is refused and its text never reaches origin.
     let (left, right) = race(
         || apply_patch(&f.a, &f.id, append_request("reused", "left-text")),
         || apply_patch(&f.b, &f.id, append_request("reused", "right-text")),
@@ -1404,8 +1353,6 @@ fn archive_fence_rejects_a_claim_when_the_archive_moves_during_push() {
         claim_with_patch(&f.b, &f.id, "contender", None, reopen.clone(), false).unwrap_err();
     assert!(!hook.exists(), "the competing archive update did not run");
     assert_eq!(git(&f.remote, &["rev-parse", lane.archive_ref()]), tree);
-    // the fenced push loses, the claim re-reads the moved archive and
-    // refuses because the peer already owns the task.
     assert!(
         format!("{error:#}").contains("is claimed by peer"),
         "{error:#}"
@@ -1445,8 +1392,7 @@ fn task_fetch_is_independent_of_unrelated_refs_and_fetch_head() {
     sync_push_and_expect_landed_for_test(&source_dir, &task.id);
     let clone_dir = project_dir_for_cwd(&clone);
     let lane = git_lane(&clone_dir).unwrap();
-    // a source-history ref with a missing object must not participate in
-    // the task fetch's connectivity check. ordinary fetch still rejects it.
+    // unrelated missing-object refs must not fail scoped task fetch
     let unrelated = lane.git_dir.join("refs/check-commit/greens/fixture");
     fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
     let missing = "f".repeat(40);
@@ -1462,7 +1408,6 @@ fn task_fetch_is_independent_of_unrelated_refs_and_fetch_head() {
             &["cat-file", "-p", &format!("{TASK_REF_PREFIX}{}", task.id)]
         )
     );
-    // unchanged fetches and pruning use the same scoped path.
     fetch_refs_oneshot(&lane, "origin").unwrap();
     git(
         &remote,
@@ -1479,10 +1424,6 @@ fn task_fetch_is_independent_of_unrelated_refs_and_fetch_head() {
 
 #[test]
 fn concurrent_publish_and_lane_sync_converge_through_the_lease() {
-    // no publish lock serializes a command with the lane sync anymore
-    // (a lock held across the network hung an unrelated update for 17m
-    // on stowe-64): both push under leases, the loser refetches and
-    // retries, and the ref lands exactly once.
     if crate::test_env::run_in_isolated_process() {
         return;
     }
@@ -1581,8 +1522,6 @@ fn mutation_publication_ack_fails_when_origin_refuses_and_keeps_outbox() {
 #[test]
 fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
     use std::io::BufRead;
-    // a locked local ref must not prevent a leased publication of its
-    // ordinary cached fields, or give an unverified claim a receipt.
     let (_guard, _home) = crate::test_env::EnvGuard::isolated_home();
     crate::task_ref_locks::set_test_process_table(Some(String::new()));
     let temp = tempfile::tempdir().unwrap();
@@ -1608,7 +1547,6 @@ fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
     )
     .unwrap();
     publish_acked(&dir, &[stuck.id.clone(), moving.id.clone()]).unwrap();
-    // move both caches ahead of their refs so the merge must install both.
     for id in [&stuck.id, &moving.id] {
         let mut record = load_record(&dir, id).unwrap();
         let at = record.updated_at + 1;
@@ -1617,7 +1555,6 @@ fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
         record.updated_at = at;
         write_cache_record(&dir, &record).unwrap();
     }
-    // a real prepared transaction owns the local ref throughout the push.
     let stuck_ref = format!("{TASK_REF_PREFIX}{}", stuck.id);
     let lock = lane.git_dir.join(format!("{stuck_ref}.lock"));
     let before = git(&source, &["rev-parse", &stuck_ref]);
@@ -1656,7 +1593,6 @@ fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
         .field_marks
         .insert(MARK_BODY.into(), concurrent.updated_at + 2);
     write_claim_state(&mut concurrent, Some("rightful".into()), None, |_| Some(2));
-    // history alone is not a receipt for a later release.
     let mut unconfirmed_release = concurrent.clone();
     write_claim_state(&mut unconfirmed_release, None, None, |_| None);
     concurrent.field_marks.extend(
@@ -1673,7 +1609,6 @@ fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
     );
     assert!(push_plan(&lane, &stale).is_err(), "a stale lease must fail");
     assert_eq!(git(&remote, &["rev-parse", &stuck_ref]), concurrent_oid);
-    // the pass reports the quarantine but still publishes the free ref.
     let error = lane_sync_full(&dir, &lane, &[]).expect_err("quarantine must be reported");
     let text = format!("{error:#}");
     assert!(text.contains("quarantined"), "unexpected: {text}");
@@ -1703,7 +1638,6 @@ fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
     assert_eq!(published.body, "concurrent remote edit");
     assert_eq!(published.claimed_by.as_deref(), Some("rightful"));
     assert_eq!(claim_states(&published), claim_states(&concurrent));
-    // the original writer must still be able to commit its prepared ref.
     writeln!(input, "commit").unwrap();
     drop(input);
     line.clear();
@@ -1720,8 +1654,6 @@ fn merge_quarantines_a_locked_ref_and_publishes_the_rest() {
 
 #[test]
 fn merge_keeps_each_sides_latest_field() {
-    // Two writers touch different scalar fields: the merge keeps both, and
-    // the fold order (cache, local, remote) cannot change the outcome.
     {
         let mut a = sample();
         a.body = "A's repro steps".to_string();
@@ -1744,9 +1676,6 @@ fn merge_keeps_each_sides_latest_field() {
         );
     }
 
-    // Two machines claim the same open task without seeing each other: the
-    // sync keeps the first claimant in either merge order, and merging the
-    // result with the later claimant's stale record again keeps it.
     {
         let first = claimed_sample("s-first", 300, &["s-first"]);
         let later = claimed_sample("s-later", 400, &["s-later"]);
@@ -1766,9 +1695,6 @@ fn merge_keeps_each_sides_latest_field() {
         }
     }
 
-    // a and b claim concurrently from an unheld base; c claims after a's
-    // release without having seen b. Every grouping and order picks c, and
-    // replaying the stale concurrent claimant changes nothing.
     {
         let a = state(300, Some("a"), ClaimPred::First);
         let b = state(400, Some("b"), ClaimPred::First);
@@ -1787,10 +1713,6 @@ fn merge_keeps_each_sides_latest_field() {
         }
     }
 
-    // a worker whose task was released and claimed by another session keeps
-    // running wedged; its late `--status done` or `--release` must not
-    // overwrite the new holder's state, while notes, people and sessions
-    // that never held the task still write.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let task = create(
@@ -1878,8 +1800,6 @@ fn of(state: &ClaimState) -> ClaimPred {
     ClaimPred::Of(state.id.clone())
 }
 
-/// a record holding exactly these claim states, resolved with no
-/// published authority.
 fn with_states(states: &[ClaimState]) -> TaskRecord {
     let mut r = unheld();
     let set: BTreeSet<ClaimState> = states.iter().cloned().collect();
@@ -1888,7 +1808,6 @@ fn with_states(states: &[ClaimState]) -> TaskRecord {
     r
 }
 
-/// every order and both groupings of three records, folded.
 fn folds(records: &[TaskRecord; 3]) -> Vec<TaskRecord> {
     let mut out = Vec::new();
     for (x, y, z) in [
@@ -1912,10 +1831,7 @@ fn folds(records: &[TaskRecord; 3]) -> Vec<TaskRecord> {
     out
 }
 
-/// A `git` that gates every invocation on a fifo: it logs the argv, then
-/// blocks until the test thread asserts no task lock is held and releases
-/// it. Lane git is strictly sequential (no op spawns two at once), so one
-/// release per logged line pairs each gate round with its invocation.
+/// fifo-gated git wrapper that yields before running so tests can assert no task lock is held
 struct GitGate {
     _env: crate::test_env::EnvGuard,
     log: PathBuf,
@@ -1926,8 +1842,7 @@ impl GitGate {
     fn install() -> Result<Self> {
         let mut env = crate::test_env::EnvGuard::new();
         let temp = tempfile::tempdir()?;
-        // a `git-guard`-named dir, like production: a real guard on PATH
-        // skips the fake by pattern instead of accepting it as real git.
+        // name dir `git-guard` so PATH guards skip it like production
         let bin = temp.path().join("git-guard");
         fs::create_dir(&bin)?;
         let log = temp.path().join("git.log");
@@ -1952,8 +1867,7 @@ impl GitGate {
         env.set_var("TM_TEST_GIT_LOG", &log);
         env.set_var("TM_TEST_GIT_FIFO", &fifo);
         env.set_var("TM_TEST_REAL_GIT", &real);
-        // front.sh reorders PATH under every sh; absolute execs below are
-        // immune, but a fixed PATH keeps the gate deterministic.
+        // drop BASH_ENV so shell startup cannot reorder PATH
         env.remove_var("BASH_ENV");
         env.keep_tempdir(temp);
         Ok(Self {
@@ -2012,8 +1926,6 @@ impl GitGate {
     }
 }
 
-/// First `git` on PATH outside any `git-guard` dir and outside `exclude`:
-/// the system git the gate passes through to.
 fn first_unguarded_git(exclude: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -2026,10 +1938,7 @@ fn first_unguarded_git(exclude: &Path) -> Option<PathBuf> {
         })
 }
 
-/// Every `.*.lock` in the lane must be acquirable: none of the task,
-/// publish, archive, fetch, or sync-error locks may be held. The lane
-/// sync and notes sync locks are sync-serialization by design (workers
-/// and the mirror only; bounded network inside) and are excluded.
+/// asserts every `.*.lock` except intentionally serialized lane-sync and notes-sync locks is free
 fn assert_no_task_locks_held(dir: &Path, context: &str) {
     let mut held = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
@@ -2055,8 +1964,7 @@ fn assert_no_task_locks_held(dir: &Path, context: &str) {
             match try_lock_task_file(dir, id) {
                 Ok(Some(_free)) => {}
                 Ok(None) => held.push(id.to_string()),
-                // unreadable locks prove nothing (the lane sync's own
-                // rule); only a positively held lock fails the probe.
+                // ignore unreadable locks; only positively held locks fail
                 Err(_) => {}
             }
         }
@@ -2146,7 +2054,6 @@ fn rejected_note_archive_push_keeps_live_notes_and_published_archive_is_monotoni
         text
     );
 
-    // a concurrent git notes add can use an old tree and the newer ref as parent.
     let confirmed = git(&remote, &["rev-parse", &shard]);
     let stale = git(
         &source,
@@ -2222,7 +2129,6 @@ fn concurrent_six_host_notes_writers_converge_in_one_pass() {
         );
         run_git(&clone, &["config", "user.name", "Test"]);
         run_git(&clone, &["config", "user.email", "test@example.com"]);
-        // install a failing client pre-push hook to verify internal notes pushes bypass it
         let hook = clone.join(".git/hooks/pre-push");
         fs::write(
             &hook,
@@ -2230,13 +2136,10 @@ fn concurrent_six_host_notes_writers_converge_in_one_pass() {
         )
         .unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        // sync once while remote has no notes so .fetch-notes-origin is fresh (<30s)
         sync_notes(&clone, "origin").unwrap();
         clones.push(clone);
     }
 
-    // seed advances remote notes AFTER all 6 clones marked .fetch-notes-origin fresh,
-    // reproducing stale tracking_oid on Attempt 1 plus 6-way simultaneous CAS contention.
     run_git(
         &seed,
         &[
@@ -2371,7 +2274,6 @@ fn notes_push_releases_lane_lock_and_survives_mid_push_local_append() {
     let lane = git_lane(&dir).unwrap();
     lane_sync_full(&dir, &lane, std::slice::from_ref(&task.id)).unwrap();
 
-    // Advance remote notes from seed so Attempt 1 gets a stale-info rejection.
     run_git(
         &seed,
         &[
@@ -2385,7 +2287,6 @@ fn notes_push_releases_lane_lock_and_survives_mid_push_local_append() {
     );
     sync_notes(&seed, "origin").unwrap();
 
-    // Stage a local note on clone before lane_sync_full runs.
     run_git(
         &clone,
         &[
@@ -2398,8 +2299,6 @@ fn notes_push_releases_lane_lock_and_survives_mid_push_local_append() {
         ],
     );
 
-    // Reject Attempt 1 to exercise retry state, pause Attempt 2 in pre-receive,
-    // and refuse any Attempt 3 in the same loop so chasing mid-push local appends fails.
     let rejected_once = root.path().join("notes-push-rejected-once");
     let started = root.path().join("notes-push-started");
     let release = root.path().join("notes-push-release");
@@ -2418,7 +2317,6 @@ fn notes_push_releases_lane_lock_and_survives_mid_push_local_append() {
     fs::write(&hook, script).unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Within the notes throttle window, a task sync returns immediately without pushing notes.
     assert!(!notes_sync_due(&dir));
     lane_sync_full(&dir, &lane, &[]).unwrap();
     assert!(!rejected_once.exists());
@@ -2442,7 +2340,6 @@ fn notes_push_releases_lane_lock_and_survives_mid_push_local_append() {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // `lane-sync` must already be released while `notes_sync` is blocked in network push.
         assert!(
             try_lock_task_file(&dir, "lane-sync").unwrap().is_some(),
             "lane-sync lock stayed held during notes push"
@@ -2452,7 +2349,6 @@ fn notes_push_releases_lane_lock_and_survives_mid_push_local_append() {
             "error-clearing snapshot could not acquire lane-sync during notes push"
         );
 
-        // Simulate a concurrent post-commit note landing locally while push is in flight.
         let tip = run_git(&clone, &["rev-parse", NOTES_REF]);
         run_git(&clone, &["update-ref", "refs/notes/tm-mid-push", &tip]);
         run_git(

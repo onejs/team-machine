@@ -1,10 +1,10 @@
-import { One, useKeyboardValues } from 'one'
+import { One } from 'one'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { createContext, memo, startTransition, useCallback, useContext, useEffect, useId, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import { dismissKeyboard, onMobileKeyboardEvent } from '~/interface/tm/mobile/keyboardControl'
 import './floating-pip.css'
 import { style, useSafeAreaInsets, useWindowSize } from 'one'
-import { Values, useValue } from 'one/values'
+import { Values, useKeyboardValues, useValue } from 'one/values'
 import { column, fill, textSize } from '~/interface/layout'
 import { Portal } from '~/interface/platform/overlayPortals'
 import type { Site, ChangedFile, ShareItem } from '~/features/tm/types'
@@ -1791,7 +1791,7 @@ const CloseReasonCard = memo(function CloseReasonCard({ reason, onClose, ...stac
 
 function createBackdropMotion(pos: FloatingPipStackPosition) {
   const { clamp, derive, min, multiply, subtract } = Values
-  const { archiveKey, archiveProgress, droppedKey, frontEnter, frontMorph, order, pullY } = pos
+  const { archiveKey, archiveProgress, droppedKey, frontEnter, frontMorph, order, pullY, trashFade } = pos
   const hasCard = derive(() => {
     const dropped = droppedKey.get()
     return Number(order.get().some((key) => key !== dropped))
@@ -1805,7 +1805,7 @@ function createBackdropMotion(pos: FloatingPipStackPosition) {
   const entry = subtract(1, multiply(lastCard, subtract(1, clamp(frontEnter, 0, 1))))
   const pull = pipPullProgress(subtract(pullY, PULL_DETACH_DISTANCE))
   const closingFade = subtract(1, multiply(closingLast, archiveProgress))
-  const pullFade = subtract(1, multiply(0.7, pull))
+  const pullFade = multiply(subtract(1, multiply(0.7, pull)), subtract(1, trashFade))
   return {
     opacity: multiply(multiply(hasCard, multiply(0.7, min(expanded, entry))), multiply(closingFade, pullFade)),
   }

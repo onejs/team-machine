@@ -1,7 +1,5 @@
 use super::*;
 
-// --- POST /api/machines/<id>/spawn (coordinator) ---------------------------
-
 #[derive(Default, Deserialize, utoipa::ToSchema)]
 pub(super) struct MachineSpawnBody {
     #[serde(flatten)]
@@ -314,7 +312,6 @@ fn launch_lookup_resp(ack: RequestAck) -> LaunchLookupResp {
     }
 }
 
-// the cloud capability reads the same owner lookup without routing again.
 pub(super) async fn local_launch_lookup_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -335,9 +332,7 @@ pub(super) async fn local_launch_lookup_handler(
     Ok(axum::Json(launch_lookup_resp(ack)))
 }
 
-// the cloud capability's settling lookup: a missing attempt is fenced as
-// abandoned, so a spawn arriving later refuses to begin. settling writes a
-// receipt, so it needs the spawn right on this machine, not mere observation.
+// a missing attempt is fenced as abandoned so a later spawn refuses to begin; settling writes a receipt, so it needs the spawn right on this machine.
 pub(super) async fn local_launch_settle_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -399,8 +394,7 @@ pub(super) async fn machine_launch_lookup_handler(
         },
         &crate::authorization::Resource::machine(&machine),
     )?;
-    // an unresolved label must never be minted as a machine id: it reads as a
-    // 403 "machine is not approved" instead of the unknown-machine error.
+    // an unresolved label must never be minted as a machine id: it would read as a 403 instead of the unknown-machine error.
     let machine_id = resolve_preview_machine_reference(&state, &machine).await?;
     let machine_id = machine_id.as_str();
     let local = machine_id == state.machine.id()
@@ -432,9 +426,7 @@ pub(super) async fn machine_launch_lookup_handler(
                 .map(Arc::clone)
         };
         let Some(peer) = peer else {
-            // without a cloud lane the only route is the federation link, so
-            // say it is down instead of reporting the unused cloud lane as
-            // unconfigured: the launch's outcome is unknown, not refused.
+            // without a cloud lane the only route is the federation link; say it is down, since the launch's outcome is unknown, not refused.
             if !crate::commands::cloud_writer::command_transport_available() {
                 return Err(fleet_error_to_api(crate::fleet::FleetError::new(
                     crate::fleet::FleetErrorCode::RouteUnavailable,
@@ -476,7 +468,6 @@ pub(super) async fn machine_launch_lookup_handler(
     Ok(axum::Json(response))
 }
 
-// a resolved receipt carries the same owner binding as a spawn acknowledgement.
 // retain routing identity only; content reads still authorize at the owner.
 async fn bind_launch_lookup_owner(
     state: &AppState,
@@ -518,8 +509,6 @@ async fn bind_launch_lookup_owner(
     }
     Ok(())
 }
-
-// --- POST /api/machines/<id>/restart-daemon (coordinator) ------------------
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct MachineActionResp {
@@ -885,8 +874,7 @@ pub(super) async fn machine_landing_check_handler(
             .map_err(|error| ApiError::internal(error.to_string()))?
             .map_err(landing_check_error)?
     } else {
-        // only this machine's authenticated operator principal may originate
-        // a machine check. an agent cannot borrow its daemon's cloud identity.
+        // only this machine's operator principal may originate a machine check; an agent cannot borrow its daemon's cloud identity.
         if actor.id != state.machine_id.as_ref()
             && actor.id != format!("daemon-client@{}", state.machine_id)
         {
@@ -1041,15 +1029,12 @@ pub(super) async fn machine_codex_refresh_handler(
     }))
 }
 
-/// The token endpoint a local codex process reaches through
-/// `CODEX_REFRESH_TOKEN_URL_OVERRIDE`. Only processes on this machine may use
-/// it: the answer is a live credential.
+/// only processes on this machine may use it: the answer is a live credential.
 pub(super) async fn codex_refresh_token_handler(
     Path(account): Path<String>,
     req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    // a browser page could reach loopback; codex never sends an origin.
     if !peer_is_loopback(&req)
         || request_is_tunneled(&req)
         || req.headers().contains_key(header::ORIGIN)
@@ -1082,8 +1067,7 @@ pub(super) async fn codex_refresh_token_handler(
     }
 }
 
-/// `codex logout` revokes its refresh token; for a fleet login that would sign
-/// out every machine, so the local logout only removes this machine's file.
+/// `codex logout` revokes the refresh token, which for a fleet login would sign out every machine, so the local logout only removes this machine's file.
 pub(super) async fn codex_refresh_revoke_handler(
     req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
@@ -1217,8 +1201,7 @@ async fn move_session_to_machine(
     mv::ensure_move_driver_survives(&id, Some(&actor.id), None)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
 
-    // the caller is authorized above. keep its grants usable through rollback
-    // if a file transfer outlasts the transient request actor.
+    // keep the caller's grants usable through rollback if a file transfer outlasts the transient request actor.
     let mut actor = actor;
     let now = session::now_ms();
     let deadline = now.saturating_add(mv::MOVE_REQUEST_TIMEOUT.as_millis() as u64);
@@ -1226,7 +1209,6 @@ async fn move_session_to_machine(
         actor.issued_at_ms = now;
         actor.expires_at_ms = deadline;
     }
-    // once release begins the transaction must finish even if the app disconnects.
     tokio::spawn(async move {
         mv::run_machine_move(
             &state,
@@ -1285,8 +1267,7 @@ pub(crate) async fn resume_moved_session(
     let outcome = route_remote_spawn_any(state, target, spec)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))?;
-    // the import's archived record has the same id. wait for the new launch
-    // receipt before checking readiness so the archive cannot look like an exit.
+    // the import's archived record has the same id; wait for the new launch receipt before checking readiness so the archive cannot look like an exit.
     let session_id = match outcome {
         RemoteSpawnOutcome::Started { session_id, .. } => session_id,
         RemoteSpawnOutcome::Pending(receipt) => reconcile_lost_spawn_token_until(
@@ -1320,7 +1301,6 @@ pub(crate) async fn resume_moved_session(
     .await?
 }
 
-/// route one relocation step to a machine and record ownership on import.
 pub(super) async fn machine_session_move_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1344,7 +1324,6 @@ pub(super) async fn machine_session_move_handler(
         .map(axum::Json)
 }
 
-/// a participant's verified caller asking its coordinator to run one move step.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionMoveRelay {
@@ -1414,11 +1393,7 @@ pub(crate) async fn run_session_move_step(
         });
     }
     use crate::session_move::SessionMoveAction;
-    // ownership follows what a machine did, never what the caller claims:
-    // Import makes the importing machine the owner, and a Rollback that
-    // relaunched the session on its source makes that source the owner again.
-    // An Abort may only undo the
-    // entry naming the machine that aborted, and only toward a known machine.
+    // ownership follows what a machine did, never what the caller claims: Import makes the importer the owner, a Rollback that relaunched on the source returns it, and an Abort may only undo the entry naming the machine that aborted.
     let owner = match &action {
         SessionMoveAction::Import { session_id, .. }
         | SessionMoveAction::Rollback { session_id } => {
@@ -1453,8 +1428,7 @@ pub(crate) async fn run_session_move_step(
         let prefix_owner = session::owner_machine_for_session_id(&session_id);
         crate::session_move::set_owner(&session_id, &owner, prefix_owner.as_deref())
             .map_err(|error| ApiError::internal(format!("record session owner: {error:#}")))?;
-        // the previous owner's mirror still lists the stopped session, which
-        // would make the new owner's SessionStart look like a duplicate id.
+        // the previous owner's mirror still lists the stopped session, which would make the new owner's SessionStart look like a duplicate id.
         for peer in state.peers.read().await.values() {
             if peer.machine_id != owner {
                 peer.sessions.write().await.remove(&session_id);
@@ -1464,9 +1438,7 @@ pub(crate) async fn run_session_move_step(
     Ok(payload)
 }
 
-/// Run one move step here. Release needs the daemon's sync writer: the
-/// session's cloud row must be gone before the target's writer puts its own,
-/// or the edge refuses the put from a machine that does not own the row.
+/// Release needs the daemon's sync writer: the session's cloud row must be gone before the target's writer puts its own, or the edge refuses the put.
 pub(super) async fn apply_session_move(
     state: &AppState,
     actor: crate::authorization::Actor,
@@ -1523,10 +1495,7 @@ pub(super) async fn apply_session_move(
         return Ok(serde_json::to_value(result)?);
     }
     let machine_id = state.machine_id.to_string();
-    // release and abort both let go of the session here. an abort follows a
-    // release, so the edge row is either absent or the one this target's
-    // import published; it must be gone before the source relaunches, or the
-    // source's put is refused and wedges its whole outbox.
+    // the edge row must be gone before the source relaunches, or the source's put is refused and wedges its whole outbox.
     let hand_back = match &action {
         SessionMoveAction::Release { session_id, .. }
         | SessionMoveAction::Abort { session_id, .. } => Some(session_id.clone()),
@@ -1647,10 +1616,7 @@ pub(super) async fn apply_session_move(
         return Ok(payload);
     }
     if let Some(session_id) = finalized_away {
-        // the retirement fence is down, so nothing publishes this session
-        // again; the source's own rows go before the move marker does. a
-        // failed cleanup leaves the marker and fails the step, and the
-        // retry is safe.
+        // the retirement fence is down, so the source's own rows go before the move marker; a failed cleanup keeps the marker and fails the step, and the retry is safe.
         if !state
             .sync_writer
             .forget_moved_session(&session_id)
@@ -1677,13 +1643,9 @@ pub(super) async fn apply_session_move(
     Ok(payload)
 }
 
-/// How long the cloud edge may acknowledge nothing before a release gives up.
 const CLOUD_ACK_STALL: Duration = Duration::from_secs(30);
 
-/// Wait until the cloud edge has acknowledged everything appended so far.
-/// A busy source drains a backlog for longer than any fixed budget while every
-/// acknowledgement still advances, so only a stalled edge fails the wait;
-/// `SessionMoveAction::RELEASE_ACK_CEILING` bounds a backlog that never ends.
+/// a busy source drains a backlog longer than any fixed budget while acknowledgements still advance, so only a stalled edge fails the wait; `SessionMoveAction::RELEASE_ACK_CEILING` bounds a backlog that never ends.
 async fn wait_cloud_outbox_acked() -> Result<()> {
     let Some(outbox) = crate::cloud_outbox::shared().await? else {
         return Ok(());
@@ -1745,8 +1707,6 @@ pub(super) async fn machine_restart_daemon_handler(
         payload,
     }))
 }
-
-// --- POST /api/machines/<id>/update-binary (coordinator) -------------------
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct MachineUpdateBinaryBody {
@@ -2001,11 +1961,7 @@ pub(super) async fn machine_update_artifact_handler(
     Ok((StatusCode::PARTIAL_CONTENT, response_headers, body).into_response())
 }
 
-/// The coordinator's network id. Stable across the coordinator's lifetime:
-/// derived once from its machine id so every peer joins the same network.
 pub(super) async fn coordinator_network_id(state: &AppState) -> Result<String, ApiError> {
-    // A coordinator's network id is `net-<sha256(machine_id)[..16]>` — a
-    // stable, deterministic value (no extra persisted file needed for R5).
     let hash = federation::sha256_hex(state.machine.id().as_bytes());
     Ok(format!("net-{}", &hash[..16]))
 }

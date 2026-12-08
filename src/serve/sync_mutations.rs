@@ -71,8 +71,6 @@ pub(super) async fn sync_mutation_loop(state: AppState, mut wake: mpsc::Receiver
                 let Some(id) = row["id"].as_str().map(str::to_string) else {
                     continue;
                 };
-                // committed before the apply starts, so a restart can tell an
-                // attempted mutation from one that never ran.
                 if let Err(error) = state
                     .sync_engine
                     .sql(
@@ -97,8 +95,7 @@ pub(super) async fn sync_mutation_loop(state: AppState, mut wake: mpsc::Receiver
             }
         }
         if jobs.is_empty() {
-            // a push cancelled after commit but before its wake still leaves a
-            // committed row, so the journal is also scanned while idle.
+            // a push cancelled after commit but before its wake leaves a committed row, so scan while idle.
             tokio::select! {
                 result = wake.recv() => if result.is_none() { break; },
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {},
@@ -114,8 +111,7 @@ pub(super) async fn sync_mutation_loop(state: AppState, mut wake: mpsc::Receiver
     }
 }
 
-/// Rows that cannot be parsed were written by a build that understood them;
-/// they are dropped with a log, since nothing here can apply them.
+/// rows from a build that understood them but this one cannot apply are dropped with a log.
 fn parse_journal_row(
     row: &serde_json::Value,
 ) -> Option<(
@@ -158,8 +154,6 @@ async fn apply_journaled_mutation(
     actor: crate::authorization::Actor,
     mutation: crate::sync::mutation::DaemonMutation,
 ) {
-    // The subject is read before the mutation moves into the apply: it is what
-    // makes a failure addressable.
     let subject = mutation.subject();
     let send_attempt_ts_ms = match &mutation {
         crate::sync::mutation::DaemonMutation::SessionSend(input) => Some(input.ts_ms),
@@ -176,9 +170,8 @@ async fn apply_journaled_mutation(
     }
 }
 
-/// The client committed its optimistic row on a success ack the push already
-/// sent. Nothing else revisits that, so settle the row the push seeded and tell
-/// every listener, or the write is lost with the user's text still in it.
+/// the client committed its optimistic row on the push's success ack, so settle the seeded
+/// row and tell every listener, or the write is lost with the user's text still in it.
 async fn report_failed_mutation(
     state: &AppState,
     subject: crate::sync::mutation::MutationSubject,
@@ -214,8 +207,7 @@ async fn report_failed_mutation(
     {
         state.sync_writer.write_inbox_item_upsert(&item).await;
     }
-    // these seeds are projections the mirrors dedupe against their last write, so
-    // a refused apply would otherwise leave the optimistic value standing.
+    // seeds are projections the mirrors dedupe against their last write; a refused apply would leave the optimistic value.
     if subject.name == "task|setSlots"
         && let Some(id) = subject.client_id.as_deref()
     {
@@ -242,7 +234,6 @@ async fn report_failed_mutation(
 }
 
 pub(super) async fn sync_account_mutation_loop(state: AppState, mut wake: mpsc::Receiver<()>) {
-    // timestamped pause decisions stay ordered even if peer replies do not.
     let mut running = std::collections::HashSet::new();
     let mut jobs = tokio::task::JoinSet::new();
     let mut cursor = 0;
@@ -295,8 +286,6 @@ pub(super) async fn sync_account_mutation_loop(state: AppState, mut wake: mpsc::
             }
         }
         if jobs.is_empty() {
-            // A disconnected push can be cancelled after commit but before its
-            // wake reaches us, so the committed journal is also scanned while idle.
             tokio::select! {
                 result = wake.recv() => if result.is_none() { break; },
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {},
@@ -535,10 +524,9 @@ async fn apply_worktree_spawn_journal_row(
     Ok(())
 }
 
-/// A stop that failed after its push was acknowledged leaves the row on the
-/// `stopping` mark the push seeded. Put the recorded lifecycle back, then drop
-/// the projection fingerprint so the next tick rewrites the rest of the row. A
-/// session no record knows any more is gone, so it reads as exited.
+/// a stop that failed after its push was acknowledged leaves the `stopping` mark the push
+/// seeded: restore the recorded lifecycle and drop the projection fingerprint. a session no
+/// record knows is exited.
 async fn restore_session_after_failed_stop(state: &AppState, session_id: &str) {
     let id = session_id.to_string();
     let local = tokio::task::spawn_blocking(move || session::load_record(&id).ok())
@@ -623,13 +611,8 @@ pub(super) async fn apply_sync_mutation(
             .await?;
         }
         DaemonMutation::WorktreeSpawn(_) => unreachable!("worktree actions use the journal worker"),
-        // the row itself was deleted inside the push transaction
-        // (`sync::mutation::seed_rows`). a queued send also comes back out of
-        // the mailbox; one already on its way lands and its row returns.
-        // a failed row was deleted inside the push transaction
-        // (`sync::mutation::seed_rows`). a queued app send comes back out of
-        // the mailbox first and only then leaves the feed; one already on its
-        // way lands and settles as sent.
+        // the failed row was deleted inside the push transaction (`sync::mutation::seed_rows`). a queued
+        // app send comes back out of the mailbox first; one already on its way lands and settles as sent.
         DaemonMutation::MessageDiscard(input) => {
             let Some(session_id) = input.session_id else {
                 return Ok(());
@@ -692,9 +675,7 @@ pub(super) async fn apply_sync_mutation(
                 }),
             )
             .await?;
-            // the origin owns the optimistic row; a remote owner's event fold
-            // cannot settle it here. mirror the actual receipt, including a
-            // durable hold, without waiting for another projection tick.
+            // the origin owns the optimistic row; a remote owner's event fold cannot settle it here.
             state
                 .sync_writer
                 .write_message_send_status(
@@ -965,9 +946,7 @@ pub(super) async fn apply_sync_mutation(
     Ok(())
 }
 
-/// Resolve an app-side answer and record it. Option index resolution routes
-/// through the same code the CLI uses, so "option 1" cannot mean two things.
-/// A question that originated on a peer is also queued for the origin waiter.
+/// option index resolution shares the CLI's code; a question from a peer is also queued for the origin waiter.
 pub(super) fn apply_inbox_answer(
     input: &crate::sync::mutation::InboxAnswer,
 ) -> anyhow::Result<crate::inbox::InboxItem> {
@@ -1020,8 +999,7 @@ pub(super) async fn forward_inbox_answer(state: &AppState, item: &crate::inbox::
         return;
     };
     let answered_at_ms = item.answered_at_ms.unwrap_or_else(session::now_ms);
-    // bind peers before sending: an `if let` scrutinee would hold the peers
-    // read guard across a full bulk queue.
+    // bind peers before sending: an `if let` scrutinee would hold the read guard across a full bulk queue.
     let origin_peer = match item.machine_id.as_deref() {
         Some(machine_id) if machine_id != state.machine_id.as_ref() => {
             state.peers.read().await.get(machine_id).cloned()
@@ -1042,10 +1020,8 @@ pub(super) async fn forward_inbox_answer(state: &AppState, item: &crate::inbox::
             .await;
     }
 
-    // When a session ran with a remote `--execution-target` (e.g. a Mac
-    // session running commands on a remote Linux host), `item.machine_id` is the remote
-    // shell host rather than the session's owning machine. Deliver directly
-    // to the session's owning machine too so the reply always reaches the agent.
+    // with a remote `--execution-target`, `item.machine_id` is the remote shell host, not the
+    // session's owner: deliver to the owner too.
     if !crate::inbox::wants_session_answer_delivery(item) {
         return;
     }
@@ -1114,9 +1090,7 @@ pub(super) async fn forward_inbox_answer(state: &AppState, item: &crate::inbox::
     }
 }
 
-/// Queue read receipts for remote-origin rows and live-forward them. The
-/// reader's app reads one inbox on the coordinator; without this the origin's
-/// row stays unread forever and no sender can tell whether the reader saw a share.
+/// without read receipts the origin's row stays unread forever and no sender can tell the reader saw a share.
 async fn forward_inbox_reads(state: &AppState, ids: &[String]) {
     for id in ids {
         let item_id = id.clone();
@@ -1153,16 +1127,11 @@ async fn forward_inbox_read(state: &AppState, item: &crate::inbox::InboxItem) {
         .await;
 }
 
-/// Note that a share was viewed (PiP opened, preview loaded) by marking its
-/// inbox deliveries read and forwarding the receipt to the origin. Opening
-/// IS reading: the PiP bridge never marked read, which is why no share had
-/// ever carried `read_at_ms`. Best-effort: a view that served fine must not
-/// fail because the receipt write did.
+/// opening a share counts as reading its inbox deliveries. best-effort: a view that served
+/// fine must not fail because the receipt write did.
 pub(super) async fn note_share_viewed(state: &AppState, share_id: &str) {
     let share_id = share_id.to_string();
-    // one scan: the mark helper returns the items this view marked, so only
-    // those are queued and forwarded. re-listing the share's read rows would
-    // re-send receipts an earlier view already reported, forever.
+    // the mark helper returns the items this view marked, so earlier receipts are not re-sent.
     let marked = tokio::task::spawn_blocking(move || {
         crate::inbox::mark_read_by_share_id(&share_id).unwrap_or_default()
     })
@@ -1176,13 +1145,8 @@ pub(super) async fn note_share_viewed(state: &AppState, share_id: &str) {
     }
 }
 
-/// A share view counts as the human reading its inbox delivery. The phone and
-/// desktop apps arrive as service actors (`daemon-client@<machine>`), so the
-/// gate excludes only non-views: agent fetches (agent CLI `tm share get` and
-/// agent HTTP fetches) and local terminal fetches, which must not clear the
-/// unread pin the approval flow keeps visible. A plain-terminal `tm share get`
-/// never reaches this gate anyway: it runs in-process via `fetch_share` with
-/// `open_after=false`, which does not mark read.
+/// the phone and desktop apps arrive as service actors, so the gate excludes only agent fetches
+/// and local terminal fetches, which must not clear the approval flow's unread pin.
 pub(super) fn share_view_marks_read(actor: &crate::authorization::Actor) -> bool {
     !matches!(
         actor.kind,
@@ -1204,8 +1168,7 @@ pub(super) async fn flush_pending_inbox_answers(state: AppState, peer: Arc<PeerF
             to_send.push(pending.clone());
         }
     }
-    // Backfill session-owner delivery for any pending origin answer whose
-    // asking session lives on this peer (e.g. posted from a remote shell host).
+    // backfill delivery for pending origin answers whose asking session lives on this peer.
     for pending in all_pending {
         if pending.machine_id == machine_id
             || pending.session_id.is_some()

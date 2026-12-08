@@ -1,7 +1,9 @@
-import { routerStore, type useRouter } from 'one'
-import type { ComponentType } from 'react'
+import { routerStore, useIsFocused, type useRouter } from 'one'
+import { useCurrent, useDerive } from 'one/values'
+import { useLayoutEffect, type ComponentType } from 'react'
 import { IS_WEB } from '~/features/tm/platform'
 import { Icons } from '~/interface/icons'
+import { pendingWorkspaceTab } from './workspaceSignals'
 
 export type SectionProps = {
   onOpenSession(id: string): void
@@ -42,6 +44,22 @@ export const workspaceTabRoutes = {
 
 let sectionNavigation = 0
 
+export function useShownSection(tab: ShellTab): ShellTab {
+  const shown = useDerive(() => pendingWorkspaceTab.get() || tab, [tab])
+  return useCurrent(shown)
+}
+
+// a navigation that overtook the pick settles it
+const settlePendingSection = () => pendingWorkspaceTab.set('')
+
+// each section's tab layout settles the pick once it is focused
+export function useSettleWorkspaceSection(tab: ShellTab) {
+  const focused = useIsFocused()
+  useLayoutEffect(() => {
+    if (focused && pendingWorkspaceTab.get() === tab) settlePendingSection()
+  }, [focused, tab])
+}
+
 export async function navigateWorkspaceSection(
   tab: ShellTab,
   navigate: ReturnType<typeof useRouter>['navigate'],
@@ -49,10 +67,14 @@ export async function navigateWorkspaceSection(
 ) {
   if (!IS_WEB) return navigate(href, { scroll: false })
   const request = ++sectionNavigation
+  pendingWorkspaceTab.set(tab)
   const origin = routerStore.routeInfo?.unstable_globalHref
   // the split's sidebar is a sibling of the destination route.
-  if (tab !== 'chats') await routerStore.preloadRoute(`/(tabs)/${workspaceTabRoutes[tab].name}/(sidebar)/${tab}`)
-  if (request === sectionNavigation && routerStore.routeInfo?.unstable_globalHref === origin) {
-    return navigate(href, { scroll: false })
-  }
+  const preload = tab === 'chats' ? undefined : routerStore.preloadRoute(`/(tabs)/${workspaceTabRoutes[tab].name}/(sidebar)/${tab}`)
+  // the web commits a ready route in the event that chose it, so the pick paints first
+  await new Promise((painted) => requestAnimationFrame(() => setTimeout(painted)))
+  await preload
+  if (request !== sectionNavigation) return
+  if (routerStore.routeInfo?.unstable_globalHref !== origin) return settlePendingSection()
+  return navigate(href, { scroll: false })
 }

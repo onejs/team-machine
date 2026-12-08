@@ -38,7 +38,6 @@ impl TestFixture {
         fs::create_dir_all(&repo).unwrap();
         fs::write(&global_config, "").unwrap();
 
-        // Install candidate debug CLI as `tm` in bin_dir
         let tm_bin = bin_dir.join("tm");
         fs::copy(tm_exe(), &tm_bin).expect("copy candidate tm binary");
         fs::set_permissions(&tm_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -51,13 +50,11 @@ impl TestFixture {
             tm_home,
         };
 
-        // Initialize git repo with isolated config
         fixture.git(&["init", "-q", "-b", "main"]);
         fixture.git(&["config", "user.name", "Test User"]);
         fixture.git(&["config", "user.email", "test@test.local"]);
         fixture.git(&["config", "commit.gpgsign", "false"]);
 
-        // Install real hooks via candidate CLI `tm setup git`
         let setup_out = fixture
             .tm_command(None)
             .args([
@@ -136,7 +133,6 @@ fn real_git_post_commit_hook_and_activity_adapter_dirty_ownership_lifecycle() {
     let fixture = TestFixture::new();
     let repo = &fixture.repo;
 
-    // 1. Initial tracked files
     fs::write(repo.join("foreign.txt"), "base content\n").unwrap();
     fixture.git(&["add", "foreign.txt"]);
     fixture.git(&["commit", "-qm", "initial base commit"]);
@@ -151,7 +147,6 @@ fn real_git_post_commit_hook_and_activity_adapter_dirty_ownership_lifecycle() {
         .with_session_id("session_b".to_string())
         .with_cwd(repo.clone());
 
-    // 2. Production activity parser/adapter parses Actor A's hook payload and records ownership
     fs::write(repo.join("foreign.txt"), "base content\nactor A edit\n").unwrap();
     let payload_a_json = serde_json::json!({
         "hook_event_name": "PostToolUse",
@@ -174,10 +169,8 @@ fn real_git_post_commit_hook_and_activity_adapter_dirty_ownership_lifecycle() {
         "Activity adapter into sink must record Actor A's ownership in dirty-owners.json"
     );
 
-    // Actor A stages its change
     fixture.git(&["add", "foreign.txt"]);
 
-    // 3. Actor B makes uncommitted edit to the same file (mixed write)
     fs::write(
         repo.join("foreign.txt"),
         "base content\nactor A edit\nactor B uncommitted dirt\n",
@@ -209,9 +202,7 @@ fn real_git_post_commit_hook_and_activity_adapter_dirty_ownership_lifecycle() {
         Some("session_a"),
     );
 
-    // Verify:
-    // The installed post-commit hook ran and invoked `tm _clear-dirty-owner --session session_a foreign.txt`.
-    // Actor B's ownership MUST be preserved in dirty-owners.json!
+    // actor B's ownership must survive actor A's partial commit.
     let owners_after_partial = load_dirty_owners(repo);
     assert_eq!(
         owners_after_partial.get("foreign.txt"),
@@ -230,11 +221,9 @@ fn real_git_post_commit_hook_and_activity_adapter_dirty_ownership_lifecycle() {
         "Non-agent commit must not drop Actor B's dirty ownership receipt"
     );
 
-    // 7. Clean commit: Actor B commits remaining dirt cleanly
     fixture.git(&["add", "foreign.txt"]);
     fixture.git_with_session(&["commit", "-m", "Actor B clean commit"], Some("session_b"));
 
-    // Verify real post-commit hook cleared the receipt for foreign.txt completely
     let owners_after_clean = load_dirty_owners(repo);
     assert!(
         owners_after_clean.get("foreign.txt").is_none(),

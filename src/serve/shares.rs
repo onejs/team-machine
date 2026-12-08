@@ -1,7 +1,5 @@
 use super::*;
 
-// --- sites (manual and auto-exposed browsable dev servers — src/sites.rs) ---
-
 /// `GET /api/sites` — browsable dev servers exposed by live sessions or
 /// auto-exposed from configured common dev ports. Distinct from
 /// `/api/local-servers`, which is raw machine-wide discovery.
@@ -59,8 +57,6 @@ async fn mirror_sites_to_sync(
     writer.write_sites_prune_owned(source_id, &keep).await;
 }
 
-// --- share catalog: unified grid of sites + workspace files ---
-
 /// `GET /api/share` — the mobile share grid: sites as url items, workspace files
 /// and folders from active projects, plus live sessions.
 #[utoipa::path(get, path = "/api/share", tag = "share",
@@ -116,10 +112,7 @@ pub(super) async fn share_handler(
             items.push(item);
         }
     }
-    // Fleet rows filed in the local Zero store: this machine's own published
-    // shares plus whatever the cloud sync and federated pushes filed from
-    // other machines. This is what lets a participant serve the fleet view
-    // from its local daemon with no coordinator connection.
+    // fleet rows filed in the local Zero store (this machine's shares plus what cloud sync and federated pushes filed) let a participant serve the fleet view with no coordinator connection.
     for mut item in state.sync_writer.read_share_items().await {
         if item.machine_id.is_none() {
             item.machine_id = Some(state.machine.id().to_string());
@@ -147,10 +140,7 @@ pub(super) fn disconnected_share_retention_ms() -> Option<u64> {
         .disconnected_share_retention_ms
 }
 
-/// A peer's last-known explicit shares, kept across disconnects so the share
-/// list reflects what the fleet shared rather than which links happen to be
-/// up this second. `disconnected_at_ms` is memory-only: on boot every loaded
-/// entry starts its grace from then, and a live peer's ShareSync clears it.
+/// kept across disconnects so the share list reflects what the fleet shared, not which links are up. `disconnected_at_ms` is memory-only: on boot every loaded entry starts its grace then, and a live ShareSync clears it.
 #[derive(Debug, Clone)]
 pub(super) struct RetainedPeerShares {
     pub(super) shares: HashMap<String, ShareItem>,
@@ -179,8 +169,7 @@ pub(super) fn retained_peer_shares_expired(
         .is_some_and(|(at, retention)| now_ms.saturating_sub(at) > retention)
 }
 
-/// Load every retained snapshot. Missing/corrupt/unversioned files are skipped:
-/// the peer re-pushes a fresh ShareSync within seconds of connecting.
+/// missing, corrupt or unversioned files are skipped: the peer re-pushes within seconds of connecting.
 pub(super) fn load_retained_peer_shares(now_ms: u64) -> HashMap<String, RetainedPeerShares> {
     let Ok(dir) = crate::paths::peers_dir() else {
         return HashMap::new();
@@ -222,9 +211,7 @@ pub(super) fn load_retained_peer_shares(now_ms: u64) -> HashMap<String, Retained
     out
 }
 
-/// callers resolve `path` before any deferred write: `peer_shares_path` reads
-/// `TM_HOME`, and a blocking-pool task that resolves it later follows whatever
-/// state dir is current then.
+/// resolve `path` before any deferred write: `peer_shares_path` reads `TM_HOME`, and a blocking task that resolves it later follows whatever state dir is current then.
 pub(super) fn save_retained_peer_shares(
     path: anyhow::Result<std::path::PathBuf>,
     machine_id: &str,
@@ -268,8 +255,7 @@ fn delete_retained_peer_shares_file(machine_id: &str, path: anyhow::Result<std::
     }
 }
 
-/// Record a connected peer's snapshot. Writes disk only when the set actually
-/// changed: snapshots arrive every few seconds per peer.
+/// writes disk only on a change: snapshots arrive every few seconds per peer.
 pub(super) async fn retain_connected_peer_shares(
     state: &AppState,
     machine_id: &str,
@@ -315,8 +301,6 @@ pub(super) async fn retain_connected_peer_shares(
     }
 }
 
-/// A peer (re)connected: its live ShareSync is authoritative again, so any
-/// disconnect stamp lifts. The snapshot itself refreshes when the sync lands.
 pub(super) async fn clear_retained_peer_shares_disconnected(state: &AppState, machine_id: &str) {
     if let Some(entry) = state.retained_peer_shares.write().await.get_mut(machine_id) {
         entry.disconnected_at_ms = None;
@@ -326,8 +310,7 @@ pub(super) async fn clear_retained_peer_shares_disconnected(state: &AppState, ma
     }
 }
 
-/// A peer disconnected: its last-known shares stay, stamped from now so the
-/// grace TTL runs from this drop rather than from the last snapshot.
+/// stamped from now so the grace TTL runs from this drop, not the last snapshot.
 pub(super) async fn mark_retained_peer_shares_disconnected(
     state: &AppState,
     machine_id: &str,
@@ -341,10 +324,7 @@ pub(super) async fn mark_retained_peer_shares_disconnected(
     }
 }
 
-/// Every peer's shares — live plus last-known for disconnected peers inside
-/// their grace — each paired with the machine that holds its bytes. Callers
-/// that project into Zero need the owner: it is what lets a client route the
-/// read at the machine instead of at the share's session.
+/// live plus last-known for disconnected peers inside their grace, each with the machine holding its bytes: Zero projections need the owner so a client routes the read at the machine, not the share's session.
 pub(super) async fn remote_share_items(state: &AppState) -> Vec<(ShareItem, String)> {
     let peers: Vec<Arc<PeerFanout>> = state.peers.read().await.values().cloned().collect();
     let mut items = Vec::new();
@@ -406,10 +386,7 @@ pub(super) async fn remote_share_items(state: &AppState) -> Vec<(ShareItem, Stri
     items
 }
 
-/// The fleet share view this daemon pushes to connected peers: explicit
-/// file/folder/url shares only (the `ShareSync` scope, mirroring its receipt
-/// filter), each stamped with its owning machine, sorted for a stable change
-/// comparison.
+/// explicit file/folder/url shares only (the `ShareSync` scope), stamped with the owning machine and sorted for a stable change comparison.
 pub(super) fn share_snapshot_view(
     projection: &[(ShareItem, Option<String>)],
     local_machine_id: &str,
@@ -519,7 +496,6 @@ async fn remote_share_owner(
 
 #[derive(serde::Deserialize)]
 pub(super) struct ShareWorkspaceQuery {
-    /// optional subdirectory, workspace-relative.
     pub(super) path: Option<String>,
 }
 
@@ -532,7 +508,6 @@ async fn workspace_project(
     state: &AppState,
     project_id: &str,
 ) -> Result<WorkspaceProject, ApiError> {
-    // route-only peers are in the coordinator's inventory even when they do not publish project rows.
     if let Some(project) = combined_projects(state)
         .await
         .into_iter()
@@ -552,8 +527,6 @@ async fn workspace_project(
         .ok_or_else(|| ApiError::not_found(format!("project {project_id}")))
 }
 
-/// `GET /api/share/workspace/{project_id}` — list files and folders in a
-/// workspace, optionally below `?path=<rel>`.
 pub(super) async fn share_workspace_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -823,8 +796,7 @@ pub(super) async fn share_item_view_child_handler(
         uri.query(),
     )
     .await?;
-    // child assets (every file of a folder share, every video Range chunk)
-    // never mark: the root view opening the share already reported the read.
+    // child assets (folder files, video Range chunks) never mark: the root view already reported the read.
     Ok(response)
 }
 
@@ -911,8 +883,6 @@ async fn share_item_view_response(
 
     let (peer, item) = match remote_share_owner(state, &share_id).await {
         Some(found) => found,
-        // The mirror only reflects currently-connected peers. A copy hydrated
-        // by an earlier successful fetch still serves.
         None => {
             if let Some(response) = fetch_cloud_share(
                 state,
@@ -926,8 +896,6 @@ async fn share_item_view_response(
                 if let Some(location) = response.location.as_deref()
                     && (300..400).contains(&response.status)
                 {
-                    // the owner's folder views redirect to a local-relative
-                    // page, which this daemon serves through the same lane.
                     let resp = (
                         StatusCode::TEMPORARY_REDIRECT,
                         [(header::LOCATION, location.to_string())],
@@ -985,9 +953,7 @@ async fn share_item_view_response(
         crate::authorization::Action::SessionContentRead,
         &session_authorization_resource(state, session_id).await,
     )?;
-    // the first chunk is fetched where the request starts. a player's
-    // `bytes=0-1` probe and its seek to a trailing moov box used to pull 2 MB
-    // from offset 0 off the owner before the range was even read.
+    // the first chunk is fetched where the request starts: a player's `bytes=0-1` probe plus a seek to a trailing moov box otherwise pulled 2 MB from offset 0.
     let (first_offset, first_len) = range_header
         .as_deref()
         .and_then(remote_range_fetch_window)
@@ -1021,7 +987,6 @@ async fn share_item_view_response(
             return Err(error);
         }
     };
-    // a start at or past the end comes back empty and answers 416 below.
     if first_chunk.bytes.is_empty() && first_chunk.offset < first_chunk.total_bytes {
         return Err(ApiError::internal(format!(
             "remote share {share_id} returned an empty first chunk"
@@ -1164,10 +1129,7 @@ struct RemoteShareStreamState {
     pending: Option<Bytes>,
 }
 
-/// Send a share read to the machine that holds the artifact. The owning
-/// session may live elsewhere (an explicit `--session` on another machine), so
-/// the session id only carries authorization, never the route. The peer is
-/// re-resolved per attempt so a reconnect does not pin a dead link.
+/// the owning session may live elsewhere, so the session id carries only authorization, never the route; the peer is re-resolved per attempt so a reconnect does not pin a dead link.
 async fn route_share_data_request(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -1177,8 +1139,7 @@ async fn route_share_data_request(
     params: Json,
 ) -> Result<Json, RemoteDataError> {
     retry_remote_data_request(|| async {
-        // same identical-read cap as session-routed federated reads, so a slow
-        // holder cannot accumulate pending share requests up to the timeout.
+        // same identical-read cap as session-routed federated reads, so a slow holder cannot accumulate pending requests.
         let key = federated_data_inflight_key(session_id, kind, &params);
         let _inflight =
             try_acquire_remote_data_slot(&state.remote_data_inflight, key).ok_or_else(|| {
@@ -1231,11 +1192,7 @@ async fn fetch_remote_share_chunk(
     decode_federated_share_chunk(payload)
 }
 
-/// Serve previously-hydrated bytes for a remote file share whose live fetch
-/// failed or whose peer is offline. Returns `None` when there is nothing
-/// usable, in which case the caller returns its original error. The caller
-/// authorized this read before fetching, so no second check is needed.
-/// Non-file shares and folder children never hydrate and always fall through.
+/// `None` when nothing usable, so the caller returns its original error. the caller authorized the read before fetching. non-file shares and folder children never hydrate.
 async fn hydrated_file_fallback(
     state: &AppState,
     share_id: &str,
@@ -1275,14 +1232,8 @@ async fn hydrated_file_fallback(
     ))
 }
 
-/// Serve hydrated bytes when the federation mirror has no entry at all (peer
-/// disconnected or never mirrored). Fails closed without the stored owning
-/// session: bytes without an authorization context are not served.
-/// Read a share the owner serves under `/api/share/item/{id}` over the cloud
-/// capability lane, for a coordinator holding no peer link to the owner.
-/// `None` when this machine owns the share or no verified route reaches the
-/// owner, so the caller falls through to its own not-found path. The status
-/// is unjudged: a folder view answers 307 with the page to open instead.
+/// serve hydrated bytes when the mirror has no entry (peer disconnected or never mirrored); fails closed without the stored owning session, since bytes without an authorization context are not served.
+/// read a share the owner serves under `/api/share/item/{id}` over the cloud capability lane, for a coordinator with no peer link to the owner. `None` when this machine owns the share or no verified route reaches the owner. the status is unjudged: a folder view answers 307 with the page to open.
 pub(super) async fn fetch_cloud_share(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -1526,14 +1477,12 @@ fn share_content_response(
             ];
             return (StatusCode::PARTIAL_CONTENT, headers, slice.to_vec()).into_response();
         }
-        // Unsatisifable range — return 416 Range Not Satisfiable
         let headers = [
             (header::CONTENT_RANGE, format!("bytes */{total}")),
             (header::CONTENT_TYPE, content.mime_type),
         ];
         return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Vec::new()).into_response();
     }
-    // No Range header — full file with Accept-Ranges
     let headers = [
         (header::CONTENT_TYPE, content.mime_type),
         (header::ACCEPT_RANGES, "bytes".to_string()),
@@ -1541,11 +1490,8 @@ fn share_content_response(
     (headers, content.bytes).into_response()
 }
 
-/// Parse a `bytes=<start>-<end>` Range header value.
-/// Returns `Some((start_inclusive, end_inclusive))` or `None` for unsatisfiable ranges.
-/// Where and how much to fetch first for an explicit `bytes=N-` or `bytes=N-M`
-/// range, before the total size is known. A suffix range needs the total, so
-/// it returns `None` and the caller fetches from the start.
+/// parse a `bytes=<start>-<end>` Range value into `(start_inclusive, end_inclusive)`, `None` when unsatisfiable.
+/// the first fetch window for an explicit `bytes=N-` or `bytes=N-M` range before the total is known; a suffix range needs the total, so it returns `None` and the caller fetches from the start.
 pub(super) fn remote_range_fetch_window(value: &str) -> Option<(u64, usize)> {
     let range_spec = value.strip_prefix("bytes=")?.split(',').next()?.trim();
     let (start, end) = range_spec.split_once('-')?;
@@ -1557,7 +1503,6 @@ pub(super) fn remote_range_fetch_window(value: &str) -> Option<(u64, usize)> {
             if end < start {
                 return None;
             }
-            // `bytes=0-<u64::MAX>` is a valid header, so the span saturates.
             (end - start)
                 .saturating_add(1)
                 .min(REMOTE_SHARE_CHUNK_BYTES as u64) as usize
@@ -1568,12 +1513,10 @@ pub(super) fn remote_range_fetch_window(value: &str) -> Option<(u64, usize)> {
 
 pub(super) fn parse_range_header(value: &str, total: u64) -> Option<(u64, u64)> {
     let stripped = value.strip_prefix("bytes=")?;
-    // Only handle the first range (spec allows multiple; single is the common case)
     let range_spec = stripped.split(',').next()?.trim();
     if range_spec.is_empty() {
         return None;
     }
-    // Suffix range: `bytes=-N` (last N bytes)
     if let Some(suffix_str) = range_spec.strip_prefix('-') {
         let suffix: u64 = suffix_str.trim().parse().ok()?;
         if suffix == 0 || suffix > total {
@@ -1585,7 +1528,6 @@ pub(super) fn parse_range_header(value: &str, total: u64) -> Option<(u64, u64)> 
     let start: u64 = parts.next()?.trim().parse().ok()?;
     let end_str = parts.next()?.trim();
     if end_str.is_empty() {
-        // Open-ended: `bytes=N-` (from N to end)
         if start >= total {
             return None;
         }
@@ -1600,16 +1542,13 @@ pub(super) fn parse_range_header(value: &str, total: u64) -> Option<(u64, u64)> 
 
 #[derive(serde::Deserialize)]
 pub(super) struct ShareViewQuery {
-    /// optional project id; when provided, the path is project-root-relative.
     pub(super) project_id: Option<String>,
-    // only an explicit source-file request can select source-aware redaction.
     pub(super) content: Option<String>,
     worktree_id: Option<String>,
     #[serde(default)]
     preview: bool,
 }
 
-/// `GET /api/share/view/{*path}` — serve a workspace file for inline preview.
 pub(super) async fn share_view_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1638,9 +1577,6 @@ pub(super) async fn share_view_handler(
                 projected_resource_owner(&state, "worktrees", "worktree_id", worktree_id).await?
             && machine_id != state.machine_id.as_ref()
         {
-            // route live remote worktrees to the machine that holds them, and
-            // fall back to the project's primary checkout if the worktree or
-            // file is gone there.
             if let Ok(response) = fetch_remote_workspace_view(
                 &state,
                 &actor,
@@ -1817,7 +1753,6 @@ async fn fetch_remote_workspace_view(
         },
         crate::fleet::CapabilityFetchKind::WorkspaceFile,
         args,
-        // redaction markers can outgrow the secrets they replace.
         if preview {
             4 * WORKSPACE_PREVIEW_BYTES as usize
         } else {
@@ -1837,8 +1772,6 @@ async fn fetch_remote_workspace_view(
     Ok((StatusCode::OK, output_headers, response.body).into_response())
 }
 
-/// The direct children of a workspace directory that git tracks or would
-/// track, folders first, so a browser never lists ignored build output.
 fn workspace_tree(dir: &FsPath) -> Result<Vec<serde_json::Value>, ApiError> {
     let output = Command::new("git")
         .arg("-C")
@@ -1886,9 +1819,7 @@ fn workspace_tree(dir: &FsPath) -> Result<Vec<serde_json::Value>, ApiError> {
 const WORKSPACE_PREVIEW_BYTES: u64 = 2048;
 const WORKSPACE_PREVIEW_LINES: usize = 10;
 
-/// the first lines of a source file for a chat card: a cut multibyte
-/// character at the byte cap is dropped, and a key block whose end falls past
-/// the cut is dropped whole so its body never escapes redaction.
+/// a key block whose end falls past the cut is dropped whole so its body never escapes redaction.
 fn source_preview(bytes: &[u8]) -> Option<String> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
@@ -2054,60 +1985,23 @@ pub(super) async fn zero_health_handler(
     })
 }
 
-/// Shared HTTP client for the site reverse-proxy. Redirects are *not* followed —
-/// we pass 3xx responses through to the WebView after rewriting `Location` to
-/// stay on the proxy origin (see [`rewrite_proxy_location`]).
+/// redirects are not followed: 3xx responses pass through after rewriting `Location` to stay on the proxy origin.
 fn site_proxy_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            // every upstream this client dials is a loopback dev server (the
-            // only site producers are the loopback-gated sites::expose and the
-            // localhost auto-sites), and dev TLS is self-signed or local-CA,
-            // never a public chain. without this an https site 502s on cert
-            // verification and the phone paints nothing. loopback bytes never
-            // leave the machine, so there is no network attacker to verify
-            // against.
+            // every upstream is a loopback dev server with self-signed or local-CA TLS; without this an https site 502s on cert verification. loopback bytes never leave the machine.
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
-/// `ANY /api/sites/{site_id}/proxy/{*path}` — reverse-proxy a live site through
-/// the daemon origin.
-///
-/// Why this exists: a site's canonical URL is `http://localhost:<port>` (the dev
-/// server on the daemon machine). The simulator and desktop share that loopback,
-/// but on a **real device** `localhost` is the phone — so the raw URL is a dead
-/// white box (W9 review / SITE findings). The app instead points its WebView at
-/// `<daemon>/api/sites/<id>/proxy/`, which the daemon (already reachable from the
-/// phone, with the bearer) reverse-proxies to the site's loopback port.
-///
-/// Auth rides the daemon's normal bearer: the initial navigation carries
-/// `?token=`, and we set a path-scoped `ab_proxy` cookie so the page's own
-/// subresource requests authenticate (see [`auth_middleware`] / [`token_from_cookie`]).
-///
-/// Real dev servers (One/Vite) are made to work end-to-end by four cooperating
-/// layers, each covering what the others can't (see [`rewrite_proxied_html`]):
-///   1. content-type sniff — Vite/One omit a content-type on the SSR document, so
-///      GETs without one are buffered and sniffed ([`looks_like_html`]) and the
-///      HTML is still rewritten (otherwise the whole page streamed verbatim and
-///      every root-absolute URL escaped to the daemon origin).
-///   2. static rewrite — root-absolute URLs in HTML attributes, inline `style`,
-///      `<style>` and proxied CSS bodies are re-pointed at the proxy.
-///   3. import map (with an identity entry so already-proxied specifiers aren't
-///      double-prefixed) — absolute ES-module specifiers resolve through the proxy.
-///   4. a runtime shim ([`runtime_interceptor_script`]) — re-points URLs the app
-///      builds at runtime (`fetch`/XHR, element src/href, CSS-in-JS) and strips
-///      the proxy prefix from `location.pathname` so client-side routers render
-///      the same route the server did (a path-prefixed pathname matches none).
-///
-/// Out of scope: dev-server HMR websockets (the page renders; use the Reload
-/// control instead of live reload), and assets a *Web Worker* loads with
-/// root-absolute URLs — the shim runs on the main thread only, so a Skia/stowe
-/// engine fetching from a worker still resolves against the worker's origin.
+/// reverse-proxy a live site through the daemon origin. a site's canonical URL points at the daemon machine's loopback, which on a real device is the phone, so the app points its WebView at the daemon's `/api/sites/ID/proxy/` path.
+/// auth rides the daemon bearer: the first navigation carries the token query param, and a path-scoped `ab_proxy` cookie authenticates subresources.
+/// dev servers (One/Vite) work through four layers (see [`rewrite_proxied_html`]): sniff the missing content-type on the SSR document, rewrite root-absolute URLs in HTML and CSS, an import map for absolute ES-module specifiers, and a runtime shim ([`runtime_interceptor_script`]) for URLs built at runtime and for the pathname client routers read.
+/// out of scope: dev-server HMR websockets and assets a Web Worker loads with root-absolute URLs, since the shim runs on the main thread only.
 pub(super) async fn site_proxy_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -2193,8 +2087,6 @@ pub(super) async fn site_proxy_handler(
 
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    // Capture the upstream headers up front: `response.bytes()` consumes the
-    // response, so we can't read headers afterwards.
     let upstream_headers = response.headers().clone();
     let content_type = upstream_headers
         .get(header::CONTENT_TYPE)
@@ -2203,21 +2095,11 @@ pub(super) async fn site_proxy_handler(
         .to_string();
     let content_type_lower = content_type.to_ascii_lowercase();
     let is_html_ct = method == Method::GET && content_type_lower.contains("text/html");
-    // CSS is buffered + rewritten too: a stylesheet's `url(/asset)` references are
-    // root-absolute and bypass `<base>` just like the HTML's, so they must be
-    // re-pointed at the proxy (SITE-ABS).
     let is_css = method == Method::GET && content_type_lower.contains("text/css");
-    // Vite/One serve the SSR document with NO content-type at all (verified on the
-    // real sites). Without a type the document was streamed verbatim and every
-    // root-absolute URL escaped to the daemon origin → 401. Buffer GETs that lack
-    // a content-type so we can sniff for an HTML document and still rewrite it.
+    // Vite/One serve the SSR document with no content-type; buffer such GETs so the document can be sniffed and still rewritten.
     let maybe_doc = method == Method::GET && content_type.trim().is_empty();
     let buffer = is_html_ct || is_css || maybe_doc;
 
-    // Buffered (rewritable/sniffable) bodies are read before building the response
-    // so we can recompute content-length / content-type and sniff the type.
-    // Everything else keeps the streaming response. `response` is consumed by
-    // exactly one branch so it stays valid for whichever path runs.
     let (buffered, stream_response) = if buffer {
         match response.bytes().await {
             Ok(bytes) => (Some(bytes), None),
@@ -2241,11 +2123,9 @@ pub(super) async fn site_proxy_handler(
         if should_skip_proxy_response_header(name.as_str()) {
             continue;
         }
-        // content-length is recomputed for any buffered body.
         if buffer && name == header::CONTENT_LENGTH {
             continue;
         }
-        // content-type is re-set below for rewritten HTML/CSS (with a charset).
         if (is_html || is_css) && name == header::CONTENT_TYPE {
             continue;
         }
@@ -2260,9 +2140,7 @@ pub(super) async fn site_proxy_handler(
         }
         out = out.header(name, value);
     }
-    // Set the auth cookie once (first request that lacks it), so the page's
-    // subresources reach the proxy authenticated. Skip when the daemon has no
-    // token (loopback dev) — nothing to authenticate.
+    // set the auth cookie on the first request lacking it; skipped when the daemon has no token.
     if let Some(token) = state.token.as_deref()
         && token_from_cookie(&headers).is_none()
     {
@@ -2273,9 +2151,7 @@ pub(super) async fn site_proxy_handler(
     }
 
     match buffered {
-        // HTML: re-point every root-absolute URL (attributes, <style> url(), import
-        // map, runtime shim). Declare the charset so WKWebView doesn't fall back to
-        // Latin-1 and render mojibake (SITE-2).
+        // declare the charset so WKWebView does not fall back to Latin-1.
         Some(bytes) if is_html => {
             let text = String::from_utf8_lossy(&bytes);
             let rewritten = rewrite_proxied_html(&text, &proxy_base);
@@ -2287,7 +2163,6 @@ pub(super) async fn site_proxy_handler(
                 proxy_plain(StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
             })
         }
-        // CSS: re-point url()/@import references that bypass relative resolution.
         Some(bytes) if is_css => {
             let text = String::from_utf8_lossy(&bytes);
             let rewritten = rewrite_css_urls(&text, &proxy_base);
@@ -2299,11 +2174,9 @@ pub(super) async fn site_proxy_handler(
                 proxy_plain(StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
             })
         }
-        // Buffered to sniff but not an HTML/CSS document — emit unchanged.
         Some(bytes) => out.body(Body::from(bytes)).unwrap_or_else(|_| {
             proxy_plain(StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
         }),
-        // Everything else streams straight through.
         None => {
             let response = stream_response.expect("non-buffered response is kept for streaming");
             out.body(Body::from_stream(response.bytes_stream()))
@@ -2323,16 +2196,13 @@ fn proxy_plain(status: StatusCode, message: &str) -> axum::response::Response {
         .into_response()
 }
 
-/// Split a proxy request path into `(site_id, upstream_path)`. The site id has
-/// no `/`, so the first `/proxy` segment is the boundary; the remainder is the
-/// origin-form path forwarded upstream (`/` when proxying the site root).
+/// the site id has no `/`, so the first `/proxy` segment is the boundary; the rest is the path forwarded upstream.
 fn parse_site_proxy_path(path: &str) -> Option<(String, String)> {
     let after = path.strip_prefix("/api/sites/")?;
     let (site_id, tail) = after.split_once("/proxy")?;
     if site_id.is_empty() || site_id.contains('/') {
         return None;
     }
-    // tail is "" (bare `/proxy`) or must be a real sub-path beginning with `/`.
     if !tail.is_empty() && !tail.starts_with('/') {
         return None;
     }
@@ -2344,8 +2214,6 @@ fn parse_site_proxy_path(path: &str) -> Option<(String, String)> {
     Some((site_id.to_string(), upstream))
 }
 
-/// Drop the daemon auth params (`token`/`access_token`) from a query string so
-/// the daemon bearer is never forwarded to the proxied dev server.
 fn strip_auth_query(query: Option<&str>) -> Option<String> {
     let query = query?;
     let kept: Vec<&str> = query
@@ -2362,7 +2230,6 @@ fn strip_auth_query(query: Option<&str>) -> Option<String> {
     }
 }
 
-/// strip daemon credentials and preserve the preview site's cookies.
 fn strip_proxy_cookie(cookie: &str) -> Option<String> {
     let kept: Vec<&str> = cookie
         .split(';')
@@ -2380,9 +2247,6 @@ fn strip_proxy_cookie(cookie: &str) -> Option<String> {
     }
 }
 
-/// Rewrite a `Location` redirect so it stays on the proxy origin: strip the
-/// site's own loopback origin or prefix a root-relative path with the proxy
-/// base. Relative and foreign-origin locations pass through unchanged.
 fn rewrite_proxy_location(location: &str, site: &SiteRecord, proxy_base: &str) -> String {
     for scheme in ["http", "https"] {
         for host in [site.host.as_str(), "localhost", "127.0.0.1"] {
@@ -2399,47 +2263,18 @@ fn rewrite_proxy_location(location: &str, site: &SiteRecord, proxy_base: &str) -
     location.to_string()
 }
 
-/// Rewrite a proxied HTML document so every asset it references loads back
-/// through the proxy. Built SPAs (and the Team Machine GUI itself) hard-code
-/// *root-absolute* URLs (`/assets/index-abc.js`) that resolve against the
-/// document origin and so hit the daemon root, not the site (SITE-ABS). Two
-/// transforms cover it:
-///   1. rewrite root-absolute URLs in element attributes (`src`/`href`/…) and in
-///      `<style>`/`url(/…)` to `{proxy_base}/…` — `<script>` *bodies* are left
-///      verbatim so JS like `el.href = "/x"` is never mistaken for markup, but a
-///      `<script src>` attribute on the tag itself is still rewritten;
-///   2. inject an import map (`"/" → "{proxy_base}/"`) so a dev server's absolute
-///      ES-module specifiers (`import "/src/main.tsx"`) resolve through the proxy
-///      without rewriting JS bytes.
-///
-/// No `<base>` is injected: the document is always loaded under the proxy path
-/// with a trailing slash, so *relative* URLs already resolve back through the
-/// proxy at the correct directory depth (a fixed `<base>` would mis-resolve them
-/// on deep paths). Out of scope (like HMR — use Reload): absolute URLs a script
-/// *fetches at runtime* (`fetch("/api/…")`), which no static rewrite can see.
+/// built SPAs hard-code root-absolute URLs that resolve against the daemon root. transforms: rewrite root-absolute URLs in attributes and `<style>` to `{proxy_base}/…` (leaving `<script>` bodies verbatim, but rewriting a `<script src>`), and inject an import map so absolute ES-module specifiers resolve through the proxy.
+/// no `<base>` is injected: the document loads under the proxy path with a trailing slash, so relative URLs already resolve correctly, where a fixed `<base>` would mis-resolve them on deep paths.
 fn rewrite_proxied_html(html: &str, proxy_base: &str) -> String {
     let body = rewrite_html_segments(html, proxy_base);
 
-    // Runtime URL interceptor: the static rewrite + import map only cover URLs in
-    // the initial HTML and static ES-module specifiers. Real apps build URLs at
-    // runtime — React-rendered `<img src="/…">`, `fetch("/…")`, CSS-in-JS
-    // `url(/…)` — that resolve against the document ORIGIN (the daemon) and 401
-    // instead of reaching the site. This shim runs before any app code and
-    // re-points root-absolute URLs back through the proxy (SITE-RUNTIME).
+    // the static rewrite and import map miss URLs apps build at runtime; this shim runs before any app code and re-points them through the proxy.
     let shim = runtime_interceptor_script(proxy_base);
 
-    // A page that ships its own import map owns module resolution; keep theirs but
-    // still install the runtime shim.
     let inject = if body.to_ascii_lowercase().contains("importmap") {
         shim
     } else {
-        // Import map so absolute ES-module specifiers (`import "/src/x"`) resolve
-        // through the proxy. The identity entry (`{proxy_base}/` → itself) is the
-        // longest-prefix match for URLs the app already built under the proxy base
-        // (One derives its base from `location.pathname`), so those are NOT
-        // re-prefixed — without it the catch-all `/`→base rule, whose normalized
-        // key is the origin root, double-prefixes them into
-        // `…/proxy/api/sites/…/proxy/src/x` (SITE-IMPORTMAP).
+        // the identity entry (`{proxy_base}/` -> itself) is the longest-prefix match for URLs the app already built under the proxy base, so they are not re-prefixed; without it the catch-all `/` rule double-prefixes them.
         let import_map = format!(
             "<script type=\"importmap\">{{\"imports\":{{\"/\":\"{proxy_base}/\",\"{proxy_base}/\":\"{proxy_base}/\"}}}}</script>"
         );
@@ -2460,16 +2295,8 @@ fn rewrite_proxied_html(html: &str, proxy_base: &str) -> String {
     }
 }
 
-/// Client-side shim injected at the top of every proxied HTML document. It
-/// re-points **runtime-built** root-absolute URLs (`/x` → `{proxy_base}/x`) that
-/// the static HTML/CSS rewrite and import map cannot see: `fetch`/`XHR` calls,
-/// dynamically created/assigned element `src`/`href`/`srcset`, and CSS `url()`
-/// added through the CSSOM or runtime `<style>` injection. Already-proxied,
-/// protocol-relative (`//`), and external URLs are left untouched. same-origin
-/// absolute URLs and URL objects use the same proxy path as root-relative URLs.
+/// re-points runtime-built root-absolute URLs (`fetch`/XHR, element `src`/`href`/`srcset`, CSS `url()` via the CSSOM) that the static rewrite cannot see. already-proxied, protocol-relative and external URLs are untouched.
 fn runtime_interceptor_script(proxy_base: &str) -> String {
-    // `__PROXY_BASE__` is the only substitution; the site id is `[A-Za-z0-9-]` so
-    // it embeds safely inside the JS string literal.
     const JS: &str = r#"<script>(function(){
 var B="__PROXY_BASE__",S=B+"/",O=location.origin;
 // SPA routing: client routers read location.pathname to pick the route. Under a
@@ -2538,9 +2365,6 @@ try{var mo=new MutationObserver(function(ms){for(var a=0;a<ms.length;a++){var nn
     JS.replace("__PROXY_BASE__", proxy_base)
 }
 
-/// Sniff whether a body with no usable content-type is an HTML document. Only
-/// consulted when the upstream omitted a content-type on a GET (the One/Vite SSR
-/// document), so it stays conservative: just the document start.
 fn looks_like_html(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(512)];
     let text = String::from_utf8_lossy(head);
@@ -2551,8 +2375,6 @@ fn looks_like_html(bytes: &[u8]) -> bool {
         || lower.starts_with("<!doctype")
 }
 
-/// Ensure a content-type carries `charset=utf-8` (falling back to `default_type`
-/// when the upstream omitted the type entirely). Used for re-emitted HTML/CSS.
 fn ensure_charset(original: &str, default_type: &str) -> String {
     let base = if original.trim().is_empty() {
         default_type
@@ -2566,10 +2388,7 @@ fn ensure_charset(original: &str, default_type: &str) -> String {
     }
 }
 
-/// Walk an HTML document segment by segment, rewriting attribute URLs in markup
-/// and `url()` inside `<style>` bodies, while leaving `<script>` bodies verbatim
-/// (their opening-tag `src` attribute is still rewritten). ASCII-lowercasing
-/// preserves byte offsets, so the lowercased scan indexes the original safely.
+/// ASCII-lowercasing preserves byte offsets, so the lowercased scan indexes the original safely.
 fn rewrite_html_segments(html: &str, proxy_base: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() + 128);
@@ -2587,9 +2406,7 @@ fn rewrite_html_segments(html: &str, proxy_base: &str) -> String {
             out.push_str(&rewrite_attr_urls(&html[i..], proxy_base));
             break;
         };
-        // markup up to the tag: rewrite attribute URLs.
         out.push_str(&rewrite_attr_urls(&html[i..tag_start], proxy_base));
-        // the opening tag itself (`<script src="/x.js">`) — rewrite its attrs.
         let open_end = match lower[tag_start..].find('>') {
             Some(g) => tag_start + g + 1,
             None => html.len(),
@@ -2598,7 +2415,6 @@ fn rewrite_html_segments(html: &str, proxy_base: &str) -> String {
         if open_end >= html.len() {
             break;
         }
-        // the element body, up to (not including) the closing tag.
         let close = if is_script { "</script" } else { "</style" };
         let body_end = lower[open_end..]
             .find(close)
@@ -2610,15 +2426,11 @@ fn rewrite_html_segments(html: &str, proxy_base: &str) -> String {
         } else {
             out.push_str(&rewrite_css_urls(body, proxy_base));
         }
-        // the closing tag is plain markup handled on the next loop iteration.
         i = body_end;
     }
     out
 }
 
-/// Re-point a single URL value at the proxy: root-absolute paths (`/x`) gain the
-/// proxy base; protocol-relative (`//cdn`), absolute (`http://`), and relative
-/// (handled by `<base>`) URLs pass through.
 fn rewrite_absolute_url(value: &str, proxy_base: &str) -> String {
     if value.starts_with('/') && !value.starts_with("//") {
         format!("{proxy_base}{value}")
@@ -2627,8 +2439,6 @@ fn rewrite_absolute_url(value: &str, proxy_base: &str) -> String {
     }
 }
 
-/// Rewrite a `srcset` (`url descriptor, url descriptor, …`), re-pointing each
-/// candidate's URL while keeping its width/density descriptor.
 fn rewrite_srcset(value: &str, proxy_base: &str) -> String {
     value
         .split(',')
@@ -2649,10 +2459,6 @@ fn rewrite_srcset(value: &str, proxy_base: &str) -> String {
         .join(", ")
 }
 
-/// Rewrite root-absolute URLs in the quoted values of URL-bearing HTML
-/// attributes (`src`, `href`, `srcset`, …) to ride through the proxy. Inline
-/// `style="…"` attributes carry CSS `url(/…)` (e.g. React-rendered
-/// `background-image`), so those are run through the CSS rewriter too (SITE-STYLE).
 fn rewrite_attr_urls(segment: &str, proxy_base: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -2677,16 +2483,12 @@ fn rewrite_attr_urls(segment: &str, proxy_base: &str) -> String {
     rewrite_inline_style_attrs(&urls, proxy_base)
 }
 
-/// Rewrite CSS `url(/…)` inside inline `style="…"` / `style='…'` attributes. The
-/// regex crate has no backreferences, so the two quote styles are handled by two
-/// passes, each excluding its own quote from the value (well-formed HTML can't
-/// embed the surrounding quote unescaped).
+/// the regex crate has no backreferences, so each quote style is its own pass.
 fn rewrite_inline_style_attrs(segment: &str, proxy_base: &str) -> String {
     static DQ: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static SQ: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let dq = DQ.get_or_init(|| regex::Regex::new(r#"(?i)\bstyle(\s*=\s*)"([^"]*)""#).unwrap());
     let sq = SQ.get_or_init(|| regex::Regex::new(r#"(?i)\bstyle(\s*=\s*)'([^']*)'"#).unwrap());
-    // skip the work entirely when there's no candidate url() in a style attr.
     if !segment.contains("url(") {
         return segment.to_string();
     }
@@ -2707,15 +2509,10 @@ fn rewrite_inline_style_attrs(segment: &str, proxy_base: &str) -> String {
     .into_owned()
 }
 
-/// Rewrite root-absolute URLs in CSS — `url(/x)` references and `@import "/x"`
-/// statements — to ride through the proxy. Applied to `<style>` blocks and to
-/// proxied stylesheet responses.
 fn rewrite_css_urls(css: &str, proxy_base: &str) -> String {
     static URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static IMPORT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    // Match through the path only (not the closing quote/paren), so the tail is
-    // preserved verbatim. The regex crate has no lookahead, so `//cdn` is matched
-    // here but left unchanged by `rewrite_absolute_url`.
+    // match through the path only so the tail is preserved; the regex crate has no lookahead, so `//cdn` matches here and `rewrite_absolute_url` leaves it unchanged.
     let url_re =
         URL_RE.get_or_init(|| regex::Regex::new(r#"(?i)url\(\s*("|'|)(/[^"')]*)"#).unwrap());
     let import_re =
@@ -2738,18 +2535,13 @@ fn rewrite_css_urls(css: &str, proxy_base: &str) -> String {
         .into_owned()
 }
 
-/// Byte offset just past the closing `>` of the first `tag_open` element in the
-/// lowercased HTML, if any.
 fn anchor_insert_pos(lower_html: &str, tag_open: &str) -> Option<usize> {
     let start = lower_html.find(tag_open)?;
     let gt = lower_html[start..].find('>')?;
     Some(start + gt + 1)
 }
 
-/// Request headers we never forward upstream: hop-by-hop (reuse the tunnel's
-/// list), the host (reqwest sets it from the upstream URL), `accept-encoding`
-/// (force identity so HTML `<base>` injection is byte-safe), and `authorization`
-/// and internal actor/federation credentials (which must not reach the app).
+/// hop-by-hop headers, the host, `accept-encoding` (forced identity so rewriting is byte-safe), and credentials that must not reach the app.
 fn should_skip_proxy_request_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     should_skip_tunnel_header(&lower)
@@ -2765,8 +2557,6 @@ fn should_skip_proxy_request_header(name: &str) -> bool {
         )
 }
 
-/// Response headers we drop: hop-by-hop and the framing controls that no longer
-/// apply once we've re-streamed the body.
 fn should_skip_proxy_response_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     should_skip_tunnel_header(&lower) || matches!(lower.as_str(), "content-encoding")
@@ -2790,7 +2580,6 @@ mod site_proxy_tests {
     async fn source_preview_reads_a_bounded_head_of_ten_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.ts");
-        // a full read would reject the NUL past the byte cap as binary.
         let mut file: Vec<u8> = (0..40)
             .flat_map(|i| format!("const line{i} = {i}\n").into_bytes())
             .collect();
@@ -2854,27 +2643,16 @@ mod site_proxy_tests {
     }
 }
 
-/// Idle gap between sites reconciles. Manual sites change on expose/unexpose
-/// or session exit; auto sites follow the local-server scan cache. A short
-/// poll keeps the tab/card appearing promptly without running extra probes.
 pub(super) const SITES_RECONCILE_GAP: Duration = Duration::from_secs(3);
 const SHARE_RECONCILE_FAILURE_GAP: Duration = Duration::from_secs(60);
 const DERIVED_PROJECTION_RETRY_GAP: Duration = Duration::from_secs(5 * 60);
 const DERIVED_SOURCE_MAINTENANCE_GAP: Duration = Duration::from_secs(30);
-/// How often each daemon retires `auto_open` on day-old share deliveries.
-/// Daily precision is plenty; the loop is a backstop, not a fast path.
 const AUTO_OPEN_AGING_GAP: Duration = Duration::from_secs(15 * 60);
 
-/// How often a participant checks whether its live session set moved and, if
-/// so, sends the full snapshot (`FedClientMsg::SessionSync`) so a coordinator
-/// that missed a `SessionStart` heals. Slower than the 400ms announce tick
-/// because this is a repair path, not the fast path.
+/// a repair path, slower than the 400ms announce tick.
 pub(super) const SESSION_SYNC_GAP: Duration = Duration::from_secs(15);
 
-/// How often a participant resends its unchanged live session set, the repair
-/// path for coordinator-side loss (see `FedClientMsg::SessionSync`). A change
-/// still goes out on the next check and a reconnect sends everything fresh.
-/// Every resend is the whole set, ~330 KB on primary-64.
+/// the repair path for coordinator-side loss; every resend is the whole set (~330 KB on primary-64).
 pub(super) const UNCHANGED_RESYNC_GAP: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2983,9 +2761,6 @@ pub(super) async fn sites_snapshot(state: &AppState) -> Vec<SiteRecord> {
     merge_manual_and_auto_sites(manual_sites, auto_sites)
 }
 
-/// Reconcile browsable sites into the `/api/sites` cache, emitting `site.*` WS
-/// deltas. `sites::read_live` GCs files for ended manual sessions; auto sites
-/// disappear when their port leaves the scanner cache or the config list.
 pub(super) async fn sites_reconcile_loop(
     state: AppState,
     sites_mirror_tx: watch::Sender<Vec<SiteRecord>>,
@@ -2998,7 +2773,6 @@ pub(super) async fn sites_reconcile_loop(
     }
 }
 
-/// project the canonical local site cache without delaying its reconcile loop.
 pub(super) async fn sites_sync_mirror_loop(
     state: AppState,
     mut sites_mirror_rx: watch::Receiver<Vec<SiteRecord>>,
@@ -3056,9 +2830,7 @@ pub(super) async fn share_reconcile_loop(state: AppState) {
         let remote_generation = state
             .share_generation
             .load(std::sync::atomic::Ordering::SeqCst);
-        // An unchanged fleet does not need its thousands of shares cloned,
-        // hashed and sorted every three seconds. Still check grace expiry on
-        // each tick, and retry failed/cloud projections on their normal cadence.
+        // an unchanged fleet skips the clone/hash/sort, but grace expiry and failed cloud projections are still checked each tick.
         let retention_ms = tokio::task::spawn_blocking(disconnected_share_retention_ms)
             .await
             .ok()
@@ -3135,8 +2907,6 @@ pub(super) async fn share_reconcile_loop(state: AppState) {
                 .iter()
                 .map(|(item, _)| item.share_id.clone())
                 .collect::<Vec<_>>();
-            // cloud retries republish the registry, while ordinary changes
-            // write only the rows that changed.
             let pending = if cloud_retry_due {
                 projection.clone()
             } else {
@@ -3176,21 +2946,8 @@ pub(super) async fn share_reconcile_loop(state: AppState) {
     }
 }
 
-/// Project the inbox into Zero, and fire the escalations that only come due
-/// with the passage of time.
-///
-/// Repeat-based escalation is answered when the repeat arrives, because a
-/// repeat is a write. "Nobody has looked at this in twenty minutes" only
-/// becomes true while nothing is happening, so something has to come back and
-/// ask, and this is that something.
-/// Retire `auto_open` on share deliveries older than a day, on every machine
-/// (origins age their own rows; the coordinator ages its federated replicas
-/// the same way). The phone's watermark is the primary guard, but a resync
-/// can surface rows it never saw, and a delivery flag that never expires
-/// turns that backlog into a PiP-per-beat walk. Disarming is not reading:
-/// rows stay in the inbox as history and eviction still protects unread work.
-/// The same pass stops pinning questions whose asker on this machine ended
-/// while parked on them; the decision stays open until someone answers it.
+/// retire `auto_open` on share deliveries older than a day, on every machine. the phone's watermark is the primary guard, but a resync can surface unseen rows and a flag that never expires turns that backlog into a PiP-per-beat walk. disarming is not reading: rows stay as history.
+/// also stops pinning questions whose asker on this machine ended while parked on them; the decision stays open until answered. escalations that only come due with time (nobody looked in twenty minutes) need something to come back and ask; this loop is that.
 pub(super) async fn inbox_auto_open_aging_loop(participant: bool) {
     loop {
         let disarmed = tokio::task::spawn_blocking(|| {
@@ -3208,8 +2965,6 @@ pub(super) async fn inbox_auto_open_aging_loop(participant: bool) {
         }
         let released = tokio::task::spawn_blocking(|| {
             crate::inbox::stop_waiting_for_ended_askers(|asker| {
-                // an asker that handed off is still waiting through its
-                // current run; only the whole chain ending releases the item.
                 let current = crate::succession::current_or_self(asker);
                 crate::session::load_record(&current)
                     .is_ok_and(|record| !crate::session::is_record_live(&record))
@@ -3224,7 +2979,6 @@ pub(super) async fn inbox_auto_open_aging_loop(participant: bool) {
             Ok(items) if items.is_empty() => {}
             Ok(items) => {
                 tracing::info!("released {} questions whose asker ended", items.len());
-                // the reader holds a replica that only the origin can release.
                 if participant {
                     for item in &items {
                         if let Err(error) = crate::inbox::queue_for_coordinator(item) {
@@ -3240,9 +2994,6 @@ pub(super) async fn inbox_auto_open_aging_loop(participant: bool) {
 }
 
 pub(super) async fn inbox_reconcile_loop(state: AppState) {
-    // the inbox holds thousands of items (megabytes) and this loop runs every
-    // few seconds: it reads the shared snapshot, and compares contents only
-    // when the store generation hands it a new copy.
     let mut items: Option<Arc<Vec<crate::inbox::InboxItem>>> = None;
     let mut last_projection: Option<Arc<Vec<crate::inbox::InboxItem>>> = None;
     let mut retry_at = Instant::now();

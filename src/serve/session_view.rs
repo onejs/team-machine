@@ -1,7 +1,5 @@
 use super::*;
 
-// --- /api/sessions/<id> ----------------------------------------------------
-
 #[utoipa::path(get, path = "/api/sessions/{id}", tag = "sessions",
     params(("id" = String, Path, description = "session id")),
     responses((status = 200, body = SessionView), (status = 404, description = "no such session")))]
@@ -17,11 +15,7 @@ pub(super) async fn session_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        // The owner renders its own session view. This is the first hop of
-        // every `--machine` observation command, so routing it by the same
-        // transport choice as the reads that follow is what keeps a session
-        // that has ended, and therefore left the peer mirror, observable over
-        // the federation link its owner still holds.
+        // the owner renders its own session view; routing this first hop of every `--machine` observation by the same transport as the reads that follow keeps an ended session (gone from the peer mirror) observable over the federation link.
         let payload = match select_remote_transport(
             peer_for_session(&state, &id).await.is_ok(),
             crate::commands::cloud_writer::command_transport_available(),
@@ -125,9 +119,7 @@ pub(super) async fn session_handler(
         body.liveness = Some(liveness);
         body.live = false;
     }
-    // Owner-side receipts: the same canonical reader as local `tm show
-    // record`, so federated observers read the same words. Non-owned
-    // projections keep None (the owner renders them on its own handler).
+    // owner-side receipts use the canonical reader of local `tm show record`, so federated observers read the same words; non-owned projections keep None.
     if local_record && let Some(receipts) = receipts {
         body.last_interrupt = receipts.last_interrupt;
         body.termination = receipts.termination.or_else(|| {
@@ -230,13 +222,7 @@ pub(super) fn cloud_session_authorization_context(
     ))
 }
 
-/// Resolve a reference for an operational command (send, wake, attach/control,
-/// ordinary resume): like [`resolve_session_ref`], then follow the committed
-/// successor chain so an old id or slug reaches the agent's current run.
-///
-/// Reads that need one exact physical run (logs, transcripts, attribution,
-/// terminal history, exit cleanup, source custody) keep calling
-/// [`resolve_session_ref`].
+/// like [`resolve_session_ref`], then follows the committed successor chain so an old id or slug reaches the agent's current run. reads needing one exact physical run (logs, transcripts, attribution, terminal history, exit cleanup, source custody) keep calling [`resolve_session_ref`].
 pub(super) async fn resolve_operational_ref(
     state: &AppState,
     raw: &str,
@@ -262,8 +248,7 @@ pub(super) async fn resolve_session_ref(state: &AppState, raw: &str) -> Result<S
         .map_err(|error| ApiError::internal(format!("blocking task join: {error}")))?
         .map_err(|error| ApiError::not_found(format!("{error:#}")));
     }
-    // durable local slug history must not hide a live holder on another machine.
-    // keep canonical ids and other historical references bound to their identity.
+    // durable local slug history must not hide a live holder on another machine; canonical ids and other historical references keep their identity.
     if !crate::session_id::is_canonical(raw)
         && crate::names::validate_explicit_slug(raw).is_ok()
         && let Some(live_id) = resolve_live_slug_ref(state, raw).await?
@@ -275,11 +260,7 @@ pub(super) async fn resolve_session_ref(state: &AppState, raw: &str) -> Result<S
         .await
         .map_err(|err| ApiError::internal(format!("blocking task join: {err}")))?
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
-    // a bare alias names the live agent, not its history: when the durable
-    // record the alias points at has ended but the agent is still live under a
-    // successor, the successor answers. explicit canonical ids keep their
-    // identity (they never match an agent binding), ended history stays
-    // addressable once no live successor exists, and ambiguity still errors.
+    // a bare alias names the live agent, not its history: when its record has ended but the agent lives under a successor, the successor answers. canonical ids keep their identity, ended history stays addressable with no live successor, and ambiguity still errors.
     if !crate::session_id::is_canonical(raw) {
         let resolved_probe = resolved.clone();
         let holder_ended = tokio::task::spawn_blocking(move || {
@@ -352,34 +333,12 @@ pub(super) async fn resolve_session_ref(state: &AppState, raw: &str) -> Result<S
     Ok(resolved)
 }
 
-/// Resolve the parent a spawn request carries.
-///
-/// A spawn's parent is provenance, not a reference a human typed: `tm run`
-/// records the launching session's own id, and `tm session resume`/`tm session respawn`/`tm
-/// handoff` re-send whatever parent the record already holds. That parent is
-/// routinely a session on *another* machine, and the machine receiving the
-/// spawn has no business being able to see it. Going through
-/// [`resolve_session_ref`] asked the fleet view instead, which is incomplete
-/// whenever a peer is offline or its writer lags, so the launch was refused
-/// with `session not found: <parent>` even though the id was already canonical
-/// (real incident, 2026-09-15: `tm session resume m14793` on its own machine alpha-32
-/// could not relaunch because its parent p44343 lives on primary-128; `tm session parent --root`
-/// first was the workaround, and the federated `--machine alpha-32` form of the
-/// same resume worked only because that route never resolves the parent at
-/// all).
-///
-/// So: resolution is for *aliases*. A canonical id already names the machine
-/// that owns it, and the parent link is a best-effort tree edge (cross-machine
-/// ancestor walks stop at the first id the local record store cannot load), so
-/// it is kept as-is. Anything else — a slug or friendly name — goes through
-/// [`resolve_session_ref`] exactly as before, including for a session that
-/// lives on a peer.
+/// a spawn's parent is provenance, not a typed reference: `tm run` records the launching session's id and resume/respawn/handoff re-send the record's parent, routinely on another machine the receiver cannot see. resolving through [`resolve_session_ref`] asks the incomplete fleet view and refused the launch with `session not found` when a peer was offline or lagging.
+/// so only aliases resolve. a canonical id already names its owning machine and the parent link is a best-effort tree edge (cross-machine ancestor walks stop at the first unloadable id), so it is kept as-is; a slug or friendly name goes through [`resolve_session_ref`] as before.
 pub(super) async fn resolve_spawn_parent(state: &AppState, raw: &str) -> Result<String, ApiError> {
     let reference = raw.trim();
     if crate::session_id::is_canonical(reference) {
-        // a late child launched under a retired parent belongs to the parent's
-        // current run, through the same committed link every operational
-        // reference follows. the id stays canonical, so no fleet lookup.
+        // a late child under a retired parent belongs to its current run through the same committed link every operational reference follows; the id stays canonical, so no fleet lookup.
         let exact = reference.to_string();
         return tokio::task::spawn_blocking(move || crate::succession::current(&exact))
             .await
@@ -428,8 +387,7 @@ pub(super) fn json_with_optional_string(mut payload: Json, key: &str, value: Opt
     payload
 }
 
-/// The share of a cloud command's budget set aside for the edge to confirm
-/// its enqueue; the owner's wait gets the kind's own timeout on top.
+/// share of a cloud command's budget reserved for the edge to confirm its enqueue; the owner's wait gets the kind's own timeout on top.
 const COMMAND_ENQUEUE_BUDGET_MS: u64 = 5_000;
 
 pub(super) async fn cloud_command(
@@ -461,9 +419,7 @@ pub(super) async fn cloud_command_with_expiry(
     requested_command_id: Option<&str>,
     requested_expiry_ms: Option<u64>,
 ) -> Result<Json, crate::fleet::FleetError> {
-    // a writer-off target publishes nothing, so a cloud command there could
-    // never be acknowledged: refuse before the edge mutation. policy must
-    // be readable to authorize enqueue; direct federation stays independent.
+    // a writer-off target publishes nothing, so a cloud command there could never be acknowledged: refuse before the edge mutation. policy must be readable to authorize enqueue.
     let config = crate::config_engine::current_runtime_global_snapshot().map_err(|error| {
         crate::fleet::FleetError::new(
             crate::fleet::FleetErrorCode::RouteUnavailable,
@@ -496,9 +452,7 @@ pub(super) async fn cloud_command_with_expiry(
         .unwrap_or_else(|| crate::fleet::new_command_id(now_ms));
     let expires_at_ms =
         requested_expiry_ms.unwrap_or_else(|| now_ms.saturating_add(kind.default_expiry_ms()));
-    // enqueue and wait share one deadline. the sidecar finishes an edge
-    // mutation after this side gives up, so a separate, shorter enqueue
-    // deadline reported "not confirmed" for commands the owner then applied.
+    // enqueue and wait share one deadline: the sidecar finishes an edge mutation after this side gives up, so a shorter enqueue deadline reported "not confirmed" for commands the owner applied.
     let deadline_ms = now_ms
         .saturating_add(COMMAND_ENQUEUE_BUDGET_MS)
         .saturating_add(kind.wait_timeout_ms());
@@ -531,10 +485,7 @@ pub(super) async fn cloud_command_with_expiry(
     Ok(response.require_applied()?.unwrap_or(Json::Null))
 }
 
-/// a deadline that fired after the request reached the sidecar cannot say
-/// whether the edge took the enqueue: the sidecar finishes its mutation after
-/// this side gives up. name the command so the outcome stays traceable, and
-/// say it is unknown instead of letting the error read as a refusal.
+/// a deadline that fires after the request reached the sidecar cannot say whether the edge took the enqueue. name the command and say the outcome is unknown instead of reading as a refusal.
 fn enqueue_attempt_error(
     command_id: &str,
     error: crate::fleet::FleetError,
@@ -563,9 +514,7 @@ fn enqueue_attempt_error(
     .with_data(data)
 }
 
-/// the enqueue already succeeded, so the owner may still apply the command. a
-/// sidecar that vanished or ran past the deadline during the wait must not
-/// read as a refusal that sent nothing.
+/// the enqueue succeeded, so the owner may still apply the command; a sidecar that vanished or ran past the deadline must not read as a refusal that sent nothing.
 fn wait_after_enqueue_error(
     command_id: &str,
     error: crate::fleet::FleetError,
@@ -666,13 +615,7 @@ pub(super) async fn fetch_remote_session<T: DeserializeOwned>(
     serde_json::from_slice(&response.body).map_err(ApiError::from_serde)
 }
 
-/// Read one body for a remote session over whichever lane reaches its owner.
-///
-/// A session mirrored from a connected peer is reachable over the federation
-/// link this coordinator already holds. The cloud capability lane addresses a
-/// machine there is no federation link to, and it needs an owner recorded by a
-/// cloud `resolve`, so it cannot serve a federated peer at all. Both carriers
-/// return the same body: the caller names the operation, never the route.
+/// a mirrored session is reachable over the federation link this coordinator holds; the cloud capability lane addresses machines with no federation link and needs an owner from a cloud `resolve`, so it cannot serve a federated peer. both return the same body: the caller names the operation, never the route.
 pub(super) async fn read_remote_session<T: DeserializeOwned>(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -721,9 +664,7 @@ pub(super) async fn fetch_remote_target<T: DeserializeOwned>(
     .await
 }
 
-/// a fan-out whose caller waits a fixed window passes its own deadline, so a
-/// slow owner fails as that owner's error inside the window instead of
-/// outlasting the caller and losing every other owner's answer.
+/// a fan-out passes its own deadline so a slow owner fails inside the window instead of outlasting the caller and losing every other owner's answer.
 pub(super) async fn fetch_remote_target_until<T: DeserializeOwned>(
     state: &AppState,
     target: crate::fleet::CapabilityTarget,
@@ -763,8 +704,7 @@ pub(super) fn require_success_status(
     Ok(response)
 }
 
-/// the owner's answer with its status unjudged, so a caller that relays
-/// redirects can read `location` before a non-2xx becomes an error.
+/// status unjudged so a caller that relays redirects can read `location` before a non-2xx becomes an error.
 pub(super) async fn fetch_remote_answer(
     state: &AppState,
     target: crate::fleet::CapabilityTarget,
@@ -958,14 +898,7 @@ pub(super) async fn projected_resource_owner(
     Ok(None)
 }
 
-/// Locates one session in the cloud fleet projection. It asks for no per-session
-/// bodies: a session's messages and turns come from the machine that owns them,
-/// over `route_remote_data_request`, because the projection's fleet-wide windows
-/// cannot answer a per-session question without silently truncating it.
-/// A send to a session its owner reports dead is refused with the evidence,
-/// instead of queued for a target nobody knows will return. An expired cloud
-/// lease is temporary, not terminal: the send proceeds to the fleet command
-/// queue, which holds it until the owner reconnects.
+/// a send to a session its owner reports dead is refused with the evidence instead of queued for a target nobody knows will return. an expired cloud lease is temporary, not terminal: the send proceeds to the fleet command queue, which holds it until the owner reconnects.
 pub(super) fn lease_lost_offline(
     liveness: &crate::fleet::Liveness,
 ) -> Option<crate::delivery::SendDelivery> {
@@ -980,8 +913,6 @@ pub(super) fn lease_lost_offline(
     })
 }
 
-/// How stale the last sighting of an expired lease is, for refusal and queued
-/// acknowledgments alike.
 fn lease_seen_suffix(liveness: &crate::fleet::Liveness) -> String {
     liveness
         .age_ms
@@ -989,8 +920,7 @@ fn lease_seen_suffix(liveness: &crate::fleet::Liveness) -> String {
         .unwrap_or_default()
 }
 
-/// Lease evidence for a queued offline send: an expired lease names what is
-/// known, so the acknowledgment carries the staleness instead of dropping it.
+/// an expired lease names what is known, so the acknowledgment carries the staleness.
 pub(super) fn lease_expired_note(liveness: &crate::fleet::Liveness) -> Option<String> {
     if !matches!(liveness.state, crate::fleet::LivenessState::Expired) {
         return None;
@@ -1001,10 +931,7 @@ pub(super) fn lease_expired_note(liveness: &crate::fleet::Liveness) -> Option<St
     ))
 }
 
-/// The honest queued acknowledgment for a send the fleet accepted but its
-/// owner has not applied yet. The command id (when the edge returned one) is
-/// the durable handle: a retry with the same client message id reuses it, so
-/// the owner applies the send once.
+/// the command id (when the edge returned one) is the durable handle: a retry with the same client message id reuses it, so the owner applies the send once.
 pub(super) fn cloud_send_queued_offline(
     lease_note: Option<String>,
     error: &crate::fleet::FleetError,
@@ -1093,10 +1020,7 @@ pub(super) async fn cloud_projected_session(
         })
 }
 
-/// What the cloud projection says about a remote handoff source's owner:
-/// its id, its human label, and the session's lease liveness. Read once per
-/// handoff so the refusal and the unacknowledged-after-wait error name the
-/// same owner.
+/// the owner's id, label and the session's lease liveness, read once per handoff so the refusal and the unacknowledged-after-wait error name the same owner.
 pub(super) struct HandoffCloudOwner {
     pub(super) machine_id: String,
     pub(super) label: String,
@@ -1134,10 +1058,7 @@ pub(super) async fn handoff_cloud_owner(
     })
 }
 
-/// A handoff renders its prompt from the owner's live PTY log and summary
-/// chunks, so unlike a send it cannot queue behind an unreachable owner.
-/// Refuse fast when the projection already shows the owner gone, instead of
-/// a 15s wait ending in a bare command id.
+/// a handoff renders from the owner's live PTY log and summary chunks, so unlike a send it cannot queue behind an unreachable owner: refuse fast when the projection shows the owner gone, instead of a 15s wait ending in a bare command id.
 pub(super) fn handoff_owner_refusal(
     session_id: &str,
     owner: &HandoffCloudOwner,
@@ -1166,9 +1087,7 @@ pub(super) fn handoff_owner_refusal(
     })
 }
 
-/// Name the session and its owner on a handoff the fleet held but nobody
-/// applied, so the error reads as an owner problem instead of a bare
-/// command id. Other failures pass through untouched.
+/// an owner problem should read as one, not as a bare command id; other failures pass through untouched.
 pub(super) fn handoff_cloud_error(
     session_id: &str,
     owner: Option<&HandoffCloudOwner>,
@@ -1216,8 +1135,7 @@ async fn resolve_session_ref_lossy(state: &AppState, raw: String) -> String {
     }
 }
 
-// display metadata comes from owner records, never from a send body's caller fields.
-// resolve once at acceptance; durable mail and live control carry it to rendering.
+// display metadata comes from owner records, never a send body's caller fields; resolve once at acceptance.
 pub(super) async fn mail_sender_slug(state: &AppState, source: &str) -> Option<String> {
     if source.starts_with("cli@")
         || source.starts_with("service:")
@@ -1283,7 +1201,6 @@ pub(super) async fn mail_sender_slug(state: &AppState, source: &str) -> Option<S
         .await
         .ok()?;
     let matched = response.require_one(id).ok()?;
-    // the resolver also accepts prefixes and slugs. attribution requires the exact id.
     if matched.session_id != id || owner.is_some_and(|owner| matched.machine_id != owner) {
         return None;
     }
@@ -1305,9 +1222,7 @@ pub(super) async fn resolve_source_session_ref(
             "messenger source attribution is reserved for ingress",
         ));
     }
-    // qualified origins are attribution identities, not session references.
-    // resolving them scans local and native harness history for a match, which
-    // is both incorrect and potentially expensive on a large Codex history.
+    // qualified origins are attribution identities, not session references; resolving them scans local and native harness history, which is wrong and expensive on a large Codex history.
     Ok(if raw.contains('@') || raw.starts_with("messenger:") {
         raw
     } else {
@@ -1319,8 +1234,7 @@ async fn session_ref_exists(state: &AppState, id: &str) -> bool {
     if local_session_exists(id).await {
         return true;
     }
-    // current local and connected-peer records take precedence over a
-    // previously verified owner binding, including its relationship context.
+    // current local and connected-peer records take precedence over a previously verified owner binding.
     if state.coordinator
         && let Ok(peer) = peer_for_session(state, id).await
     {
@@ -1340,8 +1254,7 @@ async fn session_ref_exists(state: &AppState, id: &str) -> bool {
             .insert(id.to_string(), context);
         return true;
     }
-    // an acknowledged launch already names its owner before projection sync.
-    // this is routing identity only; every operation still checks its caller.
+    // an acknowledged launch already names its owner before projection sync; routing identity only, every operation still checks its caller.
     crate::session_id::is_canonical(id)
         && state
             .fleet_session_authorization
@@ -1350,10 +1263,7 @@ async fn session_ref_exists(state: &AppState, id: &str) -> bool {
             .contains_key(id)
 }
 
-/// the fleet check cannot be skipped: a slug may also name a live session on
-/// another machine. shared by every operation that resolves a session ref, so
-/// the message describes the lookup and leaves operation wording to callers.
-/// the failure precedes any dispatch.
+/// the fleet check cannot be skipped: a slug may also name a live session on another machine. the message describes the lookup and leaves operation wording to callers.
 pub(crate) fn slug_unchecked_error(raw: &str, mut error: crate::fleet::FleetError) -> ApiError {
     error.message = format!(
         "slug `{raw}` was not checked for live holders on other machines: {}. The request was \
@@ -1367,12 +1277,9 @@ pub(crate) fn slug_unchecked_error(raw: &str, mut error: crate::fleet::FleetErro
     })))
 }
 
-/// exact live slug holders precede all archived matches. connected peers carry
-/// owner records; cloud matches use the same owner report and lease as the fleet view.
 async fn resolve_live_slug_ref(state: &AppState, raw: &str) -> Result<Option<String>, ApiError> {
     let reference = raw.to_string();
-    // the registry can still name an exited predecessor. filter durable live
-    // records by slug before probing sockets, rather than trusting that pointer.
+    // the registry can still name an exited predecessor: filter durable live records by slug before probing sockets.
     let local_holders = tokio::task::spawn_blocking(move || {
         session::list_stored_live_records(session::ScopeFilter {
             scope: None,
@@ -1540,8 +1447,7 @@ async fn resolve_remote_session_ref(
     match hits.as_slice() {
         [] => Ok(None),
         [(id, machine)] => {
-            // a mirrored record on a peer whose link is down still names its
-            // owner; the cloud route needs that binding, as the slug path records.
+            // a mirrored record on a peer whose link is down still names its owner; the cloud route needs that binding.
             state.fleet_session_authorization.write().await.insert(
                 id.clone(),
                 FleetSessionAuthorizationContext::owner(machine.clone()),
@@ -1562,8 +1468,6 @@ async fn resolve_remote_session_ref(
     }
 }
 
-/// Resolve a configured agent id to its newest live session. Local and remote
-/// records use the same qualified identity captured at launch.
 pub(super) async fn resolve_agent_ref(
     state: &AppState,
     raw: &str,
@@ -1642,11 +1546,7 @@ pub(super) async fn resolve_agent_ref(
     Ok(None)
 }
 
-/// A participant owns no peer sockets, so the mirror scan above is always
-/// empty for it and the exact-slug cloud path cannot see a successor that
-/// runs under a suffixed slug. Its only live-successor signal is the
-/// authoritative fleet projection. With no live successor the alias keeps
-/// answering the ended holder. A failed projection still surfaces as an error.
+/// a participant owns no peer sockets, so the mirror scan is empty and the exact-slug cloud path cannot see a successor under a suffixed slug; the fleet projection is its only live-successor signal. with none, the alias keeps answering the ended holder; a failed projection still errors.
 pub(super) async fn resolve_live_agent_via_fleet(
     state: &AppState,
     raw: &str,
@@ -1699,12 +1599,7 @@ pub(super) async fn resolve_live_agent_via_fleet(
     }
 }
 
-/// Exact named-lane lookup over a fleet projection. A missing peer could hide
-/// a second owner, so a single hit is authoritative beside one only for a
-/// network-placement agent (`lane`: qualified id and signed network host):
-/// those launch only on that host, so the hit must be the lane's agent on the
-/// host. Every other agent needs a complete view. A truncated window and
-/// ambiguity always refuse.
+/// a missing peer could hide a second owner, so a single hit is authoritative only for a network-placement agent (it launches only on its host, so the hit must be there); every other agent needs a complete view. a truncated window and ambiguity always refuse.
 pub(super) fn named_live_agent_in_snapshot(
     snapshot: &crate::fleet::SnapshotResponse,
     raw: &str,
@@ -1767,7 +1662,6 @@ pub(super) struct ProjectedAgentSession<'a> {
 }
 
 fn agent_owner_projection_error(snapshot: &crate::fleet::SnapshotResponse) -> ApiError {
-    // stale rows still constrain ownership; only missing rows leave a peer unknown.
     let mut missing = snapshot
         .machines
         .iter()
@@ -1792,14 +1686,7 @@ fn agent_owner_projection_error(snapshot: &crate::fleet::SnapshotResponse) -> Ap
     ))
 }
 
-/// A stale peer's last projected rows count as live, so they still name every
-/// instance it held. Only a machine with no rows at all, or a truncated
-/// window, leaves an owner unknown. This is exact for network agents, which
-/// launch only on the network host, so a stale peer cannot have started one
-/// since; activation and adoption rely on that. Name resolution accepts the
-/// same view: requiring every peer fresh failed every agent-name lookup, and
-/// every network-agent restart or adoption, for as long as any one writer
-/// lagged.
+/// a stale peer's last projected rows count as live, so they still name every instance it held; only a machine with no rows, or a truncated window, leaves an owner unknown. exact for network agents (launch only on the network host); requiring every peer fresh failed every agent-name lookup and network-agent restart while any writer lagged.
 pub(super) fn agent_owners_in_snapshot(
     snapshot: &crate::fleet::SnapshotResponse,
 ) -> Result<Vec<ProjectedAgentSession<'_>>, ApiError> {
@@ -1820,8 +1707,7 @@ fn projected_agent_sessions(
     let mut live = Vec::new();
     for machine in &snapshot.machines {
         for projected in &machine.sessions {
-            // a stale lease cannot prove an owner ended. only an explicit
-            // dead report, fresh negative socket report or terminal row can.
+            // a stale lease cannot prove an owner ended; only an explicit dead report, a fresh negative socket report or a terminal row can.
             let dead = projected.liveness.state == crate::fleet::LivenessState::Dead
                 || (projected.liveness.state == crate::fleet::LivenessState::Fresh
                     && projected.row.get("live").and_then(Json::as_bool) == Some(false));

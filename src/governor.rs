@@ -24,7 +24,6 @@ pub(crate) mod quiet_priority;
 struct PausedProcess {
     pid: u32,
     started_at_ms: u64,
-    /// retain the root identity for fork discovery without stopping its timer.
     #[serde(default)]
     supervisor: bool,
 }
@@ -32,12 +31,9 @@ struct PausedProcess {
 impl PausedProcess {
     fn signal(&self, signal: i32) -> anyhow::Result<()> {
         let start = crate::session_resources::process_start_ms(self.pid);
-        // a live pid whose start time cannot be read may still be the process
-        // this ledger stopped; erroring keeps its record for the next retry.
         if cfg!(target_os = "macos") && start.is_none() && crate::session::pid_is_live(self.pid) {
             anyhow::bail!("pid {} start time unreadable; pause record kept", self.pid);
         }
-        // a dead or recycled pid is no longer this ledger's process.
         if start != Some(self.started_at_ms) {
             return Ok(());
         }
@@ -104,11 +100,8 @@ impl PauseLedger {
         let quiet_background = cfg!(target_os = "macos")
             && crate::windows::configured_local_policy()
                 .is_ok_and(|policy| policy.quiet_background_jobs);
-        // registration and signalling share the admission lock. a holder that
-        // registered after the process snapshot must still keep its timer and
-        // cleanup running. protect the exact holder, never its workload.
-        // the callers waiting for a window must also report its result after
-        // the holder finishes, even while the workload remains paused.
+        // registration and signalling share the admission lock: protect the exact holder, never its
+        // workload, and keep its timer and cleanup running.
         crate::windows::with_gate(|state| {
             if quiet_background
                 && state
@@ -126,7 +119,6 @@ impl PauseLedger {
                 .map(|entry| (entry.holder_pid, entry.holder_started_ms))
                 .collect();
             supervisors.extend(window_ancestors(state));
-            // a member published after the snapshot is still never stopped.
             supervisors.extend(crate::windows::quiet_members(state));
             self.pause_under_gate(root, members, &supervisors)?;
             Ok(true)
@@ -143,15 +135,12 @@ impl PauseLedger {
         let mut retained = previous.clone();
         for target in &mut retained {
             if !target.supervisor && supervisors.contains(&(target.pid, target.started_at_ms)) {
-                // recover a holder or caller stopped by an older pause
-                // while preserving custody of every stopped workload descendant.
                 target.signal(libc::SIGCONT)?;
                 target.supervisor = true;
             }
         }
-        // a paused root that a window later registered beneath is a
-        // protected ancestor, absent from the governable members; it is
-        // recovered above rather than rejected.
+        // a paused root a window later registered beneath is a protected ancestor, recovered above
+        // rather than rejected.
         anyhow::ensure!(
             members.iter().any(|member| member.pid == root)
                 || retained
@@ -162,10 +151,8 @@ impl PauseLedger {
         let mut targets = Vec::new();
         for member in members {
             let pid = member.pid;
-            // a member that exited between ps and its identity read has no
-            // start time: nothing is left to stop, and its pid could be reused.
-            // a busy build churns compilers every tick, so failing the whole
-            // job here left the hottest job running under any load.
+            // a member that exited between ps and its identity read has no start time and its pid
+            // could be reused; failing the whole job here left the hottest job running.
             let Some(started_at_ms) = member.started_at_ms else {
                 anyhow::ensure!(pid != root, "job root {root} identity unavailable");
                 continue;
@@ -183,7 +170,6 @@ impl PauseLedger {
                 supervisor: supervisors.contains(&(pid, started_at_ms)),
             });
         }
-        // persist intent first: a crash between any two signals is recoverable.
         if targets.is_empty() && retained == previous {
             return Ok(());
         }
@@ -218,9 +204,8 @@ impl PauseLedger {
         let Some(targets) = self.jobs.get(&root) else {
             return Ok(());
         };
-        // children first, supervisor last. one failing member must not leave
-        // the rest stopped, so every member is attempted; the whole record is
-        // retained for retry because a repeated sigcont is harmless.
+        // children first, supervisor last; attempt every member and retain the whole record for
+        // retry, a repeated sigcont is harmless.
         let mut failed = 0usize;
         let mut first_error = None;
         for target in targets.iter().rev() {
@@ -240,11 +225,9 @@ impl PauseLedger {
     }
 }
 
-/// the live ancestors of every registered window holder. the process snapshot
-/// predates a registration made while the governor prepares a stop, so the
-/// chain is read from the kernel under the admission gate, with the same
-/// 40-hop reach as the snapshot's timing ancestors. a holder whose pid was
-/// recycled owns no chain.
+/// the process snapshot predates a registration made while the governor prepares a stop, so read
+/// the chain from the kernel under the admission gate (40 hops, like the snapshot's timing
+/// ancestors).
 fn window_ancestors(state: &crate::windows::WindowState) -> HashSet<(u32, u64)> {
     let mut ancestors = HashSet::new();
     for entry in state
@@ -271,7 +254,6 @@ fn window_ancestors(state: &crate::windows::WindowState) -> HashSet<(u32, u64)> 
     ancestors
 }
 
-/// process start times from ps drift by a second or two between readers.
 const LOCK_START_TOLERANCE_MS: u64 = 2_000;
 
 #[derive(Deserialize)]
@@ -280,13 +262,9 @@ struct LockIdentity {
     start: u64,
 }
 
-/// the processes holding a shared lock under `dirs`: for each lock directory
-/// its newest generation, unless released, names an owner and the compiler
-/// groups it registered. an unreadable record holds nothing.
-///
-/// lock entries appear by link and leave by removal, so a lock directory whose
-/// mtime is unchanged holds what it held last tick; a host keeps every old
-/// generation, and re-listing them all held the governor tick for seconds.
+/// for each lock directory, its newest generation (unless released) names an owner and the compiler
+/// groups it registered. an unchanged directory mtime means an unchanged lock: re-listing every old
+/// generation held the governor tick for seconds.
 fn shared_lock_holders(dirs: &[String]) -> Vec<(u32, u64)> {
     type Read = (std::time::SystemTime, Vec<(u32, u64)>);
     static READ: std::sync::LazyLock<StdMutex<HashMap<std::path::PathBuf, Read>>> =
@@ -361,7 +339,6 @@ fn lock_generation_holders(lock: &std::path::Path) -> Vec<(u32, u64)> {
         .collect()
 }
 
-/// an unknown start time matches on pid alone.
 fn names_lock_holder(pid: u32, started_at_ms: Option<u64>, holders: &[(u32, u64)]) -> bool {
     holders.iter().any(|(holder, start)| {
         *holder == pid
@@ -387,7 +364,6 @@ fn user_owned_session_command(session: &SessionRecord) -> bool {
             })
 }
 
-/// the configured `load_governor` process rules, compiled once per tick.
 struct ProcessMatcher {
     command: Option<regex::Regex>,
     args: Option<regex::Regex>,
@@ -424,7 +400,6 @@ struct Protection {
 
 impl Protection {
     fn from_settings(settings: &LoadGovernorSettings) -> Self {
-        // configuration validation rejects an invalid rule before it loads.
         let compile = |rules: &[crate::config_engine::ProcessRule]| {
             rules
                 .iter()
@@ -448,8 +423,6 @@ impl Protection {
 
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(15);
 
-/// git network transport and its carriers must keep draining protocol pipes
-/// while heavy checks pause. local git stays governable.
 fn is_git_transport(proc: &ProcessRawEntry) -> bool {
     match proc.comm_base.as_str() {
         "git-receive-pack" | "git-upload-pack" | "git-upload-archive" => true,
@@ -468,10 +441,8 @@ fn is_git_transport(proc: &ProcessRawEntry) -> bool {
     }
 }
 
-/// the first positional argv element of a git command line is its subcommand;
-/// global flags and their values come first. argv carries kernel boundaries:
-/// a `-C` path with spaces is one element, where flattened `ps` text would
-/// split it into words and hide a push behind its own checkout path.
+/// the first positional argv element is the subcommand. argv keeps kernel boundaries: flattened
+/// `ps` text splits a `-C` path with spaces and hides a push behind its own checkout path.
 fn git_runs_network_subcommand_argv(argv: &[String]) -> bool {
     let mut words = argv.iter().map(String::as_str);
     if words.next().is_none() {
@@ -479,7 +450,6 @@ fn git_runs_network_subcommand_argv(argv: &[String]) -> bool {
     }
     while let Some(word) = words.next() {
         if word.starts_with('-') && word.len() > 1 {
-            // a value-taking flag consumes the next word unless joined by `=`.
             if !word.contains('=')
                 && matches!(
                     word,
@@ -511,7 +481,6 @@ fn git_runs_network_subcommand_argv(argv: &[String]) -> bool {
     false
 }
 
-/// quiet windows are isolated measurements; ordinary admission is governable.
 fn is_quiet_work(proc: &ProcessRawEntry) -> bool {
     proc.comm_base == "tm" && crate::windows::argv_is_quiet_window(&proc.args)
 }
@@ -538,14 +507,10 @@ pub struct GovernorSettingsSummary {
     pub sustained_start_ms: Option<u64>,
     pub last_action_ms: Option<u64>,
     pub last_cleared_ms: Option<u64>,
-    /// jobs paused by the governor, including jobs that have since resumed.
     pub jobs: Vec<GovernedJob>,
     pub recent_actions: Vec<GovernorHistoryEntry>,
-    /// subscription routing capacity at the last idle-fleet check; the alert
-    /// fires only while it holds.
     #[serde(default)]
     pub idle_quota_healthy: Option<bool>,
-    /// per-machine idle windows the fleet alert is accumulating.
     #[serde(default)]
     pub idle_windows: Vec<IdleWindowSummary>,
 }
@@ -656,7 +621,6 @@ impl IdleAlertLedger {
         }
         let needs_write = !alerts.is_empty() || ledger.machines.values().any(|r| r.pending);
         if needs_write {
-            // persist the intent first and keep the mailbox key stable on retry.
             ledger.persist(&path)?;
             for (id, receipt) in ledger.machines.iter_mut().filter(|(_, r)| r.pending) {
                 let key = format!("fleet-idle-{id}-{}", receipt.at_ms);
@@ -702,8 +666,6 @@ struct GovernorInnerState {
     fleet_idle: FleetIdleTracker,
     recovered: bool,
     pauses: PauseLedger,
-    /// each paused job's cpu use (percent of one core) when it was stopped,
-    /// so recovery can tell how many jobs the current idle headroom absorbs.
     paused_cpu_percent: HashMap<u32, f64>,
 }
 
@@ -757,9 +719,8 @@ impl GovernorInnerState {
     }
 }
 
-/// every pause and resume outlives the daemon: the in-memory list holds 50
-/// entries and the ledger is emptied on resume, so this daily journal is the
-/// only record of why a job was stopped.
+/// the in-memory list holds 50 entries and the ledger empties on resume, so this daily journal is
+/// the only record of why a job was stopped.
 fn append_action_journal(entry: &GovernorHistoryEntry) -> anyhow::Result<()> {
     use std::io::Write;
     let directory = crate::home_layout::GOVERNOR_ACTIONS.path()?;
@@ -798,9 +759,7 @@ fn history(
 pub struct LoadGovernor {
     state: tokio::sync::Mutex<GovernorInnerState>,
     placement_journal: StdMutex<placement_metrics::Journal>,
-    // Fake-load hook for isolated integration tests. The only writer is the
-    // debug-only `/api/test/mock-load` endpoint, so in release builds this
-    // field is never touched.
+    // fake-load hook, written only by the debug-only `/api/test/mock-load` endpoint.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     mock_cpu_idle: StdMutex<Option<f64>>,
 }
@@ -844,8 +803,6 @@ impl LoadGovernor {
         Self::default()
     }
 
-    /// Set a mock CPU idle percentage for isolated integration tests.
-    /// Only reachable through the debug-only `/api/test/mock-load` endpoint.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn set_mock_cpu_idle(&self, idle: Option<f64>) {
         if let Ok(mut lock) = self.mock_cpu_idle.lock() {
@@ -853,13 +810,11 @@ impl LoadGovernor {
         }
     }
 
-    /// Read mock CPU idle percentage if configured.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn mock_cpu_idle(&self) -> Option<f64> {
         self.mock_cpu_idle.lock().ok().and_then(|lock| *lock)
     }
 
-    /// Get current governor status.
     pub async fn status(&self, state: &crate::serve::AppState) -> LoadGovernorStatus {
         let settings = load_governor_settings();
         let inner = self.state.lock().await;
@@ -905,12 +860,10 @@ impl LoadGovernor {
         }
     }
 
-    /// Tick governor logic, called on the daemon load publish cadence.
     pub async fn tick(&self, state: &crate::serve::AppState) {
         {
             let mut inner = self.state.lock().await;
             if !inner.recovered {
-                // restore local admission before waiting for fleet or load samples.
                 if let Err(error) = inner.pauses.recover() {
                     tracing::error!("[load-governor] pause recovery failed: {error:#}");
                     return;
@@ -936,8 +889,6 @@ impl LoadGovernor {
             Ok(Err(error)) => tracing::warn!(%error, "cannot maintain window grants"),
             Err(error) => tracing::warn!(%error, "window watchdog task failed"),
         }
-        // retain observations independently of whether pressure control is enabled.
-        // participants already publish these rows; only the coordinator journals them.
         let now_ms = crate::events::now_ms();
         let sample_due = state.coordinator
             && self
@@ -997,7 +948,6 @@ impl LoadGovernor {
         let Some(load) = crate::serve::current_machine_load(state).await else {
             return;
         };
-        // sampling stamps its completion time, so validate against a later clock.
         let now_ms = crate::events::now_ms();
         let Some(local_cpu_idle) = load
             .cpu_idle_percent
@@ -1190,8 +1140,6 @@ impl LoadGovernor {
         let (processes, sessions) = observe_world(state).await;
         let protection = Protection::from_settings(&settings);
         let attribution = Attribution::new(&processes, &sessions, &protection);
-        // catch descendants born between observation and their parent's stop.
-        // the exact root identity must still match the pause ledger.
         let held: Vec<_> = inner
             .pauses
             .jobs
@@ -1234,9 +1182,8 @@ impl LoadGovernor {
                 ));
             }
         }
-        // a job pauses for the heavy work inside it. once none is left (its
-        // compilers finished or were killed), holding the remaining dev server
-        // or shell frees no cpu, so it runs again.
+        // a job pauses for the heavy work inside it; once none is left, holding the rest frees no
+        // cpu.
         let heavy_jobs = attribution.heavy_jobs(&settings.heavy_classes);
         let hollow: Vec<u32> = inner
             .jobs
@@ -1256,9 +1203,8 @@ impl LoadGovernor {
             }
             tracing::info!("[load-governor] released job {root} with no heavy process left");
         }
-        // a ledger entry with no paused governed job is never resumed by the
-        // recovery below, yet it still holds the machine-wide heavy admission
-        // barrier. nothing tracks it, so release it now.
+        // a ledger entry with no paused governed job is never resumed by recovery yet still holds
+        // the heavy admission barrier.
         let orphans: Vec<u32> = inner
             .pauses
             .jobs
@@ -1281,11 +1227,8 @@ impl LoadGovernor {
                 }
             }
         }
-        // a quiet measurement outranks the lock: its isolation is short and explicit.
         let mut lock_holders = (!quiet_held && !inner.pauses.jobs.is_empty())
             .then(|| shared_lock_holders(&settings.shared_lock_dirs));
-        // a holder stopped before its lock was visible, or one that took the
-        // lock as it was stopped, runs again so its waiters can proceed.
         let holding: Vec<u32> = inner
             .pauses
             .jobs
@@ -1439,7 +1382,6 @@ impl LoadGovernor {
             local_cpu_idle,
             best_peer,
         ));
-        // one informational notice per job; action never depends on an agent reply.
         if !existed {
             let cause = if quiet_held {
                 "while a quiet measurement window runs on this machine; run heavy work with `tm run --window heavy` or on another host".to_string()
@@ -1465,9 +1407,8 @@ impl LoadGovernor {
     }
 }
 
-/// Governor settings from the daemon-global engine config. Deliberately not
-/// cwd-dependent: the daemon serves every project, so its launch directory's
-/// project overlay must not change fleet-wide governor behavior.
+/// not cwd-dependent: a project overlay at the daemon's launch directory must not change fleet-wide
+/// governor behavior.
 pub fn load_governor_settings() -> LoadGovernorSettings {
     crate::config_engine::runtime_global_snapshot()
         .ok()
@@ -1484,7 +1425,6 @@ struct HeavyJobCandidate {
     session_id: String,
     session_slug: Option<String>,
     heavy_kind: &'static str,
-    /// any member of the job runs against a wall-clock deadline.
     deadline_bound: bool,
 }
 
@@ -1497,16 +1437,13 @@ struct ProcessRawEntry {
     cpu_percent: f64,
     comm_base: String,
     args: String,
-    /// kernel argv for `git` and js runtimes, one element per exec argument. flattened `ps`
-    /// text merges a `-C` path with spaces into several words, so transport
-    /// detection reads this instead of splitting `args`. `None` means the
-    /// reader failed or never ran: never transport on its own.
+    /// flattened `ps` text merges a `-C` path with spaces into several words, so transport
+    /// detection reads this. `None` means the reader failed or never ran: never transport on its
+    /// own.
     argv: Option<Vec<String>>,
     owner_session: Option<String>,
     user_owned: bool,
     independent: bool,
-    /// a process a held quiet window's command forked, published by exact pid
-    /// and start identity. it keeps the window's isolation after detaching.
     window_member: bool,
     sim_owner: Option<String>,
     responsible: Option<u32>,
@@ -1514,8 +1451,6 @@ struct ProcessRawEntry {
     stopped: bool,
 }
 
-// the hygiene census has cumulative cpu and comm; admission needs ps's cpu
-// percentage and command line in the same snapshot as the process tree.
 fn snapshot_system_processes(
     claims: &[crate::session_resources::SimClaim],
 ) -> Vec<ProcessRawEntry> {
@@ -1582,7 +1517,6 @@ fn snapshot_system_processes(
             row.sim_owner = Some(claim.session.clone());
         }
     }
-    // use kernel argument boundaries before exempting a server or transport.
     for row in rows.iter_mut().filter(|row| {
         row.comm_base == "git"
             || (row.uid == own_uid
@@ -1638,12 +1572,9 @@ fn parse_ps_output(text: &str) -> Vec<ProcessRawEntry> {
         .collect()
 }
 
-/// where one process sits relative to the live headless sessions.
 struct Lineage<'a> {
     session: &'a SessionRecord,
-    /// the topmost process of the job below the session's agent.
     job_root: u32,
-    /// interactive services, quiet measurements, and lockstep captures skip pressure control.
     protected: bool,
     sim_ancestor: bool,
 }
@@ -1655,7 +1586,6 @@ struct Attribution<'a> {
     wrapper_pids: HashSet<u32>,
     session_by_id: HashMap<&'a str, &'a SessionRecord>,
     protected_roots: HashSet<u32>,
-    /// the supervisors of protected work must also stay runnable.
     protected_ancestors: HashSet<u32>,
     protection: &'a Protection,
 }
@@ -1666,9 +1596,8 @@ impl<'a> Attribution<'a> {
         sessions: &'a [SessionRecord],
         protection: &'a Protection,
     ) -> Self {
-        // the interactive/human marker is `headless == false`; a headless
-        // shell session is a detached command worker, exactly the heavy-job
-        // population the governor exists for.
+        // `headless == false` marks interactive; a headless shell session is a detached command
+        // worker, the heavy-job population.
         let mut session_by_pid = HashMap::new();
         let mut wrapper_pids = HashSet::new();
         let local_machine = crate::machine::this_machine_id();
@@ -1692,9 +1621,8 @@ impl<'a> Attribution<'a> {
             proc_map.insert(proc.pid, proc);
             children.entry(proc.ppid).or_default().push(proc);
         }
-        // a harness can run as several processes (codex: a node launcher, its
-        // native binary, an app server); each is the agent, so a tool command
-        // below them is the job, never the harness itself.
+        // a harness can run as several processes (codex: node launcher, native binary, app server);
+        // each is the agent.
         let mut runtimes = Vec::new();
         for (proc, harness) in processes
             .iter()
@@ -1789,8 +1717,6 @@ impl<'a> Attribution<'a> {
     }
 
     fn lineage(&self, proc: &ProcessRawEntry, detached: bool) -> Option<Lineage<'a>> {
-        // a session wrapper is the agent's supervisor, never a job: its argv
-        // carries the slug, which can name a heavy class.
         if proc.pid <= 1 || proc.pid == std::process::id() || self.wrapper_pids.contains(&proc.pid)
         {
             return None;
@@ -1798,8 +1724,6 @@ impl<'a> Attribution<'a> {
         if user_owned_process(proc) {
             return None;
         }
-        // a push transport is never a pause target; a heavy check under it
-        // stays governable through the boundary recorded below.
         if is_git_transport(proc) || self.protection.passes(proc) {
             return None;
         }
@@ -1837,11 +1761,9 @@ impl<'a> Attribution<'a> {
             {
                 return None;
             }
-            // a heavy hook check under a push pauses as its own job below the
-            // transport. the first transport met walking up is the innermost,
-            // so rooting below it excludes every transport above it too.
-            // a protected process's ancestors stay runnable, so a job roots below
-            // the innermost one the same way.
+            // a heavy hook check under a push pauses as its own job below the innermost transport
+            // met walking up; a protected process's ancestors stay runnable, so a job roots below
+            // the innermost one too.
             if transport_boundary.is_none()
                 && (is_git_transport(parent)
                     || self.protection.passes(parent)
@@ -1876,9 +1798,8 @@ impl<'a> Attribution<'a> {
             }
             None => return None,
         };
-        // Apple platform executables may hide their environment from sysctl.
-        // a shell worker's recorded launch still proves an explicit ownership
-        // opt-out even after exec replaces that shell with a restricted binary.
+        // Apple platform executables may hide their environment from sysctl; a shell worker's
+        // recorded launch still proves an ownership opt-out after exec.
         if user_owned_session_command(session) {
             return None;
         }
@@ -1895,12 +1816,9 @@ impl<'a> Attribution<'a> {
     }
 
     fn responsible_session(&self, proc: &ProcessRawEntry) -> Option<&'a SessionRecord> {
-        // responsibility is one ownership edge, never a recursive graph walk.
         if user_owned_process(proc) {
             return None;
         }
-        // the macOS responsibility anchor is often tm-agent, the session's
-        // wrapper. it is an ownership anchor here, never a signal target.
         if let Some(session) = self.session_by_pid.get(&proc.pid) {
             return Some(session);
         }
@@ -1956,8 +1874,6 @@ impl<'a> Attribution<'a> {
     }
 }
 
-/// a harness process that is part of the agent: the codex launcher, its
-/// native binary, or its app server.
 fn runtime_harness(proc: &ProcessRawEntry) -> Option<crate::harness::Harness> {
     use crate::harness::Harness;
     proc.args
@@ -1967,10 +1883,7 @@ fn runtime_harness(proc: &ProcessRawEntry) -> Option<crate::harness::Harness> {
         .find(|harness| harness.uses_separate_runtime_process())
 }
 
-/// True when a pid exists (signal 0 sends nothing). EPERM means it exists but
-/// belongs to another user; only ESRCH means gone.
 pub fn pid_alive(pid: u32) -> bool {
-    // SAFETY: kill with signal 0 only checks existence.
     if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
         return true;
     }
@@ -1981,8 +1894,6 @@ pub fn pid_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
 
-    /// the fleet's governor rules (engine.d load_governor), so these cases keep
-    /// exercising the protections the fleet runs with.
     fn fleet() -> Protection {
         let rule = |command: Option<&str>, args: Option<&str>, unless: Option<&str>| {
             ProcessMatcher::new(&crate::config_engine::ProcessRule {
@@ -2137,7 +2048,6 @@ mod tests {
             crate::windows::Decision::Grant,
             "a request that eats the recovery margin waits for paused work to resume"
         );
-        // simulate a daemon restart: only durable state survives.
         let mut restarted = PauseLedger::default();
         restarted.recover().unwrap();
         observe(false);
@@ -2163,8 +2073,6 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        // registration happens after observation, as when a candidate starts
-        // a window while the governor is preparing to stop its tree.
         let world = snapshot(&[pid, workload.0.id()]);
         let holder: crate::windows::WindowEntry = serde_json::from_value(serde_json::json!({
             "id": "deadline-supervisor", "kind": "heavy", "cores": 1,
@@ -2191,8 +2099,6 @@ mod tests {
             .unwrap();
         }
 
-        // an older governor may already have stopped the holder. recognizing
-        // its new custody resumes only it, leaving the workload paused.
         ledger.pause(pid, &[&world[0], &world[1]]).unwrap();
         observe(true);
         crate::windows::with_gate(|state| state.grants.push(holder.clone())).unwrap();
@@ -2200,7 +2106,6 @@ mod tests {
         observe(false);
         observe_pid(workload.0.id(), true);
 
-        // a runnable root still anchors the next tick's fork discovery.
         let late = OwnedChild(
             std::process::Command::new("/bin/sleep")
                 .arg("30")
@@ -2235,8 +2140,6 @@ mod tests {
                 }
             }
         }
-        // the owner shell launches the measurement; the workload is unrelated
-        // heavy work in the same stop set.
         let mut owner = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 30 & echo $!; wait"])
             .stdout(std::process::Stdio::piped())
@@ -2266,7 +2169,6 @@ mod tests {
                 std::thread::yield_now();
             }
         };
-        // the snapshot predates the measurement's registration.
         let uid = unsafe { libc::getuid() };
         let world: Vec<_> = [owner_pid, workload_pid]
             .iter()
@@ -2304,9 +2206,6 @@ mod tests {
         ledger.resume(owner_pid).unwrap();
         observe(workload_pid, false);
 
-        // the owner is already paused when the measurement registers: the
-        // refreshed tree omits it as a protected ancestor, and the pause must
-        // still resume it.
         crate::windows::with_gate(|state| state.grants.clear()).unwrap();
         ledger.pause(owner_pid, &members).unwrap();
         observe(owner_pid, true);
@@ -2461,8 +2360,6 @@ mod tests {
             let mut holders = shared_lock_holders(&[dir.path().to_string_lossy().into_owned()]);
             holders.sort_unstable();
             assert_eq!(holders, [(1003, 1000), (1004, 1000)]);
-            // an unchanged lock answers from the last read; a release moves the
-            // lock directory's mtime and is read again.
             let mut again = shared_lock_holders(&[dir.path().to_string_lossy().into_owned()]);
             again.sort_unstable();
             assert_eq!(again, holders);
@@ -2570,8 +2467,6 @@ mod tests {
             assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), vec![3000]);
             assert!(attribution.members(2000).next().is_none());
 
-            // standalone cli binaries using `drive _playwright-tab-host` and native
-            // binaries carrying `--lockstep` are protected by the same rules.
             let mut standalone = parse_ps_output(
             "
  1000 1 501 60:00 0.0 tm _session
@@ -2637,7 +2532,6 @@ mod tests {
     #[test]
     fn quiet_windows_protect_nested_measurements_and_process_identity() {
         {
-            // a nested quiet measurement keeps its isolation.
             let ps = "
  1000     1   501    10:00   0.0 tm _session
  1001  1000   501    09:50   0.0 claude
@@ -2652,7 +2546,6 @@ mod tests {
             let attribution = Attribution::new(&processes, &sessions, &FLEET);
             let root = 1003;
             let tree: Vec<_> = attribution.members(root).map(|proc| proc.pid).collect();
-            // the script that owns the nested measurement stays runnable.
             assert_eq!(tree, vec![1003, 1004]);
             assert!(attribution.members(1002).next().is_none());
             assert_eq!(
@@ -2664,8 +2557,6 @@ mod tests {
             );
             assert!(attribution.members(999).next().is_none());
 
-            // a quiet successor under a heavy window: the window and its shell
-            // stay runnable, unrelated work in the same session still pauses.
             let ps = "
  1000     1   501    10:00   0.0 tm _session
  1001  1000   501    09:50   0.0 claude
@@ -2691,8 +2582,6 @@ mod tests {
         }
 
         {
-            // a browser the measurement launched detaches to pid 1 and keeps only
-            // its session env, so ancestry no longer shows it belongs to the window.
             let sessions = [session("ses-1", 1001, 1000, true)];
             let ps = "
  1000     1   501    10:00   0.0 tm _session
@@ -2760,9 +2649,6 @@ mod tests {
             })
             .collect();
         let start = |pid: u32| crate::windows::process_started_ms(pid).unwrap();
-        // the window's own holder is this live process; its command's forks are
-        // published members, one of them under a start identity that is not the
-        // process's own, as a recycled pid would carry.
         let holder: crate::windows::WindowEntry = serde_json::from_value(serde_json::json!({
             "id": "quiet-members", "kind": "quiet",
             "holder_pid": std::process::id(),
@@ -2805,7 +2691,6 @@ mod tests {
                     "hash-object",
                     "--stdin",
                 ])
-                // git traces its own start, so the argv is read after exec.
                 .env("GIT_TRACE", "2")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -2848,7 +2733,6 @@ mod tests {
             flattened.split_whitespace().count() > argv.len(),
             "ps flattens the spaced checkout into extra words: {flattened:?}"
         );
-        // the parser reads the git vector, not the wrapper's argv[0].
         let mut git_argv = vec!["git".to_string()];
         git_argv.extend_from_slice(&argv[flag..]);
         assert!(

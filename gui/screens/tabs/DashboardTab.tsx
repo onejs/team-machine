@@ -2,8 +2,8 @@ import { useWorkspaceInsets } from '~/interface/tm/workspace/insets'
 import type { SectionProps } from '~/interface/tm/workspace/sections'
 import { IS_MACOS } from '~/features/tm/platform'
 import { Loader } from '~/interface/Loader'
-import { useState, type ReactNode } from 'react'
-import { Link, systemColor, type Href } from 'one'
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Link, systemColor, useCommand, type Href } from 'one'
 import { useTeamMachineCommands, useTeamMachineMachineRows } from '~/features/tm/store'
 import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspace'
 import { useWorkspaceRoute } from '~/interface/tm/workspace/useWorkspaceRoute'
@@ -59,6 +59,7 @@ import { useShellOverviewCards, useShellOverviewCardsSource } from '~/interface/
 import { style } from 'one'
 import * as UI from 'one/ui'
 import { column, fill, quietScroll, row, scrollY, singleLine, smallButton, textSize } from '~/interface/layout'
+import { ink } from '~/interface/ink'
 
 const sidebarScroll = style(scrollY, quietScroll, fill, { minHeight: 0 })
 const sidebarBody = style(column, { paddingBottom: 16, gap: 1 })
@@ -71,7 +72,7 @@ const scopeBackButton = style(row, {
 })
 const scopeBackText = style(textSize[2], { fontWeight: '500', color: 'var(--color10)' })
 
-const panelBackground = IS_MACOS ? 'transparent' : 'light-dark(#ffffff, #141519)'
+const panelBackground = 'light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.055))'
 
 const dashboardScrollContent = style(column, { alignItems: 'center', paddingBottom: 48 })
 
@@ -138,12 +139,9 @@ const accountDisabledHint = style(textSize[1], singleLine, { color: 'var(--red10
 
 const accountDetailPanel = style(column, {
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderColor: 'var(--color5)',
   backgroundColor: panelBackground,
   padding: 'var(--c-space-3) var(--c-space-4)',
   gap: 'var(--c-space-3)',
-  borderStyle: 'solid',
 })
 
 const accountDetailHeader = style(row, { alignItems: 'center', gap: 'var(--c-space-2-5)' })
@@ -170,12 +168,9 @@ const addAccountBar = style(row, { alignItems: 'center', justifyContent: 'space-
 
 const addAccountForm = style(column, {
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderColor: 'var(--color4)',
   backgroundColor: panelBackground,
   padding: 'var(--c-space-3) var(--c-space-4)',
   gap: 'var(--c-space-2-5)',
-  borderStyle: 'solid',
 })
 
 const addAccountFields = style(row, { flexWrap: 'wrap', gap: 'var(--c-space-2)', alignItems: 'center' })
@@ -188,10 +183,8 @@ const formControl = style(textSize[2], {
   paddingLeft: 10,
   paddingRight: 10,
   borderRadius: 'var(--c-radius-2)',
-  borderWidth: 1,
-  borderColor: 'var(--color5)',
-  borderStyle: 'solid',
-  backgroundColor: 'var(--color2)',
+  borderWidth: 0,
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.07))',
   color: 'var(--color12)',
 })
 const addAccountSelectWrap = style(row, { minWidth: 120, flexShrink: 0, alignItems: 'center' })
@@ -208,12 +201,9 @@ const pausedAccountHint = style(textSize[2], { color: 'var(--color9)', marginTop
 
 const machineDetail = style(column, {
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderColor: 'var(--color4)',
   backgroundColor: panelBackground,
   padding: 'var(--c-space-2) var(--c-space-4)',
   marginTop: 'var(--c-space-3)',
-  borderStyle: 'solid',
 })
 
 const machineDetailTitle = style(textSize[4], {
@@ -227,10 +217,6 @@ const machineDetailItem = style(row, {
   gap: 'var(--c-space-3)',
   paddingTop: 'var(--c-space-1-5)',
   paddingBottom: 'var(--c-space-1-5)',
-  borderWidth: 0,
-  borderTopWidth: 1,
-  borderColor: 'var(--color3)',
-  borderStyle: 'solid',
 })
 
 const machineDetailLabel = style(textSize[3], fill, { color: 'var(--color10)' })
@@ -252,18 +238,25 @@ const barBox = style(column, {
 
 const dashboardTile = style(column, {
   minWidth: 0, gap: 'var(--c-space-2)', padding: 'var(--c-space-3)',
-  borderRadius: 'var(--c-radius-4)', borderWidth: 1, borderColor: 'var(--color4)',
-  borderStyle: 'solid', backgroundColor: panelBackground,
+  borderRadius: 'var(--c-radius-4)', backgroundColor: panelBackground,
 })
 const interactiveTile = style(dashboardTile, {
   backgroundColor: {
     default: panelBackground,
-    hover: IS_MACOS ? '-apple-system-quaternary-fill' : 'var(--color3)',
-    active: IS_MACOS ? '-apple-system-tertiary-fill' : 'var(--color4)',
+    hover: ink.hover,
+    active: ink.pressed,
   },
 })
-const selectedTile = style(dashboardTile, { borderColor: 'var(--color8)' })
-const selectedInteractiveTile = style(interactiveTile, { borderColor: 'var(--color8)' })
+const selectedTile = style(dashboardTile, {
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.075), rgba(255, 255, 255, 0.11))',
+})
+const selectedInteractiveTile = style(interactiveTile, {
+  backgroundColor: {
+    default: 'light-dark(rgba(0, 0, 0, 0.075), rgba(255, 255, 255, 0.11))',
+    hover: 'light-dark(rgba(0, 0, 0, 0.095), rgba(255, 255, 255, 0.14))',
+    active: ink.pressed,
+  },
+})
 const accountFigure = style(textSize[2], {
   fontWeight: '600',
   textAlign: 'right',
@@ -285,17 +278,60 @@ type Tint = keyof typeof TINT
 const MAX_WIDTH = 980
 
 export function DashboardSidebar({ selection }: Pick<SectionProps, 'selection'>) {
-  const { top } = useWorkspaceInsets()
+  const { top, active: tabActive } = useWorkspaceInsets()
   const { cards, machineRows } = useShellOverviewCards()
   const machines = overviewMachines(cards, machineRows)
-  const accounts = useAccounts()
+  const accounts = useAccounts(tabActive)
   const storedScope = useDesktopDashboardScope()
   const scope = selection ? selection.id ?? 'overview' : storedScope
   const selectScope = selection?.select ?? desktopDashboardScope.set
   const online = machines.filter((machine) => machine.online)
   const all = accounts.groups.flatMap((group) => group.accounts)
+  const sidebarElRef = useRef<HTMLDivElement | null>(null)
   const overviewSelected = scope === 'overview'
   const scopeGroups = accountViews(all)
+  const orderedScopes = useMemo(
+    () => [
+      'overview',
+      ...machines.map((machine) => `machine:${machine.machineId}`),
+      ...scopeGroups.flatMap((group) => group.views).map((view) => `account:${view.key}`),
+    ],
+    [machines, scopeGroups],
+  )
+  const stepScope = useCallback((offset: number, focusRow = false) => {
+    if (!orderedScopes.length) return
+    const currentIndex = orderedScopes.indexOf(scope)
+    const nextIndex = currentIndex < 0
+      ? 0
+      : Math.max(0, Math.min(orderedScopes.length - 1, currentIndex + offset))
+    const nextScope = orderedScopes[nextIndex]
+    if (!nextScope) return
+    selectScope(nextScope)
+    if (focusRow) {
+      requestAnimationFrame(() => {
+        const buttons = sidebarElRef.current?.querySelectorAll('button')
+        ;(buttons?.[nextIndex] as HTMLElement | undefined)?.focus?.()
+      })
+    }
+  }, [orderedScopes, scope, selectScope])
+  useCommand('chat.previous', () => stepScope(-1), { enabled: tabActive && orderedScopes.length > 1 })
+  useCommand('chat.next', () => stepScope(1), { enabled: tabActive && orderedScopes.length > 1 })
+  const handleSidebarKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    const { key } = event
+    if (key === 'ArrowDown') {
+      event.preventDefault()
+      stepScope(1, true)
+    } else if (key === 'ArrowUp') {
+      event.preventDefault()
+      stepScope(-1, true)
+    } else if (key === 'Home') {
+      event.preventDefault()
+      stepScope(-orderedScopes.length, true)
+    } else if (key === 'End') {
+      event.preventDefault()
+      stepScope(orderedScopes.length, true)
+    }
+  }, [orderedScopes.length, stepScope])
   const renderScopeAccount = ({ account, key, label, paused, status, quota }: AccountView) => (
     <SidebarRow
       key={key}
@@ -308,7 +344,7 @@ export function DashboardSidebar({ selection }: Pick<SectionProps, 'selection'>)
     />
   )
   return (
-    <div {...sidebarScroll} data-testid="dashboard-sidebar">
+    <div {...sidebarScroll} ref={sidebarElRef} data-testid="dashboard-sidebar" onKeyDown={handleSidebarKeyDown}>
       <div {...sidebarBody} style={top ? { paddingTop: top } : undefined}>
         <SidebarRow
           testID="dashboard-scope-overview"
@@ -361,13 +397,13 @@ export function DashboardSidebar({ selection }: Pick<SectionProps, 'selection'>)
 }
 
 export function DashboardDetail({ selection }: Pick<SectionProps, 'selection'>) {
-  const { top: topInset, wide } = useWorkspaceInsets()
+  const { top: topInset, wide, active: tabActive } = useWorkspaceInsets()
   const openWorkspaceRoute = useWorkspaceRoute()
   const { cards, machineRows } = useShellOverviewCards()
   const machines = overviewMachines(cards, machineRows)
   const { startAccountAdd, setSelectedSessionId } = useTeamMachineCommands()
-  const accounts = useAccounts()
-  const catalogRows = useMachineConfigCatalogGlobals().rows
+  const accounts = useAccounts(tabActive)
+  const catalogRows = useMachineConfigCatalogGlobals(tabActive).rows
   const catalogAgents = dashboardAgentOptions(catalogRows)
   const [missed, setMissed] = useState<string>()
   const [localMachineId, setLocalMachineId] = useState<string>()
@@ -396,7 +432,7 @@ export function DashboardDetail({ selection }: Pick<SectionProps, 'selection'>) 
   const [addMachineId, setAddMachineId] = useState('')
   const [adding, setAdding] = useState(false)
   const [addFeedback, setAddFeedback] = useState<string>()
-  const now = useNowTick(60_000)
+  const now = useNowTick(60_000, tabActive)
 
   const online = machines.filter((machine) => machine.online)
   const sessions = machines.reduce((total, machine) => total + machine.agentCount, 0)

@@ -1,15 +1,6 @@
 use super::*;
 
-/// The one lane sync: fetch, merge, push — every network op bounded by
-/// [`TASK_GIT_NETWORK_TIMEOUT`]. The mirror runs it inline; commands run it
-/// in the detached worker ([`trigger_lane_sync`]); tests call it directly.
-/// Fetch runs FIRST so the merge sees fresh remote state: other machines'
-/// edits only exist here once they have been fetched (real incident,
-/// 2026-09-15: an update pushed from primary-128 never appeared on alpha-32,
-/// which kept merging remote state from the last unrelated fetch).
-/// The task ids a sync line concerns, for the sync log. Fetch/merge serve
-/// the lane but each sync was triggered for these ids, so a reader can tell
-/// whose write is stuck.
+/// the task ids a sync line concerns, so a reader of the sync log can tell whose write is stuck.
 pub(super) fn sync_scope(task_ids: &[String]) -> String {
     if task_ids.is_empty() {
         "-".to_string()
@@ -18,20 +9,19 @@ pub(super) fn sync_scope(task_ids: &[String]) -> String {
     }
 }
 
+/// fetch, merge, push, every network op bounded by [`TASK_GIT_NETWORK_TIMEOUT`]. the mirror runs it inline, commands in the detached worker ([`trigger_lane_sync`]).
+/// fetch runs first so the merge sees other machines' edits, which exist here only once fetched.
 pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]) -> Result<()> {
-    // task locks are acquired inside reconciliation and released before network io.
     let Some(lane_lock) = lane_sync_turn(dir)? else {
         return Ok(());
     };
     let Some(window) = crate::windows::BackgroundWindow::try_acquire("task lane sync")? else {
         return Ok(());
     };
-    // checked after the lock so a sync that waited out the operator's
-    // lock-and-drain still sees a hold created before the drain.
+    // checked after the lock so a sync that waited out the operator's lock-and-drain still sees a hold created before the drain.
     if dir.join(LANE_RELOCATION_HOLD_FILE).exists() || cloud_key(lane).is_some() {
         return Ok(());
     }
-    // notes sync uses its own window outside the lane lock.
     let mut lane_guards = Some((lane_lock, window));
     let mut notes_sync = |converged_snapshot: Option<&LaneInputs>| {
         drop(lane_guards.take());
@@ -68,9 +58,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
             }
         }
         if !tracking_quarantine.is_empty() {
-            // other ref locks may not appear until git retries the fetch.
-            // exclude their names too; isolated reconciliation reads them
-            // without deciding who owns the locks or removing them.
+            // other ref locks may not appear until git retries the fetch; exclude their names too, since isolated reconciliation reads them without owning or removing them.
             if let Ok(entries) = fs::read_dir(&prefix) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
@@ -81,8 +69,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
                     }
                 }
             }
-            // only the lane sync may use a partial fetch; claims still fetch
-            // their exact ref and this pass remains incomplete.
+            // only the lane sync may use a partial fetch; claims still fetch their exact ref.
             let include = format!("+{}", lane.fetch_refspec(remote));
             let excluded: Vec<_> = tracking_quarantine
                 .iter()
@@ -124,12 +111,8 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
         record_converged(dir, None);
         errors.push("archive fetch deferred; sync is limited to live tracking refs".to_string());
     }
-    // the merge is a pure function of the cache files and the local and remote
-    // refs. when none moved since a clean sync there is nothing to merge or
-    // push, and re-parsing every task file and ref blob each 30s mirror tick
-    // was most of the daemon's steady CPU on a lane with thousands of tasks.
-    // taken before the merge reads anything, so a write that lands during
-    // this sync moves the next fingerprint and gets its own full pass.
+    // the merge is a pure function of the cache files and refs: when none moved since a clean sync there is nothing to merge or push (re-parsing every task each 30s mirror tick was most of the daemon's steady CPU).
+    // taken before the merge reads anything, so a write landing mid-sync moves the next fingerprint.
     let snapshot = lane_inputs(dir, lane);
     let inputs = snapshot.as_ref().map(LaneInputs::fingerprint);
     if !partial && inputs.is_some() && converged_inputs(dir) == inputs {
@@ -142,10 +125,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
             bail!("{}", errors.join("; "))
         };
     }
-    // a pass after a clean one merges only the tasks whose inputs moved: the
-    // rest sit at the fixed point that pass left. the baseline is the
-    // pre-merge snapshot, so anything the merge itself or a concurrent write
-    // touches differs next time and gets revisited.
+    // a pass after a clean one merges only tasks whose inputs moved; the baseline is the pre-merge snapshot, so anything touched meanwhile is revisited.
     let mut scope = snapshot.as_ref().and_then(|now| {
         let before = converged_baseline(dir).or_else(|| {
             partial
@@ -210,9 +190,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
             }
         }
     }
-    // every ref pushes under its own lease: a command publishing the same
-    // ref concurrently fails one of the two leases, and the converging push
-    // refetches and retries instead of piling lock waits behind it.
+    // every ref pushes under its own lease, so a concurrent publisher fails one lease and the converging push refetches instead of piling lock waits.
     let push_failed = match push_refs_converging_with_live_tracking(
         dir,
         lane,
@@ -233,8 +211,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
             }
         }
     }
-    // quarantined refs installed nothing this pass, so the pass stays unclean
-    // and the next one retries them; every other ref already pushed above.
+    // quarantined refs installed nothing this pass, so the pass stays unclean and the next retries them.
     let quarantine_only = (!quarantined.is_empty() || !tracking_quarantine.is_empty())
         && !read_gap
         && !archive_deferred
@@ -247,18 +224,9 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
             sync_scope(&changed)
         ));
     }
-    // a failed fetch or push is retried by the next full sync, and so is a
-    // pass whose reads skipped an input: the skipped task is in no baseline
-    // diff, so only a full pass over every input can pick it up. task
-    // convergence ignores notes: a notes failure must not force a task
-    // re-merge next tick.
+    // a failed fetch or push, or a pass whose reads skipped an input, is retried by the next full sync: only a full pass picks up a skipped task. notes failures must not force a task re-merge.
     let clean = errors.is_empty() && !read_gap;
-    // a pass whose only failure is stuck locks keeps the retry baseline
-    // without the stuck tasks: dropping the whole baseline re-observed every
-    // task on every pass while any lock persisted (t-mvq9u17j-1850). the
-    // stuck tasks' absence from the baseline keeps them in the next pass's
-    // scope, and anything else that moves differs and is revisited. the pass
-    // still reports the quarantine and stays unclean.
+    // a pass whose only failure is stuck locks keeps the retry baseline minus the stuck tasks, so they stay in the next pass's scope without re-observing every task while a lock persists.
     let retry = if quarantine_only {
         let mut excluded = quarantined.clone();
         excluded.extend(
@@ -276,10 +244,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
         && quarantined.is_empty()
         && tracking_quarantine.is_empty()
     {
-        // the merge reached its fixed point and only the push failed (a
-        // remote that refuses writes fails every pass). the tasks pushed
-        // stay out of the baseline so the next pass retries just them, not
-        // a full re-merge of a lane with tens of thousands of tasks.
+        // the merge reached its fixed point and only the push failed: the pushed tasks stay out of the baseline so the next pass retries just them.
         snapshot
             .as_ref()
             .and_then(|now| baseline_without_tasks(now, &changed))
@@ -310,13 +275,7 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
     }
 }
 
-/// The worker and mirror serialize network/tracking work across processes.
-/// One sync runs and at most one waits behind it: the waiter reads the lane
-/// only after the running sync ends, so it carries every write made before
-/// it started waiting, and any further trigger has nothing to add. Without
-/// the single waiter every write queued its own worker on the lane lock, and
-/// the ones that outwaited the timeout logged a lock failure for a write a
-/// later sync published anyway. `None` means the waiting sync carries this one.
+/// one sync runs and at most one waits behind it; the waiter reads the lane after the running sync ends so it carries every earlier write, and further triggers add nothing. without the single waiter each write queued its own worker and the ones that timed out logged a lock failure for a write a later sync published. `None` means the waiting sync carries this one.
 pub(super) fn lane_sync_turn(dir: &Path) -> Result<Option<TaskFileLock>> {
     if let Some(lock) = try_lock_task_file(dir, "lane-sync")? {
         return Ok(Some(lock));
@@ -405,10 +364,7 @@ pub(super) fn notes_sync_turn(dir: &Path) -> Result<Option<TaskFileLock>> {
     .map(Some)
 }
 
-/// The inputs fingerprint of the lane's last clean full sync, on disk so every
-/// process on this machine shares it: a CLI read whose lane has not moved
-/// since then skips the merge instead of parsing every task file. The
-/// fingerprint is the file's first line; the inputs themselves follow.
+/// on disk so every process on this machine shares it: a CLI read whose lane has not moved skips the merge. the fingerprint is the first line; the inputs follow.
 pub(super) fn converged_inputs(dir: &Path) -> Option<u64> {
     baseline_fingerprint(&dir.join(LANE_CONVERGED_FILE))
 }
@@ -420,10 +376,7 @@ pub(super) fn baseline_fingerprint(path: &Path) -> Option<u64> {
     line.trim().parse().ok()
 }
 
-/// The inputs of the lane's last clean full sync, so any process (the daemon
-/// mirror, a detached sync worker, a CLI command) merges only the tasks whose
-/// inputs moved since. Each worker and command is a fresh process, so an
-/// in-memory baseline left them all re-merging every task in the lane.
+/// shared by the daemon mirror, detached workers and CLI commands, which are fresh processes and would otherwise re-merge every task.
 pub(super) fn converged_baseline(dir: &Path) -> Option<LaneInputs> {
     read_baseline(dir, LANE_CONVERGED_FILE)
 }
@@ -464,8 +417,7 @@ pub(super) fn record_baseline(dir: &Path, name: &str, inputs: Option<&LaneInputs
         let _ = fs::remove_file(path);
         return;
     };
-    // a lane whose pass keeps failing records the same baseline every pass;
-    // rewriting megabytes of identical text each time is pure waste.
+    // a lane whose pass keeps failing records the same baseline every pass; rewriting megabytes of identical text is waste.
     if baseline_fingerprint(&path) == Some(inputs.fingerprint()) {
         return;
     }
@@ -487,11 +439,7 @@ pub(super) fn record_baseline(dir: &Path, name: &str, inputs: Option<&LaneInputs
     }
 }
 
-/// the retry baseline for a pass whose only failure is stuck ref locks: the
-/// snapshot without the quarantined tasks' file and ref inputs. their absence
-/// keeps the next pass's scope on them, while every other task sits at the
-/// fixed point this pass left. `None` keeps the full-pass behavior: an entry
-/// that does not parse never narrows the retry.
+/// the snapshot minus the quarantined tasks' file and ref inputs, so the next pass's scope keeps them. `None` keeps the full pass: an entry that does not parse never narrows the retry.
 pub(super) fn retry_baseline_without_quarantined(
     snapshot: &LaneInputs,
     quarantined: &[String],
@@ -505,9 +453,7 @@ pub(super) fn retry_baseline_without_quarantined(
     baseline_without_tasks(snapshot, &ids)
 }
 
-/// the snapshot minus the named tasks' file and ref inputs, so the next pass's
-/// scope includes them. `None` when a task has no live input to remove (an
-/// archived task): its absence would not bring it back into scope.
+/// `None` when a task has no live input to remove (an archived task): its absence would not bring it back into scope.
 pub(super) fn baseline_without_tasks(snapshot: &LaneInputs, ids: &[String]) -> Option<LaneInputs> {
     if ids.is_empty() {
         return None;
@@ -526,15 +472,8 @@ pub(super) fn baseline_without_tasks(snapshot: &LaneInputs, ids: &[String]) -> O
     Some(baseline)
 }
 
-/// What a lane merge reads: each task file's name, size and mtime, and every
-/// local and remote-tracking task ref with its object id. A stat per file and
-/// one `for-each-ref`, against a read and a parse of every file and blob.
-/// A file's identity is [`task_file_fingerprint`], as in the parse cache a full
-/// merge reads through. every cache write lands by rename, so a record that
-/// keeps its length and lands in the same mtime tick as the one before (coarse
-/// timestamps on Linux) still moves the inode and ctime. recorded convergence
-/// decides whether recovery forgets a lane with a cache-only write, so a
-/// size-and-mtime identity would read that write as already merged.
+/// what a lane merge reads: each task file's name, size and mtime, and every local and remote-tracking task ref with its object id; a stat per file plus one `for-each-ref` instead of parsing every file and blob.
+/// a file's identity is [`task_file_fingerprint`]. cache writes land by rename, so a same-length record in the same coarse mtime tick (Linux) still moves inode and ctime; a size-and-mtime identity would read it as already merged.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct LaneInputs {
     pub(super) files: BTreeMap<String, (u64, u128)>,
@@ -550,11 +489,7 @@ impl LaneInputs {
         hasher.finish()
     }
 
-    /// the task ids whose inputs differ from `earlier`, or `None` when a
-    /// change cannot be pinned to tasks, which needs the full merge. a moved
-    /// archive ref pins to the entries its tree diff names: any machine's
-    /// compaction moves the shared archive, and a full merge of every task
-    /// on each of those moves cost seconds per session stop.
+    /// `None` when a change cannot be pinned to tasks (needs the full merge). a moved archive ref pins to the entries its tree diff names, since a full merge on every shared-archive move cost seconds per session stop.
     pub(super) fn changed_since(
         &self,
         earlier: &LaneInputs,
@@ -611,7 +546,6 @@ impl LaneInputs {
     }
 }
 
-/// the task id of a per-task local or remote-tracking ref name.
 pub(super) fn ref_task_id(name: &str) -> Option<&str> {
     let id = name
         .strip_prefix(TASK_REF_PREFIX)
@@ -636,8 +570,6 @@ pub(super) fn is_notes_tracking_ref(name: &str) -> bool {
         && ref_task_id(name).is_none()
 }
 
-/// list every ref a lane fingerprint and snapshot depend on: its task refs,
-/// its archive and their tracking copies.
 pub(super) fn lane_ref_scan(lane: &GitTaskLane) -> Result<std::process::Output> {
     let tracking = lane.tracking_scan_prefixes();
     let mut args = vec![
@@ -738,8 +670,7 @@ pub(crate) fn project_read_dir(cwd: &Path) -> (PathBuf, bool) {
     (dir, lane.is_some())
 }
 
-/// Fetch task refs when the throttle window is due; skip (Ok) inside it, so
-/// ten concurrent triggers still fetch at most once a window.
+/// skip (Ok) inside the window, so ten concurrent triggers fetch at most once.
 pub(super) fn fetch_refs_throttled(lane: &GitTaskLane, remote: &str) -> Result<()> {
     if !fetch_due(lane, remote) {
         return Ok(());
@@ -753,18 +684,13 @@ pub(super) fn fetch_refs_throttled(lane: &GitTaskLane, remote: &str) -> Result<(
     Ok(())
 }
 
-/// One fetch round trip, bounded, unthrottled.
 pub(super) fn fetch_refs_oneshot(lane: &GitTaskLane, remote: &str) -> Result<()> {
     let fetch = format!("+{}", lane.fetch_refspec(remote));
     fetch_task_refspec(lane, remote, &fetch)?;
     fetch_archive(lane, remote)
 }
 
-/// a claim or lookup needs its task, not the shared archive: the archive is a
-/// tree with no commit history, so every change to it resends all archived
-/// tasks (11k blobs, 19 MB) and one slow transfer failed the claim. only a
-/// task with no remote ref can live in the archive. the wildcard also
-/// succeeds before a new task has a remote ref.
+/// a claim or lookup needs its task, not the shared archive: the archive has no commit history, so every change resends all archived tasks (11k blobs, 19 MB). only a task with no remote ref can live in the archive; the wildcard also succeeds before a new task has one.
 pub(super) fn fetch_task_refs(lane: &GitTaskLane, remote: &str, task_id: &str) -> Result<()> {
     paths::validate_task_id(task_id)?;
     let tracking = format!("{}{task_id}", lane.tracking_tasks_prefix(remote));
@@ -776,7 +702,6 @@ pub(super) fn fetch_task_refs(lane: &GitTaskLane, remote: &str, task_id: &str) -
     fetch_archive(lane, remote)
 }
 
-/// `--no-tags`: tag auto-following is pure waste on a task refspec.
 pub(super) fn fetch_task_refspec(lane: &GitTaskLane, remote: &str, fetch: &str) -> Result<()> {
     fetch_refspecs(lane, remote, &[fetch], TASK_NEGOTIATION_TIPS, "fetch")
 }
@@ -795,11 +720,7 @@ pub(super) fn fetch_archive(lane: &GitTaskLane, remote: &str) -> Result<()> {
     )
 }
 
-/// the mirror's archive fetch must not hold task convergence hostage: a host
-/// under I/O load can need longer than the deadline for a changed archive,
-/// and each killed attempt restarted the whole transfer every tick for
-/// minutes. a timeout waits out [`TASK_ARCHIVE_RETRY_INTERVAL`] before the
-/// next attempt; any other failure still propagates.
+/// the mirror's archive fetch must not hold task convergence hostage: a loaded host can need longer than the deadline, and each killed attempt restarted the transfer. a timeout waits out [`TASK_ARCHIVE_RETRY_INTERVAL`]; any other failure propagates.
 pub(super) fn fetch_archive_deferrable(lane: &GitTaskLane, remote: &str) -> Result<bool> {
     let marker = lane_cache_dir(lane).join(".archive-fetch-timed-out");
     if file_age(&marker).is_some_and(|age| age < TASK_ARCHIVE_RETRY_INTERVAL) {
@@ -819,10 +740,7 @@ pub(super) fn fetch_archive_deferrable(lane: &GitTaskLane, remote: &str) -> Resu
     }
 }
 
-/// a fetch from a promisor remote always keeps its own pack, even for one
-/// blob: one repository reached 11k packs in three days and every object lookup
-/// (`cat-file --batch-check`) then outlasted the 60s task git deadline.
-/// task objects are tiny, so fetch them as plain objects (loose when few).
+/// a fetch from a promisor remote keeps its own pack even for one blob (one repo reached 11k packs and `cat-file --batch-check` outlasted the 60s deadline); task objects are tiny, so fetch them as plain objects.
 pub(super) fn unfiltered_fetch_config(remote: &str) -> (String, String) {
     (
         format!("remote.{remote}.promisor=false"),
@@ -830,9 +748,7 @@ pub(super) fn unfiltered_fetch_config(remote: &str) -> (String, String) {
     )
 }
 
-/// serialize fetches with tracking advancement across both task scopes.
-/// confirmed missing objects and independent git ref contention share the
-/// bounded repair loop; timeouts and unreachable remotes fail immediately.
+/// serializes fetches with tracking advancement across both task scopes; confirmed missing objects and independent ref contention share the bounded repair loop, timeouts and unreachable remotes fail immediately.
 pub(super) fn fetch_refspecs(
     lane: &GitTaskLane,
     remote: &str,
@@ -842,10 +758,7 @@ pub(super) fn fetch_refspecs(
 ) -> Result<()> {
     let refs_lock = lock_task_refs(lane, "tracking-refs")?;
     restore_missing_task_blobs(lane)?;
-    // refspecs limit the remote advertisement, not local connectivity walks
-    // or negotiation. exclude unrelated refs (including HEAD) from both:
-    // CI refs can retain the entire source tree and have no task ancestors.
-    // keep lane refs visible so missing task objects still fail and heal.
+    // refspecs limit the remote advertisement, not local connectivity walks or negotiation: exclude unrelated refs (including HEAD, CI refs can hold the whole source tree) and keep lane refs visible so missing task objects fail and heal.
     let (no_promisor, no_filter) = unfiltered_fetch_config(remote);
     let mut args = vec![
         "-c",
@@ -894,10 +807,7 @@ pub(super) fn fetch_refspecs(
         if !fetch_ref_lock_contention(&stderr) {
             bail!("{what} failed: {stderr}");
         }
-        // a killed fetch strands one lock per ref it was updating. remove
-        // only provably abandoned ones (pre-boot or past the stale bound with
-        // no live holder under the tracking-refs lock), then retry; live
-        // writers keep theirs and bounded retries cover independent git writers.
+        // a killed fetch strands one lock per ref it was updating: remove only provably abandoned ones (pre-boot or stale with no live holder under the tracking-refs lock) and retry; live writers keep theirs.
         crate::task_ref_locks::recover_all(&lane.git_dir, &stderr);
         crate::task_ref_locks::recover_dead_writer(&lane.git_dir, &stderr, &refs_lock);
         last = Some(stderr);
@@ -908,9 +818,7 @@ pub(super) fn fetch_refspecs(
     ))
 }
 
-// A canonical ref is durable state, so never delete it to make fetch work.
-// Any dangling task ref also fails every plain `git fetch` sharing this store,
-// so heal before fetching: restore only blobs whose exact bytes are cached.
+// a canonical ref is durable, so never delete it to make fetch work; a dangling task ref fails every plain `git fetch` on this store, so restore blobs whose exact bytes are cached before fetching.
 pub(super) fn restore_missing_task_blobs(lane: &GitTaskLane) -> Result<()> {
     let Some(listing) = git_stdout(
         lane,
@@ -954,8 +862,7 @@ pub(super) fn restore_missing_task_blobs(lane: &GitTaskLane) -> Result<()> {
     Ok(())
 }
 
-// tracking refs are disposable remote observations. confirm that the object
-// is missing and compare-and-delete only the pointer git rejected.
+// tracking refs are disposable remote observations: confirm the object is missing and compare-and-delete only the rejected pointer.
 pub(super) fn remove_missing_tracking_ref(lane: &GitTaskLane, stderr: &str) -> Result<bool> {
     let Some(target) = stderr.lines().find_map(|line| {
         line.strip_prefix("fatal: bad object ")
@@ -972,7 +879,6 @@ pub(super) fn remove_missing_tracking_ref(lane: &GitTaskLane, stderr: &str) -> R
         format!("{oid}\n").as_bytes(),
     )?;
     if object != format!("{oid} missing") {
-        // another writer restored the object after the failed fetch.
         return Ok(true);
     }
     let removed = git_output(lane, &["update-ref", "-d", target, &oid])?;
@@ -986,8 +892,7 @@ pub(super) fn remove_missing_tracking_ref(lane: &GitTaskLane, stderr: &str) -> R
     Ok(true)
 }
 
-/// fetch ref-lock diagnostics differ across git ref backends. only collisions
-/// on this lane's tracking refs join the bounded lock-repair loop.
+/// ref-lock diagnostics differ across git ref backends; only collisions on this lane's tracking refs join the bounded repair loop.
 pub(super) fn fetch_ref_lock_contention(stderr: &str) -> bool {
     stderr.contains("cannot lock ref")
         || stderr.lines().any(|line| {

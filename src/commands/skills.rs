@@ -1,21 +1,6 @@
-//! `tm context skill` stages a project's skills into the global context repository.
-//!
-//! The context repository is the ONLY writer of harness skill directories
-//! (`~/.claude/skills/<name>`, `~/.codex/skills/<name>`, and every other
-//! configured target home). This command never touches those paths. It copies a
-//! skill from the project's `.team-machine/skills/<name>` into
-//! `<context>/skills/<name>`; `tm context publish` and `tm context deploy`
-//! then materialize it on every machine.
-//!
-//! Each stage records a hash of what it wrote in `<context>/skills/<name>.staged`.
-//! A staged copy that no longer matches that hash was edited in the context
-//! repository instead of the project, and restaging would silently discard the
-//! edit, so `add` refuses it until the edit moves into the project.
-//!
-//! Two writers to the same harness path is what this shape exists to prevent.
-//! When `tm skill install` symlinked those directories itself, the context
-//! materializer reported every one of them as a conflict, which froze
-//! `tm run` for the whole machine.
+//! `tm context skill` stages a project's skills into the context repository, the only writer of harness skill directories (`~/.claude/skills/<name>` and the other target homes). this command never touches those paths: it copies `.team-machine/skills/<name>` to `<context>/skills/<name>`, and `tm context publish` + `deploy` materialize it.
+//! each stage records a hash in `<context>/skills/<name>.staged`. a copy that no longer matches was edited in the context repository, and restaging would discard that edit, so `add` refuses until the edit moves into the project.
+//! two writers on one harness path made the materializer report conflicts and froze `tm run` machine-wide; this shape prevents that.
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -55,18 +40,11 @@ struct ProjectSkill {
     path: PathBuf,
 }
 
-/// Where a project skill stands relative to the context repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextState {
-    /// Not staged into the context repository at all.
     Absent,
-    /// Staged and byte-identical to the project's copy.
     Current,
-    /// Staged but the project's copy has moved on. This is the drift that once
-    /// left the shipped skill a week behind the CLI it documents.
     Stale,
-    /// The staged copy changed since it was last staged, so someone edited the
-    /// context repository directly. Restaging would throw that edit away.
     Edited,
 }
 
@@ -151,9 +129,7 @@ fn add(
         );
     }
 
-    // With no names, restage everything already in the context repository. That
-    // makes "the staged copies are behind the project" a one-command fix instead
-    // of a per-skill chore nobody remembers to do.
+    // with no names, restage everything already in the context repository.
     let all = project_skills(cwd.as_deref(), &[])?;
     let selected = if names.is_empty() {
         let staged = all
@@ -231,8 +207,7 @@ fn add(
     for (skill, staged) in &copies {
         replace_tree(&skill.path, staged)?;
     }
-    // stamp every selected skill, including ones already current, so a later
-    // in-place edit of the staged copy is detectable
+    // stamp current skills too, so a later in-place edit is detectable.
     for skill in &selected {
         let staged = staged_path(repo, &skill.name);
         fs::write(stamp_path(repo, &skill.name), tree_hash(&staged)?)
@@ -255,9 +230,7 @@ fn stamp_path(repo: &Path, name: &str) -> PathBuf {
     repo.join("skills").join(format!("{name}.staged"))
 }
 
-/// A skill staged before stamps existed has no stamp, so an in-place edit can't
-/// be told apart from project drift; it reads as EDITED until someone checks
-/// the diff and restages with `--overwrite-context`.
+/// a skill staged before stamps existed reads as EDITED until the diff is checked and restaged with `--overwrite-context`.
 fn context_state(repo: &Path, name: &str, source: &Path) -> Result<ContextState> {
     let staged = staged_path(repo, name);
     if !staged.is_dir() {
@@ -289,9 +262,7 @@ fn tree_hash(root: &Path) -> Result<String> {
     Ok(crate::crypto::hex(hasher.finish().as_ref()))
 }
 
-/// Replace the staged copy wholesale. The project's copy wins; a local edit to
-/// the staged copy is not preserved, which is the intended upgrade behavior for
-/// a skill that ships with the CLI it documents.
+/// the project's copy wins; a local edit to the staged copy is not preserved.
 fn replace_tree(source: &Path, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -477,11 +448,9 @@ mod tests {
             stage(&repo, &source, "demo");
             assert_eq!(state(), ContextState::Current);
 
-            // the project moved on; the staged copy is exactly what was staged
             fs::write(source.join("SKILL.md"), "two\n").unwrap();
             assert_eq!(state(), ContextState::Stale);
 
-            // someone also edited the staged copy in place
             fs::write(
                 staged_path(&repo, "demo").join("SKILL.md"),
                 "context edit\n",
@@ -489,7 +458,6 @@ mod tests {
             .unwrap();
             assert_eq!(state(), ContextState::Edited);
 
-            // a staged copy with no stamp can't prove it is untouched
             stage(&repo, &source, "demo");
             fs::remove_file(stamp_path(&repo, "demo")).unwrap();
             fs::write(source.join("SKILL.md"), "three\n").unwrap();

@@ -1,5 +1,3 @@
-//! Cadence and durable last-run stamps for scheduled hooks.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,82 +10,11 @@ use tm_policy::hooks::{Hook, HookEvent, HookOptions};
 use crate::hooks::{HookEnvelope, events, runner};
 use crate::scripts::standing;
 
-/// how often the loop re-reads the schedule and checks what is due.
 const POLL_SECS: u64 = 60;
-/// default run timeout when an entry names none.
-const DEFAULT_TIMEOUT_SECS: u64 = 300;
-/// last lines of each output stream kept in a failure mail.
 const TAIL_LINES: usize = 40;
 const FAILURE_SIGNATURE_LINES: usize = 3;
-/// sender recorded on every scheduled-command mail.
 const MAIL_FROM: &str = "scheduled-command";
 pub(crate) const COMMAND_ID_ENV: &str = "TM_SCHEDULED_COMMAND_ID";
-
-fn default_timeout_secs() -> u64 {
-    DEFAULT_TIMEOUT_SECS
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ScheduledCommand {
-    pub id: String,
-    #[serde(default)]
-    pub machines: Vec<String>,
-    pub cwd: String,
-    pub command: Vec<String>,
-    pub every_secs: u64,
-    pub recipient: String,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-    #[serde(default, rename = "background")]
-    _background: bool,
-}
-
-pub(crate) fn parse_schedule(text: &str) -> Result<Vec<ScheduledCommand>> {
-    #[derive(Deserialize)]
-    struct File {
-        #[serde(default)]
-        commands: Vec<ScheduledCommand>,
-    }
-    let file: File = serde_json::from_str(text).context("decode scheduled-commands schedule")?;
-    let mut seen = HashSet::new();
-    for (index, entry) in file.commands.iter().enumerate() {
-        anyhow::ensure!(
-            !entry.id.trim().is_empty(),
-            "scheduled command #{index} has no id"
-        );
-        anyhow::ensure!(
-            seen.insert(entry.id.clone()),
-            "duplicate scheduled command id `{}`",
-            entry.id
-        );
-        anyhow::ensure!(
-            !entry.command.is_empty(),
-            "scheduled command `{}` names no command",
-            entry.id
-        );
-        anyhow::ensure!(
-            !entry.cwd.trim().is_empty(),
-            "scheduled command `{}` names no cwd",
-            entry.id
-        );
-        anyhow::ensure!(
-            !entry.recipient.trim().is_empty(),
-            "scheduled command `{}` names no recipient",
-            entry.id
-        );
-        anyhow::ensure!(
-            entry.every_secs > 0,
-            "scheduled command `{}` has every_secs 0; remove the entry to disable it",
-            entry.id
-        );
-        anyhow::ensure!(
-            !entry.machines.is_empty(),
-            "scheduled command `{}` names no machines",
-            entry.id
-        );
-    }
-    Ok(file.commands)
-}
 
 pub(crate) struct ScheduleEntry {
     pub hook: Hook,
@@ -241,9 +168,7 @@ pub(crate) struct LastRunStore {
 }
 
 impl LastRunStore {
-    /// an unreadable stamp file reads as never-ran (and the next record
-    /// overwrites it), so corrupt state delays one cadence instead of
-    /// stopping the schedule.
+    /// an unreadable stamp file reads as never-ran, so corrupt state delays one cadence instead of stopping the schedule.
     pub(crate) fn open(path: &Path) -> Self {
         let runs = std::fs::read(path)
             .ok()
@@ -261,10 +186,8 @@ impl LastRunStore {
     }
 
     pub(crate) fn record(&mut self, id: &str, now_ms: u64) -> Result<()> {
-        // the shared lock spans re-read, merge and replace, so a stale open
-        // recording one entry keeps a concurrent entry's stamp instead of
-        // replacing the whole file from memory. the lock spans only this
-        // call, never the command the fire runs afterward.
+        // the lock spans re-read, merge and replace so a stale open keeps a concurrent entry's stamp;
+        // never held across the command the fire runs.
         let _guard = crate::session_id::FileLock::acquire(&self.path.with_extension("lock"))
             .with_context(|| format!("locking {}", self.path.display()))?;
         let mut fresh = Self::open(&self.path);
@@ -299,8 +222,7 @@ pub(crate) fn next_fire_ms(
     if !cron.has_possible_date() {
         return None;
     }
-    // a new cron entry can run in its current minute. an existing one catches
-    // up once when a daemon restart or a quiet window delayed its next slot.
+    // a new cron entry can run in its current minute; an existing one catches up once after a delayed slot.
     use chrono::{Datelike, Timelike};
     let after = last_ms.unwrap_or(now_ms);
     let mut candidate = after - after % 60_000;
@@ -421,8 +343,7 @@ pub(crate) fn fire_entry(
     let signature = failure_signature(&result, reason)?;
     let mut body = reason.to_owned();
     if !result.stdout.is_empty() || !result.stderr.is_empty() {
-        // keep one complete failure per entry: a warning-heavy tail is not
-        // enough to diagnose the command, and successful retries retain it.
+        // keep one complete failure per entry: a warning-heavy tail is not enough to diagnose the command.
         let log_path = failure_path.with_extension("log");
         let diagnostics = format!(
             "[scheduled command {} on {machine_label}, started {started_ms}]\n\nstdout:\n{}\n\nstderr:\n{}",
@@ -536,8 +457,7 @@ pub(crate) async fn scheduled_commands_loop(
             return;
         }
     };
-    // the first tick runs at once, so a fresh deploy fires what is already
-    // due instead of waiting out a poll; later ticks wait the full poll.
+    // the first tick runs at once so a fresh deploy fires what is already due.
     let mut tick_secs = 0;
     let mut config_warned = false;
     let running: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -549,8 +469,7 @@ pub(crate) async fn scheduled_commands_loop(
             _ = shutdown.changed() => return,
         }
         tick_secs = POLL_SECS;
-        // re-read every tick: a context deploy changes the schedule with no
-        // daemon restart.
+        // re-read every tick: a context deploy changes the schedule with no daemon restart.
         let schedule = match load_entries(&home, true) {
             Ok(schedule) => {
                 config_warned = false;
@@ -569,8 +488,6 @@ pub(crate) async fn scheduled_commands_loop(
             .filter(|entry| runner::machine_matches(entry.options(), &id, &label))
             .partition(|entry| entry.hook.event == HookEvent::Standing);
         standing.reconcile(&scripts, &runtime);
-        // re-open every tick so a manual `tm workflow schedules run` between
-        // ticks delays the loop's next fire for that entry.
         let store = LastRunStore::open(&stamps);
         let now_ms = crate::events::now_ms();
         for entry in schedule {
@@ -633,33 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_preserves_run_stamps_and_refuses_an_invalid_schedule() {
-        {
-            let parsed = parse_schedule(
-                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp",
-                "command": ["true"], "every_secs": 60, "recipient": "r",
-                "future": true}]}"#,
-            )
-            .unwrap();
-            assert_eq!(parsed.len(), 1);
-            assert_eq!(parsed[0].timeout_secs, DEFAULT_TIMEOUT_SECS);
-            assert!(parse_schedule(r#"{"commands": []}"#).unwrap().is_empty());
-            for bad in [
-                // zero cadence and empty scope read as disabled; both must be loud.
-                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 0, "recipient": "r"}]}"#,
-                r#"{"commands": [{"id": "a", "machines": [], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"}]}"#,
-                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp", "command": [], "every_secs": 60, "recipient": "r"}]}"#,
-                r#"{"commands": [{"id": "", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"}]}"#,
-                r#"{"commands": [{"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": ""}]}"#,
-                r#"{"commands": [
-                {"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"},
-                {"id": "a", "machines": ["m"], "cwd": "/tmp", "command": ["true"], "every_secs": 60, "recipient": "r"}]}"#,
-                "{",
-            ] {
-                assert!(parse_schedule(bad).is_err(), "accepted: {bad}");
-            }
-        }
-
+    fn scheduler_preserves_run_stamps() {
         {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("last-run.json");
@@ -677,8 +568,4 @@ mod tests {
             );
         }
     }
-
-    // scope: the locked read-merge-replace union within one process. the
-    // cross-process flock half was proven by a private two-process probe
-    // (evidence in t-mvr1tcw7-gi20), not by this test.
 }

@@ -11,7 +11,6 @@ const subbar = style(row, {
   justifyContent: 'space-between',
   paddingInline: 16,
   paddingBlock: 8,
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.06))',
   flexShrink: 0,
 })
 const meta = style(textSize[2], { color: 'var(--color10)' })

@@ -1,9 +1,4 @@
-//! Antigravity CLI conversation decoder.
-//!
-//! Interactive `agy` keeps its rich TUI and writes structured steps into
-//! `~/.gemini/antigravity-cli/conversations/<id>.db`. This module maps one
-//! sqlite step onto Team Machine turn and activity events. Print mode is a
-//! different runtime and is not used here.
+//! antigravity CLI conversation decoder: maps one step of the sqlite conversation db interactive `agy` writes (`~/.gemini/antigravity-cli/conversations/<id>.db`) onto turn and activity events. print mode is a different runtime and unused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,13 +17,11 @@ const STEP_ERROR: i64 = 17;
 pub(crate) const STEP_TOOL: i64 = 132;
 pub(crate) const STEP_TASK: i64 = 101;
 pub(crate) const MODEL_STREAMING: i64 = 8;
-// terminal rows that are not a clean finish: the user or the cli cancelled the
-// step, or it failed and `error_details` holds the reason.
+// terminal rows that are not a clean finish: cancelled by the user or cli, or failed with the reason in `error_details`.
 const STATUS_CANCELLED: i64 = 6;
 pub(super) const STATUS_ERROR: i64 = 7;
 
-// the cli rewrites streaming model and running tool rows in place. only these
-// statuses establish that the row can be passed by the durable cursor.
+// the cli rewrites streaming model and running tool rows in place; only these statuses let the durable cursor pass a row.
 const SETTLED_STATUSES: [i64; 4] = [3, 5, 6, 7];
 
 pub(crate) fn step_is_settled(status: i64) -> bool {
@@ -127,9 +120,7 @@ impl AgyNativeState {
         self.closed_calls.clear();
     }
 
-    /// The status this step was last decoded at, so the tailer can skip reading
-    /// a payload it has already handled while the cursor is parked on an
-    /// earlier step that is still in flight.
+    /// lets the tailer skip a payload it already handled while the cursor is parked on an earlier in-flight step.
     pub(crate) fn seen_status(&self, idx: i64) -> Option<i64> {
         self.last_status.get(&idx).copied()
     }
@@ -674,8 +665,6 @@ mod tests {
         put_bytes(buf, field, value.as_bytes());
     }
 
-    /// the in-flight statuses Antigravity writes: a tool call it has not
-    /// finished yet, and a model step whose reply is still streaming.
     const TOOL_RUNNING: i64 = 2;
     fn step(idx: i64, step_type: i64, status: i64, payload: Vec<u8>) -> AgyStep {
         AgyStep {
@@ -730,10 +719,7 @@ mod tests {
             assert!(done_kinds.contains(&"file_change"));
         }
 
-        // The streaming shape a live tail actually sees: Antigravity writes the
-        // model step first at status 8 with no reply on it, then rewrites the same
-        // row at status 3 once the reply is complete. Reading the first sighting as
-        // finished is what dropped the reply.
+        // a live tail sees the model step first at status 8 with no reply, then rewritten at status 3 once complete; reading the first sighting as finished dropped the reply.
         {
             let mut streaming = Vec::new();
             put_bytes(&mut streaming, 20, &{
@@ -774,7 +760,6 @@ mod tests {
             let mut state =
                 AgyNativeState::new("p1").with_model(Some("gemini-3.8-flash-high".to_string()));
 
-            // Turn 1 User
             let mut f19_0 = Vec::new();
             put_str(&mut f19_0, 2, "Do not message the coordinator");
             let mut p0 = Vec::new();
@@ -785,21 +770,18 @@ mod tests {
             ));
             assert!(emits0.iter().any(|e| matches!(e, AgyEmit::Activity { activity: Activity::UserMessage { text, .. }, turn_id: Some(t) } if text == "Do not message the coordinator" && t == "turn-p1-1")));
 
-            // Turn 1 Assistant
             let mut f20_1 = Vec::new();
             put_str(&mut f20_1, 1, "READY_FOR_MOBILE_QA");
             let mut p1 = Vec::new();
             put_bytes(&mut p1, 20, &f20_1);
             let emits1 = process_step(&mut state, &step(1, STEP_MODEL, 3, p1));
             assert!(emits1.iter().any(|e| matches!(e, AgyEmit::Activity { activity: Activity::AssistantMessage { text, .. }, turn_id: Some(t) } if text == "READY_FOR_MOBILE_QA" && t == "turn-p1-1")));
-            // a settled reply with no tool in flight ends the turn
             assert!(
                 emits1.iter().any(
                     |e| matches!(e, AgyEmit::TurnEnd { turn_id, .. } if turn_id == "turn-p1-1")
                 )
             );
 
-            // Turn 2 User opens turn 2; turn 1 already ended at its reply
             let mut f19_2 = Vec::new();
             put_str(&mut f19_2, 2, "TMQA-p37796-1542");
             let mut p2 = Vec::new();
@@ -812,7 +794,6 @@ mod tests {
             ));
             assert!(emits2.iter().any(|e| matches!(e, AgyEmit::Activity { activity: Activity::UserMessage { text, .. }, turn_id: Some(t) } if text == "TMQA-p37796-1542" && t == "turn-p1-2")));
 
-            // Turn 2 Assistant
             let mut f20_3 = Vec::new();
             put_str(&mut f20_3, 1, "ACK TMQA-p37796-1542");
             let mut p3 = Vec::new();
@@ -821,10 +802,7 @@ mod tests {
             assert!(emits3.iter().any(|e| matches!(e, AgyEmit::Activity { activity: Activity::AssistantMessage { text, .. }, turn_id: Some(t) } if text == "ACK TMQA-p37796-1542" && t == "turn-p1-2")));
         }
 
-        // shapes read from real Antigravity conversations: a tool row at status 7
-        // carries its message in `error_details`, a model row at status 7 stops on
-        // the output token limit, and a status 6 model row with no reply is a
-        // cancelled turn. a thinking-only or tool-calling model row stays silent.
+        // shapes read from real Antigravity conversations: a tool row at status 7 carries its message in `error_details`, a model row at 7 stops on the output token limit, a status 6 model row with no reply is a cancelled turn; thinking-only or tool-calling model rows stay silent.
         {
             let errored = |step_type, idx, message: &str, payload: Vec<u8>| {
                 let mut details = Vec::new();

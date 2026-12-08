@@ -33,11 +33,9 @@ pub struct ParsedRunnerSpec {
     pub options: BTreeMap<String, OptionValue>,
 }
 
-/// Load the local and configured machine catalog from disk and snapshot.
 pub fn load_machine_catalog(snapshot: Option<&EffectiveConfigSnapshot>) -> Vec<MachineEntry> {
     let mut machines: Vec<MachineEntry> = Vec::new();
 
-    // 1. Local machine identity
     if let Ok(m) = crate::machine::Machine::load_or_init() {
         machines.push(MachineEntry {
             id: m.id().to_string(),
@@ -46,7 +44,6 @@ pub fn load_machine_catalog(snapshot: Option<&EffectiveConfigSnapshot>) -> Vec<M
         });
     }
 
-    // 2. Peer labels from engine config and runtime learned fleet labels
     if let Some(engine) = snapshot.and_then(|s| s.engine.as_ref()) {
         for (id, label) in &engine.value.network.peer_labels {
             if !machines.iter().any(|m| &m.id == id) {
@@ -68,7 +65,6 @@ pub fn load_machine_catalog(snapshot: Option<&EffectiveConfigSnapshot>) -> Vec<M
         }
     }
 
-    // 3. Peer records on disk (~/.team-machine/peers/*.json)
     for peer in crate::federation::PeerRecord::load_all().unwrap_or_default() {
         if let Some(existing) = machines.iter_mut().find(|m| m.id == peer.machine_id) {
             if existing.label.is_empty() {
@@ -83,7 +79,6 @@ pub fn load_machine_catalog(snapshot: Option<&EffectiveConfigSnapshot>) -> Vec<M
         }
     }
 
-    // 4. Fallback to running daemon if only local machine is known
     if machines.len() <= 1
         && let Ok(client) = crate::commands::federated::DaemonClient::load_fleet()
         && let Ok(fleet) = crate::commands::list::known_machines(&client)
@@ -106,8 +101,6 @@ pub fn load_machine_catalog(snapshot: Option<&EffectiveConfigSnapshot>) -> Vec<M
     machines
 }
 
-/// Match a machine query (e.g. `128`, `primary-128`, `p1`, `32`, `alpha-32`, `mc-...`)
-/// against the machine catalog.
 pub fn match_machine<'a>(
     query: &str,
     machines: &'a [MachineEntry],
@@ -119,12 +112,10 @@ pub fn match_machine<'a>(
     }
     let ql = q.to_ascii_lowercase();
 
-    // 1. Direct match on machine ID
     if let Some(m) = machines.iter().find(|m| m.id.eq_ignore_ascii_case(q)) {
         return Ok(Some(m));
     }
 
-    // 2. Direct match on label
     if let Some(m) = machines
         .iter()
         .find(|m| m.label.eq_ignore_ascii_case(query))
@@ -132,7 +123,6 @@ pub fn match_machine<'a>(
         return Ok(Some(m));
     }
 
-    // 3. Direct match on hostname
     if let Some(m) = machines
         .iter()
         .find(|m| !m.hostname.is_empty() && m.hostname.eq_ignore_ascii_case(query))
@@ -140,14 +130,12 @@ pub fn match_machine<'a>(
         return Ok(Some(m));
     }
 
-    // 4. Local alias
     if matches!(ql.as_str(), "self" | "local" | "me")
         && let Some(loc) = machines.iter().find(|m| Some(m.id.as_str()) == local_id)
     {
         return Ok(Some(loc));
     }
 
-    // 5. Numeric shorthand (e.g. "128", "64", "32", "24", "16")
     if ql.chars().all(|c| c.is_ascii_digit()) {
         let mut matches: Vec<&MachineEntry> = Vec::new();
         for m in machines {
@@ -173,7 +161,6 @@ pub fn match_machine<'a>(
         }
     }
 
-    // 6. Letter + digits prefix shorthand (e.g. "p128", "p1", "p64", "compute64", "c64", "a32", "a24", "m16")
     let letters: String = ql.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
     let digits: String = ql
         .chars()
@@ -209,7 +196,6 @@ pub fn match_machine<'a>(
         }
     }
 
-    // 7. Substring contains (at least 3 chars)
     if ql.len() >= 3 {
         let mut matches: Vec<&MachineEntry> = Vec::new();
         for m in machines {
@@ -235,15 +221,11 @@ pub fn match_machine<'a>(
     Ok(None)
 }
 
-/// Split a fused token like `128cax`, `128-codex-astra-xhigh`, `128cfh`, `p1cfh`, `128lg`
-/// into `(machine, runner_part)`.
 pub fn split_fused_machine_and_runner<'a>(
     token: &'a str,
     machines: &'a [MachineEntry],
     local_id: Option<&str>,
 ) -> Result<Option<(&'a MachineEntry, &'a str)>> {
-    // 1. Hyphen-separated splits:
-    // e.g. "128-codex-astra-xhigh", "128-cfh", "primary-128-cfh"
     if token.contains('-') {
         for (idx, _) in token.match_indices('-') {
             let prefix = &token[..idx];
@@ -257,8 +239,6 @@ pub fn split_fused_machine_and_runner<'a>(
         }
     }
 
-    // 2. Leading digits:
-    // e.g. "128cax", "128cfh", "128lg"
     let digit_count = token.chars().take_while(|c| c.is_ascii_digit()).count();
     if digit_count > 0 && digit_count < token.len() {
         let prefix = &token[..digit_count];
@@ -268,8 +248,6 @@ pub fn split_fused_machine_and_runner<'a>(
         }
     }
 
-    // 3. Leading letters+digits prefix:
-    // e.g. "p1cfh", "p128cfh", "a32cfh"
     let letter_count = token
         .chars()
         .take_while(|c| c.is_ascii_alphabetic())
@@ -292,12 +270,10 @@ pub fn split_fused_machine_and_runner<'a>(
     Ok(None)
 }
 
-/// Canonical harness runners, launchable even with no configured runner entry.
 pub const CANONICAL_HARNESS_RUNNERS: &[&str] = &[
     "claude", "codex", "grok", "agy", "muse", "opencode", "pi", "shell", "fx",
 ];
 
-/// Returns true if `name` matches a known canonical harness runner.
 pub fn is_canonical_harness_runner(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     CANONICAL_HARNESS_RUNNERS
@@ -402,8 +378,6 @@ impl LaunchSelector {
     }
 }
 
-/// Resolve a runner spec (e.g. `cax`, `cfh`, `codex-astra-xhigh`, `claude-fable-high`, `sol`, `opus`, `sol:medium`, `lg`)
-/// into a runner or group and options.
 pub fn resolve_runner_spec(
     spec: &str,
     snapshot: &EffectiveConfigSnapshot,
@@ -432,7 +406,6 @@ pub fn resolve_runner_spec_lookup(
         bail!("runner spec cannot be empty");
     }
 
-    // Priority 1: Exact runner or canonical harness
     if is_canonical_harness_runner(trimmed) || has_runner(trimmed) {
         return Ok(ParsedRunnerSpec {
             runner: Some(trimmed.to_string()),
@@ -441,7 +414,6 @@ pub fn resolve_runner_spec_lookup(
         });
     }
 
-    // Priority 2: Exact group
     if has_group(trimmed) {
         return Ok(ParsedRunnerSpec {
             runner: None,
@@ -508,7 +480,6 @@ pub fn resolve_runner_spec_lookup(
         }
     }
 
-    // Priority 4: Bare model name (length > 1, e.g. "sol", "opus", "sonnet", "astra", "luna", "flash")
     if !trimmed.contains('-')
         && !trimmed.contains(':')
         && !trimmed.contains('/')
@@ -520,7 +491,6 @@ pub fn resolve_runner_spec_lookup(
         }
     }
 
-    // Priority 5: Delimited shorthand (contains '-', ':', or '/')
     if trimmed.contains('-') || trimmed.contains(':') || trimmed.contains('/') {
         resolve_segmented_shorthand_lookup(trimmed, catalog)
     } else {
@@ -528,7 +498,6 @@ pub fn resolve_runner_spec_lookup(
     }
 }
 
-/// Model names and shorthand derived from configured runner catalogs.
 #[derive(Debug, Clone, Default)]
 pub struct ModelCatalog {
     runners: BTreeMap<String, Vec<CatalogModel>>,
@@ -560,7 +529,6 @@ impl CatalogModel {
         self.names.iter().any(|name| fuzzy_name(token, name))
     }
 
-    /// the id after a provider prefix (`deepseek-v4.1-flash` in `opencode-go/deepseek-v4.1-flash`)
     fn provider_tail(&self) -> &str {
         self.value.rsplit('/').next().unwrap_or(&self.value)
     }
@@ -734,7 +702,6 @@ fn legacy_harness_codes(code: &str) -> Vec<&'static str> {
     }
 }
 
-/// One insertion, deletion, substitution, or adjacent transposition.
 fn edit_within_one(left: &str, right: &str) -> bool {
     let a: Vec<char> = left.chars().collect();
     let b: Vec<char> = right.chars().collect();
@@ -797,7 +764,6 @@ impl ResolvedCombo {
     }
 }
 
-/// Every catalog model of `harnesses` that `token` names, exactly or within one edit.
 fn model_combos(
     catalog: &ModelCatalog,
     runners: &[&str],
@@ -880,7 +846,6 @@ fn harness_default_combo(runner: &str, effort: Option<&'static str>) -> Resolved
     }
 }
 
-/// Compact `[harness][model]` with the runner's default effort. `copus` is claude opus.
 fn harness_model_combos(catalog: &ModelCatalog, spec: &str) -> Vec<ResolvedCombo> {
     let mut matches = Vec::new();
     for (harness_len, _) in spec.char_indices().skip(1) {
@@ -900,7 +865,6 @@ fn resolve_compact_shorthand_lookup(
 
     let mut matches: Vec<ResolvedCombo> = Vec::new();
 
-    // 1. [harness][model][effort], [harness][effort] or [model][effort]
     let effort_suffixes = ["max", "mx", "ultra", "l", "m", "h", "x", "u"];
     for effort_suffix in effort_suffixes {
         let Some(prefix) = spec.strip_suffix(effort_suffix) else {
@@ -921,15 +885,12 @@ fn resolve_compact_shorthand_lookup(
                 ));
             }
         }
-        // "gh" -> grok high on its default model
         for harness in catalog.runner_codes(prefix) {
             matches.push(harness_default_combo(harness, Some(effort)));
         }
-        // "fh" -> fable high, harness inferred from the model
         matches.extend(inferred_model_combos(catalog, prefix, Some(effort), false));
     }
 
-    // 2. [harness][model] on the runner's default effort: "ca", "copus"
     matches.extend(harness_model_combos(catalog, &spec));
 
     let matches = deduplicate_combos(matches);
@@ -988,13 +949,11 @@ fn resolve_segmented_shorthand_lookup(
         [p0, p1] => {
             let harnesses = catalog.runner_codes(p0);
             let effort = parse_effort_code(p1);
-            // harness + model, or harness + effort
             let mut matches = model_combos(catalog, &harnesses, p1, None, false);
             if let Some(effort) = effort {
                 for harness in &harnesses {
                     matches.push(harness_default_combo(harness, Some(effort)));
                 }
-                // model + effort, harness inferred from the model
                 matches.extend(inferred_model_combos(catalog, p0, Some(effort), false));
                 // `copus-md`: the first segment is itself harness+model
                 if matches.is_empty() {
@@ -1023,8 +982,6 @@ fn resolve_segmented_shorthand_lookup(
     }
 }
 
-/// Collapse repeats, and drop a harness-default combo when a named model of
-/// the same harness and effort also matched.
 fn deduplicate_combos(mut matches: Vec<ResolvedCombo>) -> Vec<ResolvedCombo> {
     matches.sort_by(|left, right| {
         (&left.runner, &left.model, left.effort).cmp(&(&right.runner, &right.model, right.effort))
@@ -1094,9 +1051,7 @@ fn machine_query_rank(query: &str, machine: &MachineEntry) -> Option<u8> {
     None
 }
 
-/// Machine name, number, or letter-number shorthand sitting in the middle or
-/// at the end of one launch token. `opus-stowe-64-md` is opus at medium on
-/// stowe-64. A trailing number (`copus64`) is the same shape without hyphens.
+/// a machine name, number or letter-number shorthand in the middle or at the end of one launch token: `opus-stowe-64-md`, or `copus64` without hyphens.
 fn peel_embedded_machine<'a>(
     token: &str,
     machines: &'a [MachineEntry],
@@ -1191,8 +1146,6 @@ fn peel_embedded_machine<'a>(
     Ok(None)
 }
 
-/// Main entrypoint: resolves positional launch tokens (from `args.target`) into
-/// machine, runner, group, options, prompt, and auto-slug.
 pub fn resolve_launch_target(
     tokens: &[String],
     explicit_machine: Option<&str>,
@@ -1218,10 +1171,8 @@ pub fn resolve_launch_target(
     let mut runner_spec: Option<String> = None;
     let mut prompt_tokens: &[String] = &[];
 
-    // Case 1: Runner or group was already explicitly provided via flags (--runner / --group)
     if explicit_selector {
         if explicit_machine.is_none() && !tokens.is_empty() {
-            // First token could be machine positional
             if let Ok(Some(m)) = match_machine(&tokens[0], &machines, local_id.as_deref()) {
                 resolved_machine = Some(m.label.clone());
                 prompt_tokens = &tokens[1..];
@@ -1234,7 +1185,6 @@ pub fn resolve_launch_target(
     } else if !tokens.is_empty() {
         let token0 = &tokens[0];
 
-        // Case 2A: Is token0 an exact runner, canonical harness, or group?
         if is_canonical_harness_runner(token0)
             || snapshot.runners.contains_key(token0)
             || snapshot
@@ -1244,9 +1194,7 @@ pub fn resolve_launch_target(
         {
             runner_spec = Some(token0.clone());
             prompt_tokens = &tokens[1..];
-        }
-        // Case 2B: Does token0 match a standalone machine?
-        else if let Ok(Some(m)) = match_machine(token0, &machines, local_id.as_deref()) {
+        } else if let Ok(Some(m)) = match_machine(token0, &machines, local_id.as_deref()) {
             resolved_machine = Some(m.label.clone());
             if tokens.len() >= 2 {
                 runner_spec = Some(tokens[1].clone());
@@ -1269,15 +1217,12 @@ pub fn resolve_launch_target(
             resolved_machine = Some(m.label.clone());
             runner_spec = Some(rest.to_string());
             prompt_tokens = &tokens[1..];
-        }
-        // Case 2D: token0 is a runner spec for the local machine
-        else {
+        } else {
             runner_spec = Some(token0.clone());
             prompt_tokens = &tokens[1..];
         }
     }
 
-    // If machine resolved matches the local machine, clear it so local launch is used
     let is_local = if let Some(m_label) = &resolved_machine {
         let matches_local_label = local_label
             .as_ref()
@@ -1293,7 +1238,6 @@ pub fn resolve_launch_target(
         resolved_machine = None;
     }
 
-    // Resolve runner spec if present
     let (runner, group, options) = if let Some(spec) = &runner_spec {
         let parsed = resolve_runner_spec(spec, snapshot).map_err(|error| {
             // `sh` is the compact sonnet/high spec, so only the names that
@@ -1311,14 +1255,12 @@ pub fn resolve_launch_target(
         (None, None, BTreeMap::new())
     };
 
-    // Trailing words as prompt
     let prompt = if explicit_prompt.is_none() && !prompt_tokens.is_empty() {
         Some(prompt_tokens.join(" "))
     } else {
         None
     };
 
-    // Auto-slug derived from prompt if slug was not specified
     let slug = if explicit_slug.is_none() {
         if let Some(p) = prompt.as_deref().or(explicit_prompt) {
             crate::title::session_slug_from_prompt_title(p)
@@ -1514,7 +1456,6 @@ mod tests {
                     .label,
                 "primary-64"
             );
-            // "64" alone is ambiguous
             assert!(match_machine("64", &machines, local_id).is_err());
         }
 
@@ -1562,7 +1503,6 @@ mod tests {
 
         {
             let snap = catalog_snapshot();
-            // bare full id, and the same id through the `model:` selector
             let parsed = resolve_runner_spec("muse-spark-1.3", &snap).unwrap();
             assert_spec(&parsed, "muse", Some("muse-spark-1.3"), None);
             let selector: LaunchSelector = "model:muse-spark-1.3".parse().unwrap();
@@ -1570,7 +1510,6 @@ mod tests {
                 selector.resolve(&snap).unwrap(),
                 LaunchChoice::Runner("muse-spark-1.3")
             ));
-            // a provider path is a full model id too
             let parsed = resolve_runner_spec("opencode-go/deepseek-v4.1-flash", &snap).unwrap();
             assert_spec(
                 &parsed,
@@ -1578,7 +1517,6 @@ mod tests {
                 Some("opencode-go/deepseek-v4.1-flash"),
                 None,
             );
-            // a model no runner lists stays unknown
             let selector: LaunchSelector = "model:no-such-model-9.9".parse().unwrap();
             assert!(selector.resolve(&snap).is_err());
         }
@@ -1703,7 +1641,6 @@ mod tests {
         body
     }
 
-    /// the harness runner files as the context repository ships them
     fn catalog_snapshot() -> std::sync::Arc<EffectiveConfigSnapshot> {
         test_snapshot(&[
             (

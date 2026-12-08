@@ -1,8 +1,6 @@
 use super::*;
 
 pub(super) struct TaskLaneObservations {
-    /// a soft read skipped an input it could not read this time, so the
-    /// observation may be missing tasks and must not stand for a clean pass.
     pub(super) read_gap: bool,
     pub(super) cache: BTreeMap<String, TaskRecord>,
     pub(super) records: BTreeMap<String, TaskRecord>,
@@ -74,30 +72,14 @@ pub(super) fn observe_local_lane_with(
     })
 }
 
-/// Install one merge batch while a locked ref must not stall the rest.
-///
-/// A `.lock` file on a task ref fails its transaction deterministically: git
-/// never removes a pre-existing lock, and abandoned locks stay until manual
-/// recovery (see [`crate::task_ref_locks`]). Attempting them anyway would
-/// fail the whole batch and, through the merge's `?`, the entire sync pass —
-/// one stuck ref starving every ref behind it. So refs carrying a lock file
-/// are quarantined for this pass *before* attempting the batch: their caches
-/// stay the durable outbox, the lock is never touched, and the next pass
-/// retries them. A lock raced in between the check and the transaction is
-/// quarantined from the error text instead, and the rest retried. Only lock
-/// conflicts quarantine; timeouts (a wedged disk fails fast) and other
-/// conflicts propagate as before.
-///
-/// Returns the quarantined `"<id> (<holder>)"` entries for the sync log.
+/// a `.lock` file on a task ref fails its transaction deterministically (git never removes one; see [`crate::task_ref_locks`]), and through the merge's `?` would fail the whole sync pass, one stuck ref starving the rest. so refs carrying a lock file are quarantined for this pass before the batch: their caches stay the durable outbox and the next pass retries. a lock raced in between is quarantined from the error text and the rest retried. timeouts and other conflicts still propagate.
+/// returns the quarantined `"<id> (<holder>)"` entries for the sync log.
 pub(super) fn install_merge_batch(
     lane: &GitTaskLane,
     batch: &mut Vec<TaskRecord>,
 ) -> Result<Vec<String>> {
     let mut quarantined = Vec::new();
-    // quarantine up front what certainly cannot install: a present lock file
-    // fails its transaction, and the check is a stat, not a git spawn.
-    // an abandoned lock is recovered under the local-refs lock, which
-    // excludes every live tm writer; a busy lock just quarantines.
+    // a present lock file is a stat, not a git spawn. an abandoned lock is recovered under the local-refs lock, which excludes every live tm writer; a busy lock just quarantines.
     let refs_lock = batch
         .iter()
         .any(|record| merge_lock_path(lane, &record.id).exists())
@@ -146,13 +128,11 @@ pub(super) fn install_merge_batch(
     Ok(quarantined)
 }
 
-/// The lock path a task ref install would need.
 pub(super) fn merge_lock_path(lane: &GitTaskLane, id: &str) -> PathBuf {
     lane.git_dir
         .join(format!("{}{id}.lock", lane.task_prefix()))
 }
 
-/// One sync-log entry for a quarantined ref: the id plus why its lock stays.
 pub(super) fn quarantine_entry(lane: &GitTaskLane, id: &str, lock: &Path) -> String {
     if crate::task_ref_locks::remove_if_abandoned(&lane.git_dir, lock) {
         return format!("{id} (lock written before boot removed; next pass installs it)");
@@ -166,7 +146,6 @@ pub(super) fn quarantine_entry(lane: &GitTaskLane, id: &str, lock: &Path) -> Str
     format!("{id} ({holder})")
 }
 
-/// The batch id a lock path belongs to, when it names one of our task refs.
 pub(super) fn lock_id_in_batch(
     lane: &GitTaskLane,
     batch: &[TaskRecord],
@@ -177,40 +156,21 @@ pub(super) fn lock_id_in_batch(
     })
 }
 
-/// Merge the lane's three sources (cache, local refs, remote-tracking refs),
-/// writing cache files and ref blobs for anything the merge moves. Local git
-/// only — no fetch, no push — returning the ids that changed and want a push.
-///
-/// Locking: ref reads run lock-free, each cache read-modify-write runs under
-/// that task's lock with file IO only, and ref installs serialize separately
-/// as guarded transactions (see [`update_task_storage`]). A record whose ref a
-/// concurrent writer moves between the read and the install fails the
-/// transaction's expected-old and retries on live state; the cache files stay
-/// the durable shared state every pass merges, so races converge instead of
-/// clobbering.
+/// local git only, no fetch or push; returns the ids that changed and want a push. ref reads run lock-free, each cache read-modify-write runs under that task's lock with file io only, and ref installs serialize separately as guarded transactions (see [`update_task_storage`]): a record whose ref moves between read and install fails the expected-old check and retries on live state, so races converge.
 pub(super) fn reconcile_local(dir: &Path, lane: &GitTaskLane) -> Result<Vec<String>> {
     Ok(reconcile_local_scoped(dir, lane, None)?.changed)
 }
 
-/// What one merge pass did, and whether it saw every input it meant to.
 pub(super) struct LaneMerge {
     pub(super) changed: Vec<String>,
-    /// a soft read skipped an input it could not read this time, so tasks may
-    /// be missing from the merge; the caller must not record the pass clean.
     pub(super) read_gap: bool,
-    /// `"<id> (<holder>)"` entries for refs skipped behind a `.lock` file
-    /// this pass. their caches stay the durable outbox and the next pass
-    /// retries them; the caller reports them so the pass stays unclean.
+    /// their caches stay the durable outbox; the caller reports them so the pass stays unclean.
     pub(super) quarantined: Vec<String>,
     pub(super) observed_live: Option<BTreeMap<String, String>>,
     pub(super) untracked: Vec<String>,
 }
 
-/// [`reconcile_local`] over only the tasks in `only` (all when `None`). The
-/// daemon mirror passes the tasks whose inputs moved since its last clean
-/// sync: every other task merged to a fixed point then and its inputs have
-/// the same names, sizes, mtimes and ref object ids, so re-merging 8k tasks
-/// per tick only burned CPU.
+/// the daemon mirror passes only tasks whose inputs moved since its last clean sync; every other task already merged to a fixed point, and re-merging 8k tasks per tick only burned CPU.
 pub(super) fn reconcile_local_scoped(
     dir: &Path,
     lane: &GitTaskLane,
@@ -297,8 +257,7 @@ pub(super) fn reconcile_local_scoped_excluding(
                 .get(&record.id)
                 .is_some_and(|remote| records_converged(remote, record))
     };
-    // durable reads merge overlays and the archive. publication must also
-    // compare the individual refs: an overlay can still trail that join.
+    // durable reads merge overlays and the archive; publication must also compare individual refs, since an overlay can trail that join.
     let targets: Vec<_> = records
         .values()
         .filter(|record| {
@@ -331,8 +290,7 @@ pub(super) fn reconcile_local_scoped_excluding(
     let mut storage_updates = Vec::new();
     let mut quarantined = Vec::new();
     for mut record in records.into_values() {
-        // the shared remote's state (else this lane's ref) is the published
-        // claim; the fold's own pick must not stand in for it.
+        // the shared remote's state (else this lane's ref) is the published claim; the fold's own pick must not stand in for it.
         if let Some(published) = remote_records
             .get(&record.id)
             .or_else(|| local_records.get(&record.id))
@@ -346,15 +304,12 @@ pub(super) fn reconcile_local_scoped_excluding(
             .get(&record.id)
             .is_some_and(|local| records_converged(local, &record));
         let remote_matches = remote_matches_record(&record);
-        // an unchanged record needs no lock or per-task git subprocess.
         if cache_matches && local_matches {
             if !remote_matches {
                 changed.push(record.id.clone());
             }
             continue;
         }
-        // merge the batched live-ref snapshot, then the cache under its task
-        // lock. the final transaction rereads and merges every selected ref.
         let current_local = current_local.get(&record.id);
         if let Some(current) = current_local {
             record = merge_records(record, current.clone());
@@ -362,7 +317,6 @@ pub(super) fn reconcile_local_scoped_excluding(
         {
             let _task_lock = lock_task_file(dir, &record.id)?;
             let path = paths::task_record_path(dir, &record.id)?;
-            // the cloud owns this task now; git neither rewrites nor republishes it.
             if cached_cloud_version(&path)?.is_some() {
                 continue;
             }
@@ -385,9 +339,6 @@ pub(super) fn reconcile_local_scoped_excluding(
                 write_cache_record(dir, &record)?;
             }
         }
-        // publish the ref when the merge moved it. a concurrent writer
-        // moving the ref under us fails the guarded
-        // transaction below, whose retry rebuilds on live state.
         if !local_matches || current_local.is_some_and(|local| !records_converged(local, &record)) {
             storage_updates.push(record.clone());
         }
@@ -395,8 +346,7 @@ pub(super) fn reconcile_local_scoped_excluding(
         if !local_matches || !remote_matches {
             changed.push(record.id.clone());
         }
-        // bound one transaction's size during a large migration. a locked
-        // ref quarantines for this pass instead of failing its whole batch.
+        // bound one transaction's size during a large migration; a locked ref quarantines instead of failing its batch.
         if storage_updates.len() >= 64 {
             quarantined.extend(install_merge_batch(lane, &mut storage_updates)?);
         }
@@ -411,10 +361,7 @@ pub(super) fn reconcile_local_scoped_excluding(
     })
 }
 
-/// Adopt the fetched archive tree into the local one. A compactor may still
-/// be publishing its local tree, so adopting a fetched tree must retain it;
-/// concurrent compactors move the archive ref, so the install is
-/// compare-and-swap on the live old with a bounded rebuild-and-retry.
+/// a compactor may still be publishing its local tree, so adopting a fetched tree must retain it; concurrent compactors move the archive ref, so the install is compare-and-swap with a bounded rebuild-and-retry.
 pub(super) fn join_archive_snapshot(
     lane: &GitTaskLane,
     remote: &str,
@@ -441,8 +388,6 @@ pub(super) fn join_archive_snapshot(
                     .map(|local| (id.clone(), local.clone(), oid.clone()))
             })
             .collect();
-        // a large fetched archive can differ in thousands of records. use the
-        // same bounded object reader and batch hasher as ordinary publication.
         let objects = conflicts
             .iter()
             .flat_map(|(id, local, remote)| {
@@ -495,8 +440,6 @@ pub(super) fn join_archive_snapshot(
             }
             return Ok(());
         }
-        // lost the install to a concurrent compactor: rebuild on the
-        // winner's tree. timeouts already propagated from the reads above.
         if attempt < REF_TRANSACTION_ATTEMPTS {
             ref_transaction_backoff(attempt);
         }
@@ -504,11 +447,7 @@ pub(super) fn join_archive_snapshot(
     bail!("task archive join did not converge");
 }
 
-/// Order-insensitive equality for sync decisions. Union fields append
-/// first-seen-first, so two lanes holding the same SETS can list them in
-/// different ORDERS; treating that as "changed" would rewrite the ref, move
-/// the lane fingerprint, and push on every tick without any content ever
-/// differing. scalar values, `extra`, and effective timestamps compare exactly.
+/// union fields append first-seen-first, so two lanes holding the same sets can list them in different orders; treating that as "changed" would rewrite the ref and push every tick. scalars, `extra` and effective timestamps compare exactly.
 pub(super) fn records_converged(a: &TaskRecord, b: &TaskRecord) -> bool {
     if a == b {
         return true;
@@ -633,8 +572,7 @@ pub(super) const SCALAR_MARKS: [&str; 11] = [
 ];
 
 pub(super) fn normalized_for_compare(mut record: TaskRecord) -> TaskRecord {
-    // unstamped fields already carry the creation clock. materializing that
-    // same clock during a merge must not create a new individual task ref.
+    // unstamped fields already carry the creation clock; materializing it during a merge must not create a new individual task ref.
     for key in SCALAR_MARKS {
         let mark = mark_of(&record, key);
         record.field_marks.entry(key.to_string()).or_insert(mark);
@@ -651,9 +589,7 @@ pub(super) fn normalized_for_compare(mut record: TaskRecord) -> TaskRecord {
     record
 }
 
-/// Field-mark keys for the scalar fields [`merge_records`] resolves per
-/// field. Union fields (sessions, links, extra) carry no marks;
-/// assignees, labels and commits carry per-item tombstone marks instead.
+/// union fields (sessions, links, extra) carry no marks; assignees, labels and commits carry per-item tombstone marks.
 pub(super) const MARK_TITLE: &str = "title";
 pub(super) const MARK_STATUS: &str = "status";
 pub(super) const MARK_BODY: &str = "body";
@@ -665,12 +601,10 @@ pub(crate) const MARK_OWNER_STATUS: &str = "owner_status";
 pub(super) const MARK_CLAIM: &str = "claim";
 pub(super) const MARK_EVIDENCE_SUMMARY: &str = "evidence_summary";
 pub(super) const MARK_RECOVERY_REF: &str = "recovery_ref";
-/// per-assignee marks: assignees union across copies, so a removal is a
-/// stamped tombstone that beats any add made before it.
+/// assignees union across copies, so a removal is a stamped tombstone that beats any earlier add.
 pub(super) const MARK_ASSIGNED: &str = "assigned:";
 pub(super) const MARK_UNASSIGNED: &str = "unassigned:";
 
-/// whether `id`'s latest removal is newer than its latest add.
 pub(super) fn assignee_removed(marks: &BTreeMap<String, u64>, id: &str) -> bool {
     let removed = marks.get(&format!("{MARK_UNASSIGNED}{id}")).copied();
     let added = marks
@@ -680,7 +614,6 @@ pub(super) fn assignee_removed(marks: &BTreeMap<String, u64>, id: &str) -> bool 
     removed.is_some_and(|removed| removed > added)
 }
 
-// label membership uses per-item marks so stale peers cannot restore removals.
 pub(super) const MARK_LABEL_ADDED: &str = "label_added:";
 pub(super) const MARK_LABEL_REMOVED: &str = "label_removed:";
 
@@ -696,7 +629,6 @@ pub(super) fn label_removed(marks: &BTreeMap<String, u64>, label: &str) -> bool 
 pub(super) fn stamp_label(record: &mut TaskRecord, label: &str, removing: bool) {
     let added = format!("{MARK_LABEL_ADDED}{label}");
     let removed = format!("{MARK_LABEL_REMOVED}{label}");
-    // order observed operations even within one millisecond or after clock skew.
     let previous = record
         .field_marks
         .get(&added)
@@ -709,13 +641,10 @@ pub(super) fn stamp_label(record: &mut TaskRecord, label: &str, removing: bool) 
     );
 }
 
-/// per-commit marks: commits union across copies, so removing an erroneous
-/// link is a stamped tombstone that beats any link made before it — the same
-/// shape as the assignee tombstones above.
+/// commits union across copies, so unlinking is a stamped tombstone, like the assignee tombstones.
 pub(super) const MARK_COMMIT_LINKED: &str = "commit_linked:";
 pub(super) const MARK_COMMIT_UNLINKED: &str = "commit_unlinked:";
 
-/// whether `sha`'s latest unlink is newer than its latest link.
 pub(super) fn commit_removed(marks: &BTreeMap<String, u64>, sha: &str) -> bool {
     let removed = marks.get(&format!("{MARK_COMMIT_UNLINKED}{sha}")).copied();
     let added = marks
@@ -726,13 +655,10 @@ pub(super) fn commit_removed(marks: &BTreeMap<String, u64>, sha: &str) -> bool {
 }
 
 pub(super) const MARK_EDITED_BY: &str = "edited_by:";
-/// a write with no session behind it: a person through the daemon, or the
-/// daemon itself.
 pub(crate) const EDITOR_PERSON: &str = "person";
 pub(crate) const EDITOR_TEAM_MACHINE: &str = "team-machine";
 
-/// marks merge by key at their newest stamp, so every machine agrees on the
-/// latest editor without a scalar field to reconcile.
+/// marks merge by key at their newest stamp, so every machine agrees on the latest editor without a scalar field.
 pub(super) fn stamp_editor(record: &mut TaskRecord, editor: Option<&str>) {
     let editor = editor.map(str::to_owned).unwrap_or_else(|| {
         crate::authorization::current_session().unwrap_or_else(|| EDITOR_TEAM_MACHINE.into())
@@ -742,7 +668,6 @@ pub(super) fn stamp_editor(record: &mut TaskRecord, editor: Option<&str>) {
         .insert(format!("{MARK_EDITED_BY}{editor}"), now_ms());
 }
 
-/// Stamp a scalar field's last-writer mark at now.
 pub(super) fn stamp_mark(record: &mut TaskRecord, key: &str) {
     let other = key
         .strip_prefix(MARK_ASSIGNED)
@@ -773,11 +698,7 @@ pub(super) fn stamp_mark(record: &mut TaskRecord, key: &str) {
     record.field_marks.insert(key.to_string(), mark);
 }
 
-/// A field's effective last-writer mark: the recorded stamp, else the
-/// creation time (`claimed_at` for the claim, which is itself a write time).
-/// Records that predate marks therefore read as "every field dates to
-/// creation", so a marked write always beats an unmarked field.
-/// When the `doing` line was last written.
+/// the recorded stamp, else the creation time (`claimed_at` for the claim): records that predate marks read as dating to creation, so a marked write always beats an unmarked field.
 pub(crate) fn active_form_written_at(record: &TaskRecord) -> u64 {
     mark_of(record, MARK_ACTIVE_FORM)
 }
@@ -792,10 +713,7 @@ pub(super) fn mark_of(record: &TaskRecord, key: &str) -> u64 {
     record.created_at
 }
 
-/// Last-writer-wins pick between two values with their effective marks.
-/// Commutative by construction (the tie-break is a total order on the
-/// values), so merges converge no matter which side is `a` or in what order
-/// a lane folds cache, local, and remote copies together.
+/// commutative by construction (the tie-break is a total order on values), so merges converge in any fold order.
 pub(super) fn pick_lww<T: Ord>(a_mark: u64, a_value: T, b_mark: u64, b_value: T) -> (u64, T) {
     match a_mark.cmp(&b_mark) {
         std::cmp::Ordering::Greater => (a_mark, a_value),
@@ -805,26 +723,9 @@ pub(super) fn pick_lww<T: Ord>(a_mark: u64, a_value: T, b_mark: u64, b_value: T)
     }
 }
 
-/// Claim history. Every claim, release, takeover and rollback is a *state*
-/// that names the state it was written on (its predecessor) by content id,
-/// kept as a keyed field mark:
-/// `claim_state:<id>:<mark>:<holder>:<machine>:<claimed_at>:<pred>` -> mark,
-/// with `:` and `%` escaped inside ids, `~` for none, `=` prefixing a value,
-/// and pred `f` (first claim of an unheld base), `l` (a record written
-/// before history existed: ancestry unknown) or `o:<id>`. The id is a digest
-/// of every field including the predecessor's id, so independent releases
-/// that share a mark and carry no holder are still distinct states, and a
-/// successor reaches only the lineage it was written on. A record is the set
-/// of its states, merging is set union, and `claim_current:<id>` names which
-/// state the scalar claim fields currently show. The visible claim is derived
-/// by [`claim_winner`], so no grouping or order of cache, local and remote
-/// folds can drop a candidate. History only grows while a task is open: one
-/// state key of about 150 bytes per transition, plus a single current key
-/// that is rewritten, not retained. Once a task is terminal its claim no
-/// longer resolves anything, so installing a claim set keeps only the
-/// winner and the superseded states are compacted away; a later claim after
-/// a reopen names that winner as its predecessor. Resolving a set costs
-/// O(n log n) in ordered maps.
+/// claim history. every claim, release, takeover and rollback is a state that names the state it was written on (its predecessor) by content id, kept as a field mark:
+/// `claim_state:<id>:<mark>:<holder>:<machine>:<claimed_at>:<pred>` -> mark, with `:` and `%` escaped in ids, `~` for none, `=` prefixing a value, and pred `f` (first claim of an unheld base), `l` (written before history existed: ancestry unknown) or `o:<id>`. the id digests every field including the predecessor's id, so independent releases sharing a mark stay distinct and a successor reaches only the lineage it was written on.
+/// a record is its set of states; merging is set union; `claim_current:<id>` names the state the scalar claim fields show; the visible claim is derived by [`claim_winner`], so no fold order can drop a candidate. history only grows while a task is open (about 150 bytes per transition); once terminal, installing a claim set keeps only the winner, and a later claim after a reopen names it as predecessor.
 pub(super) const MARK_CLAIM_STATE: &str = "claim_state:";
 pub(super) const MARK_CLAIM_CURRENT: &str = "claim_current:";
 
@@ -951,7 +852,6 @@ impl ClaimState {
         (state.id.0 == tokens[0]).then_some(state)
     }
 
-    /// whether the record's scalar claim fields are exactly this state.
     pub(super) fn shown_by(&self, record: &TaskRecord) -> bool {
         self.mark == mark_of(record, MARK_CLAIM)
             && self.holder == record.claimed_by
@@ -959,15 +859,12 @@ impl ClaimState {
             && self.claimed_at == record.claimed_at
     }
 
-    /// sibling order: the earliest competing state first.
     pub(super) fn sibling_key(&self) -> (u64, Option<String>, ClaimId) {
         (self.mark, self.holder.clone(), self.id.clone())
     }
 }
 
-/// whether the record's claim fields describe a claim or release that ever
-/// happened: a holder, or a claim mark written by a claim, release, takeover
-/// or rollback. The merge itself stamps a claim mark only for a claim state.
+/// a holder, or a claim mark written by a claim, release, takeover or rollback; the merge stamps a claim mark only for a claim state.
 pub(super) fn has_claim_history(record: &TaskRecord) -> bool {
     record.claimed_by.is_some()
         || record.field_marks.contains_key(MARK_CLAIM)
@@ -977,10 +874,7 @@ pub(super) fn has_claim_history(record: &TaskRecord) -> bool {
             .any(|key| key.starts_with(MARK_CLAIM_STATE))
 }
 
-/// the recorded state the record's claim fields show: only the stored
-/// current id counts, and only while the scalar mark, holder, machine and
-/// claimed_at all still equal that state's. A scalar that merely equals some
-/// other recorded state proves nothing about ancestry.
+/// only the stored current id counts, and only while the scalar mark, holder, machine and claimed_at all equal that state's; a scalar that merely equals some other state proves nothing about ancestry.
 pub(super) fn recorded_current(record: &TaskRecord) -> Option<ClaimState> {
     record
         .field_marks
@@ -1017,7 +911,6 @@ pub(crate) fn released_claim_of(record: &TaskRecord, session: &str) -> bool {
     false
 }
 
-/// the unknown-ancestry state for the record's scalar claim fields.
 pub(super) fn legacy_state(record: &TaskRecord) -> ClaimState {
     ClaimState::new(
         mark_of(record, MARK_CLAIM),
@@ -1028,11 +921,7 @@ pub(super) fn legacy_state(record: &TaskRecord) -> ClaimState {
     )
 }
 
-/// every claim state a record holds: its recorded states plus, when no
-/// valid current id vouches for the scalar claim fields (a record written
-/// before history existed, or by a binary that does not know it), one
-/// `Legacy` state for them. Legacy ancestry is unknown, so nothing is ever
-/// inferred from the provenance `sessions`, timestamps or scalar equality.
+/// when no valid current id vouches for the scalar fields (a record from before history, or from a binary that does not know it) they become one `Legacy` state; its ancestry is unknown, so nothing is inferred from provenance, timestamps or scalar equality.
 pub(super) fn claim_states(record: &TaskRecord) -> BTreeSet<ClaimState> {
     let mut states: BTreeSet<ClaimState> = record
         .field_marks
@@ -1045,8 +934,6 @@ pub(super) fn claim_states(record: &TaskRecord) -> BTreeSet<ClaimState> {
     states
 }
 
-/// the state the record's scalar claim fields show: the valid recorded
-/// current state, else the record's own Legacy state.
 pub(super) fn shown_claim(record: &TaskRecord) -> Option<ClaimId> {
     if let Some(state) = recorded_current(record) {
         return Some(state.id);
@@ -1054,15 +941,7 @@ pub(super) fn shown_claim(record: &TaskRecord) -> Option<ClaimId> {
     has_claim_history(record).then(|| legacy_state(record).id)
 }
 
-/// The claim a set of states resolves to. Walk from a start state, always
-/// stepping to the earliest child, until a state has none. With `published`
-/// (the state the shared remote currently shows, supplied by the caller that
-/// read it) the walk starts there: only its explicit descendants change a
-/// published owner, never an unrelated lineage or a larger clock. Without
-/// it, the walk starts at the best root: claims before releases of unknown
-/// ancestry, then earliest, so concurrent claims keep the first claimant.
-/// After a common release the first competing claim keeps the task and only
-/// its own descendants advance; a later sibling is a dead branch.
+/// walk from a start state, always to the earliest child. with `published` (the state the shared remote shows) the walk starts there: only its explicit descendants change a published owner, never an unrelated lineage or a larger clock. without it, start at the best root (claims before releases of unknown ancestry, then earliest), so concurrent claims keep the first claimant; after a common release the first competing claim keeps the task and later siblings are dead branches.
 pub(super) fn claim_winner(
     states: &BTreeSet<ClaimState>,
     published: Option<&ClaimId>,
@@ -1101,8 +980,6 @@ pub(super) fn claim_winner(
     Some(current.clone())
 }
 
-/// install a claim set on a record: the recorded states, the scalar claim
-/// fields of the winner, the claim mark naming it and its current id.
 pub(super) fn install_claim(
     record: &mut TaskRecord,
     states: &BTreeSet<ClaimState>,
@@ -1111,13 +988,9 @@ pub(super) fn install_claim(
     record.field_marks.retain(|key, _| {
         !key.starts_with(MARK_CLAIM_STATE) && !key.starts_with(MARK_CLAIM_CURRENT)
     });
-    // a winning Legacy state is the record's own scalar claim fields: it is
-    // rederived from them on every read, so storing it would rewrite records
-    // (and archive trees) whose claim never changed.
+    // a winning Legacy state is rederived on every read; storing it would rewrite records whose claim never changed.
     let derived = winner.filter(|winner| winner.pred == ClaimPred::Legacy);
-    // a terminal task's claim resolves nothing further: keep only the winner
-    // so superseded states compact away on the next write that installs a
-    // claim set (a fold, pin or claim transition).
+    // a terminal task's claim resolves nothing further: keep only the winner so superseded states compact away.
     let compact = record.status.is_terminal();
     for state in states {
         if derived != Some(state) && (!compact || winner == Some(state)) {
@@ -1141,10 +1014,7 @@ pub(super) fn install_claim(
     }
 }
 
-/// Resolve `record`'s claim against the state the shared remote currently
-/// holds (`published`, a record read from the tracking ref or the ref being
-/// replaced). Every path that stores or serves a folded record calls this
-/// after its last fold, so a later fold cannot show another lineage's owner.
+/// every path that stores or serves a folded record calls this after its last fold, so a later fold cannot show another lineage's owner.
 pub(super) fn pin_claim(record: &mut TaskRecord, published: &TaskRecord) {
     let published_states = claim_states(published);
     let Some(shown) = shown_claim(published) else {
@@ -1156,19 +1026,7 @@ pub(super) fn pin_claim(record: &mut TaskRecord, published: &TaskRecord) {
     install_claim(record, &states, winner.as_ref());
 }
 
-/// append one claim state describing the record's new claim fields, naming
-/// the state the record showed. The mark is strictly after every state held,
-/// so back-to-back transitions on one record (release then claim) stay
-/// ordered inside one clock tick.
-/// The dispatch fence. Every claim transition writes a new claim state whose
-/// mark is above every mark before it, linked to the state it replaced, so the
-/// lineage is the task's claim epochs. A session that held an earlier epoch
-/// and was superseded (released, swept, transferred or taken over, and now held
-/// by another session) may not move the task's status or release the newer
-/// claim: a wedged worker whose task was reassigned cannot overwrite its
-/// successor's state. People write as `person` and are never fenced; the
-/// holder's lead (an ancestor session) keeps authority; a session that never
-/// held the task is not a dispatched worker of it and is not fenced either.
+/// the dispatch fence. every claim transition writes a new state whose mark is above all before it, so the lineage is the task's claim epochs. a superseded claimant (released, swept, transferred or taken over, now held by another session) may not move the task's status or release the newer claim, so a wedged worker cannot overwrite its successor. people write as `person` and are never fenced; the holder's lead (an ancestor) keeps authority; a session that never held the task is not fenced.
 pub(super) fn refuse_superseded_claimant(record: &TaskRecord, editor: &str) -> Result<()> {
     if matches!(editor, EDITOR_PERSON | EDITOR_TEAM_MACHINE) {
         return Ok(());
@@ -1242,12 +1100,7 @@ pub(super) fn merge_into(records: &mut BTreeMap<String, TaskRecord>, incoming: T
     }
 }
 
-/// Converge two copies of one task. Scalar fields resolve per field,
-/// last-writer-wins by each field's mark ([`mark_of`]): two machines editing
-/// different fields (a body here, a status there) keep both changes, where
-/// whole-record newest-wins used to drop the older record's half. Collection
-/// fields union; `extra` resolves per key the same LWW way. Commutative, so
-/// every fold order (cache, local ref, remote ref) lands on the same record.
+/// scalar fields resolve per field, last-writer-wins by mark ([`mark_of`]), so two machines editing different fields keep both changes. collections union; `extra` resolves per key. commutative: every fold order lands on the same record.
 pub(super) fn merge_records(mut a: TaskRecord, mut b: TaskRecord) -> TaskRecord {
     let (title_mark, title) = pick_lww(
         mark_of(&a, MARK_TITLE),
@@ -1355,8 +1208,7 @@ pub(super) fn merge_records(mut a: TaskRecord, mut b: TaskRecord) -> TaskRecord 
         }
     }
 
-    // Scope is directory-authoritative (see `scan`); inside one lane these
-    // agree. Newer record wins, ties broken deterministically.
+    // scope is directory-authoritative (see `scan`); newer record wins, ties broken deterministically.
     let scope_from_b = b.updated_at > a.updated_at
         || (b.updated_at == a.updated_at
             && (
@@ -1446,10 +1298,7 @@ pub(super) fn merge_records(mut a: TaskRecord, mut b: TaskRecord) -> TaskRecord 
     merged
 }
 
-/// Union two lists into the same order whichever comes first: the longer
-/// list (else the greater) keeps its order and the other's new items follow.
-/// Merging local-first kept each host's own order, so hosts rewrote a hot
-/// task's equivalent lists back and forth and failed each other's leases.
+/// the longer list (else the greater) keeps its order and the other's new items follow. merging local-first kept each host's own order, so hosts rewrote a hot task's equivalent lists back and forth and failed each other's leases.
 pub(super) fn union_list(a: Vec<String>, b: Vec<String>) -> Vec<String> {
     let (mut base, rest) = if (b.len(), &b) > (a.len(), &a) {
         (b, a)
@@ -1478,7 +1327,6 @@ pub(super) fn write_cache_contents(path: &Path, contents: &str) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
 }
 
-// keep the row version in the same atomic rename as its contents.
 pub(super) const CLOUD_VERSION_HEADER: &str = "# cloud-version: ";
 
 pub(super) fn parse_cloud_version(line: &str) -> Option<u64> {
@@ -1525,9 +1373,7 @@ pub(super) fn cache_cloud_fleet_task(dir: &Path, task: &crate::fleet::FleetTask)
     Ok(existing.is_none_or(|cached| cached < task.version))
 }
 
-/// remove a cloud-cached task file from `dir` when the task moved to another
-/// lane or left the store. never removes an unpublished (unversioned) file,
-/// a file newer than `max_version`, or one modified at or after `before`.
+/// never removes an unpublished (unversioned) file, one newer than `max_version`, or one modified at or after `before`.
 pub(super) fn evict_cloud_cache_record(
     dir: &Path,
     task_id: &str,
@@ -1548,7 +1394,6 @@ pub(super) fn evict_cloud_cache_record(
     if max_version.is_some_and(|max| cached > max) {
         return Ok(false);
     }
-    // unflushed notes live only in this file until the old lane publishes them.
     if !read_cached_record(dir, task_id).is_ok_and(|(record, _)| !notes::has_pending(&record)) {
         return Ok(false);
     }
@@ -1614,7 +1459,6 @@ pub(super) fn hash_task_blobs(lane: &GitTaskLane, records: &[TaskRecord]) -> Res
     if records.is_empty() {
         return Ok(Vec::new());
     }
-    // archive trees use canonical set order so equivalent merges share one oid.
     let stored: Vec<_> = records
         .iter()
         .map(|record| {

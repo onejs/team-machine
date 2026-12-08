@@ -3,6 +3,7 @@ import type { MenuAction } from './menuActions'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import type { ReactNode, RefObject } from 'react'
 import type { VirtualListProps } from 'one'
+import type { Value } from 'one/values'
 import type { LaneSlots } from '~/features/tasks/taskSlots'
 import type { OverviewRowTitle } from './overviewTitlePref'
 import type { PendingReparent } from './mobile/multiSelection'
@@ -20,6 +21,11 @@ export type OverviewGridProps = {
   recentlyClosedCards?: OverviewCardModel[]
   stuckCards?: OverviewCardModel[]
   selectedSessionId?: string
+  // fine-grained one/values signals for live highlight and committed route selection so
+  // scrubbing across rows never re-renders OverviewGrid or its parent sidebar.
+  selection?: Value<string>
+  committedSelection?: Value<string>
+  onScrubActiveChange?: (active: boolean) => void
   // the session the chat pane shows. it differs from the highlighted row only
   // when nothing is selected and the pane shows the configured default chat.
   chatTargetSessionId?: string

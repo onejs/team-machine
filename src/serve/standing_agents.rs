@@ -11,9 +11,8 @@ pub(super) struct DesiredAgentSession {
     pub(super) config_cwd: std::path::PathBuf,
     pub(super) catalog_revision: String,
     pub(super) idle_restart_ms: Option<u64>,
-    /// resolved runner entries for the definition's current runner set, or
-    /// None when that set is unknowable (nothing configured, unknown group,
-    /// unresolvable spec): drift cannot be proven without it.
+    /// None when the set is unknowable (nothing configured, unknown group, unresolvable spec):
+    /// drift cannot be proven.
     pub(super) runners: Option<Vec<crate::launch_shorthand::ParsedRunnerSpec>>,
     pub(super) global_identity: bool,
     pub(super) network_identity: bool,
@@ -30,7 +29,6 @@ pub(super) fn agent_session_key(agent: &str, config_cwd: &std::path::Path) -> St
     format!("{agent}\n{}", config_cwd.to_string_lossy())
 }
 
-// only desired identities can suppress a launch; manual sessions remain unmanaged.
 pub(super) fn satisfied_agent_session_key(
     record: &SessionRecord,
     desired: &std::collections::HashMap<String, DesiredAgentSession>,
@@ -41,8 +39,7 @@ pub(super) fn satisfied_agent_session_key(
         return None;
     }
     if !record.lifecycle_managed {
-        // global machine/network identity is the binding, even if a retained
-        // manual session was launched with a project's config context.
+        // the global machine/network identity is the binding.
         return desired
             .iter()
             .find(|(_, entry)| entry.global_identity && entry.agent == agent)
@@ -65,9 +62,7 @@ pub(super) fn agent_idle_restart_due(
         && now_ms.saturating_sub(record.last_state_change_ms) >= restart_ms
 }
 
-/// A lifecycle-managed standing session at an idle point whose runner left
-/// its definition's current runners restarts onto the new set through the
-/// same turn-end transition as an idle restart. Never fires mid-turn.
+/// restarts through the same turn-end transition as an idle restart; never fires mid-turn.
 pub(super) fn agent_runner_drift_due(
     record: &SessionRecord,
     desired: &DesiredAgentSession,
@@ -78,7 +73,6 @@ pub(super) fn agent_runner_drift_due(
     record.lifecycle_managed
         && matches!(record.state, crate::state::State::Idle)
         && !record.awaiting_answer
-        // a model chosen against this catalog has not drifted.
         && record
             .launch_receipt
             .as_ref()
@@ -89,9 +83,7 @@ pub(super) fn agent_runner_drift_due(
             .any(|spec| runner_spec_matches_record(spec, record))
 }
 
-/// A resolved runner entry matches the live record when both name the same
-/// base runner with the same options. Shared by quota recovery and the
-/// runner-drift scan, so a model change within one harness restarts in both.
+/// shared by quota recovery and the runner-drift scan.
 fn runner_spec_matches_record(
     spec: &crate::launch_shorthand::ParsedRunnerSpec,
     record: &SessionRecord,
@@ -103,10 +95,7 @@ fn runner_spec_matches_record(
             .all(|(key, value)| record.runner_options.get(key) == Some(value))
 }
 
-/// Resolve one agent runner entry to its base runner and options. Records
-/// store the base runner and resolved options, while definitions may name
-/// shorthand recipes, so both the quota-recovery match and the runner-drift
-/// scan resolve through here.
+/// records store the base runner and resolved options, definitions may name shorthand recipes.
 pub(super) fn resolve_agent_runner_candidate(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
     definition: &crate::config_engine::AgentDefinition,
@@ -117,9 +106,8 @@ pub(super) fn resolve_agent_runner_candidate(
     Ok(recipe)
 }
 
-/// The runner entries an agent definition currently resolves to, or None
-/// when that set is unknowable: without a current set runner drift cannot
-/// be proven, and one broken entry must not restart the live session.
+/// without a current set drift cannot be proven, and one broken entry must not restart the live
+/// session.
 pub(super) fn current_runner_specs(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
     definition: &crate::config_engine::AgentDefinition,
@@ -128,8 +116,7 @@ pub(super) fn current_runner_specs(
     let mut specs = Vec::new();
     for candidate in &candidates {
         let recipe = resolve_agent_runner_candidate(snapshot, definition, candidate).ok()?;
-        // a group entry names a pool, not a base runner: it can neither
-        // prove nor disprove drift, so only runner entries count.
+        // a group entry names a pool: it can neither prove nor disprove drift.
         if recipe.runner.is_some() {
             specs.push(recipe);
         }
@@ -149,8 +136,6 @@ fn agent_limit_restart_reason(
     let candidates = snapshot
         .runner_ids_for_agent(definition)
         .map_err(anyhow::Error::msg)?;
-    // keep every matching group member, independent of preference order
-    // and round-robin position.
     let mut current = Vec::new();
     for candidate in candidates {
         let recipe = resolve_agent_runner_candidate(snapshot, definition, &candidate)?;
@@ -161,8 +146,7 @@ fn agent_limit_restart_reason(
     if current.is_empty() {
         return Ok(Some("quota-wedged managed agent runner changed"));
     }
-    // check the account this wrapper actually uses; a healthy alternate can
-    // serve its replacement but cannot clear the existing provider refusal.
+    // a healthy alternate cannot clear the existing provider refusal.
     let account_request = match record
         .launch_account
         .as_ref()
@@ -198,8 +182,6 @@ fn agent_limit_restart_reason(
     if selection.runner.is_some() {
         return Ok(None);
     }
-    // a refusal on the current login must not hold the agent while its own
-    // runner set or fallback group can launch on another account.
     let (tiers, keep) = snapshot
         .tiers_for_agent(definition)
         .map_err(anyhow::Error::msg)?;
@@ -234,14 +216,10 @@ fn agent_limit_restart_reason(
 
 const AGENT_RUNNER_UNAVAILABLE_REASON: &str = "quota-wedged managed agent runner unavailable";
 
-/// The comparable form of an agent's resolved runner set, recorded with a
-/// quota hold so a changed definition lifts it.
 fn runner_set_fingerprint(desired: &DesiredAgentSession) -> String {
     format!("{:?}", desired.runners)
 }
 
-/// Defer a cold launch until the recorded reset if the wedged holder exits.
-/// A served probe elsewhere can clear the refusal before real work succeeds.
 fn hold_agent_for_quota(key: &str, record: &SessionRecord, desired: &DesiredAgentSession) {
     let Some(until_ms) = record
         .provider_limit_wedge
@@ -268,17 +246,11 @@ fn hold_agent_for_quota(key: &str, record: &SessionRecord, desired: &DesiredAgen
 }
 
 const NO_USABLE_ACCOUNT_REASON: &str = "no usable account for any configured runner";
-/// how long a no-usable-account hold defers the next cold-launch check. the
-/// account state that lifts it (an unpause, a sign-in, a quota reset) is
-/// external, so the hold is a recheck timer, not a prediction.
+/// the account state that lifts it is external, so the hold is a recheck timer.
 const NO_USABLE_ACCOUNT_RECHECK_MS: u64 = 5 * 60_000;
 
-/// whether any runner in the agent's set can launch now on an account that
-/// is not paused, signed out or quota-refused. automatic standing launches
-/// gate on this before starting a session: launching onto a paused account
-/// only makes a harness that exits at its auth gate within seconds, and
-/// the reconciler then relaunched it forever. a person's explicit start
-/// never gates on it — that launch keeps the person-launch rule in spawn.
+/// automatic standing launches gate on this: launching onto a paused account only makes a
+/// harness that exits at its auth gate. a person's explicit start never gates on it.
 fn standing_agent_has_usable_runner(
     agent_id: &str,
     config_cwd: &std::path::Path,
@@ -315,8 +287,6 @@ fn standing_agent_has_usable_runner(
     Ok(selection.runner.is_some())
 }
 
-/// record (or refresh) the hold a cold launch defers behind while no
-/// account can serve the agent. `tm profile status` reports it.
 fn hold_agent_without_usable_account(key: &str, agent: &str, runners_fingerprint: String) {
     let hold = crate::agent_quota_hold::QuotaHold {
         agent: agent.to_string(),
@@ -330,10 +300,8 @@ fn hold_agent_without_usable_account(key: &str, agent: &str, runners_fingerprint
     }
 }
 
-/// The agents a peer holds, from the fleet projection and the live mirrors
-/// together. `None` defers every network launch: with the cloud writer on, an
-/// unreadable projection cannot prove a partitioned owner ended. With it off
-/// there is no projection to read, so the mirrors are the whole proof.
+/// `None` defers every network launch: with the cloud writer on, an unreadable projection
+/// cannot prove a partitioned owner ended; with it off the mirrors are the whole proof.
 fn network_owner_proof<E>(
     snapshot: Result<std::collections::HashSet<String>, E>,
     cloud_configured: bool,
@@ -346,8 +314,6 @@ fn network_owner_proof<E>(
     }
 }
 
-/// Preserve the Phase 3 activation contract until Phase 4 replaces it with
-/// the generic durable desired-state controller.
 pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[SessionRecord]) {
     const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
     {
@@ -391,12 +357,9 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             .project_id
         })
         .collect::<std::collections::HashSet<_>>();
-    // network placement runs one instance fleet-wide, on the network host; a
-    // joined participant never launches one.
     let network_host = !state.participant;
-    // mail waiting for a role with no live session is a request to start it,
-    // the same as a messenger message; a stopped role stays stopped and the
-    // stale-mail alert reports it.
+    // mail waiting for a role with no live session is a request to start it; a stopped role stays
+    // stopped.
     let mut demand = state.agent_demand.lock().await.clone();
     demand.extend(standing_waits.into_iter().map(|wait| wait.agent));
 
@@ -416,8 +379,6 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 .context("read standing agent stop decisions")?;
             let global = crate::config_engine::runtime_global_snapshot()?;
             let mut desired = Vec::new();
-            // manual agents start here only when a messenger message requests
-            // them; existing manual sessions are kept until the agent is stopped.
             let mut manual = std::collections::HashSet::new();
             for agent in global.effective_agent_records().filter(|agent| {
                 agent.scope == ConfigScope::Global
@@ -449,8 +410,6 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 match (lifecycle.activation, lifecycle.placement) {
                     (AgentActivation::Manual, placement) => {
                         manual.insert(agent.qualified_id.clone());
-                        // a network agent starts only on the network host, so
-                        // a participant's demand never launches a second one.
                         if placement != Placement::Project
                             && (placement != Placement::Network || network_host)
                             && demand.contains(agent.qualified_id.as_str())
@@ -577,15 +536,9 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             }));
             continue;
         }
-        // one managed session per key: a second live holder makes the slug
-        // ambiguous for `tm show`/`tm send`, and the map would otherwise drop
-        // it silently, so it ran forever. the newer launch keeps the key.
-        // a subordinate helper (`tm run --profile <singleton> --parent-id …`)
-        // shares the singleton's key but is not its owner, so managed and
-        // unmanaged holders never contest each other: the managed session
-        // always keeps the key, and the helper yields it without being
-        // stopped. genuine duplicate managed launches still resolve
-        // newer-wins below.
+        // one managed session per key; the newer launch keeps it. a subordinate helper
+        // (`--parent-id`) shares a singleton's key without owning it, so it yields the key without
+        // being stopped.
         let held = live_by_key.get(&key).copied();
         let surplus = match held {
             Some(held) if held.lifecycle_managed != record.lifecycle_managed => {
@@ -599,11 +552,9 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             Some(held) => Some(held),
             None => None,
         };
-        // a fresh successor shares its predecessor's agent key until the
-        // respawn executor commits the link. stopping the older run as a
-        // "duplicate" here would retire the current agent before custody
-        // moves its children and cascade into work the successor has not
-        // adopted yet. the pair belongs to the executor until it settles.
+        // a fresh successor shares its predecessor's agent key until the respawn executor commits
+        // the
+        // link; stopping the older run as a duplicate would retire the current agent early.
         let succession_in_flight = surplus
             .filter(|surplus| surplus.lifecycle_managed)
             .is_some_and(|surplus| {
@@ -622,8 +573,6 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 })
             });
         if succession_in_flight {
-            // keep the predecessor (the older run still holding custody) as
-            // the key holder while the executor finishes the transition.
             if let Some(predecessor) = surplus {
                 live_by_key.insert(key, predecessor);
             }
@@ -633,12 +582,9 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             let id = surplus.id.clone();
             drop(tokio::task::spawn_blocking(move || {
                 let actor = crate::events::ActionActor::system("agent_reconciler");
-                // the receipt guard above ran before this task was scheduled,
-                // so a respawn of this session may have begun, or begun and
-                // returned with custody unsettled, since. holding its
-                // predecessor lock across a fresh receipt check and the stop
-                // keeps one from starting mid-stop; one running or unsettled
-                // owns the session and the next tick decides again.
+                // a respawn may have begun since the receipt guard ran: hold its predecessor lock
+                // across a fresh
+                // receipt check and the stop; a running or unsettled one owns the session.
                 let stopped = crate::commands::respawn::unless_succession_pending(&id, || {
                     crate::commands::control_verbs::stop_with_actor(
                         &id,
@@ -658,8 +604,6 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             live_by_key.insert(key, record);
         }
     }
-    // a demanded agent is satisfied once it is live; a stopped one (absent
-    // from `manual`) is dropped so its demand cannot outlive the pause.
     state.agent_demand.lock().await.retain(|agent| {
         manual.contains(agent)
             && !live_by_key
@@ -667,10 +611,8 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 .any(|key| key.split_once('\n').is_some_and(|(live, _)| live == agent))
     });
 
-    // read peer owners only when a network identity is missing locally. a
-    // disconnected peer's mirror is dropped with its link, so the fleet
-    // projection and the live mirrors are both consulted: either naming an owner
-    // keeps the host from launching a second one.
+    // read peer owners only when a network identity is missing locally; consult both the fleet
+    // projection and the live mirrors.
     let peer_agents = if desired_by_key
         .iter()
         .any(|(key, desired)| desired.network_identity && !live_by_key.contains_key(key))
@@ -832,9 +774,6 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             }));
             continue;
         }
-        // a cold launch onto a paused, signed-out or quota-refused account
-        // only churns a session that exits within seconds; hold instead
-        // and let the quota-hold recheck timer pace the next look.
         {
             let check_desired = desired.clone();
             let usable = tokio::task::spawn_blocking(move || {

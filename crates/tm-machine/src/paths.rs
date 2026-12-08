@@ -11,22 +11,35 @@ use anyhow::{Context, Result, bail};
 
 static PRIVATE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically replace one owner-only file without ever exposing partial or
-/// group-readable bytes. Credential stores and generated harness homes share
-/// this path so their permission and fsync behavior cannot drift.
+/// atomically replace one owner-only file without exposing partial or group-readable bytes. credential
+/// stores and generated harness homes share this path so permission and fsync behavior cannot drift.
 pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_with_mode(path, bytes, 0o600)
 }
 
-/// Atomically replace `path` with pretty JSON and a trailing newline, owner-only.
+pub fn read_json_opt<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("parse {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+}
+
 pub fn atomic_write_json_private(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     atomic_write_private(path, &bytes)
 }
 
-/// The one temp-file, fsync and rename implementation behind every atomic write.
-/// `mode` applies on unix regardless of the process umask.
+/// the one temp-file, fsync and rename implementation behind every atomic write. `mode` applies on unix
+/// regardless of the process umask.
 pub fn atomic_write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -74,15 +87,9 @@ pub fn atomic_write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()
         .with_context(|| format!("sync {}", parent.display()))
 }
 
-/// Home-directory children macOS gates behind a privacy (TCC) prompt.
-///
-/// Touching *any* path inside one of these makes macOS prompt the user for
-/// access, and a `stat` of a would-be `.git` is enough to do it. The daemon
-/// walks the filesystem on its own schedule, with no user watching, so a scan
-/// that wanders in produces an unexplained "Team Machine would like to access your
-/// Documents folder" dialog on every Mac it runs on. Nothing Team Machine walks of
-/// its own accord may enter these, which is why this list is a policy shared by
-/// every walker rather than a filter each one reinvents.
+/// home-directory children macOS gates behind a privacy (TCC) prompt. touching any path inside one,
+/// even a `stat` of a would-be `.git`, prompts the user, and the daemon walks the filesystem unattended.
+/// nothing Team Machine walks on its own may enter these, so every walker shares this list.
 pub const MACOS_PRIVATE_HOME_DIRS: [&str; 7] = [
     "Desktop",
     "Documents",
@@ -93,10 +100,8 @@ pub const MACOS_PRIVATE_HOME_DIRS: [&str; 7] = [
     "Pictures",
 ];
 
-/// Home directory recorded for the current uid by the operating system.
-///
-/// Spawn policy uses this instead of `HOME` or `TM_HOME` because a child
-/// process can replace either environment variable before invoking `tm`.
+/// home directory recorded for the current uid by the operating system. spawn policy uses this instead
+/// of `HOME` or `TM_HOME`, which a child process can replace before invoking `tm`.
 #[cfg(unix)]
 pub fn login_home_dir() -> Result<PathBuf> {
     use std::ffi::CStr;
@@ -149,8 +154,6 @@ pub fn home_dir() -> Result<PathBuf> {
         return Ok(PathBuf::from(path));
     }
 
-    // a test build never resolves the real state directory: without `TM_HOME`
-    // every test in the process shares one temporary home
     #[cfg(any(test, feature = "test-support"))]
     {
         static TEST_HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
@@ -165,52 +168,16 @@ pub fn home_dir() -> Result<PathBuf> {
     }
 }
 
-pub const LAYOUT_RECEIPT: &str = ".layout-v1.json";
-
-pub const LIVE_LAYOUT_VERSION: &str = "2";
-pub const LIVE_LAYOUT_VERSION_FILE: &str = "runtime/layout-version";
-pub const LIVE_LAYOUT_LOCK: &str = "runtime/layout.lock";
-pub const LIVE_LAYOUT_JOURNAL: &str = "runtime/layout-moves.json";
-
-pub fn lock_home_layout(root: &Path) -> Result<(Option<crate::session_id::FileLock>, bool)> {
-    if organized_home_at(root)? {
-        return Ok((None, true));
-    }
-    let lock = crate::session_id::FileLock::acquire_shared(&root.join(LIVE_LAYOUT_LOCK))?;
-    let organized = organized_home_at(root)?;
-    if !organized && root.join(LIVE_LAYOUT_JOURNAL).try_exists()? {
-        bail!("the Team Machine home migration is incomplete; start the daemon to resume it");
-    }
-    Ok(((!organized).then_some(lock), organized))
-}
-
-pub fn organized_home_at(root: &Path) -> Result<bool> {
-    let path = root.join(LIVE_LAYOUT_VERSION_FILE);
-    match fs::read_to_string(&path) {
-        Ok(version) if version.trim() == LIVE_LAYOUT_VERSION => Ok(true),
-        Ok(version) => bail!(
-            "unsupported Team Machine home layout version {}",
-            version.trim()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
-}
-
-pub fn versioned_home_path(root: &Path, directory: &str, name: &str) -> Result<PathBuf> {
-    Ok(if organized_home_at(root)? {
-        root.join(directory).join(name)
-    } else {
-        root.join(name)
-    })
-}
-
 pub fn daemon_runtime_path_at(root: &Path, name: &str) -> Result<PathBuf> {
-    versioned_home_path(root, "runtime/daemon", name)
+    Ok(root.join("runtime/daemon").join(name))
 }
 
 pub fn daemon_runtime_path(name: &str) -> Result<PathBuf> {
-    daemon_runtime_path_at(&state_dir()?, name)
+    let path = daemon_runtime_path_at(&state_dir()?, name)?;
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    Ok(path)
 }
 
 pub fn config_dir() -> Result<PathBuf> {
@@ -225,9 +192,8 @@ pub fn state_dir() -> Result<PathBuf> {
     home_dir()
 }
 
-/// Canonicalize `path` through its deepest existing ancestor so non-existent
-/// paths under symlinked directories (such as macOS `/tmp` -> `/private/tmp`)
-/// compare consistently.
+/// canonicalize `path` through its deepest existing ancestor so non-existent paths under symlinked
+/// directories (macOS `/tmp` -> `/private/tmp`) compare consistently.
 pub fn canonical_or_ancestor(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
@@ -251,30 +217,21 @@ pub fn canonical_or_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Whether the active state directory is the login user's default
-/// `~/.team-machine` rather than an isolated `TM_HOME` or `HOME`.
 pub fn is_default_state_dir() -> Result<bool> {
     let active = state_dir()?;
     let real = login_home_dir()?.join(".team-machine");
     Ok(canonical_or_ancestor(&active) == canonical_or_ancestor(&real))
 }
 
-/// Bring the state directory into existence. This is the machine's deliberate
-/// bootstrap, and the only thing allowed to create it.
-///
-/// Nothing else may create it, because a state directory that is missing on a
-/// machine which has been running for months is an anomaly, not a first run.
-/// If a stray process recreated a temporarily missing directory, it would mint
-/// a new machine identity and keypair and split durable state.
+/// bring the state directory into existence: the machine's deliberate bootstrap and the only thing
+/// allowed to create it. a state directory missing on a long-running machine is an anomaly, and a stray
+/// process recreating it would mint a new machine identity and keypair and split durable state.
 pub fn create_state_dir() -> Result<()> {
     ensure_state_dir_at(&state_dir()?)
 }
 
-/// The state directory, refusing to continue when it does not exist.
-///
-/// Every path that reads or writes state goes through this, so a directory that
-/// vanishes under a running system stops the process with an explanation
-/// instead of being silently rebuilt around a fresh identity.
+/// the state directory, refusing to continue when it does not exist, so a directory that vanishes under
+/// a running system stops the process instead of being rebuilt around a fresh identity.
 pub fn require_state_dir() -> Result<PathBuf> {
     let path = state_dir()?;
     if path.is_dir() {
@@ -305,11 +262,9 @@ fn ensure_state_dir_at(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The daemon's stdout log. launchd opens this as `StandardOutPath`; it is also
-/// where the tracing subscriber writes. The name is a const because
-/// `daemon::render_plist` builds the same path from an explicit state dir.
+/// the daemon's stdout log: launchd's `StandardOutPath` and where the tracing subscriber writes. a const
+/// because `daemon::render_plist` builds the same path from an explicit state dir.
 pub const DAEMON_OUT_LOG_FILE: &str = "daemon.out.log";
-/// The daemon's stderr log (launchd `StandardErrorPath`).
 pub const DAEMON_ERR_LOG_FILE: &str = "daemon.err.log";
 
 pub const TUNNEL_LOG_FILE: &str = "tunnel.log";
@@ -322,15 +277,12 @@ pub fn daemon_err_log_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("logs").join(DAEMON_ERR_LOG_FILE))
 }
 
-/// Supervisor + cloudflared output for the public tunnel.
 pub fn tunnel_log_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("logs").join(TUNNEL_LOG_FILE))
 }
 
-/// Every append-forever log the daemon owns, in one place so
-/// [`crate::log_rotation`] cannot drift from the writers. All three are opened
-/// `O_APPEND` (launchd for the two daemon logs, `OpenOptions::append` for the
-/// rest), which is what makes copy-truncate rotation safe for them.
+/// every append-forever log the daemon owns, so [`crate::log_rotation`] cannot drift from the writers.
+/// all are opened `O_APPEND`, which makes copy-truncate rotation safe for them.
 pub fn daemon_log_paths() -> Result<Vec<PathBuf>> {
     Ok(vec![
         daemon_out_log_path()?,
@@ -339,19 +291,17 @@ pub fn daemon_log_paths() -> Result<Vec<PathBuf>> {
     ])
 }
 
-/// Set beside a replaced `HOME` (an agy account's profile mirror) so `tm`
-/// run inside that session still reads the owner's paths.
+/// set beside a replaced `HOME` (an agy account's profile mirror) so `tm` run inside that session still
+/// reads the owner's paths.
 pub const OWNER_HOME_ENV: &str = "TM_OWNER_HOME";
 
-/// The home that `~` in Team Machine config means: `HOME`, unless a launcher
-/// replaced it for the harness and kept the owner's in [`OWNER_HOME_ENV`].
+/// the home that `~` in Team Machine config means: `HOME`, unless a launcher replaced it for the harness
+/// and kept the owner's in [`OWNER_HOME_ENV`].
 pub fn owner_home() -> Option<std::ffi::OsString> {
     std::env::var_os(OWNER_HOME_ENV).or_else(|| std::env::var_os("HOME"))
 }
 
-/// Expand a leading `~`/`~/` and any `$HOME` in a config-supplied path to the
-/// owner's home. The shared home-expander for user-facing config values
-/// (e.g. resume matcher env). Leaves the value
+/// expand a leading `~`/`~/` and any `$HOME` in a config-supplied path to the owner's home; the value is
 /// untouched when no home is set or there is nothing to expand.
 pub fn expand_home(value: &str) -> String {
     let Some(home) = owner_home().map(|h| h.to_string_lossy().into_owned()) else {
@@ -378,28 +328,23 @@ pub fn startup_prompt_marker_path(session_id: &str) -> Result<PathBuf> {
     Ok(sessions_dir()?.join(format!("{session_id}.startup-prompt")))
 }
 
-/// briefs outlive their sessions, so they live below `sessions_dir()` rather
-/// than in it: every session listing walks that directory's entries.
+/// briefs outlive their sessions, so they live below `sessions_dir()` rather than in it: every session
+/// listing walks that directory's entries.
 pub fn launch_briefs_dir() -> Result<PathBuf> {
     let dir = sessions_dir()?.join("briefs");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// permanent per-session lock files (see `session::lock_session`) for the same
-/// reason: one per session that ever existed.
 pub fn session_locks_dir() -> Result<PathBuf> {
     let dir = sessions_dir()?.join("locks");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// the assignment a spawn delivered, kept so a fresh `tm session respawn` re-sends it.
 pub fn launch_brief_path(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     let path = launch_briefs_dir()?.join(format!("{session_id}.brief"));
-    // briefs older builds wrote beside the records move on first access, so a
-    // reader never misses one before the daemon sweep runs.
     if !path.exists() {
         let legacy = sessions_dir()?.join(format!("{session_id}.brief"));
         if legacy.exists() {
@@ -409,15 +354,13 @@ pub fn launch_brief_path(session_id: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// the deferred first prompt of an idle start (`tm session respawn --idle`), kept so
-/// the replacement sits with no turn until its first submitted send, which
-/// consumes this file and prepends it exactly once.
+/// the deferred first prompt of an idle start (`tm session respawn --idle`): consumed and prepended
+/// exactly once by the replacement's first submitted send.
 pub fn pending_context_path(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(sessions_dir()?.join(format!("{session_id}.pending-context")))
 }
 
-/// Last standing owner-status digest queued or injected for `session_id`.
 pub fn owner_status_digest_path(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(sessions_dir()?.join(format!("{session_id}.owner-status-digest")))
@@ -466,9 +409,8 @@ pub fn scope_artifact_manifests_dir(scope: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Where `handoff --full` parks a source session's complete denoised
-/// transcript. The recipient reads the file instead of having the whole
-/// history inlined into its first prompt.
+/// where `handoff --full` parks a source session's complete denoised transcript, so the recipient reads
+/// the file instead of having the history inlined into its first prompt.
 pub fn scope_handoffs_dir(scope: &str) -> Result<PathBuf> {
     let dir = scope_artifacts_dir(scope)?.join("handoffs");
     ensure_dir(&dir)?;
@@ -486,9 +428,8 @@ pub fn artifact_manifest_path(scope: &str, session_id: &str) -> Result<PathBuf> 
     Ok(scope_artifact_manifests_dir(scope)?.join(format!("{session_id}.json")))
 }
 
-/// the one-way sync narrowing a lead applies to a session after launch. it
-/// lives beside the manifests, not inside one, so manifest rewrites by the
-/// running wrapper can never drop it.
+/// the one-way sync narrowing a lead applies to a session after launch. it lives beside the manifests,
+/// not inside one, so manifest rewrites by the running wrapper can never drop it.
 pub fn artifact_sync_narrowing_path(scope: &str, session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(scope_artifacts_dir(scope)?
@@ -503,8 +444,6 @@ pub fn raw_session_dir(scope: &str, session_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Directory holding a scope's M3 checkpoint records
-/// (`scopes/<scope>/checkpoints/<id>/`).
 pub fn checkpoint_dir(scope: &str, checkpoint_id: &str) -> Result<PathBuf> {
     validate_checkpoint_id(checkpoint_id)?;
     let dir = scope_dir(scope)?.join("checkpoints").join(checkpoint_id);
@@ -512,7 +451,6 @@ pub fn checkpoint_dir(scope: &str, checkpoint_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Root of a scope's checkpoints (for listing).
 pub fn checkpoints_root(scope: &str) -> Result<PathBuf> {
     Ok(scope_dir(scope)?.join("checkpoints"))
 }
@@ -522,9 +460,8 @@ pub fn record_path(session_id: &str) -> Result<PathBuf> {
     Ok(sessions_dir()?.join(format!("{session_id}.json")))
 }
 
-/// Filename (within `sessions_dir()`) of a session's control socket. The one
-/// place that owns the `<id>.sock` naming — the orphan-socket reaper derives
-/// keep-names from this too, so they can never drift.
+/// filename (within `sessions_dir()`) of a session's control socket: the one owner of the `<id>.sock`
+/// naming, so the orphan-socket reaper's keep-names cannot drift.
 pub fn socket_file_name(session_id: &str) -> String {
     format!("{session_id}.sock")
 }
@@ -568,7 +505,6 @@ fn session_socket_path(name: String) -> Result<PathBuf> {
             "socket alias directory {} is not private",
             parent.display()
         );
-        // keep the sockets beside their records so the reaper sees the same entries.
         let target = std::path::absolute(dir)?;
         if let Err(error) = std::os::unix::fs::symlink(&target, alias)
             && (error.kind() != std::io::ErrorKind::AlreadyExists
@@ -580,33 +516,28 @@ fn session_socket_path(name: String) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Per-session "exposed sites" registry. A session that opts in to publishing a
-/// dev server (`tm share <port>`) writes one file here holding the sites
-/// it exposed; the daemon reads them for `/api/sites` (`src/sites.rs`).
-/// Deliberately its own dir (not `sessions_dir()`, which is scanned for session
-/// records).
+/// per-session registry of sites exposed by `tm share <port>`, read by the daemon for `/api/sites`.
+/// its own dir, not `sessions_dir()`, which is scanned for session records.
 pub fn sites_dir() -> Result<PathBuf> {
-    let dir = versioned_home_path(&state_dir()?, "state", "sites")?;
+    let dir = state_dir()?.join("state/sites");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// Per-session explicit share registry. `tm share <url|file|folder>`
-/// writes one retained file here for the owning session. File and folder
-/// deliveries remain available for 30 days from the owning session's recorded
-/// exit; URL shares track the live session that owns them.
+/// per-session explicit share registry: one retained file per `tm share <url
+/// file
+/// folder>`. file and
+/// folder deliveries stay available for 30 days from the owning session's recorded exit; URL shares
+/// track the live session that owns them.
 pub fn shares_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("shares");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// Captured bytes for file shares, one directory per share id holding the
-/// file under its original name. `tm share <file>` copies the file here so the
-/// share stops depending on a path the agent that made it is free to delete —
-/// most shares point into a scratch or `test-results` directory that is wiped
-/// on the next run. Folder shares are not captured: browsing one is a read of
-/// a live tree, not of an artifact.
+/// captured bytes for file shares, one directory per share id holding the file under its original
+/// name, so the share stops depending on a path the agent is free to delete (scratch or `test-results`
+/// directories get wiped). folder shares are not captured: browsing one reads a live tree.
 pub fn share_blob_dir(share_id: &str) -> Result<PathBuf> {
     validate_path_id("share id", share_id)?;
     Ok(share_blobs_dir()?.join(share_id))
@@ -618,33 +549,28 @@ pub fn share_blobs_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Finder-facing folder of explicit shares. `tm share open` with no id
-/// rebuilds this from local captured blobs and URL weblocs, then opens it.
-/// File bodies are not copied here: local files are linked, remote bodies
-/// stay on the originating machine until `tm share open <id>`.
+/// finder-facing folder of explicit shares, rebuilt by `tm share open` from local captured blobs and URL
+/// weblocs. file bodies are not copied: local files are linked, remote bodies stay on the originating
+/// machine until `tm share open <id>`.
 pub fn share_library_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("library");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// Project-scoped task directory outside Git. Older Git boards may have
-/// pre-migration records here.
 pub fn tasks_dir(project_root: &Path) -> PathBuf {
     project_root.join(".team-machine").join("tasks")
 }
 
-/// Optional global task lane (`~/.team-machine/tasks/`) for personal cross-project
-/// todos with no repo of their own. REST-created tasks with no project land
-/// here, and the daemon scans it alongside every known project's task dir.
+/// optional global task lane (`~/.team-machine/tasks/`) for cross-project todos with no repo. REST-created
+/// tasks with no project land here, and the daemon scans it beside every project's task dir.
 pub fn global_tasks_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("tasks");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// Path of a single task's markdown file inside `dir` (a project or the global
-/// task dir). Validates the id as a safe path component first (no traversal).
+/// path of a single task's markdown file inside `dir`; validates the id as a safe path component.
 pub fn task_record_path(dir: &Path, task_id: &str) -> Result<PathBuf> {
     validate_task_id(task_id)?;
     Ok(dir.join(format!("{task_id}.md")))
@@ -664,11 +590,9 @@ pub fn share_record_path(session_id: &str) -> Result<PathBuf> {
     Ok(shares_dir()?.join(format!("{session_id}.json")))
 }
 
-/// Scratch directory for the native activity transports' per-session
-/// *regular* files (`plans/r3-api-spike.md` §5). Deliberately *not*
-/// `sessions_dir()` — that directory is scanned for `*.json` session
-/// records, so a transport's `*.json` settings file there would be
-/// misread as a session. Unix sockets live beside the session records.
+/// scratch directory for the native activity transports' per-session regular files. not
+/// `sessions_dir()`, which is scanned for `*.json` session records: a transport's settings file there
+/// would be misread as a session. unix sockets live beside the session records.
 pub fn transport_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("transport");
     ensure_dir(&dir)?;
@@ -687,7 +611,6 @@ pub fn app_feedback_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// JSONL for diagnostics uploaded by a paired phone (`POST /api/device-logs`).
 pub fn device_log_path(device: &str) -> Result<PathBuf> {
     validate_path_id("device id", device)?;
     let dir = state_dir()?.join("logs/device-logs");
@@ -731,11 +654,9 @@ fn sidecar_home_name(cli: &str) -> String {
     }
 }
 
-/// A short, stable hex token derived from a session id — used for unix
-/// socket filenames so the full `sockaddr_un` path stays well under the
-/// ~104-byte `SUN_LEN` limit even under deep temp-dir HOMEs. FNV-1a is
-/// enough: the space is per-machine and per-session, collisions would
-/// need two live sessions hashing equal, which is astronomically rare.
+/// a short, stable hex token derived from a session id, for unix socket filenames so the full
+/// `sockaddr_un` path stays under the ~104-byte `SUN_LEN` limit even under deep temp-dir HOMEs. FNV-1a
+/// suffices: collisions need two live sessions hashing equal.
 fn short_token(session_id: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in session_id.bytes() {
@@ -745,9 +666,8 @@ fn short_token(session_id: &str) -> String {
     format!("{:08x}", (hash ^ (hash >> 32)) as u32)
 }
 
-/// Filename (within `sessions_dir()`) of a session's hook socket. As with
-/// [`socket_file_name`], the single owner of the `<short_token>.hk.sock`
-/// naming so the orphan-socket reaper's keep-names stay in lockstep.
+/// filename (within `sessions_dir()`) of a session's hook socket; like [`socket_file_name`], the single
+/// owner of the naming so the orphan-socket reaper's keep-names stay in lockstep.
 pub fn hook_socket_file_name(session_id: &str) -> String {
     format!("{}.hk.sock", short_token(session_id))
 }
@@ -756,55 +676,44 @@ pub fn hook_socket_path(session_id: &str) -> Result<PathBuf> {
     session_socket_path(hook_socket_file_name(session_id))
 }
 
-/// Per-session `--settings` JSON registering the claude hook shim. A
-/// regular file (claude reads it off disk) — kept in `transport_dir()`.
+/// per-session `--settings` JSON registering the claude hook shim, a regular file kept in `transport_dir()`.
 pub fn hook_settings_path(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(transport_dir()?.join(format!("{session_id}.claude-hooks.json")))
 }
 
-/// Per-session socket for the Codex TUI ↔ app-server relay.
-/// Live deltas flow through the relay while durable activity is observed by
-/// tailing the Codex session JSONL.
+/// per-session socket for the Codex TUI ↔ app-server relay: live deltas flow through it while durable
+/// activity is observed by tailing the Codex session JSONL.
 pub fn codex_relay_socket_path(session_id: &str) -> Result<PathBuf> {
     session_socket_path(format!("{}.cx.sock", short_token(session_id)))
 }
 
-/// Per-session grok policy-guard plugin directory named in the ACP
-/// `session/new` (and `session/resume`) `_meta.pluginDirs`. Grok discovers
-/// the `hooks/hooks.json` inside from the standard plugin layout; the
-/// directory is removed when the session ends.
+/// per-session grok policy-guard plugin directory named in the ACP `session/new` (and `session/resume`)
+/// `_meta.pluginDirs`. grok discovers `hooks/hooks.json` inside; removed when the session ends.
 pub fn grok_guard_plugin_dir(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(transport_dir()?.join(format!("{session_id}.grok-guard")))
 }
 
-/// Per-session OpenCode plugin directory injected through
-/// `OPENCODE_CONFIG_CONTENT`. v2 only loads a configured plugin path when it
-/// is a directory, so the module lives at `index.mjs` inside; it appends
-/// native hook rows to the matching capture JSONL below.
+/// per-session OpenCode plugin directory injected through `OPENCODE_CONFIG_CONTENT`. v2 only loads a
+/// configured plugin path that is a directory, so the module lives at `index.mjs` inside.
 pub fn opencode_capture_plugin_dir(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(transport_dir()?.join(format!("{session_id}.opencode-plugin")))
 }
 
-/// Per-session OpenCode native hook JSONL written by the injected plugin
-/// and tailed by `OpenCodeTransport`.
 pub fn opencode_capture_path(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(transport_dir()?.join(format!("{session_id}.opencode-capture.jsonl")))
 }
 
-/// Per-session OpenCode data root (`XDG_DATA_HOME`) holding snapshots, shell
-/// output, logs and the session's auth copy. The transport removes this
-/// directory at exit. The database lives with the scoped session's raw data.
+/// per-session OpenCode data root (`XDG_DATA_HOME`) holding snapshots, shell output, logs and the
+/// session's auth copy; the transport removes it at exit.
 pub fn opencode_data_dir(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(transport_dir()?.join(format!("{session_id}.opencode-data")))
 }
 
-/// Per-session Muse config directory injected through `XDG_CONFIG_HOME`
-/// to register the pre-tool policy hook in `muse/settings.json`.
 pub fn muse_session_config_dir(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(transport_dir()?.join(format!("{session_id}.muse-config")))
@@ -817,7 +726,6 @@ pub struct SessionRecordPaths {
     pub summary: PathBuf,
 }
 
-/// resolve stored record paths without creating or statting their directories.
 pub fn session_record_paths(scope: &str, session_id: &str) -> Result<SessionRecordPaths> {
     validate_scope_component(scope)?;
     validate_session_id(session_id)?;
@@ -849,16 +757,13 @@ pub fn artifact_sync_log_path(scope: &str, session_id: &str) -> Result<PathBuf> 
     Ok(scope_logs_dir(scope)?.join(format!("{session_id}.artifact-sync.log")))
 }
 
-/// Per-session draft text while the assistant is generating. The daemon tails
-/// this temporary log to emit live assistant frames.
 pub fn streaming_text_path(scope: &str, session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(scope_logs_dir(scope)?.join(format!("{session_id}.stream.jsonl")))
 }
 
-/// per-session stderr from the codex backend that team machine owns behind
-/// the remote tui. the tui does not render backend startup failures, so this
-/// is the durable diagnostic source for a launch that never becomes ready.
+/// per-session stderr from the codex backend behind the remote tui. the tui does not render backend
+/// startup failures, so this is the durable diagnostic for a launch that never becomes ready.
 pub fn codex_app_server_log_path(scope: &str, session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(scope_logs_dir(scope)?.join(format!("{session_id}.codex-app-server.log")))
@@ -876,46 +781,37 @@ pub fn archived_record_path(scope: &str, session_id: &str) -> Result<PathBuf> {
 }
 
 pub fn latest_pointer_path() -> Result<PathBuf> {
-    versioned_home_path(&state_dir()?, "state/sessions", "latest")
+    Ok(state_dir()?.join("state/sessions/latest"))
 }
 
-/// Where `tm serve` advertises its bound address + auth token so
-/// local clients (`tm run`, `tm list`, future tooling) can
-/// find a running daemon.
+/// where `tm serve` advertises its bound address and auth token so local clients can find a running daemon.
 pub fn serve_info_path() -> Result<PathBuf> {
     daemon_runtime_path("serve.info")
 }
 
-/// The daemon's bearer token, user-only. Kept off the serve argv, where any
-/// local process can read it, and outliving serve.info, which a stopped daemon
-/// removes.
+/// the daemon's bearer token, user-only: kept off the serve argv, where any local process can read it,
+/// and outliving serve.info, which a stopped daemon removes.
 pub fn serve_token_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("serve-token"))
 }
 
-/// Where the local daemon publishes its cached placement and machine load snapshot
-/// for the policy hook to read fast without network round trips.
 pub fn placement_cache_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("placement_cache.json"))
 }
 
-/// Durable refusal counter for heavy commands.
 pub fn heavy_refusals_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("heavy_refusals.count"))
 }
 
-/// Append-only log of heavy command overrides used by humans.
 pub fn heavy_overrides_log_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("heavy_overrides.log"))
 }
 
-/// Check if a PID is alive on unix.
 pub fn pid_is_alive(pid: u32) -> bool {
     let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
     ret == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Check if the local daemon is alive and reachable via serve.info without network I/O.
 pub fn is_daemon_alive() -> bool {
     let Ok(info_path) = serve_info_path() else {
         return false;
@@ -932,7 +828,6 @@ pub fn is_daemon_alive() -> bool {
     pid_is_alive(pid as u32)
 }
 
-/// Increment the heavy command refusal counter.
 pub fn record_heavy_refusal() {
     let Ok(path) = heavy_refusals_path() else {
         return;
@@ -944,7 +839,6 @@ pub fn record_heavy_refusal() {
     let _ = std::fs::write(&path, (count + 1).to_string());
 }
 
-/// Read current heavy command refusal count.
 pub fn read_heavy_refusals() -> u64 {
     let Ok(path) = heavy_refusals_path() else {
         return 0;
@@ -955,7 +849,6 @@ pub fn read_heavy_refusals() -> u64 {
         .unwrap_or(0)
 }
 
-/// Append an override record to the heavy command override log.
 pub fn log_heavy_override(command: &str, cwd: Option<&str>) {
     let Ok(path) = heavy_overrides_log_path() else {
         return;
@@ -977,30 +870,30 @@ pub fn log_heavy_override(command: &str, cwd: Option<&str>) {
     }
 }
 
-/// Where a booting `tm serve` publishes its phase and step counter
-/// (`src/startup_progress.rs`). It exists before the listener does, so a
-/// deployment can tell a slow rehydration from a wedged boot without guessing
-/// at how long this machine's history should take to rebuild.
+/// where a booting `tm serve` publishes its phase and step counter (`src/startup_progress.rs`). it exists
+/// before the listener does, so a deployment can tell a slow rehydration from a wedged boot.
 pub fn startup_progress_path() -> Result<PathBuf> {
     daemon_runtime_path("startup.progress")
 }
 
-/// Where a gracefully stopping `tm serve` leaves the ids it still lists as
-/// live, so the next boot can tell a session that died while the daemon was
-/// down from one that was already gone. Best-effort and read-only for every
-/// other process; a crash leaves no snapshot, which reads as no claim.
+/// where a gracefully stopping `tm serve` leaves the ids it still lists as live, so the next boot can tell
+/// a session that died while the daemon was down from one already gone. a crash leaves no snapshot,
+/// which reads as no claim.
 pub fn shutdown_snapshot_path() -> Result<PathBuf> {
-    versioned_home_path(&state_dir()?, "state/sessions", "shutdown-live.json")
+    Ok(state_dir()?.join("state/sessions/shutdown-live.json"))
 }
 
-/// This machine's stable identity (`src/machine.rs`). Holds the
-/// `machine_id`, label, and the ed25519 keypair — written mode 0600.
+pub fn reboot_shutdown_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("state/sessions/reboot-shutdown.json"))
+}
+
+/// this machine's stable identity (`src/machine.rs`): `machine_id`, label and the ed25519 keypair, mode 0600.
 pub fn machine_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("machine.json"))
 }
 
-/// durable per-machine session sequence. The counter is advanced before an
-/// id is returned so a crash may leave a gap but can never reuse an id.
+/// durable per-machine session sequence, advanced before an id is returned so a crash may leave a gap
+/// but never reuses an id.
 pub fn session_sequence_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("session-sequence.json"))
 }
@@ -1009,8 +902,8 @@ pub fn session_sequence_lock_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("session-sequence.lock"))
 }
 
-/// volatile cursor over an id range the durable sequence already covers. Only
-/// meaningful within one OS boot; see `session_id::Lease`.
+/// volatile cursor over an id range the durable sequence already covers; meaningful within one OS
+/// boot only (see `session_id::Lease`).
 pub fn session_lease_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("session-lease.json"))
 }
@@ -1019,9 +912,8 @@ pub fn session_lease_lock_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("session-lease.lock"))
 }
 
-/// coordinator-owned machine-prefix assignments. Entries are never removed,
-/// including after a peer is revoked, because reusing a prefix would make its
-/// historical session ids ambiguous.
+/// coordinator-owned machine-prefix assignments. entries are never removed, even after a peer is
+/// revoked: reusing a prefix would make its historical session ids ambiguous.
 pub fn session_prefixes_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("session-prefixes.json"))
 }
@@ -1030,51 +922,41 @@ pub fn session_prefixes_lock_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("session-prefixes.lock"))
 }
 
-// --- federation (plans/remote.md §7) ---------------------------------------
-
-/// The network this machine joined as a participant. Holds the coordinator
-/// URL, shared network id, and this machine's bearer `machine_token`.
-/// Absent unless this machine is a participant. Written mode 0600 — the
-/// bearer must never leak via group/other read.
+/// the network this machine joined as a participant: coordinator URL, shared network id and the bearer
+/// `machine_token`. absent unless a participant. mode 0600, the bearer must never leak.
 pub fn network_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("network.json"))
 }
 
-/// Directory of per-peer records on a coordinator. One `<machine-id>.json`
-/// (label, pubkey, token-hash) + `<machine-id>.cursor.json` (last-seq seen
-/// per session) per paired peer.
+/// directory of per-peer records on a coordinator: `<machine-id>.json` (label, pubkey, token-hash) and
+/// `<machine-id>.cursor.json` (last-seq seen per session).
 pub fn peers_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("peers");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// Sibling identity snapshot pushed by the coordinator. Separate from
-/// `peers/` so a participant never treats a sibling as a paired peer.
+/// sibling identity snapshot pushed by the coordinator, separate from `peers/` so a participant never
+/// treats a sibling as a paired peer.
 pub fn direct_peers_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("direct-peers.json"))
 }
 
-/// Machines whose direct terminal upgrade returned 401 at a given snapshot
-/// generation. The next generation clears it.
 pub fn direct_peer_skip_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("direct-peer-skip.json"))
 }
 
-/// A coordinator-side peer record (`peers/<machine-id>.json`).
 pub fn peer_record_path(machine_id: &str) -> Result<PathBuf> {
     validate_machine_id(machine_id)?;
     Ok(peers_dir()?.join(format!("{machine_id}.json")))
 }
 
-/// A coordinator-side per-peer resume cursor (`peers/<machine-id>.cursor.json`).
 pub fn peer_cursor_path(machine_id: &str) -> Result<PathBuf> {
     validate_machine_id(machine_id)?;
     Ok(peers_dir()?.join(format!("{machine_id}.cursor.json")))
 }
 
-/// A coordinator-side snapshot of a peer's last-known explicit shares
-/// (`peers/<machine-id>.shares.json`). The link flaps; the list must not.
+/// a coordinator-side snapshot of a peer's last-known explicit shares: the link flaps, the list must not.
 pub fn peer_shares_path(machine_id: &str) -> Result<PathBuf> {
     validate_machine_id(machine_id)?;
     Ok(peers_dir()?.join(format!("{machine_id}.shares.json")))
@@ -1127,15 +1009,12 @@ fn validate_path_component(kind: &str, value: &str, allow_dot: bool) -> Result<(
     Ok(())
 }
 
-/// Participant-side federation state directory.
 pub fn federation_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("federation");
     ensure_dir(&dir)?;
     Ok(dir)
 }
 
-/// participant-side offline event queue (`federation/queue/`). each unsent
-/// event lands as `<session-id>-<seq>.json` while the coordinator is unreachable.
 pub fn federation_queue_dir() -> Result<PathBuf> {
     let dir = federation_dir()?.join("queue");
     ensure_dir(&dir)?;
@@ -1143,16 +1022,14 @@ pub fn federation_queue_dir() -> Result<PathBuf> {
 }
 
 pub fn write_latest_pointer(session_id: &str) -> Result<()> {
-    let root = require_state_dir()?;
-    let _layout = lock_home_layout(&root)?;
+    require_state_dir()?;
     let path = latest_pointer_path()?;
     atomic_write_private(&path, session_id.as_bytes())?;
     Ok(())
 }
 
 pub fn read_latest_pointer() -> Result<Option<String>> {
-    let root = require_state_dir()?;
-    let _layout = lock_home_layout(&root)?;
+    require_state_dir()?;
     let path = latest_pointer_path()?;
     match fs::read_to_string(&path) {
         Ok(text) => {
@@ -1168,14 +1045,9 @@ pub fn read_latest_pointer() -> Result<Option<String>> {
     }
 }
 
-/// Create a directory inside the state directory. Every caller is a subtree of
-/// it, so the state directory itself must already be there: `create_dir_all`
-/// would otherwise rebuild a moved-away state directory from underneath, which
-/// is how a machine ends up with a second identity.
+/// create a directory inside the state directory. the state directory itself must already exist:
+/// `create_dir_all` would rebuild a moved-away one from underneath, giving the machine a second identity.
 fn ensure_dir(path: &Path) -> Result<()> {
-    // path getters run on every record read, and the directory almost always
-    // exists: a stat answers that with a shared lookup, where mkdir takes the
-    // parent's exclusive lock just to fail with EEXIST
     if path.is_dir() {
         return Ok(());
     }
@@ -1184,11 +1056,9 @@ fn ensure_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// locate a directory living in the checkout the running binary sits in
-/// (e.g. `gui/`, `web/`), resolved at runtime by walking up from the
-/// canonicalized binary path (`.deploy/tm` → repo root). a
-/// compile-time `env!("CARGO_MANIFEST_DIR")` goes stale when the release is
-/// cut from a throwaway worktree, breaking every launcher that embedded it.
+/// locate a directory (e.g. `gui/`, `web/`) in the checkout the running binary sits in, by walking up
+/// from the canonicalized binary path (`.deploy/tm` → repo root). compile-time `CARGO_MANIFEST_DIR` goes
+/// stale when the release is cut from a throwaway worktree.
 pub fn repo_dir(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     repo_dir_from(&exe, name)
@@ -1201,26 +1071,17 @@ fn repo_dir_from(exe: &Path, name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_dir())
 }
 
-/// Checkout-relative home of the *installed* binary. Deliberately NOT under
-/// `target/`: cargo owns `target/` and rewrites `target/release/tm` on any
-/// release build, so while the daemon, the tunnel proxy, every agent's CLI, and
-/// the generated shell wrappers all resolved to that one file, a routine
-/// `cargo build --release` in this checkout overwrote the live daemon in place.
-/// A dirty build then refuses to serve (`serve::require_serve_build`), so the
-/// next restart took the whole coordination system down.
-/// `scripts/deploy-daemon.sh` promotes into this directory; keep that script's
+/// checkout-relative home of the installed binary, deliberately not under `target/`: cargo rewrites
+/// `target/release/tm` on any release build, which overwrote the live daemon in place and made the next
+/// restart refuse a dirty build. `scripts/deploy-daemon.sh` promotes into this directory; keep its
 /// `install_root` in step with this constant.
 pub const INSTALL_DIR_NAME: &str = ".deploy";
 pub const BINARY_NAME: &str = "tm";
 
-/// The path a long-lived process should exec to start another copy of itself.
-///
-/// `current_exe()` reads `/proc/self/exe` on Linux, and a deploy promotes by
-/// renaming the new build over `.deploy/tm`, so a daemon still running the old
-/// inode reads back `.../tm (deleted)`: a path that does not exist, which made
-/// every launch in the promotion window fail with ENOENT. Strip the suffix so
-/// the spawn resolves the freshly promoted binary at the same path, as it
-/// already does on macOS where the kernel reports the plain path.
+/// the path a long-lived process should exec to start another copy of itself. on Linux `current_exe()`
+/// reads `/proc/self/exe`, and a deploy renames the new build over `.deploy/tm`, so a daemon on the old
+/// inode reads back `.../tm (deleted)`, which does not exist. strip the suffix so the spawn resolves the
+/// promoted binary at the same path.
 pub fn running_binary() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(strip_deleted_suffix(exe))
@@ -1231,17 +1092,14 @@ fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
     let Some(text) = exe.to_str().and_then(|text| text.strip_suffix(SUFFIX)) else {
         return exe;
     };
-    // only trust the stripped path when something is really there: a binary
-    // genuinely named `tm (deleted)` keeps its own name.
     if exe.exists() {
         return exe;
     }
     PathBuf::from(text)
 }
 
-/// Nearest ancestor of `exe` that is a Team Machine checkout. Both markers are
-/// required: a bare `src` dir would match unrelated directories on a host where
-/// the binary was installed outside any checkout.
+/// nearest ancestor of `exe` that is a Team Machine checkout. both markers are required: a bare `src`
+/// dir would match unrelated directories on a host with the binary installed outside any checkout.
 fn checkout_root_from(exe: &Path) -> Option<PathBuf> {
     exe.ancestors()
         .skip(1)
@@ -1249,15 +1107,9 @@ fn checkout_root_from(exe: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The stable path this binary is served from — what the launchd plist must
-/// name and what the generated shell wrappers must exec.
-///
-/// Inside a checkout this is always `<checkout>/.deploy/tm`, never
-/// `current_exe()`. Naming the running binary is how the daemon got pointed at
-/// cargo's output in the first place: run `install` or `setup-shell` from a
-/// fresh `target/release` build and every launcher inherits a path the next
-/// build overwrites. A binary that lives outside any checkout is already
-/// installed where it sits, so it names itself.
+/// the stable path this binary is served from: what the launchd plist must name and the shell wrappers
+/// must exec. inside a checkout it is always `<checkout>/.deploy/tm`, never `current_exe()`, which could be
+/// cargo's output that the next build overwrites. a binary outside any checkout names itself.
 pub fn installed_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()
         .context("failed to resolve the current Team Machine binary")?
@@ -1265,10 +1117,8 @@ pub fn installed_binary() -> Result<PathBuf> {
         .context("failed to canonicalize the current Team Machine binary")?;
     match checkout_root_from(&exe) {
         Some(checkout) => {
-            // a linked worktree's `.git` is a file; the primary checkout's is a
-            // directory. Installing from a worktree would point launchd and the
-            // shell wrappers at a path `git worktree remove` deletes out from
-            // under them, and the daemon could then never restart.
+            // a linked worktree's `.git` is a file; the primary checkout's is a directory. installing from a
+            // worktree would point launchd and the shell wrappers at a path `git worktree remove` deletes.
             if checkout.join(".git").is_file() {
                 bail!(
                     "refusing to install from the linked worktree {}: the installed binary must \
@@ -1303,8 +1153,6 @@ mod tests {
                 std::env::set_var("HOME", home.path());
                 std::env::remove_var("TM_HOME");
             }
-            // without `TM_HOME` a test build resolves its shared temporary home,
-            // never `$HOME/.team-machine`
             let fallback = super::state_dir().expect("test fallback state dir");
             assert!(!fallback.starts_with(home.path()), "{}", fallback.display());
             assert_eq!(super::state_dir().expect("stable fallback"), fallback);

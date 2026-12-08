@@ -25,6 +25,7 @@ import { OUTGOING_BUBBLE_SPRING } from '../OutgoingBubble'
 import { JUMP_TO_LATEST_DISTANCE, JumpToLatest } from '../JumpToLatestButton'
 import { onTabReselect } from '../tabReselect'
 import { useZeroReadState } from '~/features/tm/zero/zeroReadState'
+import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { openFocusedChat } from './openFocusedChat'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { TabStack } from './TabStack.native'
@@ -278,9 +279,14 @@ const FeedListContent = memo(function FeedListContent({
     [grid, insets.bottom],
   )
   const listRef = useRef<VirtualListHandle>(null)
+  const trackZeroScroll = useZeroScrollActivity(active)
+  const onListScroll = useCallback((event: ScrollEvent) => {
+    trackZeroScroll(event.phase)
+  }, [trackZeroScroll])
   const [jumpVisible, setJumpVisible] = useState(false)
   const jumpVisibleRef = useRef(false)
   const onFeedScroll = useStableCallback(({ phase, userInitiated, offset, viewport }: ScrollEvent) => {
+    trackZeroScroll(phase)
     if (viewport.height <= 0) return
     const visible = offset.y > JUMP_TO_LATEST_DISTANCE &&
       (jumpVisibleRef.current || userInitiated || phase === 'scroll-to-top')
@@ -316,6 +322,15 @@ const FeedListContent = memo(function FeedListContent({
       actions={NO_ACTIONS}
     />
   ) : undefined
+  const [motionReady, setMotionReady] = useState(false)
+  useEffect(() => {
+    if (!active) {
+      setMotionReady(false)
+      return
+    }
+    const frame = requestAnimationFrame(() => setMotionReady(true))
+    return () => cancelAnimationFrame(frame)
+  }, [active])
   const list = initialRead === 'ready' ? (
     grid ? (
       <UI.VirtualList
@@ -327,7 +342,7 @@ const FeedListContent = memo(function FeedListContent({
         renderItem={renderGridRow}
         onEndReached={active && paged && loadMore ? requestPage : undefined}
         onScroll={active ? onFeedScroll : undefined}
-        motion={active ? feedMotion : undefined}
+        motion={motionReady ? feedMotion : undefined}
         estimatedRowHeight={gridMetrics.tileHeight + GRID_GAP}
         initialRowCount={Math.max(4, Math.ceil(windowHeight / (gridMetrics.tileHeight + GRID_GAP)) + 1)}
         contentInset={listContentInset}
@@ -343,7 +358,8 @@ const FeedListContent = memo(function FeedListContent({
         itemKey={feedEntryKey}
         renderItem={renderRow}
         onEndReached={active && paged && loadMore ? requestPage : undefined}
-        motion={active ? feedMotion : undefined}
+        onScroll={active ? onListScroll : undefined}
+        motion={motionReady ? feedMotion : undefined}
         estimatedRowHeight={112}
         initialRowCount={Math.ceil(windowHeight / MIN_ROW_HEIGHT)}
         contentInset={listContentInset}

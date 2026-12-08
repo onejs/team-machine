@@ -1,8 +1,5 @@
-//! Preserve uncommitted work without touching the real Git index or worktree.
-//!
-//! Auto-reap and native handoff share this one implementation. Failures are a
-//! first-class result: callers must surface or stop on [`PreserveOutcome::Error`]
-//! instead of quietly treating failed preservation as a clean tree.
+//! preserve uncommitted work without touching the real Git index or worktree.
+//! failures are a first-class result: callers must surface or stop on [`PreserveOutcome::Error`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -155,9 +152,7 @@ impl Drop for TemporaryGitIndex {
     }
 }
 
-/// Snapshot a dirty worktree under `refs/recovery/<session_id>` using a
-/// temporary index. When `reuse_existing_when_clean` is true, a clean tree
-/// returns a prior recovery ref rather than hiding it from native handoff.
+/// snapshot a dirty worktree under `refs/recovery/<session_id>` using a temporary index; with `reuse_existing_when_clean` a clean tree returns a prior recovery ref.
 pub fn preserve_worktree(
     cwd: &str,
     session_id: &str,
@@ -319,19 +314,14 @@ fn preserve_worktree_inner(
 }
 
 pub(crate) fn initialize_capture_index(cwd: &Path, index_path: &Path) -> Result<()> {
-    // start from the real index in both modes. it keeps staged additions absent
-    // from head, and its cached stat data lets `add` skip unchanged files: a
-    // `read-tree HEAD` index has none, so `add -A` rehashed every tracked file,
-    // minutes per capture on a busy external volume.
+    // start from the real index in both modes: it keeps staged additions absent from head and its cached stat data lets `add` skip unchanged files (a `read-tree HEAD` index rehashed every tracked file, minutes on a busy volume).
     let output = git_checked(
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         None,
     )?;
     let source = String::from_utf8(output.stdout)?;
-    // git reads a missing index file as an empty index (a tree whose metadata
-    // was recreated has none); seed from HEAD when present so `add -u` keeps
-    // tracked files instead of writing an empty tree.
+    // git reads a missing index file as empty; seed from HEAD so `add -u` keeps tracked files instead of writing an empty tree.
     if Path::new(source.trim()).exists() {
         std::fs::copy(source.trim(), index_path).context("copy capture index")?;
     } else {
@@ -342,11 +332,7 @@ pub(crate) fn initialize_capture_index(cwd: &Path, index_path: &Path) -> Result<
 
 pub(crate) fn git_output(cwd: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
     let mut command = Command::new("git");
-    // t-mv9nldpn-1yqd0: reads through here (preserve `status` included)
-    // must never take index.lock: a plain status rewrites the index,
-    // failing a concurrent rebase's picks. the flag precedes the
-    // subcommand; the env covers git children. index writes here use
-    // a temp GIT_INDEX_FILE and keep their required locks.
+    // reads here must never take index.lock: a plain status rewrites the index and fails a concurrent rebase. index writes use a temp GIT_INDEX_FILE.
     command.env("GIT_OPTIONAL_LOCKS", "0");
     command
         .arg("-C")
@@ -414,11 +400,7 @@ fn is_author_live(author: &str) -> bool {
     false
 }
 
-/// Reconcile primary checkout variants under supported archive-first policy.
-/// Positively preserves exact historical working bytes, index state, outgoing commits
-/// and author provenance into a durable recovery ref and manifest before modifying the checkout.
-/// Verifies no pre-mutation race occurred before restoring to HEAD.
-/// Prunes dirty-owners receipts only after postcondition confirms files are cleanly at HEAD.
+/// archive-first reconcile of primary checkout variants: preserve exact working bytes, index state, outgoing commits and author provenance in a recovery ref and manifest, verify no pre-mutation race, restore to HEAD, then prune dirty-owner receipts.
 pub fn reconcile_primary_variants(
     repo_root: &Path,
     paths: &[String],
@@ -440,8 +422,7 @@ pub fn reconcile_primary_variants(
     }
 }
 
-// git stores the link target itself, including non-UTF-8 bytes, with mode 120000.
-// lstat also distinguishes a dangling link from a missing working path.
+// git stores the link target itself, including non-UTF-8 bytes, with mode 120000; lstat distinguishes a dangling link from a missing path.
 fn read_working_variant(path: &Path) -> Result<Option<(Vec<u8>, &'static str)>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -526,7 +507,6 @@ fn reconcile_primary_variants_inner(
     }
     let resolved_root = PathBuf::from(String::from_utf8_lossy(&toplevel_out.stdout).trim());
 
-    // 1. Resolve HEAD
     let head_out = git_output(&resolved_root, &["rev-parse", "HEAD"], None)?;
     if !head_out.status.success() {
         bail!(
@@ -537,7 +517,6 @@ fn reconcile_primary_variants_inner(
     }
     let head_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
 
-    // 2. Discover or normalize target paths
     let paths_to_process: Vec<String> = if target_paths.is_empty() {
         let status = git_checked(
             &resolved_root,
@@ -582,7 +561,6 @@ fn reconcile_primary_variants_inner(
         });
     }
 
-    // 3. Check author provenance and liveness guard
     let dirty_owners = tm_policy::load_dirty_owners(&resolved_root);
     for rel_path in &paths_to_process {
         let authors = dirty_owners.get(rel_path).cloned().unwrap_or_default();
@@ -597,7 +575,6 @@ fn reconcile_primary_variants_inner(
         }
     }
 
-    // 4. Capture positive preservation info for each path
     let mut path_preservations = Vec::new();
     let mut working_modes = Vec::new();
     let mut head_modes = Vec::new();
@@ -614,7 +591,6 @@ fn reconcile_primary_variants_inner(
         };
         working_modes.push(working_mode);
 
-        // Read index entry
         let ls_files = git_output(&resolved_root, &["ls-files", "-s", "--", rel_path], None)?;
         let index_entry = String::from_utf8_lossy(&ls_files.stdout).trim().to_string();
         let index_blob = if let Some(first_line) = index_entry.lines().next() {
@@ -648,7 +624,6 @@ fn reconcile_primary_variants_inner(
         });
     }
 
-    // 5. Inspect outgoing commits
     let mut outgoing_commits = Vec::new();
     let upstream_check = git_output(&resolved_root, &["rev-parse", "--verify", "@{u}"], None)
         .or_else(|_| {
@@ -718,7 +693,6 @@ fn reconcile_primary_variants_inner(
         });
     }
 
-    // 6. Ensure archive ref & commit exist and positively contain the exact working variants
     let (archive_ref, archive_commit) = if let Some(explicit_ref) = explicit_archive_ref {
         let rev = git_output(
             &resolved_root,
@@ -853,7 +827,6 @@ fn reconcile_primary_variants_inner(
         (refname, commit)
     };
 
-    // 7. PRE-MUTATION RACE CHECK
     for (pres, mode) in path_preservations.iter().zip(&working_modes) {
         let abs_path = resolved_root.join(&pres.path);
         let (current_sha256, current_mode) =
@@ -889,7 +862,6 @@ fn reconcile_primary_variants_inner(
         }
     }
 
-    // 8. RECONCILE CHECKOUT: Restore to HEAD
     for pres in &path_preservations {
         let abs_path = resolved_root.join(&pres.path);
         if pres.head_blob.is_empty() {
@@ -909,7 +881,6 @@ fn reconcile_primary_variants_inner(
         }
     }
 
-    // Verify postconditions: diff against HEAD must be clean
     for pres in &path_preservations {
         let diff_worktree = git_output(
             &resolved_root,
@@ -935,12 +906,10 @@ fn reconcile_primary_variants_inner(
         }
     }
 
-    // 9. Prune clean dirty ownership receipts
     for pres in &path_preservations {
         let _ = tm_policy::clear_dirty_owner(&resolved_root, &pres.path, None);
     }
 
-    // 10. Persist reconcile receipt manifest
     let now_iso = chrono::Utc::now().to_rfc3339();
     let manifest = PrimaryReconcileManifest {
         head: head_commit,
@@ -1095,12 +1064,10 @@ mod tests {
         git(dir.path(), &["add", path]);
         git(dir.path(), &["commit", "-q", "-m", "add session"]);
 
-        // Author modifies file
         std::fs::write(&abs, "modified dirty session code\n").unwrap();
         tm_policy::record_dirty_owner(dir.path(), path, "01a12720-9ad5-7102-a371-fb9cb3b5c8b6")
             .unwrap();
 
-        // Evaluate PreToolUse via tm_policy for caller s30045 attempting raw git restore
         let policy = tm_policy::Policy::empty();
         let cmd = format!("git restore --source=HEAD --worktree -- {path}");
         let verdict = tm_policy::evaluate_hook_with_caller(
@@ -1186,13 +1153,11 @@ mod tests {
         }
         git(dir.path(), &["commit", "-q", "-m", "seed scroll paths"]);
 
-        // Author modifies both files
         let abs1 = dir.path().join(path1);
         let abs2 = dir.path().join(path2);
         std::fs::write(&abs1, "variant 1 dirty content\n").unwrap();
         std::fs::write(&abs2, "variant 2 dirty content\n").unwrap();
 
-        // Stage one file, leave other unstaged
         git(dir.path(), &["add", path1]);
 
         tm_policy::record_dirty_owner(dir.path(), path1, "01a12720-9ad5-7102-a371-fb9cb3b5c8b6")
@@ -1226,7 +1191,6 @@ mod tests {
                 .contains(&"01a12720-9ad5-7102-a371-fb9cb3b5c8b6".to_string())
         );
 
-        // Verify positive preservation in archive commit
         let archive_content1 = git_checked(
             dir.path(),
             &["show", &format!("{}:{}", manifest.archive_commit, path1)],
@@ -1243,7 +1207,6 @@ mod tests {
         .unwrap();
         assert_eq!(archive_content2.stdout, b"variant 2 dirty content\n");
 
-        // Verify checkout was restored to HEAD
         assert_eq!(
             std::fs::read(&abs1).unwrap(),
             format!("original content of {path1}\n").as_bytes()
@@ -1253,7 +1216,6 @@ mod tests {
             format!("original content of {path2}\n").as_bytes()
         );
 
-        // Verify git diff against HEAD is clean
         let status = git_checked(dir.path(), &["status", "--porcelain"], None).unwrap();
         assert!(
             status.stdout.is_empty(),
@@ -1261,7 +1223,6 @@ mod tests {
             String::from_utf8_lossy(&status.stdout)
         );
 
-        // Verify dirty receipts were pruned
         let owners = tm_policy::load_dirty_owners(dir.path());
         assert!(
             !owners.contains_key(path1),
@@ -1281,7 +1242,6 @@ mod tests {
         std::fs::write(&abs, "first dirty content\n").unwrap();
         tm_policy::record_dirty_owner(dir.path(), path, "old-author").unwrap();
 
-        // Create explicit archive with old hash, but file on disk has changed
         let temp = TemporaryGitIndex::create("test-race").unwrap();
         git_checked(dir.path(), &["read-tree", "HEAD"], Some(&temp.index_path())).unwrap();
         let hash_out = git_checked(
@@ -1320,7 +1280,6 @@ mod tests {
         let explicit_ref = "refs/team-machine/preservation/test-race-ref";
         git_checked(dir.path(), &["update-ref", explicit_ref, &commit], None).unwrap();
 
-        // Now simulate race: file on disk changes right before reconciliation
         std::fs::write(&abs, "concurrent modified bytes\n").unwrap();
 
         let outcome = reconcile_primary_variants(
@@ -1340,7 +1299,6 @@ mod tests {
             "race or mismatch must reject: {outcome:?}"
         );
 
-        // Crucial guarantee: file on disk must NOT be modified or restored!
         assert_eq!(
             std::fs::read(&abs).unwrap(),
             b"concurrent modified bytes\n",

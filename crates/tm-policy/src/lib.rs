@@ -1,37 +1,6 @@
 #![allow(clippy::disallowed_methods)] // see the repo-root clippy.toml
-//! The unified hook/policy engine (roles.md §4) — one Rust policy that every
-//! harness's hook adapter delegates to for a verdict. Every rule is
-//! user-defined: guards in the global tree's `rules/tool-call.ts` layered with
-//! an optional per-project `.team-machine/rules/tool-call.ts`. Nothing ships built in —
-//! with no config present, everything is allowed. An optional starter policy
-//! is read from operator configuration at setup time. A `match → action`
-//! rule model, no Turing-complete DSL.
-//!
-//! One engine, three jobs: guardrails, capability enforcement (deny-rules
-//! keyed on a tool), and coordination triggers (`on Stop → message manager`).
-//! Evaluation is pure — side-effects (deny a tool, deliver a message,
-//! interrupt) are performed by the caller (the per-harness bridge) from the
-//! returned [`Verdict`].
-//!
-//! ### Recursive Deletion Policy
-//!
-//! Recursive deletions across all carriers (`rm -r/-rf`, `find -delete/-exec`,
-//! `xargs rm`, remote `ssh`, and nested shells) protect system roots (`/`),
-//! user homes (`~`, `/Users`, `/home`), and paths outside the working directory
-//! against destructive data loss. Deletions are allowed only when all targets
-//! provably resolve strictly inside the command's working directory. One
-//! same-command exception names a parent under the login home:
-//! `cd <parent> && rm -rf <child>`, with each child a single exact name.
-//! A separate `cd`, a subshell, a glob, and a `cd` into a scratch root stay
-//! refused. Any arguments the guard cannot resolve statically (unresolvable
-//! variables, command substitutions, or unseen piped manifests) fail closed
-//! when they could reach a protected root.
-//!
-//! Shared scratch roots belong in the rule's `protected_roots`: a scratch
-//! cleanup must use a dedicated working directory below them. Exact children
-//! there, including whole fixture checkouts, follow the same containment check
-//! as other directories. This proves scope, not session ownership. Tracked
-//! paths inside a primary checkout remain protected.
+//! pure rule policy engine: nothing ships built in, everything allows without config.
+//! recursive deletions fail closed unless all targets resolve strictly inside cwd.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -42,9 +11,7 @@ use serde::{Deserialize, Serialize};
 pub mod cron;
 pub mod hooks;
 
-/// The canonical hook taxonomy (roles.md §4). Claude's vocabulary is the
-/// internal one; every other harness's native event maps onto these via
-/// [`CanonicalEvent::parse`].
+/// canonical hook taxonomy; other harnesses map onto claude's names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum CanonicalEvent {
     PreToolUse,
@@ -57,11 +24,8 @@ pub enum CanonicalEvent {
 }
 
 impl CanonicalEvent {
-    /// Map a harness-native event name onto the canonical taxonomy. Returns
-    /// `None` for events Team Machine does not model.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            // claude — already canonical.
             "PreToolUse" | "pre_tool_use" | "pre-tool-use" => Self::PreToolUse,
             "PostToolUse" | "post_tool_use" | "post-tool-use" | "PostToolUseFailure" => {
                 Self::PostToolUse
@@ -257,7 +221,6 @@ impl MeasurementPolicy {
         Self::matches(&self.record, command)
     }
 
-    /// the clamp to run `command` under, when it is trace analysis.
     pub fn analysis_clamp_for(&self, command: &str) -> Result<Option<&str>> {
         let Some(clamp) = self.analysis_clamp.as_deref() else {
             return Ok(None);
@@ -270,7 +233,6 @@ impl MeasurementPolicy {
     }
 }
 
-/// The TOML document shape: `[[rule]]` tables.
 #[derive(Debug, Clone, Deserialize, Default, schemars::JsonSchema)]
 struct PolicyFile {
     #[serde(default)]
@@ -592,7 +554,6 @@ pub struct TierRule {
     pub authority_sizes_above_caller: Option<u8>,
 }
 
-/// A compiled rule — its `match` pattern parsed once into a [`Matcher`].
 struct CompiledRule {
     rule: Rule,
     matcher: Matcher,
@@ -623,8 +584,7 @@ impl Matcher {
         }
     }
 
-    /// what `build` accepts, without building the automaton: a config load
-    /// checks every guard, and only the guard path needs them built.
+    /// validate `build` syntax without compiling regex automata at config load time.
     fn check(pattern: &str) -> Result<()> {
         if let Some(inner) = Self::regex(pattern) {
             regex_syntax::parse(inner)
@@ -641,37 +601,29 @@ impl Matcher {
     }
 }
 
-/// The compiled policy: an ordered set of rules evaluated against each hook.
 pub struct Policy {
     rules: Vec<CompiledRule>,
     executable_hooks: Vec<hooks::Hook>,
-    /// the `[privilege]` section, whose `allowed_models` names the large models
-    /// that rules with `unless_large_model` exempt.
+    /// large-model list consulted by rules with `unless_large_model`.
     privilege: PrivilegePolicy,
     pub heavy_commands: HeavyCommandsPolicy,
     compiled_heavy_patterns: Vec<regex::Regex>,
     compiled_heavy_excludes: Vec<regex::Regex>,
 }
 
-/// One hook occurrence to adjudicate.
 #[derive(Debug, Clone)]
 pub struct PolicyInput<'a> {
     pub event: CanonicalEvent,
     pub tool: Option<&'a str>,
-    /// The text matched against rule patterns — a tool command, file path,
-    /// or stringified input (see [`command_haystack`]).
+    /// tool command, path, or stringified input matched against rules.
     pub command: Option<&'a str>,
-    /// The working directory the tool call runs in, when the surface knows
-    /// it. Only consulted by rules with a `cwd` filter.
     pub cwd: Option<&'a str>,
 }
 
-/// The decision for one [`PolicyInput`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     pub action: Action,
     pub reason: Option<String>,
-    /// `to` of the winning rule (only meaningful for `Action::Message`).
     pub message_to: Option<String>,
 }
 
@@ -684,8 +636,7 @@ pub fn set_hook_evaluator(evaluator: HookEvaluator) {
 
 static SESSION_ENDED: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
 
-/// work held by an ended session belongs to whoever picks it up, so the
-/// restore guard protects only authors this check reports as still running.
+/// ended-session check so the restore guard only protects live authors.
 pub fn set_session_ended(ended: fn(&str) -> bool) {
     let _ = SESSION_ENDED.set(ended);
 }
@@ -713,15 +664,12 @@ impl Verdict {
         }
     }
 
-    /// True when this verdict should hard-block the tool call.
     pub fn is_block(&self) -> bool {
         self.action == Action::Block
     }
 }
 
 impl Policy {
-    /// An empty policy — nothing matches, everything is allowed. The default
-    /// when no config exists, and the fallback when one fails to compile.
     pub fn empty() -> Policy {
         let heavy = HeavyCommandsPolicy::default();
         let compiled_heavy_patterns = compile_regex_list(&heavy.patterns);
@@ -742,7 +690,6 @@ impl Policy {
         self.heavy_commands = heavy_commands;
     }
 
-    /// Compile a policy from a TOML document (`[[rule]]` tables).
     pub fn from_toml(raw: &str) -> Result<Policy> {
         let file: PolicyFile = toml::from_str(raw).context("parse policy toml")?;
         validate_policy_settings(&file)?;
@@ -755,7 +702,6 @@ impl Policy {
         Ok(policy)
     }
 
-    /// a policy from a `rules/tool-call.ts` guard list, as the tree compiler emits it
     pub fn from_guards(path: &Path, guards: serde_json::Value) -> Result<Policy> {
         let hooks = guards
             .as_array()
@@ -820,10 +766,7 @@ impl Policy {
         Ok(())
     }
 
-    /// Load the effective policy for a working directory: the user's compiled
-    /// tree, then the repository's own tree when `cwd` is inside one. A
-    /// malformed layer is ignored (logged), never fatal: the hook path must
-    /// stay fail-open.
+    /// load user then repo policy; malformed layers log and fail open.
     pub fn load_for(cwd: &Path) -> Policy {
         let mut rules = Vec::new();
         let mut executable_hooks = Vec::new();
@@ -854,7 +797,6 @@ impl Policy {
         policy
     }
 
-    /// the rules `compile` accepts
     pub(crate) fn check_rules(rules: &[Rule]) -> Result<()> {
         for rule in rules {
             anyhow::ensure!(
@@ -925,15 +867,11 @@ impl Policy {
         })
     }
 
-    /// Adjudicate one hook input. Returns the strongest matching rule's
-    /// verdict, or `Allow` when nothing matches.
     pub fn evaluate(&self, input: &PolicyInput) -> Verdict {
         self.evaluate_for(input, None)
     }
 
-    /// [`Policy::evaluate`] for a known session. Rules with
-    /// `unless_large_model` or `allow_named_rm_for_large_model` consult the
-    /// caller's daemon-written record; an absent caller counts as small.
+    /// evaluate for a known caller; `None` counts as small for `unless_large_model`.
     pub fn evaluate_for(&self, input: &PolicyInput, caller: Option<&PrivilegeCaller>) -> Verdict {
         let large = || caller.is_some_and(|caller| caller.effective_allowed(&self.privilege));
         let shell_commands = input
@@ -998,8 +936,7 @@ impl Policy {
             return verdict;
         }
 
-        // admission needs original operands to prove frame bounds. rule matching
-        // masks literal arguments separately; the shell walker is shared.
+        // admission needs unmasked operands; rule matching masks literals separately.
         if input.event == CanonicalEvent::PreToolUse
             && input.tool.is_none_or(is_shell_tool)
             && !self.compiled_heavy_patterns.is_empty()
@@ -1037,8 +974,7 @@ impl Policy {
         command: &str,
         cwd: Option<&str>,
     ) -> Option<Verdict> {
-        // a command whose agent already runs inside a resource window was
-        // admitted with it, as an explicit `tm window run` wrapper is.
+        // an existing TM_WINDOW already carries resource admission.
         if std::env::var_os("TM_WINDOW").is_some() {
             return None;
         }
@@ -1051,8 +987,6 @@ impl Policy {
             return None;
         }
 
-        // one command places heavy work: it picks this machine, another Mac
-        // or the Linux builder; a heavy window never queues: a refused heavy admission exits 75 at once.
         let rerun = format!(
             "Rerun as `tm run --window heavy -- {}`: it runs the job on a machine that admits it (here, another Mac, or the Linux builder; a heavy window never queues: a refused heavy admission exits 75 at once); nobody needs to approve it",
             command.trim()
@@ -1093,8 +1027,7 @@ impl Policy {
         };
         let local_idle = cache.local_cpu_idle_percent.unwrap_or(100.0);
 
-        // under the floor nothing heavy starts outside a window, so a busy
-        // fleet slows down instead of piling more work onto a pegged box.
+        // refuse heavy work outside a window when the box is already below floor.
         if local_idle < floor {
             tm_machine::paths::record_heavy_refusal();
             let mut reason = format!(
@@ -1138,11 +1071,7 @@ impl Policy {
         }
         let stripped = strip_quoted(command);
         let command = stripped.as_str();
-        // read-only tool discovery (`command -v foo`, `type foo`) names a
-        // heavy tool without running it. drop those segments before matching,
-        // so a preflight chained beside real work still gates on the work.
-        // unparseable shapes (substitutions, heredocs) stay fail-closed on
-        // the original text.
+        // drop lookup-only segments (`command -v`, `type`); uncertain syntax fails closed.
         let owned;
         let mut command = command;
         let parsed = split_shell_segments_detailed(command);
@@ -1160,9 +1089,7 @@ impl Policy {
             owned = kept.join(" ");
             command = &owned;
         }
-        // configured exclusions describe argv, not where stdout is written.
-        // only the shared parser's single, substitution-free command may
-        // omit output routing; uncertain syntax still matches the raw text.
+        // match exclusions against argv only for single substitution-free commands.
         let exclusion_argv = parsed.as_ref().and_then(|segments| {
             let [segment] = segments.as_slice() else {
                 return None;
@@ -1187,8 +1114,7 @@ impl Policy {
                     .map(String::as_str)
                     .unwrap_or("");
                 let kind = classify_kind(command, pattern);
-                // listings never open an input. exempt only the ffmpeg
-                // pattern: another matched pattern stays heavy even if the command mentions ffmpeg.
+                // exempt only the ffmpeg pattern when no input opens.
                 if pattern.to_ascii_lowercase().contains("ffmpeg") && !ffmpeg_opens_input(command) {
                     continue;
                 }
@@ -1199,8 +1125,7 @@ impl Policy {
     }
 }
 
-// read argv before quote masking: quoted filenames and filter expressions are
-// operands, and a frame flag hidden inside one must never exempt a transcode.
+// inspect raw argv so quoted frame flags cannot exempt a transcode.
 fn is_single_frame_ffmpeg(command: &str) -> bool {
     let Some(segments) = split_shell_segments_detailed(command) else {
         return false;
@@ -1283,9 +1208,7 @@ fn is_single_frame_ffmpeg_segment(segment: &ShellSegment) -> bool {
     output
 }
 
-/// True when this ffmpeg command opens an input and can process media.
-/// Listings and other invocations with no `-i` cost nothing. An unparsed
-/// command, or one whose argv hides a substitution, stays heavy.
+/// false only for parsed invocations with no `-i`; unparsed commands stay heavy.
 fn ffmpeg_opens_input(command: &str) -> bool {
     let Some(segments) = split_shell_segments_detailed(command) else {
         return true;
@@ -1306,8 +1229,7 @@ fn ffmpeg_opens_input(command: &str) -> bool {
             return true;
         }
     }
-    // the pattern matched ffmpeg, but this walker did not find that argv
-    // (a prefix it does not unwrap). fail closed.
+    // fail closed if matched ffmpeg wasn't found in parsed argv.
     !saw_ffmpeg
 }
 
@@ -1348,14 +1270,8 @@ fn compile_regex_list(patterns: &[String]) -> Vec<regex::Regex> {
         .collect()
 }
 
-/// True when one parsed simple command only names tools without running
-/// them: the `command` builtin in lookup mode (`-v`/`-V`) and the
-/// `type`/`which`/`hash` lookups. A bare `command foo` still executes `foo`,
-/// so only an explicit lookup flag exempts it; anything unrecognized is not
-/// discovery (fail closed). An operand carrying a substitution the shell
-/// executes (`command -v "$(ffmpeg …)"`) is not discovery either, read from
-/// parser provenance — never inferred from word text, so inert single-quoted
-/// text holding quote/substitution-shaped characters stays discovery.
+/// true for lookup-only commands (`command -v/-V`, `type`, `which`, `hash`) and help/version queries;
+/// reads parser provenance so executed substitutions fail closed.
 fn is_discovery_only_segment(segment: &ShellSegment) -> bool {
     let words = &segment.words;
     let runs = &segment.runs_substitution;
@@ -1383,10 +1299,7 @@ fn is_discovery_only_segment(segment: &ShellSegment) -> bool {
     if matches!(program, "type" | "which" | "hash") {
         return true;
     }
-    // a help or version query prints metadata and starts no work:
-    // `xcodebuild -version`, `tool --help`, `tool help doctor`,
-    // `tool doctor --help`. a bare topic word names what to describe;
-    // any other flag may carry real work (fail closed).
+    // help or version queries print metadata only; any other flag fails closed.
     let tool = if program == "xcrun" { idx + 1 } else { idx };
     let args = words.get(tool + 1..).unwrap_or_default();
     if !args.is_empty()
@@ -1421,27 +1334,21 @@ fn is_discovery_only_segment(segment: &ShellSegment) -> bool {
     is_command_lookup(&words[idx + 1..])
 }
 
-/// flags that ask a tool to describe itself instead of working. `-help` is
-/// xcodebuild's single-dash spelling; `-v` is excluded (often verbose).
+/// `-help` is xcodebuild's spelling; `-v` is excluded (often verbose).
 fn is_help_flag(word: &str) -> bool {
     matches!(word, "--help" | "-h" | "-help")
 }
 
-/// flags that ask a tool to print its identity instead of working.
 fn is_help_or_version_flag(word: &str) -> bool {
     is_help_flag(word) || matches!(word, "-version" | "--version" | "-V")
 }
 
-/// a bare topic word (`doctor` in `tool help doctor`): what to describe,
-/// never a flag carrying work. a leading dash (including `--` itself)
-/// fails closed, so a help word past `--` reads as data, not a query.
+/// any leading dash (including `--`) fails closed so args stay work, not topics.
 fn is_help_topic(word: &str) -> bool {
     !word.starts_with('-')
 }
 
-/// True when `command`'s leading flags put it in lookup mode (`-v`/`-V`):
-/// it names tools without running them. `--` ends flag scanning without
-/// enabling lookup, so `command -- foo` still executes `foo`.
+/// true when `command` uses `-v`/`-V` before `--`; `command -- foo` still runs `foo`.
 fn is_command_lookup(tail: &[String]) -> bool {
     let mut saw_lookup = false;
     for word in tail {
@@ -1483,27 +1390,20 @@ pub enum WindowCommandPlacement {
     Local,
     Remote,
     Portable,
-    /// a configured probe goes to automatic execution for heavy admission
-    /// and stays local for quiet timing measurement.
+    /// goes to automatic execution for heavy admission; stays local for quiet timing.
     Probe,
-    /// needs macOS developer tools and builds from the checkout alone, so any
-    /// eligible Mac can run it from a copy of the checkout.
+    /// needs macOS developer tools from checkout alone; any eligible Mac can run it.
     Mac,
-    /// a narrow probe (one tiny bounded command): runs here under
-    /// resource-sized admission, beside full heavy slots, instead of
-    /// queueing like a full build.
+    /// narrow bounded probe: runs locally under resource admission beside heavy slots.
     Narrow,
-    /// a bounded utility (copy, mkdir, a status read): runs in place with no
-    /// window, so it never queues behind held quiet or heavy work.
+    /// bounded utility: runs in place without a quiet or heavy window.
     Exempt,
 }
 
-/// where a command that runs Xcode, CocoaPods or Gradle can execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacJob {
     NotMac,
     AnyMac,
-    /// it depends on this machine; the reason names what and how to free it.
     ThisMac(String),
 }
 
@@ -1515,7 +1415,6 @@ const MAC_BUILD_TOOLS: &[&str] = &[
     "gradle",
     "fastlane",
 ];
-/// tools that drive this machine's simulators, devices, apps or windows.
 const MAC_DEVICE_TOOLS: &[&str] = &[
     "adb",
     "emulator",
@@ -1525,7 +1424,6 @@ const MAC_DEVICE_TOOLS: &[&str] = &[
     "screencapture",
     "mac-resize-capture",
 ];
-/// path forms that name this machine's files rather than the checkout's.
 const MACHINE_PATH_MARKS: &[&str] = &[
     "/Users/",
     "~/",
@@ -1539,9 +1437,7 @@ const MACHINE_PATH_MARKS: &[&str] = &[
     "/Volumes/",
 ];
 
-/// classify a heavy command that runs macOS build tools: it may move to
-/// another Mac only when every file it reads or writes is in the checkout, so
-/// it names no machine path and drives no simulator or device.
+/// allow running on another Mac only when all paths stay in checkout and no device tool runs.
 pub fn mac_job(command: &str) -> MacJob {
     fn simple_commands(command: &str, depth: usize, out: &mut Vec<Vec<String>>) -> bool {
         if depth == 8 {
@@ -1693,7 +1589,6 @@ pub fn mac_job(command: &str) -> MacJob {
     MacJob::AnyMac
 }
 
-/// whether this command needs a live Aqua console to draw or drive a simulator.
 pub fn needs_console_aqua(command: &str) -> bool {
     match mac_job(command) {
         MacJob::ThisMac(reason) => {
@@ -1707,7 +1602,6 @@ pub fn needs_console_aqua(command: &str) -> bool {
     }
 }
 
-/// commands that record the Mac desktop under the job's privacy identity.
 pub fn needs_agent_screen_recording(command: &str) -> bool {
     if !command.contains("screencapture") && !command.contains("mac-resize-capture") {
         return false;
@@ -1743,8 +1637,7 @@ pub fn needs_agent_screen_recording(command: &str) -> bool {
         })
 }
 
-/// whether `mark` starts a word of the command: `/tmp` opens an absolute path,
-/// while the `/tmp` inside `scripts/tmp/x.swift` is a checkout-relative one.
+/// match path marks at word start so checkout-relative `scripts/tmp/x` stays allowed.
 fn names_machine_path(command: &str, mark: &str) -> bool {
     command.match_indices(mark).any(|(at, _)| {
         command[..at].chars().next_back().is_none_or(|before| {
@@ -1792,7 +1685,6 @@ fn overlay_command_placement(
     }
 }
 
-/// recognize executed commands; operator choices come only from configuration.
 pub fn window_command_placement(command: &str) -> Result<WindowCommandPlacement> {
     let policy = load_command_placement_for(&std::env::current_dir()?)?;
     Ok(window_command_placement_with_policy(command, &policy))
@@ -1841,9 +1733,7 @@ fn normalize_bun_placement_words(words: &[String]) -> Vec<String> {
     out
 }
 
-/// a system binary spelled by its install path (`/bin/ls`, `/usr/bin/git`) is
-/// the same command its rules name bare; strip only system bin directories so
-/// a repo script path still matches its own rule.
+/// strip system bin prefixes only, leaving repo script paths intact.
 fn system_command_words(words: &[String]) -> Vec<String> {
     const SYSTEM_BINS: &[&str] = &[
         "/bin/",
@@ -1882,8 +1772,6 @@ pub fn window_command_placement_with_policy(
         if let [segment] = segments.as_slice() {
             return classify_segment(segment, policy, depth);
         }
-        // a chain of bounded chores (`cd dir && grep x log | head`) is itself
-        // bounded; any other part, or a detached `&` part, keeps it local.
         let mut chain = WindowCommandPlacement::Exempt;
         for segment in &segments {
             if segment.separator == ShellSeparator::Background {
@@ -1903,8 +1791,7 @@ pub fn window_command_placement_with_policy(
         depth: usize,
     ) -> WindowCommandPlacement {
         use WindowCommandPlacement::{Local, Remote};
-        // `mise exec --` is transparent; slice words and provenance together
-        // so lookup purity still reads execution metadata.
+        // slice words and provenance together across `mise exec --`.
         let owned;
         let segment = if segment
             .words
@@ -1956,8 +1843,7 @@ pub fn window_command_placement_with_policy(
             let Some(first) = children.into_iter().next() else {
                 return Local;
             };
-            // a transparent wrapper's child keeps the parsed argv; joined
-            // text would lose quoted word boundaries.
+            // keep parsed argv for wrapper children; joining would lose word boundaries.
             if first.direct
                 && let Some((_, idx)) = skip_transparent_wrappers(segment)
             {
@@ -2005,10 +1891,9 @@ struct ShellCommand {
     remote: bool,
     remote_cwd: Option<String>,
     direct: bool,
-    // inside a script `tm wait --exec` runs detached from the agent's turn.
+    // detached under `tm wait --exec`.
     detached: bool,
-    // a transparent-wrapper child whose parsed argv is a bounded one-frame
-    // extraction; its joined text would lose the quote boundaries.
+    // parsed argv preserves quote boundaries for one-frame extraction.
     single_frame_ffmpeg: bool,
 }
 
@@ -2025,8 +1910,7 @@ struct ExecutedChild {
     cwd: ChildCwd,
 }
 
-/// walk command strings only when they are arguments to an executor. each
-/// decoded script goes through the same rule matcher as the top-level input.
+/// decode carrier scripts recursively through the rule matcher.
 fn executed_shell_commands(command: String, mask_literals: bool) -> Vec<ShellCommand> {
     const MAX_DEPTH: usize = 8;
     let mut commands = vec![ShellCommand {
@@ -2090,9 +1974,7 @@ fn executed_shell_commands(command: String, mask_literals: bool) -> Vec<ShellCom
     commands
 }
 
-/// index of the command a simple segment really runs, after env assignments
-/// and transparent prefix programs, with the index where the prefixes began.
-/// callers keep the parsed argv, so quote boundaries survive the wrappers.
+/// returns `(wrapper_start, target_cmd_idx)`, preserving argv quote boundaries.
 fn skip_transparent_wrappers(segment: &ShellSegment) -> Option<(usize, usize)> {
     let words = &segment.words;
     let runs = &segment.runs_substitution;
@@ -2141,10 +2023,7 @@ fn skip_transparent_wrappers(segment: &ShellSegment) -> Option<(usize, usize)> {
             }
             "command" => {
                 idx += 1;
-                // lookup mode (`command -v foo`) names tools without running
-                // them, so there is no executed script to rescan — unless
-                // provenance says an operand carries a substitution the shell
-                // really executes.
+                // skip `command -v` only when provenance shows no substitution executes.
                 let inert = runs.len() == words.len()
                     && runs
                         .get(idx..)
@@ -2198,10 +2077,7 @@ fn skip_transparent_wrappers(segment: &ShellSegment) -> Option<(usize, usize)> {
     Some((original, idx))
 }
 
-/// return a simple command's child scripts, if its executable consumes them.
-/// prefix programs are transparent; an ssh destination changes where path
-/// exemptions can be proven. lookup purity reads parser provenance, never
-/// word text.
+/// extract child scripts from executor calls, tracking ssh path scope.
 fn executed_segments(segment: &ShellSegment) -> Option<Vec<ExecutedChild>> {
     let words = &segment.words;
     let (original, mut idx) = skip_transparent_wrappers(segment)?;
@@ -2368,10 +2244,8 @@ fn executed_segments(segment: &ShellSegment) -> Option<Vec<ExecutedChild>> {
     }
     let exec = words.get(idx + 1).is_some_and(|word| word == "exec");
     if name == "tm" && (exec || tm_run_machine(&words[idx + 1..])) {
-        // the argv after `--` runs on the target machine: a single operand is
-        // passed to `/bin/sh -c`, while a multi-word argv is requoted like a
-        // transparent wrapper's child so `sh -c '<loop>'` keeps its boundaries.
-        // a local `tm run` job, like `tm window run`, is admitted as a whole.
+        // after `--`, single arg runs via `sh -c` and multi-word argv is requoted;
+        // local `tm run` jobs are admitted as a whole.
         let sep = idx + 2 + words.get(idx + 2..)?.iter().position(|word| word == "--")?;
         let start = sep + 1;
         let flags = &words[idx + 2..sep];
@@ -2423,9 +2297,7 @@ fn executed_segments(segment: &ShellSegment) -> Option<Vec<ExecutedChild>> {
         });
     }
     (idx > original).then(|| {
-        // a transparent wrapper's child text re-quotes literal words that hold
-        // shell syntax so strip_quoted sees the original boundaries; words that
-        // ran a substitution stay raw and keep classifying fail-closed.
+        // requote literal child words; substitution words stay raw to fail closed.
         let child = words[idx..]
             .iter()
             .zip(&segment.runs_substitution[idx..])
@@ -2448,8 +2320,6 @@ fn executed_segments(segment: &ShellSegment) -> Option<Vec<ExecutedChild>> {
     })
 }
 
-/// `tm run <flags> -- <command>` that names a machine runs the command there.
-/// `words` starts at `run`.
 fn tm_run_machine(words: &[String]) -> bool {
     words
         .first()
@@ -2461,7 +2331,6 @@ fn tm_run_machine(words: &[String]) -> bool {
         && words.iter().any(|word| word == "--")
 }
 
-/// the literal `--cwd` a `tm run` names before `--`, if any.
 fn tm_run_cwd(flags: &[String], runs: &[bool]) -> Option<String> {
     let at = flags
         .iter()
@@ -2476,8 +2345,7 @@ fn tm_run_cwd(flags: &[String], runs: &[bool]) -> Option<String> {
     }
 }
 
-/// Extract an explicit `--cwd` passed to `tm exec` before `--` when all flags
-/// are statically known and the command is not `--local` (without `--kind`).
+/// extract explicit `--cwd` before `--` when all flags are static and not `--local`.
 fn tm_exec_cwd(flags: &[String], runs: &[bool]) -> Option<String> {
     let mut cwd: Option<String> = None;
     let mut is_local = false;
@@ -2536,9 +2404,7 @@ fn tm_exec_cwd(flags: &[String], runs: &[bool]) -> Option<String> {
     cwd
 }
 
-/// read only the explicit shell payload accepted by cli::WaitArgs. cli::Cli
-/// has no global flags. finish scanning before returning: help after --exec
-/// does not start a watcher, and option values can themselves mention --exec.
+/// parse `WaitArgs` shell payload; stop on unknown flags or value-taking options.
 fn tm_wait_script(words: &[String]) -> Option<String> {
     let mut script = None;
     let mut idx = 0;
@@ -2569,7 +2435,6 @@ fn tm_wait_script(words: &[String]) -> Option<String> {
                 }
             }
             "--full" | "--json" if inline.is_none() => {}
-            // help and the other wait modes never execute this payload.
             _ => return None,
         }
         idx += 1;
@@ -2600,9 +2465,7 @@ struct ShellWord {
     dynamic: bool,
 }
 
-/// mask only literal message arguments of commands that actually accept them.
-/// parsing uncertainty leaves the input untouched, so it cannot create an
-/// exception for a command the shell might execute.
+/// mask literal message arguments only; uncertain syntax stays untouched.
 fn mask_literal_message_args(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut commands: Vec<Vec<ShellWord>> = vec![Vec::new()];
@@ -2693,7 +2556,6 @@ fn mask_literal_message_args(raw: &str) -> String {
             break;
         }
 
-        // Walk transparent prefix wrappers to find the effective command.
         let mut idx = cmd_idx;
         while idx < words.len() {
             let Some(w) = literal(idx) else {
@@ -2814,7 +2676,6 @@ fn mask_literal_message_args(raw: &str) -> String {
         let cmd_unquoted = strip_word_quotes(cmd_word);
         let cmd_name = shell_word_name(cmd_unquoted);
 
-        // Do not mask arguments of shell interpreters or command carriers.
         if is_shell_interpreter(cmd_name)
             || (cmd_name == "tm"
                 && literal(idx + 1).is_some_and(|word| {
@@ -2828,7 +2689,6 @@ fn mask_literal_message_args(raw: &str) -> String {
             continue;
         }
 
-        // Do not mask arguments of guarded commands.
         if cmd_name == "rm" || cmd_name == "pkill" || cmd_name == "gh" {
             continue;
         }
@@ -2862,8 +2722,7 @@ fn mask_literal_message_args(raw: &str) -> String {
             }
         }
 
-        // Quoted arguments of non-carriers are data: a command name appearing
-        // inside them is not a command. Message flags also mask literal values.
+        // mask quoted non-carrier args and message flag values as inert data.
         let mut arg_idx = idx + 1;
         let mut exclusion_options = matches!(cmd_name, "tar" | "grep");
         let mut option_values = 0;
@@ -2931,8 +2790,7 @@ fn mask_literal_message_args(raw: &str) -> String {
                         };
                         let flags = s.strip_prefix('-').unwrap_or(s);
                         if !s.starts_with('-') {
-                            // old-style tar arguments follow the whole option word,
-                            // one for each value-taking flag in its original order.
+                            // old-style tar values follow the option word in order.
                             option_values =
                                 flags.chars().filter(|c| value_flags.contains(*c)).count();
                         } else if let Some(position) = flags.find(|c| value_flags.contains(c)) {
@@ -2995,8 +2853,6 @@ fn strip_word_quotes(s: &str) -> &str {
     }
 }
 
-/// move past one command or process substitution without treating its internal
-/// separators as boundaries of the surrounding simple command.
 fn skip_shell_expansion(bytes: &[u8], mut i: usize) -> usize {
     if bytes[i] == b'`' {
         i += 1;
@@ -3182,7 +3038,6 @@ pub struct TierAdmissionPolicy {
     pub allowed_models: Vec<ModelEffortRule>,
 }
 
-/// Load the tier rules and caller classifications from the same policy layers.
 pub fn load_tier_admission_for(cwd: &Path) -> Result<TierAdmissionPolicy> {
     tier_admission_policy(load_policy_layers_for(cwd)?)
 }
@@ -3215,14 +3070,13 @@ fn overlay_tier_rules(rules: &mut Vec<TierRule>, configured: Vec<TierRule>) {
     }
 }
 
-/// parse explicit policy data, without consulting or adding engine defaults.
+/// parse explicit policy data without engine defaults.
 pub fn tier_rules_from_toml(raw: &str) -> Result<Vec<TierRule>> {
     let file: PolicyFile = toml::from_str(raw).context("parse policy toml")?;
     validate_tier_rules(&file.runner.tier_rules)?;
     Ok(file.runner.tier_rules)
 }
 
-/// the validated policy in one compiled tree revision.
 #[derive(Debug, Clone)]
 pub struct Layer(Result<Arc<PolicyFile>, Arc<str>>);
 
@@ -3247,12 +3101,11 @@ impl Layer {
     }
 }
 
-/// What the engine hands policy for a working directory: the user's layer,
-/// then a repository's, and a stamp that changes whenever any of them does.
+/// compiled policy layers (user then repo) and stamp.
 pub struct Layers {
     pub layers: Vec<Layer>,
     pub stamp: String,
-    /// a repository layer that did not load: guards keep the rest, restrictions refuse
+    /// repo layer load error: guards keep valid layers, restrictions refuse.
     pub broken: Option<String>,
 }
 
@@ -3260,7 +3113,6 @@ pub type LayerSource = fn(&Path) -> Result<Layers>;
 
 static LAYER_SOURCE: std::sync::OnceLock<LayerSource> = std::sync::OnceLock::new();
 
-/// The engine registers where policy comes from once, at startup.
 pub fn set_layer_source(source: LayerSource) {
     let _ = LAYER_SOURCE.set(source);
 }
@@ -3269,7 +3121,7 @@ fn layers_for(cwd: &Path) -> Result<Layers> {
     (LAYER_SOURCE.get().context("policy has no layer source")?)(cwd)
 }
 
-/// every layer, refusing when one did not load: a restriction never lapses quietly
+/// fail closed if any layer failed to load so restrictions cannot lapse silently.
 fn load_policy_layers_for(cwd: &Path) -> Result<Vec<Arc<PolicyFile>>> {
     let loaded = layers_for(cwd)?;
     if let Some(broken) = loaded.broken {
@@ -3278,8 +3130,7 @@ fn load_policy_layers_for(cwd: &Path) -> Result<Vec<Arc<PolicyFile>>> {
     decode_layers(loaded).collect()
 }
 
-/// the layers that load, for guards that must keep working while one layer
-/// is broken: a repository's bad guard never takes the fleet's with it
+/// skip broken layers so a bad repo guard cannot disable fleet guards.
 fn load_loaded_policy_layers_for(cwd: &Path) -> Result<Vec<Arc<PolicyFile>>> {
     Ok(decode_layers(layers_for(cwd)?)
         .filter_map(|layer| {
@@ -3306,9 +3157,7 @@ pub fn load_model_settings_for(cwd: &Path) -> Result<ModelSettings> {
     Ok(settings)
 }
 
-/// the last layer with a `[models]` section wins, except the size ladder:
-/// a layer that omits `sizes` keeps the earlier ladder instead of dropping
-/// it, while an explicitly empty ladder clears it.
+/// last `[models]` wins; omitted `sizes` keeps earlier ladder, empty clears it.
 fn merge_model_settings(settings: &mut ModelSettings, layer: ModelSettings) {
     if layer.sizes.is_some() {
         *settings = layer;
@@ -3320,8 +3169,7 @@ fn merge_model_settings(settings: &mut ModelSettings, layer: ModelSettings) {
 }
 
 pub fn validate_model_sizes(sizes: &[ModelSize]) -> Result<()> {
-    // rows sharing a name form one rung, so a name may repeat only in one
-    // contiguous run.
+    // rows sharing a name form one rung and must stay contiguous.
     let mut names = std::collections::BTreeSet::new();
     let mut previous: Option<&str> = None;
     for size in sizes {
@@ -3355,9 +3203,7 @@ pub fn validate_model_sizes(sizes: &[ModelSize]) -> Result<()> {
     Ok(())
 }
 
-/// rung index of a (model, effort) pair on the ladder: the last matching
-/// row wins, rows sharing a name are one rung, and no match means the pair
-/// has no configured size.
+/// rung index on ladder (last match wins).
 pub fn model_size_index(
     sizes: &[ModelSize],
     model: Option<&str>,
@@ -3375,7 +3221,6 @@ pub fn model_size_index(
     model_size_names(sizes).position(|name| name == sizes[row].name)
 }
 
-/// distinct rung names in ladder order.
 pub fn model_size_names(sizes: &[ModelSize]) -> impl Iterator<Item = &str> {
     let mut previous: Option<&str> = None;
     sizes.iter().filter_map(move |size| {
@@ -3434,9 +3279,7 @@ pub fn load_group_exclusions_for(cwd: &Path) -> Result<Vec<GroupModelRule>> {
     Ok(rules)
 }
 
-/// compiles a pattern once per process: catalog builds check every agent and
-/// runner against the same few exclusion rules, and each compile costs more
-/// than the match.
+/// process-wide compiled regex cache for hot-path exclusion matching.
 fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
     static COMPILED: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>,
@@ -3494,7 +3337,6 @@ pub fn load_privilege_policy_for(cwd: &Path) -> Result<PrivilegePolicy> {
     load_policy_layers_for(cwd).map(privilege_policy)
 }
 
-/// the last configured `measurement` section, reloaded at each check.
 pub fn load_measurement_policy_for(cwd: &Path) -> Result<MeasurementPolicy> {
     Ok(load_policy_layers_for(cwd)?
         .into_iter()
@@ -3560,13 +3402,10 @@ impl CompiledRule {
         context: &str,
         large: &dyn Fn() -> bool,
     ) -> bool {
-        // event filter — empty `on` means every event.
         if !self.rule.on.is_empty() && !self.rule.on.contains(&input.event) {
             return false;
         }
-        // tool filter (case-insensitive). empty `tools` means every tool,
-        // except for shell-aware rules, which default to shell-command tools
-        // so file content (Write/Edit) never matches a command rule.
+        // shell-aware rules default to shell tools so file edits do not match.
         if !self.rule.fields.tools.is_empty() {
             match input.tool {
                 Some(t)
@@ -3609,10 +3448,7 @@ impl CompiledRule {
         {
             return false;
         }
-        // Path-aware exemption: a rule can opt into "block this destructive
-        // command unless every target provably resolves inside the working
-        // directory". Fail-closed — anything the path checker cannot resolve
-        // statically leaves the rule firing.
+        // exempt only when all targets prove strictly inside cwd; fail closed.
         if self.rule.fields.allow_inside_cwd
             && if remote {
                 remote_rm_targets_confined(
@@ -3650,8 +3486,7 @@ impl CompiledRule {
     }
 }
 
-/// prove the whole execution frame, using the canonical shell parser and
-/// carrier walker. unrelated or unreadable executors cannot borrow a safe push.
+/// prove the full execution frame covers only exact-tip leased deletions.
 fn leased_ref_deletions_confined(command: &str, refs: &regex::Regex, depth: usize) -> bool {
     if depth >= 8 {
         return false;
@@ -3698,8 +3533,6 @@ fn leased_ref_deletions_confined(command: &str, refs: &regex::Regex, depth: usiz
     found
 }
 
-/// accept a deliberately narrow git push argv: literal repository routing,
-/// explicit remote, and qualified deletions with one exact lease apiece.
 fn exact_leased_push(words: &[String], refs: &regex::Regex) -> Option<()> {
     let mut idx = 1;
     while words.get(idx).is_some_and(|word| word == "-C") {
@@ -3757,15 +3590,8 @@ fn qualified_deletion_ref(reference: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
-/// Whether a `cwd`-scoped rule covers the repository the command actually
-/// targets. With no explicit repository routing the tool cwd decides, as
-/// before; when the command explicitly routes (`git -C`, `--git-dir` /
-/// `--work-tree`, `GIT_DIR=` / `GIT_WORK_TREE=`, or a proven `cd <dir> &&`)
-/// the routed repository decides instead, so a guarded checkout is neither
-/// reachable from a free cwd nor escapable from a guarded one. A rule with a
-/// `cwd` filter still never matches an input whose cwd is unknown, and
-/// unresolvable routing keeps the already identified targets while
-/// additionally failing closed to the tool cwd.
+/// check `cwd` scope against explicit repo routing (`-C`, `--git-dir`, `cd`);
+/// unproven routing fails closed to tool cwd.
 fn cwd_scope_hit(
     context: &str,
     cwd: Option<&str>,
@@ -3780,10 +3606,8 @@ fn cwd_scope_hit(
             matcher.is_match(target)
                 || match enclosing_repository(Path::new(target)) {
                     Some(Some(repository)) => matcher.is_match(&repository.to_string_lossy()),
-                    // an unreadable repo pointer proves nothing: fail closed.
+                    // unreadable repo pointer fails closed.
                     None => true,
-                    // a directory with no repository above it is genuinely
-                    // outside any guarded checkout.
                     Some(None) => false,
                 }
         }),
@@ -3791,12 +3615,7 @@ fn cwd_scope_hit(
     }
 }
 
-/// Record every provable absolute repository pointer in `words`
-/// (`-C /abs`, `--git-dir[=]/abs`, `--work-tree[=]/abs`, `GIT_DIR=/abs`,
-/// `GIT_WORK_TREE=/abs`). Relative and dynamic pointers stay unproven: they
-/// depend on a directory this checker cannot prove. Over-approximation is
-/// safe here — a scope hit alone never blocks unless the rule pattern also
-/// matches the command text.
+/// record provable absolute repo pointers; relative or dynamic ones stay unproven.
 fn record_absolute_scopes(
     words: &[String],
     base: &Path,
@@ -3838,27 +3657,8 @@ fn record_absolute_scopes(
     }
 }
 
-/// The repositories one shell command actually targets, as scope strings for
-/// a `cwd` matcher. `None` when the command carries no explicit repository
-/// routing (the tool cwd decides). Routing that cannot be proven statically
-/// keeps the already identified targets and additionally fails closed to the
-/// tool cwd, so a later harmless segment (`eval`, `source`, a trailing
-/// operator) cannot erase an earlier explicit protected target, and an
-/// unknown prefix cannot erase a later known absolute one. Reuses the shell
-/// splitter and path helpers; models only `cd`, `git -C`, `--git-dir` /
-/// `--work-tree` and `GIT_DIR=` / `GIT_WORK_TREE=`. Anything else that can
-/// move the repository (`pushd`, `env -C` / `--chdir`, `make --directory`,
-/// `GIT_COMMON_DIR`, `git -c`, an interpreter or carrier with a script,
-/// `ssh`, dynamic words) stays unproven.
-///
-/// Still-unproven whole-command grammar (not general shell safety): when the
-/// canonical splitter meets a subshell or parenthesis group, command
-/// substitution (`$(…)`), a backtick, uncertain input redirection, a
-/// dynamic redirection target, or an unterminated quote, everything from
-/// that point on is unproven — the already parsed prefix keeps its routing
-/// and the truncation additionally fails closed to the tool cwd. A terminated
-/// quoted data heredoc preserves the opener's commands and resumes after its
-/// body; a shell consumer or expanding heredoc stays unproven.
+/// repo scopes targeted by explicit routing; unproven steps fail closed to cwd while keeping proved targets.
+/// truncating constructs (subshells, substitutions, dynamic redirs) keep the proved prefix and fail closed.
 fn command_repository_scopes(
     command: &str,
     cwd: &str,
@@ -3866,37 +3666,25 @@ fn command_repository_scopes(
 ) -> Option<Vec<String>> {
     let (segments, complete) = split_shell_segments_raw(command, true, None);
     let base = PathBuf::from(cwd);
-    // `None` once a same-shell step the checker cannot prove (`eval`,
-    // `source`, `popd`, a dynamic `cd`) may have moved the shell: relative
-    // pointers after that prove nothing, while absolute ones still do. A
-    // truncated whole-command parse counts the same way: the prefix keeps
-    // what it proved, and the unparsed tail fails closed to the tool cwd.
+    // `None` means relative pointers prove nothing; absolute ones still prove targets.
     let mut effective: Option<PathBuf> = Some(base.clone());
     let mut saw_routing = false;
     let mut saw_git = false;
     let mut unproven = !complete;
     let mut targets: Vec<String> = Vec::new();
-    // directories the shell may still be in after a `;` or newline: a `cd`
-    // before it either succeeded (`effective`) or failed and left an earlier
-    // state of the same `&&` chain, so git commands after it cover both.
+    // earlier states possible after `;`/newline if a `cd` in the chain failed.
     let mut chain_dirs: Vec<PathBuf> = Vec::new();
     let mut fallback_dirs: Vec<PathBuf> = Vec::new();
-    // the shell directory a pipeline started from: every stage runs in a
-    // subshell that inherits it, and a `cd` inside the pipeline never
-    // reaches the parent shell.
+    // cwd at pipeline start; pipe subshells cannot move the parent shell.
     let mut pipeline_parent: Option<PathBuf> = effective.clone();
     let mut in_pipeline = false;
-    // the parent shell's state where the current `&&`/`||` list began: a
-    // background `&` runs that whole list in a subshell, so what follows sees
-    // this state, not the list's `cd`s and not the tool cwd.
+    // parent cwd before this list; a background `&` runs the list in a subshell.
     let mut list_start: Option<PathBuf> = effective.clone();
     let mut list_start_fallback: Vec<PathBuf> = Vec::new();
-    // the shell directory before the previous segment ran: `||` only runs
-    // after that segment failed, so it sees this state, not the tool cwd.
+    // parent cwd before the previous segment, seen on `||`.
     let mut prev_start: Option<PathBuf> = effective.clone();
     for (index, seg) in segments.iter().enumerate() {
-        // a trailing operator or a doubled one proves nothing about where
-        // the command runs, but keeps what earlier segments already proved.
+        // trailing/empty segment marks unproven without dropping prior targets.
         if seg.words.is_empty() {
             unproven = true;
             continue;
@@ -3908,29 +3696,18 @@ fn command_repository_scopes(
             || segments
                 .get(index + 1)
                 .is_some_and(|next| matches!(next.separator, ShellSeparator::Pipe));
-        // `&&` and a successful `cd` before `;` or a newline carry the
-        // directory forward; a failed `cd` leaves an earlier chain state, so
-        // `chain_dirs` keeps those as extra git targets. After `||`, `&`, or
-        // a pipe the next command may run in the directory from before it.
-        // An already unprovable directory stays unprovable across the reset:
-        // a preceding `eval` may have moved it.
         match seg.separator {
             ShellSeparator::Start | ShellSeparator::And => {}
-            // a pipeline stage also runs in the parent's directory, which a
-            // failed earlier `cd` may have left at an earlier chain state.
             ShellSeparator::Sequence | ShellSeparator::Pipe => {
                 fallback_dirs.append(&mut chain_dirs);
             }
-            // a failed `cd` left the directory it started from, and earlier
-            // chain states stay possible git targets.
             ShellSeparator::Or => {
                 if effective.is_some() {
                     effective = prev_start.clone();
                 }
                 fallback_dirs.append(&mut chain_dirs);
             }
-            // the previous and-or list ran in a background subshell, so the
-            // parent shell is where it was when that list started.
+            // backgrounded list ran in a subshell; restore parent cwd.
             ShellSeparator::Background => {
                 effective = list_start.clone();
                 chain_dirs.clear();
@@ -3957,9 +3734,7 @@ fn command_repository_scopes(
         let earlier_unproven = unproven;
         let mut idx = 0;
         let mut elevated = false;
-        // the remainder of this segment runs under `env -C/--chdir`, not in
-        // this shell's directory: absolute pointers there still prove their
-        // target, relative ones prove nothing.
+        // segment runs under `env -C`: absolute pointers prove, relative ones do not.
         let mut child_dir_unproven = false;
         while idx < segment.len() && is_env_assignment(&segment[idx]) {
             let Some((key, value)) = segment[idx].split_once('=') else {
@@ -4006,9 +3781,6 @@ fn command_repository_scopes(
                             continue;
                         }
                         if word == "-C" || word.starts_with("--chdir") {
-                            // the remainder runs elsewhere: keep parsing it
-                            // for absolute pointers, but relative ones prove
-                            // nothing there.
                             unproven = true;
                             child_dir_unproven = true;
                             if word.contains('=') {
@@ -4056,9 +3828,7 @@ fn command_repository_scopes(
                 "nice" => {
                     idx += 1;
                     if !skip_nice_flags(segment, &mut idx) {
-                        // an unparsable wrapper prefix proves nothing, but a
-                        // later known absolute pointer in the same segment
-                        // still proves its target.
+                        // unparsable prefix marks unproven while keeping later absolute pointers.
                         unproven = true;
                         record_absolute_scopes(
                             &segment[idx..],
@@ -4103,8 +3873,7 @@ fn command_repository_scopes(
         };
         match shell_word_name(program) {
             "cd" => {
-                // an elevated `cd` runs in a child and never moves this
-                // shell, so it routes nothing.
+                // elevated `cd` runs in a child and never moves this shell.
                 if elevated {
                     continue;
                 }
@@ -4123,8 +3892,7 @@ fn command_repository_scopes(
                     continue;
                 }
                 if Path::new(target).is_absolute() {
-                    // an absolute `cd` re-proves the directory even after an
-                    // unprovable step.
+                    // absolute `cd` re-proves cwd even after an unproven step.
                     effective = Some(resolve_scope_path(&base, target));
                     saw_routing = true;
                 } else if let Some(dir) = effective.as_ref() {
@@ -4135,9 +3903,7 @@ fn command_repository_scopes(
                 }
             }
             "git" => {
-                // unrelated git operations never supply targets for this rule.
-                // transparent wrappers may already have been removed from the
-                // matching command, so check the git operation itself as well.
+                // check both full segment and stripped tail for transparent wrappers.
                 if !command_matcher.is_match(&segment.join(" "))
                     && !command_matcher.is_match(&segment[idx..].join(" "))
                 {
@@ -4149,9 +3915,6 @@ fn command_repository_scopes(
                 let shell_directory = effective.clone();
                 saw_git = true;
                 let mut i = idx + 1;
-                // one `-C` value: absolute values prove their target
-                // anywhere; relative ones only against a proven shell
-                // directory outside `env -C`.
                 while i < segment.len() {
                     let word = &segment[i];
                     if word == "-C" {
@@ -4224,9 +3987,7 @@ fn command_repository_scopes(
                         }
                         i += 1;
                     } else if word == "-c" {
-                        // a config override can repoint the worktree, so the
-                        // segment is unproven — but a later known absolute
-                        // pointer still proves its own target.
+                        // config overrides may repoint worktree; later absolute pointers still prove.
                         unproven = true;
                         i += 2;
                     } else if word.starts_with('-') {
@@ -4236,12 +3997,10 @@ fn command_repository_scopes(
                     }
                 }
                 if child_dir_unproven {
-                    // this `git` runs under `env -C`, not in `effective`.
                     unproven = true;
                 } else if let Some(dir) = effective.as_ref() {
                     targets.push(dir.to_string_lossy().to_string());
-                    // a `git -C` pointer replaced the shell directory, so a
-                    // failed earlier `cd` cannot change where it runs.
+                    // `git -C` replaced shell cwd, so earlier failed `cd` states do not apply.
                     if effective == shell_directory {
                         targets.extend(
                             fallback_dirs
@@ -4256,8 +4015,6 @@ fn command_repository_scopes(
                 effective = shell_directory;
             }
             "cargo" => {}
-            // `pushd <dir>` moves this shell like `cd`; any other use of the
-            // directory stack is unproven.
             "pushd" => {
                 if elevated {
                     continue;
@@ -4288,13 +4045,8 @@ fn command_repository_scopes(
                 }
             }
             _ => {
-                // same-shell execution can move the repository behind the
-                // checker; anything else runs in a child and leaves this
-                // shell's directory alone. a carried script is still checked
-                // on its own through the nested-command rescan.
+                // same-shell execution can move the repo; children leave this shell's cwd alone.
                 if matches!(shell_word_name(program), "source" | "." | "eval" | "popd") {
-                    // the shell directory is no longer provable, but
-                    // already identified targets stay identified.
                     unproven = true;
                     effective = None;
                 }
@@ -4305,15 +4057,12 @@ fn command_repository_scopes(
         return None;
     }
     if unproven && !targets.iter().any(|target| target == cwd) {
-        // unprovable routing fails closed to the tool cwd without forgetting
-        // the targets earlier segments already proved.
+        // fail closed to tool cwd without dropping proved targets.
         targets.push(cwd.to_string());
     }
     Some(targets)
 }
 
-/// Resolve one routing target against `base`, following symlinks where the
-/// filesystem allows, without failing on not-yet-existing paths.
 fn resolve_scope_path(base: &Path, target: &str) -> PathBuf {
     let joined = if Path::new(target).is_absolute() {
         PathBuf::from(target)
@@ -4331,21 +4080,6 @@ fn resolve_scope_string(base: &Path, target: &str) -> String {
         .to_string()
 }
 
-/// Blank the contents of bash-style quoted spans (single quotes literal,
-/// double quotes honoring backslash escapes) and heredoc bodies, keeping the
-/// delimiters. Text riding inside a message/doc/heredoc argument (e.g. a
-/// heredoc built into a `claude "$(cat <<'EOF' ... EOF)"` argument) then
-/// can't match a command pattern — a `\n` at the start of a heredoc line no
-/// longer looks like a real command boundary.
-///
-/// Deliberately does NOT touch `$(...)` or `` `...` `` command substitution:
-/// bash always executes their contents (`X=$(git push origin main)` really
-/// pushes), so blanking them would hide a real command instead of a
-/// mention — every `shell_aware` rule pattern already treats "after `$(`" /
-/// "after `` ` ``" as a valid command boundary, so a genuine one inside is
-/// still caught. A heredoc's body, by contrast, is only ever executed if the
-/// receiving command is itself a shell (`bash <<'EOF'` really runs it), so
-/// it is blanked unless its consumer is a shell/eval/source.
 fn is_simple_shell_word(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -4571,8 +4305,7 @@ fn is_primary_checkout(command: &str, cwd: Option<&str>) -> bool {
 }
 
 fn cd_runs_outside_scope(command: &str, cwd_matcher: &Matcher) -> bool {
-    // only successful && joins prove every later command inherits the cd.
-    // keep each piece separate: the general tokenizer also accepts other joins.
+    // only `&&` guarantees later commands inherit `cd`; keep segments separate.
     let mut pieces = command.split("&&");
     let Some(before) = pieces.next().and_then(split_shell_segments) else {
         return false;
@@ -4594,15 +4327,10 @@ fn cd_runs_outside_scope(command: &str, cwd_matcher: &Matcher) -> bool {
         if segments.len() != 1 || segments[0].is_empty() {
             return false;
         }
-        // only a bare git or cargo inherits the cd and nothing else: an env
-        // assignment, wrapper or interpreter can change directory or repo in
-        // ways no word list can follow (perl -e 'chdir', make --directory,
-        // tm exec --cwd, GIT_COMMON_DIR).
+        // only bare git/cargo proves inherited cwd without wrappers or overrides.
         if !matches!(segments[0][0].as_str(), "git" | "cargo") {
             return false;
         }
-        // directory changes, repo overrides and dynamic words invalidate the
-        // proof.
         if segments[0].iter().any(|word| {
             matches!(shell_word_name(word), "cd" | "pushd" | "popd")
                 || word.starts_with("-C")
@@ -4638,8 +4366,7 @@ fn cd_runs_outside_scope(command: &str, cwd_matcher: &Matcher) -> bool {
     if cwd_matcher.is_match(target.to_string_lossy().as_ref()) {
         return false;
     }
-    // a directory outside is not a repository outside: a `.git` file can point
-    // a scratch directory at the guarded checkout's object store.
+    // resolve enclosing repo rather than cwd: a `.git` file can point outside.
     match enclosing_repository(&target) {
         Some(Some(repository)) => !cwd_matcher.is_match(repository.to_string_lossy().as_ref()),
         Some(None) => true,
@@ -4647,10 +4374,7 @@ fn cd_runs_outside_scope(command: &str, cwd_matcher: &Matcher) -> bool {
     }
 }
 
-/// The working repository that owns `dir`, resolved through a `.git` file and
-/// a linked worktree's `commondir` to the main checkout. `Some(None)` when no
-/// ancestor holds `.git`; `None` when a pointer cannot be read, which callers
-/// treat as unproven.
+/// enclosing primary repo via `.git` / `commondir`; `None` on unreadable pointer.
 fn enclosing_repository(dir: &Path) -> Option<Option<PathBuf>> {
     let mut current = Some(dir);
     while let Some(candidate) = current {
@@ -4673,18 +4397,14 @@ fn enclosing_repository(dir: &Path) -> Option<Option<PathBuf>> {
     Some(None)
 }
 
-/// a heredoc body the piece splitter is skipping: the intro line end,
-/// the index after the terminator, and the substitution spans an unquoted
-/// body still expands (surfaced as pieces so they keep their verdict).
+/// skipped heredoc body and its expanded substitution spans.
 struct SkippedHeredocBody {
     intro_end: usize,
     body_end: usize,
     subs: Vec<(usize, usize)>,
 }
 
-/// split a command line at unquoted `;`, `|`, `&` and newlines, so a heavy
-/// exclusion (a `tm window run` or `tm exec` wrapper) covers only the command
-/// it wraps and never the commands chained beside it.
+/// split at unquoted `;`, `|`, `&`, and newlines so exclusions scope to one piece.
 fn unquoted_command_pieces(raw: &str) -> Vec<&str> {
     let chars: Vec<char> = raw.chars().collect();
     let mut offsets: Vec<usize> = raw.char_indices().map(|(offset, _)| offset).collect();
@@ -4693,8 +4413,7 @@ fn unquoted_command_pieces(raw: &str) -> Vec<&str> {
     let mut start = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    // a heredoc body no shell runs is data: its lines are never commands,
-    // whatever quotes they hold.
+    // non-shell heredoc bodies are inert data.
     let mut body: Option<SkippedHeredocBody> = None;
     let mut i = 0;
     while i < chars.len() {
@@ -4749,9 +4468,7 @@ fn unquoted_command_pieces(raw: &str) -> Vec<&str> {
                 if body.as_ref().is_some_and(|held| held.intro_end == i) {
                     let held = body.take().expect("heredoc body tracked");
                     for (sub_start, sub_end) in held.subs {
-                        // a kept substitution is shell code that runs: split
-                        // it so a command after a `;` still sits at a piece
-                        // start for command-anchored matchers.
+                        // split executed substitutions so chained commands match at piece start.
                         pieces.extend(split_kept_substitution(
                             &raw[offsets[sub_start]..offsets[sub_end]],
                         ));
@@ -4781,9 +4498,7 @@ fn strip_quoted(raw: &str) -> String {
         let c = chars[i];
         match c {
             '$' if i + 1 < n && chars[i + 1] == '\'' => {
-                // ansi-c quoting is a shell word, not a literal dollar sign.
-                // keep ordinary escapes opaque; the simple word form is enough
-                // to recover commands such as git $'reset'.
+                // ansi-c quoting can spell command words such as `git $'reset'`.
                 i += 2;
                 let start_idx = i;
                 while i < n && chars[i] != '\'' {
@@ -4875,14 +4590,12 @@ fn strip_quoted(raw: &str) -> String {
             }
             '\\' => {
                 if i + 1 < n && chars[i + 1] == '\n' {
-                    // backslash-newline line continuation: discard both
                     i += 2;
                 } else if i + 1 < n
                     && (chars[i + 1].is_ascii_alphanumeric()
                         || chars[i + 1] == '_'
                         || chars[i + 1] == '-')
                 {
-                    // unescape literal word characters: \git -> git, \rm -> rm
                     i += 1;
                     out.push(chars[i]);
                     i += 1;
@@ -4914,25 +4627,17 @@ fn strip_quoted(raw: &str) -> String {
     out
 }
 
-/// A parsed heredoc: its replacement text and the index right after it
-/// (including the consumed terminator line).
 struct HeredocSpan {
     text: String,
     end: usize,
     opener_end: usize,
     intro_end: usize,
     inert: bool,
-    /// char-index spans of the `$(...)`/backtick substitutions inside an
-    /// unquoted body, absolute in the parsed char array. the shell expands
-    /// these when the heredoc runs, so matchers must still see them while
-    /// the surrounding data lines stay invisible. always empty for quoted
-    /// heredocs, whose bodies never expand.
+    /// substitution spans inside an unquoted body; always empty when quoted.
     subs: Vec<(usize, usize)>,
 }
 
-/// Attempt to parse a heredoc starting at `chars[start]` (the first `<` of
-/// `<<`). Returns `None` if this isn't a well-formed, terminated heredoc —
-/// left untouched in that case, same as any other unrecognized text.
+/// returns `None` when not a terminated heredoc so caller leaves text unblanked.
 fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option<HeredocSpan> {
     let n = chars.len();
     let mut j = start + 2;
@@ -4952,10 +4657,6 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
     } else {
         None
     };
-    // A quoted delimiter (<<'EOF', <<"EOF">>, <<\EOF) guarantees no
-    // expansion at runtime. An unquoted delimiter expands substitutions
-    // ($(cmd), `cmd`) when the heredoc runs, so the body below keeps only
-    // those while its data lines stay invisible to matchers.
     let quoted = quote.is_some();
     let word_start = j;
     while j < n
@@ -4964,7 +4665,7 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
         j += 1;
     }
     if j == word_start {
-        return None; // no delimiter word — not a heredoc we understand
+        return None;
     }
     let delim: String = chars[word_start..j].iter().collect();
     if let Some(q) = quote
@@ -4973,12 +4674,11 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
         if j < n && chars[j] == q {
             j += 1;
         } else {
-            return None; // unterminated quoted delimiter
+            return None;
         }
     }
 
     let opener_end = j;
-    // rest of the intro line, through its newline.
     let intro_start = start;
     while j < n && chars[j] != '\n' {
         j += 1;
@@ -4989,8 +4689,6 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
     let intro_end = j.saturating_sub(1);
     let intro: String = chars[intro_start..j].iter().collect();
 
-    // scan forward line by line for a line that is exactly the delimiter
-    // (surrounding whitespace allowed, matching `<<-`/`<<~` indentation).
     let mut body_end = j;
     let mut found = false;
     let mut literal_terminator = false;
@@ -5014,16 +4712,14 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
         k = line_end + 1;
     }
     if !found {
-        return None; // unterminated heredoc — nothing safe to blank
+        return None;
     }
 
     if is_shell_consumer(command_tail(out_so_far))
         || has_shell_pipeline(&intro)
         || command_substitution_runs_at_command_position(out_so_far)
     {
-        // feeds a shell interpreter — leave the whole span intact so the
-        // boundary-anchored rule below can still see a really-executed
-        // command instead of losing it inside a blanked heredoc.
+        // shell consumer executes the heredoc body; keep it verbatim for matchers.
         let verbatim: String = chars[intro_start..body_end].iter().collect();
         return Some(HeredocSpan {
             text: verbatim,
@@ -5035,9 +4731,7 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
         });
     }
     if !quoted {
-        // an unquoted body is data except for its substitutions, which the
-        // shell expands when the heredoc runs. keep exactly those visible;
-        // an unscannable body stays intact rather than guessed at.
+        // unquoted bodies retain only substitutions; unscannable bodies stay intact.
         let subs = heredoc_substitution_spans(&chars[j..body_end])?;
         let mut text = intro.clone();
         for &(start, end) in &subs {
@@ -5068,14 +4762,7 @@ fn try_consume_heredoc(chars: &[char], start: usize, out_so_far: &str) -> Option
     })
 }
 
-/// char-index spans of the substitutions an unquoted heredoc body expands
-/// when it runs: `$(...)` with nesting, quotes and `${...}` honoured, and
-/// `` `...` ``.
-/// quotes are literal data in a body (no quote removal happens there), so
-/// only a backslash escapes a substitution opener; inside `$(...)` quotes
-/// are syntactic again and honoured. returns `None` on anything unscannable
-/// (an unterminated substitution or quote, a nested heredoc), so the caller
-/// leaves the span intact instead of guessing.
+/// `$(...)`/backtick spans in an unquoted heredoc body; `None` fails closed to intact body.
 fn heredoc_substitution_spans(body: &[char]) -> Option<Vec<(usize, usize)>> {
     let mut spans = Vec::new();
     let mut i = 0;
@@ -5098,9 +4785,6 @@ fn heredoc_substitution_spans(body: &[char]) -> Option<Vec<(usize, usize)>> {
     Some(spans)
 }
 
-/// index just past the `'` closing the single-quoted range opening at
-/// `open`, or `None` when unterminated. single quotes nest nothing and
-/// honour no escapes.
 fn skip_single_quoted(body: &[char], open: usize) -> Option<usize> {
     let mut i = open + 1;
     while i < body.len() && body[i] != '\'' {
@@ -5112,9 +4796,6 @@ fn skip_single_quoted(body: &[char], open: usize) -> Option<usize> {
     Some(i + 1)
 }
 
-/// index just past the backquote closing the command substitution opening
-/// at `open`, or `None` when unterminated. only a backslash escapes the
-/// closer; nested text rides along inside the span.
 fn skip_backquoted(body: &[char], open: usize) -> Option<usize> {
     let mut i = open + 1;
     loop {
@@ -5132,12 +4813,7 @@ fn skip_backquoted(body: &[char], open: usize) -> Option<usize> {
     }
 }
 
-/// index just past the `"` closing the double-quoted range opening at
-/// `open` inside a command substitution, or `None` when unscannable.
-/// double quotes stay syntactic there: a nested `$(...)`, backquote or
-/// `${...}` expands, so it is consumed whole — an opaque skip would let
-/// an inner quote end the range early and truncate the enclosing span.
-/// a single quote is literal inside double quotes.
+/// index past `"` inside a command substitution; tracks nested expansions so inner quotes cannot truncate.
 fn skip_substitution_dquote(body: &[char], open: usize) -> Option<usize> {
     let mut i = open + 1;
     while i < body.len() {
@@ -5157,10 +4833,7 @@ fn skip_substitution_dquote(body: &[char], open: usize) -> Option<usize> {
     None
 }
 
-/// index just past the `}` closing the parameter expansion opening at
-/// `open` (the `$` of `${`) inside a command substitution, or `None` when
-/// unscannable. parentheses inside never touch the substitution's paren
-/// depth; nested quotes, substitutions and `${...}` are consumed whole.
+/// index past `}` of `${...}` inside a command substitution so inner `)` cannot alter paren depth.
 fn skip_substitution_brace(body: &[char], open: usize) -> Option<usize> {
     let mut depth = 1;
     let mut i = open + 2;
@@ -5190,16 +4863,7 @@ fn skip_substitution_brace(body: &[char], open: usize) -> Option<usize> {
     None
 }
 
-/// split one kept `$(...)`/backquote substitution into every command any
-/// nesting level runs, so each sits at a piece start for command-anchored
-/// matchers. double quotes pair nesting-aware (a nested `$(...)` may hold
-/// quotes of its own); naive pairing would wed an inner quote to an outer
-/// one and hide a real separator. parentheses and backquotes stay
-/// transparent so nested levels split inline; quoted, brace and heredoc
-/// ranges are skipped whole (their own separators are literal) and
-/// re-scanned for the nested substitutions inside them, which still run.
-/// unscannable ranges fall through to plain scanning rather than hiding
-/// text. recursion always descends into strict subranges.
+/// split nested command substitutions so each command starts a piece for anchored matchers.
 fn split_kept_substitution(span: &str) -> Vec<&str> {
     let chars: Vec<char> = span.chars().collect();
     let mut offsets: Vec<usize> = span.char_indices().map(|(offset, _)| offset).collect();
@@ -5210,8 +4874,6 @@ fn split_kept_substitution(span: &str) -> Vec<&str> {
     pieces
 }
 
-/// split one executable range on command separators. see
-/// [`split_kept_substitution`].
 fn split_span_level<'a>(
     chars: &[char],
     offsets: &[usize],
@@ -5265,10 +4927,7 @@ fn split_span_level<'a>(
     pieces.push(&span[offsets[start]..offsets[to]]);
 }
 
-/// expose the nested substitutions inside a skipped range (double-quoted,
-/// brace or heredoc-body text) whose own separators are literal. single
-/// quotes nest nothing outside double quotes; inside them they are literal
-/// while substitutions still expand.
+/// expose nested substitutions inside skipped ranges whose own separators are literal.
 fn descend_span_level<'a>(
     chars: &[char],
     offsets: &[usize],
@@ -5334,9 +4993,7 @@ fn descend_span_level<'a>(
     }
 }
 
-/// a heredoc nested inside a kept substitution: its end plus the
-/// substitutions its body expands, or `None` when it cannot be parsed or
-/// feeds a shell (whose body runs and must stay visible instead).
+/// nested heredoc end and expanded substitution spans; `None` if unparsed or shell-consumed.
 fn nested_heredoc_subs(
     chars: &[char],
     offsets: &[usize],
@@ -5351,8 +5008,6 @@ fn nested_heredoc_subs(
     Some((found.end, found.subs))
 }
 
-/// index just past the `)` closing the `$(` whose inner text starts at
-/// `open`, or `None` when the substitution cannot be scanned with certainty.
 fn balanced_substitution_end(body: &[char], open: usize) -> Option<usize> {
     let mut depth = 1;
     let mut i = open;
@@ -5406,20 +5061,15 @@ fn has_shell_pipeline(intro: &str) -> bool {
     false
 }
 
-/// The text after the last real command-boundary char in `s` — the token(s)
-/// that would consume a heredoc opened right after it.
+/// text after the last command separator in `s`.
 fn command_tail(s: &str) -> &str {
-    // all boundary chars below are single-byte ASCII, so `idx + 1` is
-    // always the next char boundary.
+    // separators below are 1-byte ASCII, so `idx + 1` is a valid boundary.
     match s.rfind(['\n', ';', '&', '|', '`', '(']) {
         Some(idx) => s[idx + 1..].trim_start(),
         None => s.trim_start(),
     }
 }
 
-/// True when `tail` is a shell/eval/source invocation that would actually
-/// execute a heredoc handed to it as stdin, rather than just consume it as
-/// data (`cat`, `claude`, …).
 fn is_shell_consumer(tail: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -5431,8 +5081,6 @@ fn is_shell_consumer(tail: &str) -> bool {
     .is_match(tail)
 }
 
-/// True when a command hands string arguments to something that executes
-/// them as shell (`sh -c`, `bash -lc`, `eval`, `xargs`, …).
 fn executes_quoted_strings(raw: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -5442,9 +5090,7 @@ fn executes_quoted_strings(raw: &str) -> bool {
     .is_match(raw)
 }
 
-/// Tool names that execute shell commands across the supported harnesses.
-/// Shell-aware rules with no explicit `tools` filter apply only to these —
-/// non-shell tools (Write, Edit, …) carry file content, not commands.
+/// default targets for shell-aware rules so file-edit tools do not match.
 const SHELL_TOOLS: &[&str] = &[
     "Bash",
     "shell",
@@ -5459,29 +5105,8 @@ fn is_shell_tool(tool: &str) -> bool {
     SHELL_TOOLS.iter().any(|x| x.eq_ignore_ascii_case(tool))
 }
 
-/// True when every recursive+force `rm` in `command` provably deletes only
-/// inside the command's working directory.
-///
-/// This is the path-aware half of the `rm -rf` guardrail: the regex can see
-/// the flags, but not whether `artifacts/foo` resolves inside the session's
-/// cwd, so the rule opts in with `allow_inside_cwd = true` and this check
-/// exempts it only for a provably scoped delete. Deliberately fail-closed:
-/// any structure this small model does not walk returns `false`, which
-/// leaves the rule firing and the call blocked.
-///
-/// The model: split the command on shell separators; track `cd` for the
-/// segments after it (`cd X && rm -rf Y` resolves Y against X). A `cd` may
-/// descend inside the session directory. It may also name one plain absolute
-/// parent under the login home in the same command (`cd <parent> && rm -rf
-/// <child>`), and then every operand must be a single exact child name.
-/// Relative escape (`cd ..`), scratch roots, subshells, and a `cd` in its own
-/// call stay refused. Require at least one destructive `rm` whose every
-/// operand is a literal path strictly inside the effective directory. Scratch
-/// roots (`/tmp`, `/var/folders`) are not exempt — see the module docs. `~`,
-/// variables, substitutions, globs, `sudo`/`doas`, `xargs`, `find -exec`,
-/// heredocs, and parentheses all fail closed; the working directory may not
-/// be `/` or an ancestor of the login home, so `cd ~ && rm -rf x` cannot
-/// masquerade as a scoped delete.
+/// true when every recursive `rm` resolves strictly inside cwd (or `cd <parent> && rm -rf <child>` under home);
+/// fails closed on globs, vars, substitutions, subshells, scratch roots, or sudo.
 fn rm_targets_confined_with_opts(
     command: &str,
     cwd: Option<&str>,
@@ -5554,15 +5179,8 @@ fn scratch_operand(operand: &str, effective: &Path, roots: &RmRoots) -> bool {
     below(&joined) && below(&real)
 }
 
-/// The remote half of the `rm -rf` guard. The local working directory says
-/// nothing about a remote host's filesystem, so a scoped delete needs either
-/// `cd <plain absolute parent> && rm -rf <exact child names>` or an explicit
-/// `tm exec --cwd <plain absolute parent> -- rm -rf <exact child names>`,
-/// where the parent is at least three components deep (`/home/ubuntu/builders`)
-/// and outside protected roots. When `named` is true (`allow_named_rm_for_large_model`),
-/// literal paths at depth >= 3 outside protected roots and the parent chain are
-/// also allowed. Any other remote shape (`find`, `xargs`, `sudo`, variables,
-/// globs) fails closed.
+/// remote `rm -rf` containment: needs `cd <parent> && rm -rf <child>` or `tm exec --cwd <parent>` with depth >= 3 outside protected roots.
+/// when `named` is true, literal depth >= 3 paths outside protected roots and parent chain also pass.
 fn remote_rm_targets_confined(
     command: &str,
     remote_cwd: Option<&str>,
@@ -5703,10 +5321,7 @@ fn run_rm_target_check_with_opts(
     let mut effective = root.to_path_buf();
     let mut destructive_found = false;
     let mut pipeline_confined = false;
-    // literal paths assigned by an earlier segment of this command
-    // (`O=dist; rm -rf $O/a`). an assignment in a pipeline or as a command
-    // prefix never reaches later segments, and a non-literal value is dropped,
-    // so its uses stay unresolved and fail closed.
+    // earlier literal assignments propagate across segments outside pipelines or command prefixes.
     let mut vars: std::collections::HashMap<String, String> = Default::default();
 
     for (index, seg) in segments.iter().enumerate() {
@@ -5833,11 +5448,7 @@ fn run_rm_target_check_with_opts(
                 if !effective.starts_with(session) {
                     return None;
                 }
-                // A search root is confined when it is the working directory
-                // itself (`.` — every match is under the working directory) or
-                // a literal path strictly inside it. The same predicate gates
-                // `-delete`/`-exec` and the pipeline manifest, so the two
-                // carriers cannot disagree.
+                // confined when root is `.` or strictly inside cwd; shared across -delete/-exec and pipes.
                 let roots_confined = !roots.is_empty()
                     && roots.iter().all(|r| {
                         if !is_plain_path(r) {
@@ -5871,7 +5482,7 @@ fn run_rm_target_check_with_opts(
                     return None;
                 }
                 if seg.separator == ShellSeparator::Pipe && pipeline_confined {
-                    // Confined to the working directory
+                    // confined to cwd
                 } else {
                     return None;
                 }
@@ -5881,8 +5492,7 @@ fn run_rm_target_check_with_opts(
     Some(destructive_found)
 }
 
-/// `$NAME` and `${NAME}` replaced by literal paths this command assigned; any
-/// other expansion is left in place for the path checks to refuse.
+/// expand literal command-local `$NAME` / `${NAME}` vars; other vars stay unresolved.
 fn expand_assigned(word: &str, vars: &std::collections::HashMap<String, String>) -> String {
     if vars.is_empty() || !word.contains('$') {
         return word.to_string();
@@ -5918,38 +5528,30 @@ fn expand_assigned(word: &str, vars: &std::collections::HashMap<String, String>)
     out
 }
 
-/// One simple command, after transparent prefixes (`env`, `command`, `nice`,
-/// `timeout`, `time`, `nohup`, `exec`) are stripped.
 enum SegmentAction {
-    /// Runs no `rm` this checker needs to model.
     Ignore,
-    /// A shape the checker refuses to guess at — the rule stays fired.
     Fail,
-    /// `cd <target>`; the target is resolved and bounds-checked by the walker.
     Cd(String),
-    /// A script handed to a shell (`sh -c '…'`, `eval …`), checked
-    /// recursively; `sudo` records that it runs with elevated rights.
-    Shell { script: String, sudo: bool },
-    /// An `rm` invocation: its operands and whether it carries both
-    /// recursive and force (the spellings the guardrail regex catches).
+    Shell {
+        script: String,
+        sudo: bool,
+    },
     Rm {
         sudo: bool,
         destructive: bool,
         operands: Vec<String>,
     },
-    /// A `find` invocation: its search roots and whether it carries destructive
-    /// actions (-delete or -exec rm).
     Find {
         sudo: bool,
         roots: Vec<String>,
         destructive: bool,
     },
-    /// An `xargs` invocation running `rm`.
-    Xargs { sudo: bool, destructive: bool },
+    Xargs {
+        sudo: bool,
+        destructive: bool,
+    },
 }
 
-/// Classify one simple command. Any shape not listed here is either ignored
-/// (it provably runs no `rm`) or refused — never guessed at.
 fn classify_segment(words: &[String]) -> SegmentAction {
     let mut idx = 0;
     let mut sudo = false;
@@ -6016,13 +5618,11 @@ fn classify_segment(words: &[String]) -> SegmentAction {
         return classify_find(tail, sudo);
     }
 
-    // Executors whose inputs this checker cannot see: never walked.
     if tail.iter().any(|word| shell_word_name(word) == "xargs") {
         return SegmentAction::Fail;
     }
 
-    // `rm` first: a shell interpreter inside its argument list (`rm -rf bash
-    // -c`) is an operand, not a script this checker should walk.
+    // match `rm` before `shell_script` so `rm -rf bash -c` stays operands.
     if shell_word_name(command) == "rm" {
         let (destructive, operands) = rm_invocation(&tail[1..]);
         return SegmentAction::Rm {
@@ -6031,8 +5631,6 @@ fn classify_segment(words: &[String]) -> SegmentAction {
             operands,
         };
     }
-    // `sh -c '<script>'` hands its argument to a shell; the script is checked
-    // as a command of its own, against the effective directory.
     if let Some(script) = shell_script(tail) {
         return SegmentAction::Shell { script, sudo };
     }
@@ -6052,8 +5650,6 @@ fn classify_segment(words: &[String]) -> SegmentAction {
         },
         _ => {
             if tail.iter().any(|word| is_rm_word(word)) {
-                // A destructive `rm` hiding behind a wrapper this checker
-                // does not model (a shell script, `git rm`, a function…).
                 SegmentAction::Fail
             } else {
                 SegmentAction::Ignore
@@ -6143,9 +5739,7 @@ fn classify_xargs(tail: &[String], sudo: bool) -> SegmentAction {
     }
 }
 
-/// `cd` arguments → the single target to resolve. `cd` with no operand (the
-/// home directory), `cd -` (the previous directory), flags the checker does
-/// not model, and extra operands all fail closed.
+/// single `cd` target; fails closed on bare `cd`, `cd -`, flags, or extra operands.
 fn cd_action(args: &[String]) -> SegmentAction {
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
@@ -6163,9 +5757,7 @@ fn cd_action(args: &[String]) -> SegmentAction {
         break;
     }
     match (args.get(idx), args.get(idx + 1)) {
-        // the shell expands a leading `~` to $HOME, so `cd ~/scratch/x` names
-        // the same plain directory as its absolute form. a quoted `~` makes the
-        // cd itself fail, which stops an `&&` chain before anything it guards.
+        // expand unquoted `~`; quoted `~` fails `cd` at runtime and halts `&&`.
         (Some(target), None) => match (target.strip_prefix('~'), std::env::var("HOME")) {
             (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => {
                 SegmentAction::Cd(format!("{home}{rest}"))
@@ -6176,9 +5768,6 @@ fn cd_action(args: &[String]) -> SegmentAction {
     }
 }
 
-/// The script text of a `sh -c '…'` / `bash -lc '…'` invocation anywhere in
-/// a segment. `sh -c` is also how the harnesses hand strings to a shell, and
-/// the guardrail's `shell_aware` rescan already treats it as a real command.
 fn shell_script(tail: &[String]) -> Option<String> {
     for (index, word) in tail.iter().enumerate() {
         if !is_shell_interpreter(word) {
@@ -6189,16 +5778,11 @@ fn shell_script(tail: &[String]) -> Option<String> {
             let arg = &tail[flag];
             if is_short_flag_cluster(arg) {
                 if arg.contains('c') {
-                    // `-c`, `-lc`, `-ec`, … — the script is the next word.
                     return Some(tail.get(flag + 1).cloned().unwrap_or_default());
                 }
                 flag += 1;
             } else if arg.len() > 2 && arg.starts_with("--") {
-                // a long option (`--login`, `--posix`, …) never carries the
-                // inline script; `--rcfile`/`--init-file` consume one more
-                // word. a bare `--` is not matched here, so option scanning
-                // still ends there and a following script file is not read
-                // as an inline script.
+                // bare `--` stops flag scanning so following file operands aren't inline scripts.
                 flag += 1;
                 if (arg == "--rcfile" || arg == "--init-file") && flag < tail.len() {
                     flag += 1;
@@ -6211,8 +5795,6 @@ fn shell_script(tail: &[String]) -> Option<String> {
     None
 }
 
-/// Read an `rm` argument list: destructive means recursive deletion (-r, -R,
-/// or --recursive). Operands are everything that is not a flag.
 fn rm_invocation(args: &[String]) -> (bool, Vec<String>) {
     let mut recursive = false;
     let mut operands = Vec::new();
@@ -6247,17 +5829,13 @@ fn rm_invocation(args: &[String]) -> (bool, Vec<String>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellSeparator {
     Start,
-    /// `;` or a newline: the next command runs whether or not the previous
-    /// one changed the directory, so `cd` effects reset.
+    /// `;` or newline: resets `cd`.
     Sequence,
-    /// `&&`: the next command runs only in the directory the previous one
-    /// left behind, so `cd` effects propagate across it.
+    /// `&&`: propagates `cd`.
     And,
-    /// `||`: the next command runs only when the previous one failed, so it
-    /// sees the directory from before it.
+    /// `||`: sees cwd from before previous command.
     Or,
-    /// A background `&`: the previous command ran in a subshell, so `cd`
-    /// effects reset.
+    /// `&`: subshell, resets `cd`.
     Background,
     Pipe,
 }
@@ -6265,34 +5843,17 @@ enum ShellSeparator {
 struct ShellSegment {
     separator: ShellSeparator,
     words: Vec<String>,
-    /// per-word provenance: true when the shell executes a command
-    /// substitution inside double quotes for that word. single-quoted text
-    /// never sets it, even when it holds quote/substitution-shaped text.
+    /// per-word provenance: true when double quotes execute a command substitution.
     runs_substitution: Vec<bool>,
 }
 
-/// Split a shell command into its simple commands (words per segment) and
-/// record the separator that connects each segment to the preceding one.
-/// Returns `None` — fail closed — for structures this checker does not walk:
-/// heredocs, input redirection, backticks, parentheses (command
-/// substitution and subshells), a dynamic redirection target, or an
-/// unterminated quote. Double-quoted substitutions stay parseable and record
-/// provenance in `runs_substitution`, so lookup-purity checks read execution
-/// metadata instead of inferring it from word text.
+/// split command into segments; returns `None` on unsupported constructs to fail closed.
 fn split_shell_segments_detailed(command: &str) -> Option<Vec<ShellSegment>> {
     let (segments, complete) = split_shell_segments_raw(command, false, None);
     if complete { Some(segments) } else { None }
 }
 
-/// The single canonical shell split: same walk as
-/// [`split_shell_segments_detailed`], but instead of failing the whole
-/// command on an unsupported construct it returns the successfully parsed
-/// prefix with `false`. Only [`command_repository_scopes`] uses the prefix:
-/// an unsupported later construct must not erase an already proved
-/// operation/repository — the prefix keeps its routing and the truncation
-/// itself counts as unproven (fails closed to the tool cwd). Every other
-/// consumer keeps the strict `None` above. Scope parsing alone may resume
-/// after quoted data heredocs recognized by the shared heredoc parser.
+/// canonical splitter: returns parsed prefix + `false` on truncation (used by `command_repository_scopes`).
 fn split_shell_segments_raw(
     command: &str,
     scope_data_heredocs: bool,
@@ -6360,7 +5921,6 @@ fn split_shell_segments_raw(
                         runs_substitution: Vec::new(),
                     });
                 } else {
-                    // `|` and `|&` both pipe through a subshell.
                     if chars.get(i + 1) == Some(&'&') {
                         i += 2;
                     } else {
@@ -6376,9 +5936,7 @@ fn split_shell_segments_raw(
             '\'' => {
                 started = true;
                 i += 1;
-                // single-quoted text never executes: keep it literal and leave
-                // word_runs untouched, so inert quote/substitution-shaped text
-                // never reads as executed.
+                // single-quoted text never executes; keep literal without setting word_runs.
                 while i < n && chars[i] != '\'' {
                     word.push(chars[i]);
                     i += 1;
@@ -6402,8 +5960,6 @@ fn split_shell_segments_raw(
                         content.push(chars[i + 1]);
                         i += 2;
                     } else {
-                        // an unescaped substitution inside double quotes
-                        // really executes; escaped text stays literal.
                         if chars[i] == '`' || (chars[i] == '$' && chars.get(i + 1) == Some(&'(')) {
                             has_subst = true;
                         }
@@ -6420,9 +5976,6 @@ fn split_shell_segments_raw(
                     return (segments, false);
                 }
                 i += 1;
-                // provenance is authoritative: record executed substitutions
-                // here. quotes stay around executed text for compatible words;
-                // inert single-quoted text strips bare above and never sets it.
                 if has_subst {
                     word_runs = true;
                     word.push('"');
@@ -6516,8 +6069,7 @@ fn split_shell_segments_raw(
                     if let Some(span) = try_consume_heredoc(&chars, i, &prefix)
                         && span.inert
                     {
-                        // retain commands after the opener on its own line;
-                        // only the quoted data body is absent from shell scope.
+                        // keep commands after the opener; drop only the inert data body.
                         heredoc_body = Some((span.intro_end, span.end));
                         i = span.opener_end;
                         continue;
@@ -6559,9 +6111,7 @@ fn split_shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
     split_shell_segments_detailed(command).map(|segs| segs.into_iter().map(|s| s.words).collect())
 }
 
-/// Skip one word (quotes honoured), discarding it — a redirection's target.
-/// A target carrying a substitution the shell executes is not discarded:
-/// fail closed so the caller matches the original text instead.
+/// fail closed when a redirection target executes a substitution so callers match raw text.
 fn skip_redirection_target(chars: &[char], mut i: usize) -> Option<usize> {
     let n = chars.len();
     while i < n && (chars[i] == ' ' || chars[i] == '\t') {
@@ -6569,7 +6119,6 @@ fn skip_redirection_target(chars: &[char], mut i: usize) -> Option<usize> {
     }
     while i < n && !matches!(chars[i], ' ' | '\t' | '\n' | ';' | '&' | '|' | '>' | '<') {
         match chars[i] {
-            // single-quoted text never executes: still discarded.
             '\'' => {
                 i += 1;
                 while i < n && chars[i] != '\'' {
@@ -6611,8 +6160,6 @@ fn skip_redirection_target(chars: &[char], mut i: usize) -> Option<usize> {
     Some(i)
 }
 
-/// The command name of a word — the last path component, so `/bin/rm` reads
-/// as `rm`.
 fn shell_word_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -6628,8 +6175,6 @@ fn is_shell_interpreter(word: &str) -> bool {
     )
 }
 
-/// A short-flag cluster (`-rf`, `-lc`), not a long flag (`--force`) and not
-/// a bare `-`.
 fn is_short_flag_cluster(word: &str) -> bool {
     word.len() > 1
         && word.starts_with('-')
@@ -6665,7 +6210,7 @@ fn skip_leading_flags(words: &[String], idx: &mut usize) {
     }
 }
 
-/// false when `-u`/`--unset` lacks its operand (a malformed env invocation).
+/// false when `-u`/`--unset` lacks its operand.
 fn skip_env_flags(words: &[String], idx: &mut usize) -> bool {
     while let Some(word) = words.get(*idx) {
         match word.as_str() {
@@ -6719,7 +6264,6 @@ fn skip_timeout_args(words: &[String], idx: &mut usize) -> bool {
             _ if word.starts_with("--signal=") || word.starts_with("--kill-after=") => *idx += 1,
             _ if word.len() > 1 && word.starts_with('-') => return false,
             _ => {
-                // the duration
                 *idx += 1;
                 break;
             }
@@ -6743,9 +6287,7 @@ fn skip_exec_args(words: &[String], idx: &mut usize) -> bool {
     true
 }
 
-/// A path with nothing shell-dependent in it: no variables, substitutions,
-/// globs, tildes, quotes, escapes, or separators (the tokenizer already
-/// removed quoting; anything left would change the meaning at execution).
+/// require a literal unquoted path with no expansions, globs, tildes, or separators.
 fn is_plain_path(value: &str) -> bool {
     !value.is_empty()
         && !value.chars().any(|ch| {
@@ -6777,11 +6319,7 @@ fn is_plain_path(value: &str) -> bool {
         })
 }
 
-/// Resolve one operand against `base` and require the result to sit strictly
-/// inside it. Lexical containment is the contract; a resolved path is also
-/// compared after canonicalization (deepest existing ancestor, so a symlinked
-/// parent of a not-yet-existing target is followed too) so a symlink cannot
-/// leave the directory behind the checker's back.
+/// require strict lexical containment plus symlink resolution via deepest existing ancestor.
 fn target_confined(target: &str, base: &Path) -> bool {
     let joined = normalize_path(&base.join(target));
     if !is_strictly_inside(&joined, base) {
@@ -6798,8 +6336,6 @@ fn is_strictly_inside(child: &Path, parent: &Path) -> bool {
     child != parent && child.starts_with(parent)
 }
 
-/// Canonicalize `path` as far as the filesystem allows and re-append the
-/// components that do not exist yet.
 pub fn resolve_deepest_existing(path: &Path) -> Option<PathBuf> {
     let mut current = path.to_path_buf();
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
@@ -6819,8 +6355,7 @@ pub fn resolve_deepest_existing(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Resolve `.` and `..` components without touching the filesystem (`..` at
-/// the root stays at the root, matching the kernel).
+/// lexically resolve `.` and `..` without filesystem I/O.
 fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -6852,11 +6387,7 @@ fn default_protected_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Where a same-command `cd <parent> && rm -rf <child>` may point. The
-/// parent has to be a plain absolute path strictly inside the login home,
-/// and the session itself has to be under that home. Scratch roots and
-/// other protected roots that do not contain the session stay unreachable.
-/// `None` means this command may not retarget outside the session.
+/// allow same-command `cd <parent> && rm -rf <child>` only under login home outside scratch roots.
 fn outside_cd_parent(
     target: &str,
     effective: &Path,
@@ -6916,10 +6447,7 @@ fn retarget_cd(
     outside_cd_parent(target, effective, session, protected_roots)
 }
 
-/// a large model's `rm -rf` operand: one literal path anywhere, resolved
-/// through symlinks, that is no protected root or ancestor of one, no
-/// top-level system directory, no ancestor of the working directory and no
-/// tracked primary-checkout content. exact naming replaces containment.
+/// permit large-model `rm` on literal paths outside protected roots, ancestors, cwd chain, and tracked primary files.
 fn named_operand_allowed(
     operand: &str,
     effective: &Path,
@@ -6963,10 +6491,7 @@ fn operand_confined(target: &str, base: &Path, protected_roots: &[PathBuf]) -> b
     if is_protected_root(&joined, protected_roots) {
         return false;
     }
-    // The target must resolve strictly inside the working directory; scratch
-    // roots are not exempt (they hold other live sessions' state — see the
-    // module docs). A relative path that escapes `base` (`../sibling`,
-    // `sub/../../y`) is refused just like an absolute one.
+    // target must stay strictly inside cwd; scratch roots stay protected.
     if is_strictly_inside(&joined, base) {
         return target_confined(target, base)
             && !holds_tracked_files_in_a_primary_checkout(&joined);
@@ -6974,15 +6499,8 @@ fn operand_confined(target: &str, base: &Path, protected_roots: &[PathBuf]) -> b
     false
 }
 
-/// A path inside a primary checkout holding tracked files is never a scratch
-/// delete: the harness resets a shell's cwd to the project
-/// between calls, and `rm -r src out site` meant for a scratchpad then took the
-/// shared checkout's `src/` with other sessions' uncommitted edits in it.
-/// A whole checkout may be an exact child fixture of the explicit cwd; the
-/// caller must prove strict containment before using this predicate.
-/// Tracked content inside it goes with `git rm`. A linked worktree (`.git` is a file)
-/// belongs to one agent and is left to the cwd rule. Fail closed: a git that
-/// cannot answer counts as tracked.
+/// protect tracked primary-checkout files against `rm -rf` even inside cwd (use `git rm`);
+/// linked worktrees follow the cwd rule alone; git failures fail closed.
 fn holds_tracked_files_in_a_primary_checkout(target: &Path) -> bool {
     let Some(real) = resolve_deepest_existing(target) else {
         return true;
@@ -6991,7 +6509,7 @@ fn holds_tracked_files_in_a_primary_checkout(target: &Path) -> bool {
         return false;
     }
     if real.join(".git").exists() {
-        // a nested .git must not turn tracked source into a disposable fixture.
+        // ignore nested `.git` so tracked source cannot masquerade as a fixture.
         if real
             .ancestors()
             .skip(1)
@@ -7000,8 +6518,7 @@ fn holds_tracked_files_in_a_primary_checkout(target: &Path) -> bool {
             return true;
         }
     }
-    // inspect every enclosing primary checkout: a nested marker, including a
-    // linked worktree, cannot hide files tracked by an outer checkout.
+    // check every ancestor primary checkout so nested markers cannot hide tracked files.
     for top in real.ancestors().skip(1) {
         if !top.join(".git").is_dir() {
             continue;
@@ -7047,9 +6564,6 @@ fn yaml_hooks(path: &Path, raw: &str) -> Result<Policy> {
     Policy::from_hooks(path, serde_yaml::from_str(raw)?)
 }
 
-/// Extract the haystack to match rule patterns against from a tool input.
-/// Bash-like tools expose a `command`; otherwise the whole input is
-/// stringified (so a rule can still match a `file_path`, url, etc.).
 pub fn command_haystack(input: Option<&serde_json::Value>) -> String {
     let Some(v) = input else {
         return String::new();
@@ -7273,12 +6787,6 @@ pub fn run_env_read_check() -> i32 {
     0
 }
 
-/// The `tm _policy-check` entry point — a harness-agnostic verdict
-/// probe (roles.md §4). Reads the tool command/input on stdin, evaluates the
-/// effective policy for `cwd`, and prints `{"decision","reason"}` to stdout.
-/// Always exits 0 — fail-open, like the claude shim; the decision is in the
-/// JSON. Used by the opencode plugin and the pi guard extension to block a
-/// tool before it runs.
 pub fn run_policy_check(event: &str, tool: Option<&str>, cwd: Option<&str>) -> i32 {
     use std::io::Read;
     let mut command = String::new();
@@ -7292,17 +6800,7 @@ pub fn run_policy_check(event: &str, tool: Option<&str>, cwd: Option<&str>) -> i
     0
 }
 
-/// `tm _policy-check --codex-hook` — the same adjudication behind codex's
-/// native synchronous `PreToolUse` hook (roles.md §4). Codex is the one
-/// harness that runs Team Machine's policy in-process rather than through a
-/// plugin, so this reads its native payload on stdin and answers in its
-/// native `permissionDecision` shape. It is the only pre-exec gate codex
-/// offers a bypass-mode session, whose commands never raise an approval
-/// request at all.
-///
-/// Fail-open by contract, like every other hook surface: an unreadable or
-/// unrecognized payload prints nothing and exits 0, which codex reads as
-/// "allow".
+/// codex native `PreToolUse` hook; exits 0 fail-open on unrecognized input.
 pub fn run_codex_hook_check() -> i32 {
     use std::io::Read;
     let mut payload = Vec::new();
@@ -7320,28 +6818,17 @@ pub fn run_codex_hook_check() -> i32 {
     0
 }
 
-/// `tm _policy-check --muse-hook` — pre-tool policy hook for Muse sessions.
-/// Muse uses the Claude-compatible stdin payload and hookSpecificOutput deny
-/// shape, matching the exact adjudication in [`run_codex_hook_check`].
 pub fn run_muse_hook_check() -> i32 {
     run_codex_hook_check()
 }
 
-/// Adjudicate one native codex `PreToolUse` payload. Returns the JSON codex
-/// expects on stdout to refuse the call, or `None` to let it run.
-///
-/// The payload shape is codex's own (captured live from 0.147): `tool_name`
-/// is the canonical hook tool name (`Bash` for both a plain shell call and a
-/// nested unified-exec call from code mode), and `tool_input.command` carries
-/// the command string even when the model wrote it as `exec_command({cmd})`.
 fn codex_hook_denial(
     payload: &serde_json::Value,
     policy: &Policy,
     cwd: &Path,
 ) -> Option<serde_json::Value> {
     let event = payload.get("hook_event_name")?.as_str()?;
-    // `permissionDecision` is only meaningful on `PreToolUse`, the one codex
-    // event a hook may refuse.
+    // permissionDecision is only valid on PreToolUse.
     if CanonicalEvent::parse(event) != Some(CanonicalEvent::PreToolUse) {
         return None;
     }
@@ -7372,16 +6859,7 @@ fn codex_hook_denial(
     ))
 }
 
-/// `tm _policy-check --grok-hook` — the same adjudication behind grok's
-/// native `PreToolUse` hook. Grok runs Team Machine's policy in its own hook
-/// tier in both surfaces it offers this harness (the interactive TUI's
-/// project hooks and the `grok agent stdio` backend's session plugins), so
-/// this reads its native payload on stdin and answers in its native
-/// top-level `decision` shape.
-///
-/// Fail-open by contract, like every other hook surface: an unreadable or
-/// unrecognized payload prints nothing and exits 0, which grok reads as
-/// "no opinion".
+/// grok native `PreToolUse` hook; exits 0 fail-open on unrecognized input.
 pub fn run_grok_hook_check() -> i32 {
     use std::io::Read;
     let mut payload = Vec::new();
@@ -7400,23 +6878,13 @@ pub fn run_grok_hook_check() -> i32 {
     let dir = tool_workdir(&payload, &session_dir, "toolName", "toolInput");
     match grok_hook_denial(&payload, &Policy::load_for(&dir), &dir) {
         Some(out) => println!("{out}"),
-        // allowed calls say so explicitly: silence would record a hook
-        // failure on every tool call, while allow means only "not blocked"
-        // and never auto-approves a call the user would be asked about.
+        // silence logs a hook failure in grok; allow means "not blocked" without auto-approving.
         None => println!("{{\"decision\":\"allow\"}}"),
     }
     0
 }
 
-/// Adjudicate one native grok `PreToolUse` payload. Returns the JSON grok
-/// expects on stdout to refuse the call, or `None` to let it run.
-///
-/// The payload shape is grok's own (user-guide/10-hooks.md): `toolName` is
-/// grok's tool name (`run_terminal_command` for shell) and `toolInput`
-/// carries the arguments (`command` for shell). Grok documents Claude's
-/// `Bash` as the alias for its shell tool, so the adapter normalizes to
-/// `Bash` — the name the shell-aware rules apply to — and passes every
-/// other tool name through unchanged.
+/// normalize grok's `run_terminal_command` to `Bash` for shell-aware rules.
 fn grok_hook_denial(
     payload: &serde_json::Value,
     policy: &Policy,
@@ -7451,14 +6919,9 @@ fn grok_hook_denial(
     }))
 }
 
-/// A refusal blocks the whole tool call, so edits chained before the guarded
-/// part never ran either; say so, or the model assumes they landed. The
-/// retry must stay in one command: harness cwd does not persist across
-/// calls, so a `cd` split into its own call silently reverts.
+/// tell the caller nothing ran and repeat the single-command `cd` syntax since cwd resets per call.
 fn with_nothing_ran(reason: &str) -> String {
     if reason.contains("recursive deletion") {
-        // the loaded rule text can still describe a tool workdir the bash
-        // tool does not send. name the form the checker actually accepts.
         format!(
             "{reason} Nothing in this call ran. To remove a directory outside this session, rerun as one command: cd <parent> && rm -rf <child> (plain absolute parent under your home, exact child names, no glob, no subshell). Shared scratch roots (/tmp, /private/tmp, /var/folders) stay refused for cd; to clear your own scratch there, run from a working directory inside it and remove children of that directory. Not a separate cd — the working directory does not persist across calls."
         )
@@ -7469,9 +6932,7 @@ fn with_nothing_ran(reason: &str) -> String {
     }
 }
 
-/// True for the one grok event a hook may refuse. Grok sends the name twice:
-/// `hook_event_name` carries Claude's PascalCase value while `hookEventName`
-/// carries grok's snake_case value.
+/// grok sends both `hook_event_name` and `hookEventName`.
 fn is_grok_pre_tool_use(payload: &serde_json::Value) -> bool {
     if payload.get("hook_event_name").and_then(|e| e.as_str()) == Some("PreToolUse") {
         return true;
@@ -7479,7 +6940,6 @@ fn is_grok_pre_tool_use(payload: &serde_json::Value) -> bool {
     payload.get("hookEventName").and_then(|e| e.as_str()) == Some("pre_tool_use")
 }
 
-/// Grok's shell tool under the name the shell-aware rules apply to.
 fn normalize_grok_tool_name(tool: &str) -> String {
     if tool.eq_ignore_ascii_case("run_terminal_command") {
         "Bash".to_string()
@@ -7488,9 +6948,6 @@ fn normalize_grok_tool_name(tool: &str) -> String {
     }
 }
 
-/// The structured `PreToolUse` deny document — printed to stdout with exit 0
-/// to refuse a tool call. Claude and codex document the identical shape, so
-/// both harness shims emit this one.
 pub fn pre_tool_use_deny_output(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "hookSpecificOutput": {
@@ -7501,8 +6958,6 @@ pub fn pre_tool_use_deny_output(reason: &str) -> serde_json::Value {
     })
 }
 
-/// The directory a hook's policy is loaded for and matched against. A surface
-/// that does not report one falls back to the process cwd.
 fn resolve_hook_cwd(cwd: Option<&str>) -> PathBuf {
     cwd.map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
@@ -7539,8 +6994,6 @@ fn tool_workdir(
     }
 }
 
-/// Adjudicate one hook occurrence. An event outside the canonical taxonomy is
-/// not modelled by any rule, so it allows.
 fn evaluate_hook(
     policy: &Policy,
     event: &str,
@@ -7558,7 +7011,6 @@ fn evaluate_hook(
     )
 }
 
-/// Adjudicate one hook occurrence with an explicit caller identity.
 pub fn evaluate_hook_with_caller(
     policy: &Policy,
     event: &str,
@@ -7590,7 +7042,6 @@ pub fn evaluate_hook_with_caller(
     }
 }
 
-/// Path to the repository-local dirty path author receipts index.
 pub fn dirty_owners_file(repo_root: &Path) -> PathBuf {
     let resolved = resolve_deepest_existing(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
     resolved
@@ -7632,7 +7083,6 @@ fn acquire_dirty_owners_lock(repo_root: &Path) -> std::io::Result<DirtyOwnersLoc
     Ok(DirtyOwnersLock(file))
 }
 
-/// Load the map of tracked paths to their recorded author sessions.
 pub fn load_dirty_owners(repo_root: &Path) -> std::collections::HashMap<String, Vec<String>> {
     let file = dirty_owners_file(repo_root);
     if let Some(map) = std::fs::read(&file)
@@ -7644,7 +7094,6 @@ pub fn load_dirty_owners(repo_root: &Path) -> std::collections::HashMap<String, 
     std::collections::HashMap::new()
 }
 
-/// Record that `session_id` authored uncommitted changes to `rel_path` in `repo_root`.
 pub fn record_dirty_owner(
     repo_root: &Path,
     rel_path: &str,
@@ -7668,10 +7117,7 @@ pub fn record_dirty_owner(
     Ok(())
 }
 
-/// Clear recorded dirty ownership for `rel_path` in `repo_root` (e.g. after commit or discard).
-/// If `session_id` is provided and the path is still dirty in git, only that session is removed
-/// from authors, preserving co-tenant ownership of remaining dirt.
-/// If `session_id` is None and the path is still dirty in git, ownership is preserved.
+/// remove `session_id` (or all if `None`) only once git reports the path clean.
 pub fn clear_dirty_owner(
     repo_root: &Path,
     rel_path: &str,
@@ -7680,8 +7126,7 @@ pub fn clear_dirty_owner(
     clear_dirty_owners(repo_root, &[rel_path], session_id)
 }
 
-/// Clear a set of committed paths with one locked ownership update and one
-/// NUL-delimited status read. Dirty paths retain every other session's receipt.
+/// batch clear committed paths while keeping co-tenant receipts on still-dirty files.
 pub fn clear_dirty_owners(
     repo_root: &Path,
     rel_paths: &[&str],
@@ -7761,7 +7206,6 @@ pub fn clear_dirty_owners(
     Ok(())
 }
 
-/// Prune dirty owners entries that are no longer dirty in git, or authored by a specific session.
 pub fn prune_dirty_owners(repo_root: &Path, session_id: Option<&str>) -> std::io::Result<()> {
     let _lock = acquire_dirty_owners_lock(repo_root)?;
     let file = dirty_owners_file(repo_root);
@@ -7795,10 +7239,7 @@ pub fn prune_dirty_owners(repo_root: &Path, session_id: Option<&str>) -> std::io
     Ok(())
 }
 
-/// each named `git restore`/`git checkout` in `command`, as the directory it
-/// runs in (relative to the hook cwd, following `cd` and `git -C`) and the
-/// paths it names. words come from the shared shell splitter, so chained,
-/// quoted and `-c`-configured forms are seen the same as a bare command.
+/// extract `(effective_cwd, paths)` per named `git restore`/`checkout` using shared shell splitter.
 fn git_named_restore_targets(command: &str) -> Vec<(PathBuf, Vec<String>)> {
     let mut targets = Vec::new();
     let mut dir = PathBuf::new();
@@ -7847,8 +7288,7 @@ fn parse_git_named_restore_paths(args: &[String]) -> Option<(PathBuf, Vec<String
     let is_restore = subcmd == "restore";
     let mut paths = Vec::new();
     let mut past_double_dash = false;
-    // restore location: `--staged` alone touches only the index, leaving
-    // worktree dirt intact; default, `--worktree`, or both discard worktree.
+    // `--staged` alone touches only the index; worktree discards stay guarded.
     let mut staged = false;
     let mut worktree = false;
     let mut skip_next = false;
@@ -7874,8 +7314,7 @@ fn parse_git_named_restore_paths(args: &[String]) -> Option<(PathBuf, Vec<String
                     && !bundled.starts_with('-')
                     && bundled.len() > 1
                 {
-                    // location flags before `s` still apply; everything
-                    // after it is the source value, including any S or W.
+                    // flags before `s` still apply; remainder is source value.
                     let mut flags = bundled.chars().peekable();
                     while let Some(flag) = flags.next() {
                         match flag {
@@ -7895,7 +7334,6 @@ fn parse_git_named_restore_paths(args: &[String]) -> Option<(PathBuf, Vec<String
         }
     }
     if is_restore && staged && !worktree {
-        // index-only restore: no worktree discard, nothing to guard.
         return None;
     }
     if paths.is_empty() || paths.iter().any(|p| p == "." || p == "*") {
@@ -7945,9 +7383,7 @@ pub fn is_git_dirty_path(repo_root: &Path, rel_path: &str) -> bool {
     }
 }
 
-/// Guard against named `git restore <file>` or `git checkout -- <file>` in a shared primary
-/// checkout when the target file contains dirty uncommitted changes authored by another session.
-/// Index-only `git restore --staged` leaves the worktree intact, so it is not guarded.
+/// block named `git restore`/`checkout --` in shared primaries on foreign dirty files; allow `--staged` only.
 pub fn gate_named_restore(
     verdict: Verdict,
     event: CanonicalEvent,
@@ -7968,8 +7404,6 @@ pub fn gate_named_restore(
     verdict
 }
 
-/// the block for the first named path whose uncommitted changes another
-/// session authored, when `paths` resolve inside a shared primary checkout.
 fn foreign_restore_block(
     effective_cwd: &Path,
     paths: &[String],
@@ -7995,9 +7429,8 @@ fn foreign_restore_block(
             continue;
         }
 
-        // Authoritative ownership check
         let Some(authors) = dirty_owners.get(&rel_norm) else {
-            // Unobserved write: no author receipt. Absence proves nothing.
+            // unobserved dirt has no author receipt; allow rather than guess.
             continue;
         };
 
@@ -8014,8 +7447,6 @@ fn foreign_restore_block(
             .collect();
 
         if foreign_authors.is_empty() {
-            // Caller is the exclusive author of all recorded changes on this path.
-            // Own exclusive cleanup: sanctioned.
             continue;
         }
 
@@ -8041,9 +7472,6 @@ fn foreign_restore_block(
     None
 }
 
-/// Every pre-tool surface runs its rule verdict through this: a shell call
-/// that launches an unclaimed emulator or escalates to root gets refused
-/// unless a rule already refused it.
 pub fn gate_privilege(
     verdict: Verdict,
     event: CanonicalEvent,
@@ -8063,10 +7491,7 @@ pub fn gate_privilege(
         .unwrap_or(verdict)
 }
 
-/// Find the first unbraced `$name:` followed by an ASCII letter outside single
-/// quotes and single-quoted heredoc bodies. In zsh, `$sha:refs/x` or `$x:l`
-/// silently applies history modifiers (`:r`, `:l`, `:h`, `:t`, ...) instead of
-/// keeping `:...` as literal text.
+/// find unbraced `$name:<letter>` outside single quotes/heredocs where zsh applies history modifiers.
 fn find_unbraced_zsh_modifier(command: &str) -> Option<&str> {
     let bytes = command.as_bytes();
     let len = bytes.len();
@@ -8188,8 +7613,6 @@ fn find_unbraced_zsh_modifier(command: &str) -> Option<&str> {
     None
 }
 
-/// Guard against unbraced `$name:<letter>` in shell commands, which zsh parses
-/// as a history modifier (`:r`, `:l`, `:h`, `:t`, ...) instead of literal text.
 pub fn gate_zsh_modifier(
     verdict: Verdict,
     event: CanonicalEvent,
@@ -8212,19 +7635,10 @@ pub fn gate_zsh_modifier(
     }
 }
 
-/// Creation-time transport for [`PrivilegeOrigin`]: the resolving daemon
-/// stamps the attested origin into the spawned session's env so `_session`
-/// persists it on the record. Never read at check time: the gated session
-/// owns its env and could forge any value there. Checks read the origin back
-/// from the daemon-written record only.
+/// birth-env transport stamped by resolving daemon into `_session`; checks read the record only.
 pub const PRIVILEGE_ORIGIN_ENV: &str = "TM_PRIVILEGE_ORIGIN";
 
-/// Authenticated privilege facts about the session that caused this one to
-/// exist. A remote `tm exec` shell has no model of its own, so the spawning
-/// daemons attest the originating session's size here and the target applies
-/// refuse-once-then-allow for a large origin. A client-supplied model string
-/// is never authority: only a daemon that owns the originating session's
-/// record may attest these facts, and only the record carries them to a check.
+/// daemon-attested privilege facts of spawning session; gated session env is never authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PrivilegeOrigin {
     pub session: String,
@@ -8254,10 +7668,7 @@ impl PrivilegeOrigin {
     }
 }
 
-/// The agent session behind a tool call, for the privilege gate. Harness
-/// hooks run as the agent's children and name the session from its env; every
-/// privilege fact comes from the daemon-written record, never the gated
-/// session's env.
+/// caller identity backed by daemon-written session record, never gated session env.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivilegeCaller {
     pub session: String,
@@ -8269,12 +7680,7 @@ pub struct PrivilegeCaller {
 }
 
 impl PrivilegeCaller {
-    /// `None` outside an agent session: a person's own shell is never gated.
-    /// The session id names the daemon-written record; the record carries
-    /// every privilege fact. The gated session owns its env, so
-    /// `TM_RUNNER_OPTIONS`, `TM_RUNNER` and `TM_PRIVILEGE_ORIGIN` there are
-    /// self-asserted size and are never read here: a missing, malformed or
-    /// partial record stays unknown or small no matter what the env claims.
+    /// `None` outside agent sessions; model/effort/origin read from daemon record, never self-asserted env.
     pub fn from_env() -> Option<Self> {
         let session = std::env::var("TM_SESSION")
             .ok()
@@ -8297,9 +7703,6 @@ impl PrivilegeCaller {
                 .as_str()
                 .map(str::to_string)
         };
-        // the origin rides the daemon-written record only. `from_env` above
-        // deliberately reads no origin env var: the gated session owns its
-        // env, so an env-carried origin would be self-asserted size.
         let origin = record
             .as_ref()
             .and_then(|record| record.get("privilege_origin").cloned())
@@ -8328,7 +7731,6 @@ impl PrivilegeCaller {
         blank(self.model.as_deref()) && blank(self.effort.as_deref())
     }
 
-    /// the attested origin's size, when one rode the record.
     fn origin_allowed(&self, policy: &PrivilegePolicy) -> bool {
         self.origin.as_ref().is_some_and(|origin| {
             model_effort_allowed(
@@ -8339,15 +7741,11 @@ impl PrivilegeCaller {
         })
     }
 
-    /// own size first; an unknown caller borrows a large attested origin.
     fn effective_allowed(&self, policy: &PrivilegePolicy) -> bool {
         self.allowed_model(policy) || (self.model_unknown() && self.origin_allowed(policy))
     }
 
-    /// whose confirmation a refuse-once verdict records. each `tm exec` is a
-    /// fresh shell session, so keying by the shell would make the rerun
-    /// unconfirmable; the stable originating principal confirms its own
-    /// exact command instead. own-size callers keep confirming by themselves.
+    /// confirm under stable origin because each `tm exec` is a fresh ephemeral session id.
     fn confirm_principal(&self, policy: &PrivilegePolicy) -> &str {
         if !self.allowed_model(policy) && self.model_unknown() && self.origin_allowed(policy) {
             self.origin
@@ -8360,10 +7758,7 @@ impl PrivilegeCaller {
     }
 }
 
-/// the PATH shim shares the model-size decision with hooks. hooked harnesses
-/// already confirmed their typed command; hookless agy confirms its argv here.
-/// a shell borrowing a large origin is not hook-confirmed either, so it also
-/// confirms its argv here through the same refuse-once verdict.
+/// PATH shim for hookless harnesses and origin-borrowing shells via refuse-once confirmation.
 pub fn run_privilege_shim_check(args: &[String]) -> i32 {
     let Some(caller) = PrivilegeCaller::from_env() else {
         return 0;
@@ -8441,17 +7836,14 @@ pub fn run_privilege_shim_check(args: &[String]) -> i32 {
     }
 }
 
-/// the claim store scripts/sim-claim.sh owns:
-/// `device_id<TAB>name<TAB>session<TAB>metro<TAB>epoch`.
+/// `sim-claim.sh` store: `device_id\tname\tsession\tmetro\tepoch`.
 fn sim_claim_file() -> PathBuf {
     std::env::var_os("SIM_CLAIM_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/team-machine-sim-claims.tsv"))
 }
 
-/// whom a session's claims belong to, as sim-claim.sh `claim_owner` resolves
-/// it from the daemon-written record: a headless `tm exec` shell claims for
-/// its parent session.
+/// resolves headless `tm exec` claims to parent session via daemon record.
 fn emulator_claim_owner(session: &str) -> String {
     tm_machine::paths::record_path(session)
         .ok()
@@ -8466,12 +7858,7 @@ fn emulator_claim_owner(session: &str) -> String {
         .unwrap_or_else(|| session.to_string())
 }
 
-/// an agent boots an android emulator only on a serial it holds through
-/// scripts/sim-claim.sh: the launch names its console port and the
-/// `emulator-<port>` claim belongs to `owner` alone, so the claim exists
-/// before the process does and sim-claim's live-owner exclusion covers it.
-/// invocations naming no AVD (`-list-avds`, `-help`, `-version`,
-/// `-accel-check`) start nothing and pass.
+/// require `emulator-<port>` claim matching owner; lookup flags pass.
 pub fn emulator_launch_refusal(args: &[String], owner: &str, claims: &str) -> Option<String> {
     let launches = args
         .iter()
@@ -8514,11 +7901,7 @@ pub fn emulator_launch_refusal(args: &[String], owner: &str, claims: &str) -> Op
     None
 }
 
-/// why an agent session may not boot an iOS simulator through `xcrun simctl`,
-/// or `None`. a boot (`simctl boot <udid>`, or `simctl bootstatus <udid> -b`)
-/// needs a claim row for that udid held by the owner session or by a process
-/// in the boot call's ancestry (`pid:<n>`, the form used for lifecycle
-/// claims), so sim-claim's cap and load admission see every booted device.
+/// require matching udid claim for owner or process ancestry (`pid:<n>`).
 pub fn simulator_boot_refusal(
     args: &[String],
     owners: &[&str],
@@ -8575,8 +7958,6 @@ pub fn simulator_boot_refusal(
     Some(format!("{owner} holds no claim on {device}; {guidance}"))
 }
 
-/// the pids above this process, read once from `ps`: the shim, then whatever
-/// ran `xcrun`, up to launchd.
 pub fn ancestor_pids() -> Vec<u32> {
     let table = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
@@ -8602,16 +7983,12 @@ pub fn ancestor_pids() -> Vec<u32> {
     chain
 }
 
-/// [`emulator_launch_refusal`] for one agent session against the live store;
-/// an unreadable store holds no claim.
 fn emulator_launch_refusal_for(session: &str, args: &[String]) -> Option<String> {
     let claims = std::fs::read_to_string(sim_claim_file()).unwrap_or_default();
     emulator_launch_refusal(args, &emulator_claim_owner(session), &claims)
 }
 
-/// the pre-tool side of the emulator boundary: the PATH shim never sees a
-/// launch through an absolute path (`$ANDROID_SDK_ROOT/emulator/emulator`),
-/// so a typed command naming any `emulator` executable gets the same verdict.
+/// catch direct absolute `emulator` calls bypassed by the PATH shim.
 fn emulator_launch_verdict(command: &str, session: &str) -> Option<Verdict> {
     executed_shell_commands(mask_literal_message_args(command), true)
         .into_iter()
@@ -8636,9 +8013,7 @@ fn emulator_launch_verdict(command: &str, session: &str) -> Option<Verdict> {
         })
 }
 
-/// whether one command piece, quotes blanked, runs as root: sudo, doas, su,
-/// or osascript asking for administrator privileges somewhere in `command`
-/// (the script text is quoted, and masking may blank it in the piece).
+/// check unquoted command piece or raw command for root/osascript privilege escalation.
 fn escalates(piece: &str, command: &str) -> bool {
     static RUNNER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let runner = RUNNER.get_or_init(|| {
@@ -8669,7 +8044,6 @@ fn current_privilege_policy() -> Result<PrivilegePolicy> {
     load_privilege_policy_for(&std::env::current_dir().context("read privilege policy cwd")?)
 }
 
-/// reload privileged-command policy at each check, including for existing sessions.
 pub fn privilege_verdict(command: &str, caller: &PrivilegeCaller, now_ms: u64) -> Option<Verdict> {
     if !command_escalates(command) {
         return None;
@@ -8713,8 +8087,7 @@ pub fn privilege_verdict_with_policy(
     let confirmed = tm_machine::paths::state_dir().ok().and_then(|dir| {
         let dir = dir.join("privilege-confirm");
         std::fs::create_dir_all(&dir).ok()?;
-        // command text may contain record delimiters; old tsv confirmations
-        // require a fresh first attempt rather than importing ambiguous records.
+        // store as json since commands may hold delimiters; ignore legacy tsv files.
         let path = dir.join(format!("{}.json", principal.replace(['/', '.'], "_")));
         let mut pending: Vec<(u64, String)> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_default())
@@ -8750,16 +8123,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// A policy that follows its source files. A long-lived hook bridge holds one
-/// for the whole session; each `current()` re-reads the files' modification
-/// times and recompiles when one changed, so a published guardrail reaches
-/// sessions that started before it.
+/// reloads policy on each `current()` call when source file stamps change.
 pub struct LivePolicy {
-    // no source stamp for a policy supplied directly by a caller.
+    // no source stamp for a caller-supplied policy.
     loaded: std::sync::Mutex<(Option<PolicyStamp>, std::sync::Arc<Policy>)>,
 }
 
-/// The layer source's stamp when the policy was read.
 type PolicyStamp = String;
 
 impl LivePolicy {
@@ -8952,7 +8321,6 @@ mod tests {
                 None
             );
             assert_eq!(super::model_size_index(sizes, None, Some("high")), None);
-            // rows sharing a name are one rung; a name returning later is invalid.
             let grouped = vec![
                 sizes[0].clone(),
                 super::ModelSize {
@@ -8986,7 +8354,6 @@ mod tests {
             let mut settings = super::ModelSettings::default();
             super::merge_model_settings(&mut settings, parse(&format!("[models]\n{ladder}")));
             assert_eq!(settings.sizes.as_ref().map(Vec::len), Some(1));
-            // a later ranks-only layer replaces ranks but not the ladder.
             super::merge_model_settings(
                 &mut settings,
                 parse("[models]\n[[models.ranks]]\nmodel_regex='beta'\nrank=2"),
@@ -8997,7 +8364,6 @@ mod tests {
                 Some(1),
                 "omitted sizes keep the ladder"
             );
-            // an explicitly empty ladder clears it.
             super::merge_model_settings(&mut settings, parse("[models]\nsizes=[]"));
             assert_eq!(settings.sizes, Some(Vec::new()));
         }
@@ -9058,11 +8424,7 @@ action = "block"
             .unwrap();
         }
 
-        // A working directory outside any repository must not load the global
-        // policy a second time as its "project" layer. The deploy canary spawns
-        // its shells under the state directory, where the walk-up lands exactly
-        // there, and a `runner.blocked_models` rule present in the global file
-        // then read as a duplicate name.
+        // non-repo cwd must not reload global policy as the project layer.
 
         {
             let rules = vec![ModelEffortRule {
@@ -9242,7 +8604,6 @@ action = "block"
                     r#"{"model":"gpt-6.1-alpha","effort":"high"}"#,
                 );
             }
-            // the size comes from the daemon-written record, never the env above.
             let sessions = home.path().join("sessions");
             std::fs::create_dir_all(&sessions).unwrap();
             std::fs::write(
@@ -9275,9 +8636,6 @@ action = "block"
                 .unwrap_or_else(|p| p.into_inner());
             let home = tempfile::tempdir().unwrap();
             unsafe { std::env::set_var("TM_HOME", home.path()) };
-            // a remote exec shell: no model of its own, with a large attested
-            // origin on its record. each tm exec is a fresh shell session, so
-            // the confirmation must survive across shell sessions to be usable.
             let shell = |session: &str| PrivilegeCaller {
                 session: session.to_string(),
                 permissions: Some("global:worker".to_string()),
@@ -9297,17 +8655,14 @@ action = "block"
                 first.reason.unwrap().contains("Rerun"),
                 "a large origin earns the refuse-once step, not the md refusal"
             );
-            // the identical rerun from a fresh shell with the same origin passes.
             assert_eq!(
                 privilege_verdict("sudo -n true", &shell("shell-b"), 2_000),
                 None,
             );
-            // the confirmation was recorded under the origin, not either shell.
             let dir = home.path().join("privilege-confirm");
             assert!(dir.join("origin-lg.json").is_file());
             assert!(!dir.join("shell-a.json").exists());
             assert!(!dir.join("shell-b.json").exists());
-            // the confirmation is consumed: the next run asks again.
             assert!(
                 privilege_verdict("sudo -n true", &shell("shell-c"), 3_000)
                     .is_some_and(|v| v.is_block())
@@ -9419,7 +8774,6 @@ action = "block"
                         blocked(privilege_verdict(command, &caller("w1", permissions), 0)),
                         "{permissions}: {command}"
                     );
-                    // a small agent's rerun never passes.
                     assert!(blocked(privilege_verdict(
                         command,
                         &caller("w1", permissions),
@@ -9441,9 +8795,7 @@ action = "block"
                         None,
                         "{command}"
                     );
-                    // the confirmation is spent: the next run asks again.
                     assert!(blocked(privilege_verdict(command, &caller, 3_000)));
-                    // a rerun after the window is a fresh first attempt.
                     let late = 3_000 + example_privilege_policy().confirm_window_ms;
                     assert!(blocked(privilege_verdict(command, &caller, late)));
                 }
@@ -9462,23 +8814,18 @@ action = "block"
                     "{harmless}"
                 );
             }
-            // a different command does not confirm another one.
             let manager = caller("m2", "global:manager");
             assert!(blocked(privilege_verdict("sudo true", &manager, 0)));
             assert!(blocked(privilege_verdict("sudo false", &manager, 1)));
-            // a manager role cannot promote a medium model above the size limit.
             let mut small_manager = caller("small-manager", "global:manager");
             small_manager.model = Some("claude-sonnet-5-5".to_string());
             small_manager.effort = Some("medium".to_string());
             for at in [0, 1] {
                 assert!(blocked(privilege_verdict("sudo true", &small_manager, at)));
             }
-            // a different amount of whitespace inside a quoted argument is a
-            // different command, rather than an identical confirming rerun.
             let quoted = caller("quoted", "global:manager");
             assert!(blocked(privilege_verdict("sudo printf 'a  b'", &quoted, 0)));
             assert!(blocked(privilege_verdict("sudo printf 'a b'", &quoted, 1)));
-            // a person's shell, outside any session, is never gated.
             let verdict = gate_privilege(
                 Verdict::allow(),
                 CanonicalEvent::PreToolUse,
@@ -9838,11 +9185,6 @@ action = "block"
         }
 
         {
-            // p1 p72873 / t-mv10ir0m-1zh60: a later segment whose routing cannot
-            // be proven (`eval`, `source`, a trailing operator, `git -c`) must
-            // not erase an already identified protected target, and an unknown
-            // prefix must not erase a later known absolute target. fixture
-            // identities are disposable temp dirs.
             let temp = tempfile::tempdir().unwrap();
             let one = temp.path().join("one");
             let allowed_repo = temp.path().join("example-app");
@@ -9871,12 +9213,10 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 })
             };
             let routed = format!("git -C {one_str} push origin HEAD:main");
-            // explicit protected target stays blocked (control).
             assert!(
                 eval(allowed_repo_str, &routed).is_block(),
                 "explicit one target from a free cwd must stay blocked"
             );
-            // a harmless unproven suffix must not erase it.
             for suffix in [
                 "&& eval ':'",
                 "; eval ':'",
@@ -9895,12 +9235,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 eval(allowed_repo_str, &format!("eval ':' && {routed}")).is_block(),
                 "unproven prefix must not erase a later protected target"
             );
-            // an unknown same-segment prefix must not erase a later known
-            // absolute target either (observed through a permissive rule: the
-            // installed-style main-push pattern only permits `-C` between `git`
-            // and `push`, so `git -c` never reaches the scope check through it —
-            // the shared scope helper must still preserve the target for rules
-            // that do match through it).
             let permissive = Policy::from_toml(
                 r#"[[rule]]
 match = "push"
@@ -9927,8 +9261,6 @@ action = "block"
                 .is_block(),
                 "git -c must not erase a later known absolute target"
             );
-            // an unproven suffix fails closed to the tool cwd: a guarded cwd
-            // with a free target stays blocked.
             assert!(
                 eval(
                     one_str,
@@ -9937,7 +9269,6 @@ action = "block"
                 .is_block(),
                 "guarded cwd with a free target plus an unproven suffix must stay blocked"
             );
-            // neither side guarded stays eligible, even with a suffix.
             assert_eq!(
                 eval(
                     allowed_repo_str,
@@ -9947,7 +9278,6 @@ action = "block"
                 Action::Allow,
                 "free target from a free cwd with a suffix must stay allowed"
             );
-            // beta stays eligible with a suffix.
             assert_eq!(
                 eval(
                     allowed_repo_str,
@@ -9960,8 +9290,6 @@ action = "block"
         }
 
         {
-            // `||` runs after a failed command, so it sees the directory the
-            // shell was in before that command, not the tool cwd.
             let temp = tempfile::tempdir().unwrap();
             let primary = temp.path().join("primary");
             let scratch = temp.path().join("scratch");
@@ -10009,12 +9337,6 @@ action = "block"
         }
 
         {
-            // t-mv11or00-2zg0: whole-command syntax the canonical splitter does
-            // not walk (a harmless subshell suffix) must not erase an already
-            // proved explicit protected target. still-unproven grammar stays
-            // narrow: subshell/parenthesis groups (and the other truncating
-            // shapes named on `command_repository_scopes`), not general shell
-            // safety. fixture identities are disposable temp dirs.
             let temp = tempfile::tempdir().unwrap();
             let one = temp.path().join("one");
             let allowed_repo = temp.path().join("example-app");
@@ -10042,7 +9364,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                     cwd: Some(cwd),
                 })
             };
-            // plain routing controls.
             assert!(
                 eval(one_str, "git push origin HEAD:main").is_block(),
                 "plain protected cwd must stay blocked"
@@ -10057,7 +9378,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 eval(allowed_repo_str, &routed).is_block(),
                 "explicit one target from a free cwd must stay blocked"
             );
-            // the reported residual: a harmless subshell suffix keeps the block.
             for suspect in [
                 format!("{routed} && ( : )"),
                 format!("{routed}&&( : )"),
@@ -10068,7 +9388,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                     "unparsed subshell suffix must not erase the protected target: {suspect}"
                 );
             }
-            // inverse routing stays eligible without a suffix.
             assert_eq!(
                 eval(
                     one_str,
@@ -10078,8 +9397,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 Action::Allow,
                 "explicit free target from a guarded cwd must stay allowed"
             );
-            // with an unparsed suffix the free target fails closed to the
-            // guarded tool cwd.
             assert!(
                 eval(
                     one_str,
@@ -10088,7 +9405,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 .is_block(),
                 "guarded cwd with a free target plus an unparsed suffix must stay blocked"
             );
-            // quoted non-command text never routes, even beside a suffix shape.
             assert_eq!(
                 eval(
                     allowed_repo_str,
@@ -10100,11 +9416,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             );
         }
 
-        // The protected-main push guard: a `git push` whose destination is main
-        // in guarded repos is blocked (repo identity comes from the tool cwd, the
-        // same context other scoped rules use — a bare push names no branch, so it
-        // fails closed). Other branches in those repos, and main in every other
-        // repo, stay allowed.
         {
             let p = yaml_hooks(Path::new("hooks.yaml"), PROTECTED_MAIN_HOOKS).unwrap();
             let eval = |cwd: &str, command: &str| {
@@ -10154,7 +9465,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 }
             }
 
-            // every other branch in those repos stays allowed.
             let allowed = [
                 "git push origin v3-beta",
                 "git push origin v2-beta",
@@ -10180,7 +9490,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 }
             }
 
-            // negative control: main still pushes in every other repo.
             for cwd in [
                 "/Users/alex/example-app",
                 "/Users/alex/team-machine",
@@ -10199,8 +9508,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             }
         }
 
-        // The same guard through the real hook entry point: the incident's exact
-        // command is denied on PreToolUse, the neighboring beta push is not.
         {
             let policy = yaml_hooks(Path::new("hooks.yaml"), PROTECTED_MAIN_HOOKS).unwrap();
             let cwd = Path::new("/Users/alex/tamagui");
@@ -10224,17 +9531,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             );
         }
 
-        // t-muwbqf02-1oo0: named-path restore/checkout of a dirty tracked file in
-        // a shared primary checkout stays allowed — the verdict is owner-blind.
-        // `PolicyInput` carries no caller actor, git records no author for
-        // uncommitted dirt, and per-session `FileChange` receipts are partial
-        // (file-tool projections only; shell/human edits leave none) and cost a
-        // transcript-wide scan per tool call. Fixture dirt is synthetic actor-A
-        // work; the caller label changes nothing because the policy cannot see
-        // it. These assertions pin the open gap: do not weaken them into a
-        // blanket dirty-path ban (the reset rule sanctions named restores as the
-        // alternative) and do not claim author-aware protection until a
-        // two-actor fixture with a real ownership seam proves a block.
         {
             let root = tempfile::tempdir().unwrap();
             let repo = root.path().join("primary");
@@ -10255,8 +9551,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             std::fs::write(repo.join("foreign.txt"), "committed\n").unwrap();
             git(&["add", "foreign.txt"]);
             git(&["commit", "-qm", "track foreign"]);
-            // synthetic actor-A uncommitted work: dirty, and unauthored as far as
-            // git is concerned.
             std::fs::write(repo.join("foreign.txt"), "actor-A uncommitted\n").unwrap();
             let cwd = repo.to_str().unwrap();
             assert!(
@@ -10280,9 +9574,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                     cwd: Some(cwd),
                 })
             };
-            // RED: a foreign actor's named restore/checkout of actor-A dirt is
-            // admitted. The desired author-aware block is open, pending an
-            // ownership seam the hook can read at per-tool cost.
             assert_eq!(
                 eval("git restore foreign.txt").action,
                 Action::Allow,
@@ -10293,8 +9584,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 Action::Allow,
                 "named checkout of dirty tracked path admits (owner-blind gap)"
             );
-            // the same verdict through grok's native hook shape: the gap is
-            // reachable from the wrapped surface, not just the core engine.
             assert!(
                 grok_hook_denial(
                     &grok_payload("git restore foreign.txt", cwd),
@@ -10303,8 +9592,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 )
                 .is_none()
             );
-            // GREEN controls: dirt-blindness cuts both ways, and the neighboring
-            // guards are untouched.
             std::fs::write(repo.join("foreign.txt"), "committed\n").unwrap();
             assert_eq!(
                 eval("git restore foreign.txt").action,
@@ -10334,11 +9621,7 @@ say = "pushing to main is guarded for one — get explicit user permission first
 
     use super::*;
 
-    /// One real codex `PreToolUse` payload, captured from codex 0.147 driving
-    /// a bypass-mode worker through Team Machine's app-server relay. The model
-    /// wrote the call as `tools.exec_command({cmd, workdir})` from code mode;
-    /// codex still normalizes it to `tool_name: "Bash"` with the command under
-    /// `tool_input.command`, which is why one shell-aware rule covers both.
+    /// codex `PreToolUse` payload shape; code-mode `exec_command` normalizes to `Bash`.
     fn codex_payload(command: &str, cwd: &str) -> serde_json::Value {
         serde_json::json!({
             "session_id": "01a0167f-e2a4-7253-b82d-405c05884452",
@@ -10465,8 +9748,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 )
                 .is_none()
             );
-            // the same text through a file-edit tool is content, not a command:
-            // every guardrail is shell_aware, so `apply_patch` never matches.
             let mut edit = codex_payload("", cwd.to_str().unwrap());
             edit["tool_name"] = "apply_patch".into();
             edit["tool_input"] = serde_json::json!({ "command": "git reset --hard" });
@@ -10546,9 +9827,6 @@ say = "not in the primary checkout"
         {
             let policy = recommended_guardrails();
             let cwd = Path::new("/Users/alex/team-machine");
-            // `permissionDecision` is only valid on PreToolUse, so a guarded
-            // command reported on any other event allows rather than emitting a
-            // shape codex reports as a failed hook.
             let mut post = codex_payload("git reset --hard", cwd.to_str().unwrap());
             post["hook_event_name"] = "PostToolUse".into();
             assert!(codex_hook_denial(&post, &policy, cwd).is_none());
@@ -10717,9 +9995,6 @@ say = "example guard"
         }
 
         {
-            // t-mvbmvqxy-20o30: a ledger body containing `ps/top/sudo` was
-            // refused as running as root. data lines stay invisible; only the
-            // substitutions an unquoted body expands keep their verdict.
             for (command, escalates) in [
                 ("cat > ledger.txt <<EOF\nps/top/sudo\nEOF\n", false),
                 ("cat <<EOF\nsudo is documented here\nEOF", false),
@@ -10743,9 +10018,6 @@ say = "example guard"
         }
 
         {
-            // t-mvptra7b-820: an opaque double-quote skip truncated the outer
-            // span at an inner quote, hiding later commands from matchers.
-            // the whole executed substitution must survive, braces included.
             for body in [
                 "$(echo \"$(echo \")\"; printf HIDDEN)\")",
                 "$(echo ${x%)*} done)",
@@ -10963,8 +10235,6 @@ say = "long sleeps are guarded"
                 check("ssh h 'cd /home/ubuntu/builders && env --chdir=/ rm -rf etc'").is_block()
             );
 
-            // `tm exec --cwd` supplies the remote parent for exact child names,
-            // while keeping subpaths, wildcards, protected roots, and `--local` blocked.
             let remote_scratch = "/home/ubuntu/builders/.scratch/telegram-build-speed-b81591";
             for command in [
                 format!(
@@ -11273,10 +10543,6 @@ say = "no prod deploys from an agent"
 
     #[test]
     fn recursive_delete_guard_requires_a_proven_local_target() {
-        // large models (per `[privilege].allowed_models`, read from the daemon
-        // record) skip the du, search and privacy guards and may rm exact named
-        // targets anywhere; small and unknown models keep every block, and
-        // nobody removes protected roots.
         {
             let policy = Policy::from_toml(&format!(
             "{}\n[privilege]\nenabled = false\n[[privilege.allowed_models]]\nmodel_regex = \"(?i)opus\"\neffort_regex = \"(?i)^(medium|high)$\"\n",
@@ -11436,13 +10702,6 @@ say = "example guard"
             }
         }
 
-        // The path-aware `rm -rf` guard (`allow_inside_cwd = true`): a target
-        // that provably resolves strictly inside the command's working directory
-        // is allowed; a target whose expansion is not statically known, that
-        // escapes the directory, or that runs with elevated rights stays
-        // blocked. One allowed shape is the command that was blocked in
-        // `~/.worktrees/soot-tabbar-fable`; the blocked shapes are the owner's
-        // list.
         {
             let policy = Policy::from_toml(
                 r#"
@@ -11499,7 +10758,6 @@ say = "recursive deletion is guarded"
 
             let repo = "/Users/alex/.worktrees/soot-tabbar-fable";
             let allowed = [
-                // the command the guardrail blocked in soot-tabbar-fable
                 "rm -rf artifacts/tab-climb/ref-i27-base-light4",
                 "rm -rf build dist",
                 "rm -fr build",
@@ -11519,11 +10777,7 @@ say = "recursive deletion is guarded"
                 "bash -c 'cd artifacts && rm -rf build'",
                 "sh -c 'rm -rf build'",
                 "eval rm -rf build",
-                // an in-cwd find | xargs rm whose search root is the working
-                // directory passes
                 "find . -name x | xargs rm -rf",
-                // a direct find rooted at the working directory is the same
-                // delete as the piped form above, so it passes too
                 "find . -name x -delete",
                 "find . -name '*.o' -delete",
                 "find ./build -delete",
@@ -11536,12 +10790,10 @@ say = "recursive deletion is guarded"
                 );
             }
 
-            // Absolute targets resolve against the working directory too.
             assert_eq!(
                 eval("/abs/path/inside", "rm -rf /abs/path/inside/cwd").action,
                 Action::Allow
             );
-            // A real directory exercises the canonicalization leg of the check.
             let tmp = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
             let tmp_cwd = tmp.path().to_str().unwrap();
@@ -11550,9 +10802,6 @@ say = "recursive deletion is guarded"
 
             let home = tm_machine::paths::login_home_dir().unwrap();
             let home = home.to_string_lossy().to_string();
-            // the session is under the login home, so one command can name a cache
-            // parent and an exact child. a glob, a nested path, a subshell, and
-            // the home directory itself stay blocked.
             let session = format!("{home}/team-machine");
             let parent = format!("{home}/.cache/one/sdk-bindings");
             assert_eq!(
@@ -11583,8 +10832,6 @@ say = "recursive deletion is guarded"
                 (repo, "rm -rf build /tmp"),
                 (repo, "rm -rf build /tmp/x"),
                 (repo, "rm -rf build /private/tmp"),
-                // scratch roots are not exempt: they hold other live sessions'
-                // Claude scratchpads, deploy source trees, and TM_HOMEs
                 (repo, "rm -rf /tmp/my-scratch"),
                 (repo, "rm -rf /private/tmp/my-scratch"),
                 (repo, "cd /tmp && rm -rf x"),
@@ -11634,7 +10881,6 @@ say = "recursive deletion is guarded"
                 );
             }
 
-            // An unknown working directory never earns the exemption.
             assert!(
                 p.evaluate(&PolicyInput {
                     event: CanonicalEvent::PreToolUse,
@@ -11646,10 +10892,6 @@ say = "recursive deletion is guarded"
             );
         }
 
-        // A symlink whose target leaves the working directory is conservatively
-        // refused: `rm -rf link/sub` would delete through it, and the checker
-        // cannot distinguish that from `rm -rf link` (which would merely unlink)
-        // without following the link. A real subdirectory stays allowed.
         {
             let root = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
@@ -11661,14 +10903,11 @@ say = "recursive deletion is guarded"
             assert!(!rm_targets_confined("rm -rf link", Some(cwd)));
             assert!(!rm_targets_confined("rm -rf link/sub", Some(cwd)));
 
-            // Without a working directory, nothing is provably confined.
             assert!(!rm_targets_confined("rm -rf real", None));
-            // a literal path assigned earlier in the command resolves.
             assert!(rm_targets_confined("O=real; rm -rf $O/sub", Some(cwd)));
             assert!(rm_targets_confined("O=real && rm -rf ${O}/sub", Some(cwd)));
             assert!(!rm_targets_confined("O=/tmp; rm -rf $O/sub", Some(cwd)));
             assert!(!rm_targets_confined("O=real; rm -rf $P/sub", Some(cwd)));
-            // a prefix assignment expands after the operands, and a pipeline's runs apart.
             assert!(!rm_targets_confined("O=real rm -rf $O/sub", Some(cwd)));
             assert!(!rm_targets_confined("O=real | rm -rf $O/sub", Some(cwd)));
             assert!(!rm_targets_confined("O=$(pwd); rm -rf $O/sub", Some(cwd)));
@@ -11697,7 +10936,6 @@ say = "recursive deletion is guarded"
             }
 
             let table = [
-                // Case 1: remote ssh and find -delete consistency
                 CaseRow {
                     case_id: "case1_ssh_rm_var",
                     description: "remote ssh rm -rf with unresolvable variable is refused",
@@ -11740,7 +10978,6 @@ say = "recursive deletion is guarded"
                     cwd,
                     expected: Action::Allow,
                 },
-                // Case 2: manifest piped into xargs rm vs in-cwd find piped into xargs rm
                 CaseRow {
                     case_id: "case2_manifest_xargs_rm",
                     description: "manifest piped into xargs rm fails closed because arguments are unseen",
@@ -11776,7 +11013,6 @@ say = "recursive deletion is guarded"
                     cwd,
                     expected: Action::Allow,
                 },
-                // Case 3: scratch roots are protected, never an exemption
                 CaseRow {
                     case_id: "case3_tmp_cleanup",
                     description: "rm -rf inside /tmp is refused — scratch roots hold other live sessions' state",
@@ -11861,7 +11097,6 @@ say = "recursive deletion is guarded"
                     cwd,
                     expected: Action::Block,
                 },
-                // Case 4: quoted arguments mentioning guarded commands as data in non-carriers
                 CaseRow {
                     case_id: "case4_tm_task_update_mention",
                     description: "tm task update with body merely mentioning guarded commands is allowed",
@@ -11949,14 +11184,10 @@ say = "primary stays on main"
             assert!(eval(primary, "git switch -c new-branch").is_block());
             assert!(eval(primary, "cd src && git checkout upgrade/orez").is_block());
 
-            // the allowed forms: returning to main, HEAD file restores, and
-            // explicit file checkouts.
             assert!(!eval(primary, "git checkout main").is_block());
             assert!(!eval(primary, "git checkout HEAD -- src/cli.rs").is_block());
             assert!(!eval(primary, "git checkout -- src/cli.rs").is_block());
 
-            // worktrees and other repos are out of scope for the cwd filter,
-            // and an unknown cwd never matches a cwd-filtered rule.
             assert!(
                 !eval(
                     Some("/Users/alex/.worktrees/team-machine-enter-fix"),
@@ -12012,7 +11243,6 @@ say = "primary stays on main"
         #[cfg(unix)]
         std::os::unix::fs::symlink(&primary, &symlink_to_primary).unwrap();
 
-        // Part 1: primary_checkout_only bypass attempts
         let branch_policy = Policy::from_toml(
             r#"[[rule]]
 match = '''/(?:^|[\n;&|`("']|\$\()\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*git\s+(?:(?:-C\s+\S+|--git-dir=\S+)\s+)*switch\s+\S/'''
@@ -12111,7 +11341,6 @@ action = "block"
             );
         }
 
-        // Part 2: allow_cd_outside_cwd bypass attempts
         let cd_policy = Policy::from_toml(
             r#"[[rule]]
 match = "cargo build --release"
@@ -12263,8 +11492,6 @@ action = "block"
                 format!("cd {scratch_str} && env --chdir={primary_str} git push origin main"),
                 true,
             ),
-            // review r68697 of cf233a794: interpreters, wrappers and repo
-            // pointers that move the push back into the guarded checkout
             (
                 format!(
                     "cd {scratch_str} && perl -e 'chdir \"{primary_str}\" and exec \"git\", \"push\", \"origin\", \"main\"' push"
@@ -12346,9 +11573,6 @@ action = "block"
             assert_eq!(verdict.is_block(), blocked, "{command}");
         }
 
-        // from a free cwd, a successful `cd` into the guarded checkout
-        // persists across `;` and newlines exactly as across `&&`; a free
-        // cwd without the `cd` stays out of scope.
         for (command, blocked) in [
             (format!("cd {primary_str} && git push origin main"), true),
             (format!("cd {primary_str}; git push origin main"), true),
@@ -12358,12 +11582,10 @@ action = "block"
                 true,
             ),
             ("git fetch; git push origin main".to_string(), false),
-            // a pipeline inherits the directory the parent shell reached...
             (
                 format!("cd {primary_str}; printf x | git push origin main"),
                 true,
             ),
-            // ...but a `cd` inside it never reaches the parent shell.
             (
                 format!("printf x | cd {primary_str}; git push origin main"),
                 false,
@@ -12372,8 +11594,6 @@ action = "block"
                 format!("cd {primary_str} | cat; git push origin main"),
                 false,
             ),
-            // a background list leaves the parent where it was before the
-            // list, which a prior successful `cd` established...
             (
                 format!("cd {primary_str}; printf x >/dev/null & git push origin main"),
                 true,
@@ -12382,7 +11602,6 @@ action = "block"
                 format!("cd {primary_str} && printf x >/dev/null & git push origin main"),
                 false,
             ),
-            // ...while a `cd` inside the backgrounded list stays isolated.
             (format!("cd {primary_str} & git push origin main"), false),
             (
                 format!("printf x; cd {primary_str} && git status & git push origin main"),
@@ -12414,9 +11633,6 @@ action = "block"
 
     #[test]
     fn cwd_scoped_main_guard_judges_the_command_repository() {
-        // rsi t-muwbo0bw-1h7t0: a cwd-scoped main-push guard must judge the
-        // repository the command actually targets (explicit `git -C`), not
-        // just the tool cwd. fixture identities are disposable temp dirs.
         let temp = tempfile::tempdir().unwrap();
         let one = temp.path().join("one");
         let allowed_repo = temp.path().join("example-app");
@@ -12424,8 +11640,6 @@ action = "block"
         std::fs::create_dir(&allowed_repo).unwrap();
         let one_str = one.to_str().unwrap();
         let allowed_repo_str = allowed_repo.to_str().unwrap();
-        // installed-style rule (older refusal wording): the fix must hold for
-        // currently configured rules, not just the recommended template.
         let policy = Policy::from_toml(
             r#"[[rule]]
 match = '''/(?:^|[\n;&|`("']|\$\()\s*(?:sudo\s+|env\s+\S+\s+)*git\s+(?:-C\s+\S+\s+)?push\b[^\n;|&]*(?:^|[\s:/(])(?:main|master)(?:[\s;&|`)]|$)/'''
@@ -12446,18 +11660,15 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 cwd: Some(cwd),
             })
         };
-        // true protected main stays blocked (negative control).
         assert!(
             eval(one_str, "git push origin HEAD:main").is_block(),
             "plain one main push must stay blocked"
         );
-        // authorized example-app stays eligible (positive control).
         assert_eq!(
             eval(allowed_repo_str, "git push origin HEAD:main").action,
             Action::Allow,
             "plain example-app main push must stay allowed"
         );
-        // explicit inverse target is now blocked (the reported gap).
         assert!(
             eval(
                 allowed_repo_str,
@@ -12466,7 +11677,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             .is_block(),
             "example-app cwd with explicit one target must be blocked"
         );
-        // a guarded cwd pointing at a free checkout stays eligible.
         assert_eq!(
             eval(
                 one_str,
@@ -12506,7 +11716,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 );
             }
         }
-        // git -C changes only that git process; the next command keeps the shell cwd.
         assert_eq!(
             eval(
                 allowed_repo_str,
@@ -12554,7 +11763,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             .is_block(),
             "an explicit cd still carries forward past a child git -C"
         );
-        // beta stays eligible on both sides.
         assert_eq!(
             eval(one_str, "git push origin v2-beta").action,
             Action::Allow,
@@ -12569,7 +11777,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             Action::Allow,
             "explicit one beta push must stay allowed"
         );
-        // quoted non-command text never routes.
         assert_eq!(
             eval(
                 allowed_repo_str,
@@ -12581,9 +11788,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         );
     }
 
-    /// One real-shaped grok `PreToolUse` payload (user-guide/10-hooks.md):
-    /// both event-name spellings, grok's `toolName`, and the command under
-    /// `toolInput.command`.
     fn grok_payload(command: &str, cwd: &str) -> serde_json::Value {
         serde_json::json!({
             "hookEventName": "pre_tool_use",
@@ -12644,8 +11848,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 )
                 .is_none()
             );
-            // the same text through a file tool is content, not a command:
-            // every guardrail is shell_aware, so `search_replace` never matches.
             let mut edit = grok_payload("git reset --hard", cwd.to_str().unwrap());
             edit["toolName"] = "search_replace".into();
             edit["toolInput"] = serde_json::json!({ "path": "notes.txt", "old": "x" });
@@ -12655,8 +11857,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         {
             let policy = recommended_guardrails();
             let cwd = Path::new("/Users/alex/team-machine");
-            // a deny is only valid on the pre-tool event, so a guarded command
-            // reported on any other event allows.
             let mut post = grok_payload("git reset --hard", cwd.to_str().unwrap());
             post["hook_event_name"] = "PostToolUse".into();
             post["hookEventName"] = "post_tool_use".into();
@@ -12680,8 +11880,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         recommended_guardrails()
     }
 
-    /// if the harness resets the shell to the primary checkout,
-    /// `rm -r src out site` meant for a scratchpad could delete tracked source.
     #[test]
     fn rm_guard_refuses_tracked_content_of_a_primary_checkout() {
         let root = tempfile::tempdir().unwrap();
@@ -12772,7 +11970,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 privilege_verdict("sudo -n true", &caller, 1_000).is_some_and(|v| v.is_block())
             );
             assert_eq!(privilege_verdict("sudo -n true", &caller, 2_000), None);
-            // own-size callers keep confirming by themselves.
             let dir = home.path().join("privilege-confirm");
             assert!(dir.join("lg-agent.json").is_file());
             assert!(!dir.join("origin-md.json").exists());
@@ -12822,7 +12019,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 })
             };
 
-            // absent record plus forged large env stays unknown and refused twice.
             set_env("s90001", Some("codex"), forged_large, Some(forged_origin));
             let caller = PrivilegeCaller::from_env().unwrap();
             assert_eq!(caller.model, None);
@@ -12845,7 +12041,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 "ordinary nonprivileged behavior is preserved"
             );
 
-            // malformed record plus forged env fails closed.
             std::fs::write(sessions.join("bad-json.json"), "{not json").unwrap();
             set_env("bad-json", Some("codex"), forged_large, None);
             let caller = PrivilegeCaller::from_env().unwrap();
@@ -12856,7 +12051,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 1_000
             )));
 
-            // partial records cannot be completed from the env.
             write(
                 "partial-model",
                 r#"{"id":"partial-model","runner_options":{"model":"gpt-6.1-alpha"}}"#,
@@ -12883,7 +12077,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 1_000
             )));
 
-            // a known-small record wins over forged large env.
             write(
                 "known-md",
                 r#"{"id":"known-md","permissions":"global:worker","runner":"codex","runner_options":{"model":"gpt-6.1-luna","effort":"high"}}"#,
@@ -12902,7 +12095,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 2_000
             )));
 
-            // a valid recorded large caller with empty env still confirms once.
             write(
                 "record-lg",
                 r#"{"id":"record-lg","permissions":"global:worker","runner":"codex","runner_options":{"model":"gpt-6.1-alpha","effort":"high"}}"#,
@@ -12931,7 +12123,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 .is_some_and(|v| v.is_block()),
                 "confirmation expires"
             );
-            // a different command does not confirm another one.
             assert!(
                 privilege_verdict("sudo -n true", &caller, 5_000).is_some_and(|v| v.is_block())
             );
@@ -12939,7 +12130,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 privilege_verdict("sudo -n false", &caller, 5_001).is_some_and(|v| v.is_block())
             );
 
-            // a valid recorded large caller wins over forged small env.
             set_env(
                 "record-lg",
                 Some("agy-forged"),
@@ -12978,7 +12168,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             let previous = keys.map(|key| (key, std::env::var_os(key)));
             unsafe {
                 std::env::set_var("TM_HOME", home.path());
-                // a forged origin in the gated session's own env.
                 std::env::set_var(
                     PRIVILEGE_ORIGIN_ENV,
                     r#"{"session":"forged-lg","model":"gpt-6.1-sol","effort":"high"}"#,
@@ -12991,7 +12180,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 forged.origin, None,
                 "an env-carried origin is self-asserted size and must be ignored"
             );
-            // the same origin on the daemon-written record is honored.
             let sessions = home.path().join("sessions");
             std::fs::create_dir_all(&sessions).unwrap();
             std::fs::write(
@@ -13019,7 +12207,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                     runner: Some("codex".to_string()),
                 })
             );
-            // malformed record attestation fails closed to no origin.
             std::fs::write(
                 sessions.join("shell-bad-origin.json"),
                 r#"{"id":"shell-bad-origin","privilege_origin":{"session":"","model":"sol"}}"#,
@@ -13061,9 +12248,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 std::env::set_var("TM_RUNNER_OPTIONS", options);
                 std::env::remove_var(PRIVILEGE_ORIGIN_ENV);
             };
-            // a shell with a large origin on its record ignores forged own-model
-            // env: it still borrows and confirms under the stable origin across
-            // fresh shells.
             for shell in ["shell-x", "shell-y"] {
                 std::fs::write(
                     sessions.join(format!("{shell}.json")),
@@ -13098,7 +12282,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             assert!(dir.join("origin-lg.json").is_file());
             assert!(!dir.join("shell-x.json").exists());
 
-            // forged small own-model env must not deny a legitimate borrow.
             std::fs::write(
                 sessions.join("shell-z.json"),
                 serde_json::json!({
@@ -13122,7 +12305,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 "a forged small model must not turn a borrow into a policy refusal"
             );
 
-            // a shell with a small origin plus forged large env stays refused.
             std::fs::write(
                 sessions.join("shell-md.json"),
                 serde_json::json!({
@@ -13243,7 +12425,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "builtin eval cargo build --release",
             "/usr/bin/env RUSTFLAGS=-g /usr/bin/nice -n 10 cargo build --release",
             "CARGO_TARGET_DIR='/Users/alex/team-machine/target' cargo build --release",
-            // unresolved destinations fail closed; script internals are not hook inputs.
             "CARGO_TARGET_DIR=$staging_root cargo build --release",
             "CARGO_TARGET_DIR=\"$staging_root\" cargo build --release",
         ];
@@ -13323,18 +12504,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         assert!(!eval(worktree, "cargo build --release").is_block());
     }
 
-    /// t-muwbqf02-1oo0: Author-aware named restore protection in shared primaries.
-    /// When authoritative uncommitted owner evidence exists (e.g. Actor A dirtied foreign.txt):
-    /// 1. Foreign Actor B's named restore or checkout is BLOCKED.
-    /// 2. Author Actor A's own named restore is ALLOWED (sanctioned own cleanup).
-    /// 3. Mixed write control: if both Actor A and Actor B edited the file, ownership is mixed
-    ///    and not exclusive, so restore stays ALLOWED (no guessing).
-    /// 4. Unobserved write control: dirty tracked file with no recorded owner stays ALLOWED
-    ///    (absence proves nothing, no guessing).
-    /// 5. Clean-path control: clean tracked file restore stays ALLOWED.
-    /// 6. Status control: `git status --short` stays ALLOWED.
-    /// 7. Whole-tree control: `git restore .` stays BLOCKED by whole-tree rule.
-    /// 8. Grok hook control: blocks through native grok hook payload without running live grok.
     #[test]
     fn named_restore_of_foreign_authored_dirty_tracked_path_blocks_under_author_evidence() {
         let root = tempfile::tempdir().unwrap();
@@ -13359,11 +12528,9 @@ say = "pushing to main is guarded for one — get explicit user permission first
         git(&["add", "foreign.txt", "clean.txt", "unobserved.txt"]);
         git(&["commit", "-qm", "track files"]);
 
-        // Actor A dirties foreign.txt with authoritative author receipt
         std::fs::write(repo.join("foreign.txt"), "actor-A uncommitted\n").unwrap();
         record_dirty_owner(&repo, "foreign.txt", "session_a").unwrap();
 
-        // Unobserved write: dirty without author receipt
         std::fs::write(repo.join("unobserved.txt"), "unobserved uncommitted\n").unwrap();
 
         let cwd = repo.to_str().unwrap();
@@ -13380,7 +12547,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             )
         };
 
-        // 1. Foreign Actor B's named restore/checkout is BLOCKED
         let block_restore = eval_with_caller("git restore foreign.txt", "session_b");
         assert!(block_restore.is_block(), "foreign restore must be blocked");
         assert!(
@@ -13412,7 +12578,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             );
         }
 
-        // 2. Author Actor A's own cleanup is ALLOWED
         let allow_self_restore = eval_with_caller("git restore foreign.txt", "session_a");
         assert!(
             !allow_self_restore.is_block(),
@@ -13425,7 +12590,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "author's own checkout cleanup must be allowed"
         );
 
-        // 3. Grok hook adapter denies foreign restore
         let grok_payload_b = serde_json::json!({
             "hookEventName": "pre_tool_use",
             "hook_event_name": "PreToolUse",
@@ -13437,7 +12601,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         let grok_denial = grok_hook_denial(&grok_payload_b, &policy, Path::new(cwd));
         assert!(grok_denial.is_some(), "grok hook must deny foreign restore");
 
-        // 4. Mixed-write control: Actor B also edits foreign.txt -> ownership is mixed
         record_dirty_owner(&repo, "foreign.txt", "session_b").unwrap();
         let block_mixed_c = eval_with_caller("git restore foreign.txt", "session_c");
         assert!(
@@ -13474,29 +12637,24 @@ say = "pushing to main is guarded for one — get explicit user permission first
             block_mixed_a.reason
         );
 
-        // 5. Unobserved-write control: dirty tracked file with no author receipt stays allowed
         let allow_unobserved = eval_with_caller("git restore unobserved.txt", "session_b");
         assert!(
             !allow_unobserved.is_block(),
             "unobserved writes stay allowed (no guessing)"
         );
 
-        // 6. Clean-path control: clean tracked file stays allowed
         let allow_clean = eval_with_caller("git restore clean.txt", "session_b");
         assert!(!allow_clean.is_block(), "clean-path restore stays allowed");
 
-        // 7. Status control: status stays allowed
         let allow_status = eval_with_caller("git status --short", "session_b");
         assert!(!allow_status.is_block(), "status stays allowed");
 
-        // 8. Whole-tree control: whole tree stays blocked
         let block_whole_tree = eval_with_caller("git restore .", "session_a");
         assert!(
             block_whole_tree.is_block(),
             "whole-tree restore stays blocked"
         );
 
-        // 9. an ended author's dirt belongs to whoever picks it up
         set_session_ended(|id| id.starts_with("ended-"));
         std::fs::write(repo.join("foreign.txt"), "ended author's edit\n").unwrap();
         prune_dirty_owners(&repo, Some("session_a")).unwrap();
@@ -13507,12 +12665,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         assert!(eval_with_caller("git restore foreign.txt", "session_b").is_block());
     }
 
-    /// t-mv30tdf1-1yeq0: `git restore --staged <file>` restores only the
-    /// index and leaves worktree dirt intact, so it must not trip the
-    /// foreign-author worktree-discard guard. the default (neither flag),
-    /// explicit `--worktree`, and combined `--staged --worktree` all discard
-    /// worktree changes and stay blocked. linked worktrees (`.git` file, not
-    /// dir) are outside the shared-primary guard either way.
     #[test]
     fn named_restore_staged_only_stays_allowed_while_worktree_stays_blocked() {
         let root = tempfile::tempdir().unwrap();
@@ -13535,7 +12687,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
         git(&["add", "foreign.txt"]);
         git(&["commit", "-qm", "track foreign"]);
 
-        // actor A dirties foreign.txt in the worktree with an author receipt.
         std::fs::write(repo.join("foreign.txt"), "actor-A uncommitted\n").unwrap();
         record_dirty_owner(&repo, "foreign.txt", "session_a").unwrap();
 
@@ -13552,7 +12703,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             )
         };
 
-        // staged-only restores touch the index, never the worktree: allowed.
         for staged_only in [
             "git restore --staged foreign.txt",
             "git restore -S foreign.txt",
@@ -13568,7 +12718,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             );
         }
 
-        // worktree discards stay blocked: default, explicit, and combined.
         for worktree in [
             "git restore foreign.txt",
             "git restore --worktree foreign.txt",
@@ -13586,8 +12735,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
             );
         }
 
-        // linked worktrees are outside the shared-primary guard: the same
-        // foreign-authored restore is not the primary's jurisdiction.
         let linked = root.path().join("linked");
         let ok = std::process::Command::new("git")
             .arg("-C")

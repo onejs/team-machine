@@ -15,7 +15,7 @@ import {
 } from 'react'
 import { One, style, type ScrollEvent, type VirtualListHandle, type VirtualListMotion } from 'one'
 import * as UI from 'one/ui'
-import { useValue } from 'one/values'
+import { Values, useValue, type Value } from 'one/values'
 import { settle } from './ease'
 import { messageWindowQueryLimit } from '~/features/session/selectedMessageWindowModel'
 import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
@@ -26,6 +26,8 @@ import { copyText } from '~/interface/platform/siteActions'
 import { slotEffortTag } from '~/features/tm/launchWho'
 import { cancelScrollUpdate, deferWhileScrolling, useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { preloadLiveQueryView, useZeroLiveRuntime } from '~/features/tm/zeroClient'
+import { useMacStartupSettled } from '~/features/tm/macLaunchState'
+import { settleComposerFocus } from './composerFocus'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { useSize } from '~/interface/useSize'
 import { scheduleWhenIdle } from '~/interface/platform/scheduleWhenIdle'
@@ -57,11 +59,11 @@ export type { OverviewGridProps } from './overviewGridNativeTypes'
 import { MainChatReturnSelectionContext, publishMainChatOrderFromItems } from './mobile/mainChatOrder'
 import { useOverviewGridData } from './useOverviewGridData'
 import { refreshOverviewCard } from './overviewModel'
-import { useSessionViewCursor } from './mobile/sessionViewCursor'
+import { useSessionHasUnseen, useSessionViewCursor } from './mobile/sessionViewCursor'
 import { useBoardSessionWindow } from './useBoardSessionWindow'
 import { useMacListOverscan } from './useMacListOverscan'
 import { overviewItemEnds, overviewSessionWindow } from './overviewSessionWindow'
-import { createSelectionStore, useIsSelected, type SelectionStore } from './selectionStore'
+import { useIsValueSelected } from './workspace/workspaceSignals'
 import { useWebSidebarScrub } from './useWebSidebarScrub'
 import {
   recordBoardScrollSample,
@@ -186,7 +188,7 @@ type BoardRowProps = {
   rowKey: string
   item: OverviewListItem
   liveGate?: LiveSubscriptionGate
-  selection: SelectionStore
+  selection: Value<string>
   chatTarget: boolean
   contentRef?: Ref<HTMLDivElement>
   onSelectSession?: OverviewGridProps['onSelectSession']
@@ -240,13 +242,25 @@ const BoardRow = memo(
   }: BoardRowProps) {
     const sidebar = useContext(OverviewSidebarRowsContext)
     const baseCard = 'card' in item ? item.card : undefined
-    const selected = useIsSelected(selection, baseCard?.sessionId)
+    const selected = useIsValueSelected(selection, baseCard?.sessionId)
     const liveId = liveGate && baseCard && !baseCard.isParked ? baseCard.sessionId : undefined
     const session = useTeamMachineRosterSession(liveId, liveGate)
     const viewedAt = useSessionViewCursor(liveId, liveGate)
-    const liveCard = useMemo(
+    const refreshedCard = useMemo(
       () => baseCard && session ? refreshOverviewCard(baseCard, session, viewedAt) : baseCard,
       [baseCard, session, viewedAt],
+    )
+    const hasUnseen = useSessionHasUnseen(
+      refreshedCard?.sessionId,
+      refreshedCard?.lastAgentMessageTsMs,
+      liveGate,
+      refreshedCard?.hasUnseenMessage ?? false,
+    )
+    const liveCard = useMemo(
+      () => refreshedCard && refreshedCard.hasUnseenMessage !== hasUnseen
+        ? { ...refreshedCard, hasUnseenMessage: hasUnseen }
+        : refreshedCard,
+      [hasUnseen, refreshedCard],
     )
     let content: ReactNode
     let opacity: number | undefined
@@ -433,6 +447,9 @@ export const OverviewGrid = memo(function OverviewGrid({
   recentlyClosedCards,
   stuckCards,
   selectedSessionId,
+  selection: externalSelection,
+  committedSelection,
+  onScrubActiveChange,
   chatTargetSessionId,
   centerSessionRequest,
   onSelectSession,
@@ -532,6 +549,13 @@ export const OverviewGrid = memo(function OverviewGrid({
   const [listHeight, setListHeight] = useState(0)
   const sessionWindowHeight = listHeight || INITIAL_WINDOW_ROWS * rowHeight
   const itemEnds = useMemo(() => overviewItemEnds(listItems, retro), [listItems, retro])
+  const fallbackSelection = useValue(selectedSessionId ?? '')
+  const selection = externalSelection ?? fallbackSelection
+  const committedSignal = committedSelection ?? (externalSelection ? selection : undefined)
+  const readSelectedId = useCallback(
+    () => (committedSignal ? committedSignal.get() : selectedSessionId) || undefined,
+    [committedSignal, selectedSessionId],
+  )
   const updateSessionWindow = useBoardSessionWindow(
     listItems,
     itemEnds,
@@ -539,7 +563,7 @@ export const OverviewGrid = memo(function OverviewGrid({
     clippedTop,
     topInset,
     WINDOW_ROWS_BEYOND_VIEWPORT * rowHeight,
-    selectedSessionId,
+    committedSignal ?? selectedSessionId,
     chatTargetSessionId,
   )
   const scrollYRef = useRef(-clippedTop + restingHeaderHeight)
@@ -548,8 +572,9 @@ export const OverviewGrid = memo(function OverviewGrid({
   const recordRange = useCallback(({ first, end }: { first: number; end: number }) => {
     mountedCount.current = end - first
   }, [])
+  const startupSettled = useMacStartupSettled()
   const preloadPhoneChats = oneNative && active && publishMainOrder
-  const preloadVisibleChatRows = preloadPhoneChats || (IS_MACOS && active && !!onDoubleTapSession)
+  const preloadVisibleChatRows = preloadPhoneChats || (IS_MACOS && startupSettled && active && !!onDoubleTapSession)
   const feedPage = useFeedHistoryConfig().page
   const preloadLimit = messageWindowQueryLimit(IS_MACOS ? Math.min(feedPage, MESSAGE_PAGE) : feedPage)
   const zeroRuntime = useZeroLiveRuntime()
@@ -573,8 +598,9 @@ export const OverviewGrid = memo(function OverviewGrid({
       current.delete(id)
     }
     let startedPreload = false
+    const activeId = readSelectedId()
     for (const id of visible) {
-      if (current.has(id)) continue
+      if (id === activeId || current.has(id)) continue
       if ((oneNative || IS_MACOS) && startedPreload) return true
       const entry = zeroRuntime?.getView(messagesBySession, {
         session_id: id,
@@ -582,8 +608,8 @@ export const OverviewGrid = memo(function OverviewGrid({
       }, { ttl: '1m' })
       if (entry) {
         startedPreload = true
-        // keep the materialized window available to the mac chat's first render.
-        current.set(id, IS_MACOS ? entry.view.subscribe(() => {}, entry.ttl) : preloadLiveQueryView(entry))
+        // warm the ttl window without holding live background IVM subscriptions for every sidebar chat.
+        current.set(id, preloadLiveQueryView(entry))
       }
     }
     return false
@@ -634,13 +660,22 @@ export const OverviewGrid = memo(function OverviewGrid({
     (item: OverviewListItem) => listHandlesSelection && (item.type === 'card' || item.type === 'child'),
     [listHandlesSelection],
   )
-  const [selection] = useState(() => createSelectionStore(selectedSessionId))
   const lastRevealedSession = useRef('')
   const keepSelectedVisible = useRef(true)
+  const revealedInset = useRef(0)
+  const scrubSelection = useMemo(
+    () => ({
+      get: () => selection.get(),
+      set: (id: string) => {
+        Values.batch(() => selection.set(id))
+      },
+    }),
+    [selection],
+  )
   const scrubHandlers = useWebSidebarScrub(
     (IS_WEB || IS_MACOS) && active && !OVERVIEW_TOUCH_ROWS && !choosingParent && !!onSelectSession,
-    selection,
-    selectedSessionId,
+    scrubSelection,
+    committedSignal ? undefined : selectedSessionId,
     (offset) => sessionIdAtBoardY(listItems, itemEnds, offset - topInset - clippedTop),
     (id) => {
       // the pointer has already brought its row into view
@@ -661,19 +696,22 @@ export const OverviewGrid = memo(function OverviewGrid({
           },
         }
       : undefined,
+    committedSignal,
+    onScrubActiveChange,
   )
   const toggleSessionChildren = useStableCallback((id: string) => {
     const index = listItems.findIndex((item) => 'card' in item && item.card.sessionId === id)
     const row = listItems[index]
     if (!row || !('card' in row) || !row.hasChildren) return
+    const activeId = readSelectedId()
     // collapsing the selected child's branch moves selection to its visible parent.
-    if (!row.childrenCollapsed && selectedSessionId !== id) {
+    if (!row.childrenCollapsed && activeId !== id) {
       const depth = row.type === 'child' ? row.depth : 0
       for (let next = index + 1; next < listItems.length; next++) {
         const item = listItems[next]
         if (item.type === 'workflow' && item.depth > depth) continue
         if (item.type !== 'child' || item.depth <= depth) break
-        if (item.card.sessionId === selectedSessionId) {
+        if (item.card.sessionId === activeId) {
           onSelectSession?.(id)
           break
         }
@@ -681,24 +719,38 @@ export const OverviewGrid = memo(function OverviewGrid({
     }
     toggleSessionChildrenState(id)
   })
-  useLayoutEffect(() => {
-    if (OVERVIEW_TOUCH_ROWS || !listHeight || !selectedSessionId) return
-    if (lastRevealedSession.current !== selectedSessionId) keepSelectedVisible.current = true
+  const revealSelectedRow = useStableCallback((targetId: string | undefined, insetMoved: boolean) => {
+    if (OVERVIEW_TOUCH_ROWS || !listHeight || !targetId) return
+    if (lastRevealedSession.current !== targetId) keepSelectedVisible.current = true
+    else if (insetMoved) return
     if (!keepSelectedVisible.current) return
-    const index = listItems.findIndex((item) => 'card' in item && item.card.sessionId === selectedSessionId)
+    const index = listItems.findIndex((item) => 'card' in item && item.card.sessionId === targetId)
     if (index < 0) return
     const itemTop = topInset + (itemEnds[index - 1] ?? 0)
     const itemBottom = topInset + itemEnds[index]
     // leave the traffic-light band clear while preserving the user's scroll position.
     const visibleTop = scrollYRef.current + frameTopInset
     const visibleBottom = scrollYRef.current + listHeight - bottomInset
-    lastRevealedSession.current = selectedSessionId
+    lastRevealedSession.current = targetId
     if (itemTop < visibleTop) {
       listRef.current?.scrollToIndex({ index, viewOffset: frameTopInset, animated: false })
     } else if (itemBottom > visibleBottom) {
       listRef.current?.scrollToIndex({ index, viewPosition: 1, viewOffset: -bottomInset, animated: false })
     }
-  }, [bottomInset, frameTopInset, itemEnds, listHeight, listItems, selectedSessionId, topInset])
+  })
+  useLayoutEffect(() => {
+    // chrome opening above the rows (the search field) moves them down with it; chasing
+    // the selection there would scroll the first rows under that chrome
+    const insetMoved = revealedInset.current !== topInset
+    revealedInset.current = topInset
+    revealSelectedRow(readSelectedId(), insetMoved)
+  }, [bottomInset, frameTopInset, itemEnds, listHeight, listItems, readSelectedId, revealSelectedRow, selectedSessionId, topInset])
+  useEffect(() => {
+    if (!committedSignal) return
+    return committedSignal.subscribe(() => {
+      revealSelectedRow(committedSignal.get() || undefined, false)
+    })
+  }, [committedSignal, revealSelectedRow])
   // track scroll phases on every platform so background Zero/roster churn defers
   // during sidebar scrolling as well as iOS swipe-back flings.
   const trackZeroScroll = useZeroScrollActivity(true)
@@ -921,10 +973,10 @@ export const OverviewGrid = memo(function OverviewGrid({
   const handleSelectListItem = useCallback(
     (item: OverviewListItem) => {
       if (item.type !== 'card' && item.type !== 'child') return
-      setPickedKey(overviewListItemKey(item))
+      if (selectedSessionId !== undefined) setPickedKey(overviewListItemKey(item))
       ;(onSelectSession ?? onOpenSession)?.(item.card.sessionId)
     },
-    [onOpenSession, onSelectSession],
+    [onOpenSession, onSelectSession, selectedSessionId],
   )
 
   const renderRow = useCallback((item: OverviewListItem) => {
@@ -1063,7 +1115,7 @@ export const OverviewGrid = memo(function OverviewGrid({
       contentInset={contentInset}
       edgeEffects={edgeEffects}
       keyboardDismissMode="interactive"
-      scrollEventThrottle={IS_MACOS || retroRefresh || onScrollY || getConformanceScenario() ? 16 : 250}
+      scrollEventThrottle={retroRefresh || onScrollY || getConformanceScenario() ? 16 : 250}
       onScroll={handleScroll}
       onNativeHandle={nativeRefreshTint}
       scrollOffset={oneNative && retroRefresh ? nativeRefreshOffset : undefined}
@@ -1072,11 +1124,46 @@ export const OverviewGrid = memo(function OverviewGrid({
       empty={listItems.length === 0 ? emptyComponent : undefined}
     />
   )
+  const handleBoardKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (usesNativeTable) return
+    const { key } = event
+    if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (target?.matches('input, textarea, select, [contenteditable="true"]')) return
+    const navigable: { index: number; sessionId: string }[] = []
+    for (let i = 0; i < listItems.length; i++) {
+      const item = listItems[i]
+      if (item && (item.type === 'card' || item.type === 'child')) {
+        navigable.push({ index: i, sessionId: item.card.sessionId })
+      }
+    }
+    if (!navigable.length) return
+    event.preventDefault()
+    const focusedSessionId = (target?.closest('[data-session-id]') as HTMLElement | null)?.dataset.sessionId
+    const currentId = focusedSessionId || readSelectedId()
+    const currentPos = currentId ? navigable.findIndex((entry) => entry.sessionId === currentId) : -1
+    let nextPos = 0
+    if (key === 'ArrowDown') nextPos = currentPos < 0 ? 0 : Math.min(navigable.length - 1, currentPos + 1)
+    else if (key === 'ArrowUp') nextPos = currentPos < 0 ? navigable.length - 1 : Math.max(0, currentPos - 1)
+    else if (key === 'Home') nextPos = 0
+    else if (key === 'End') nextPos = navigable.length - 1
+    const next = navigable[nextPos]
+    if (!next) return
+    listRef.current?.scrollToIndex?.({ index: next.index, animated: false })
+    ;(onSelectSession ?? onOpenSession)?.(next.sessionId)
+    settleComposerFocus(next.sessionId)
+    requestAnimationFrame(() => {
+      const rowEl = boardRef.current?.querySelector(`[data-testid="overview-row:${next.sessionId}"]`) as HTMLElement | null
+      rowEl?.focus?.()
+    })
+  }, [listItems, onOpenSession, onSelectSession, readSelectedId, usesNativeTable])
+
   return (
     <div
       {...boardGround}
       ref={boardRef}
       {...scrubHandlers}
+      onKeyDown={handleBoardKeyDown}
       onTouchStart={IS_WEB && retroRefresh ? touchStart : undefined}
       onTouchMove={IS_WEB && retroRefresh ? touchMove : undefined}
       onTouchEnd={IS_WEB && retroRefresh ? touchEnd : undefined}

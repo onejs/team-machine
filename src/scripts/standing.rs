@@ -157,7 +157,8 @@ impl Script {
             hook_event: Some(HookEvent::Standing.as_str()),
             session_id: None,
         })?);
-        command.env("TM_STANDING_SCRIPT", "1").process_group(0);
+        // pass standing mode as an argument so child processes spawned by the script cannot inherit it.
+        command.args(["--", "--standing"]).process_group(0);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(log.try_clone()?)

@@ -234,6 +234,57 @@ export function useSessionViewCursor(
 
 const unsubscribeNothing = () => () => {}
 
+const readHydrated = (): boolean => hydrated
+
+export function readSessionViewCursors(): SessionViewCursors {
+  hydrate()
+  return cursors
+}
+
+export function useSessionViewCursorsHydrated(): boolean {
+  hydrate()
+  return useSyncExternalStore(subscribe, readHydrated, readHydrated)
+}
+
+export function useSessionHasUnseen(
+  id: string | undefined,
+  lastAgentMessageTsMs: number | undefined,
+  gate?: LiveSubscriptionGate,
+  initialUnseen = false,
+): boolean {
+  const [subscribeUnseen, read] = useMemo(() => {
+    if (!id || !lastAgentMessageTsMs) return [unsubscribeNothing, () => initialUnseen] as const
+    const readNow = () => {
+      const viewedAt = cursors[id]
+      return viewedAt !== undefined && lastAgentMessageTsMs > viewedAt
+    }
+    if (!gate) return [subscribe, readNow] as const
+    let initialized = false
+    let cached = initialUnseen
+    const readGated = () => {
+      if (gate.active) {
+        initialized = true
+        cached = readNow()
+        return cached
+      }
+      return initialized ? cached : initialUnseen
+    }
+    const subscribeGated = (listener: () => void) => {
+      const onSource = () => {
+        if (gate.active) listener()
+      }
+      const unsubStore = subscribe(onSource)
+      const unsubGate = gate.subscribe(listener)
+      return () => {
+        unsubStore()
+        unsubGate()
+      }
+    }
+    return [subscribeGated, readGated] as const
+  }, [gate, id, initialUnseen, lastAgentMessageTsMs])
+  return useSyncExternalStore(subscribeUnseen, read, read)
+}
+
 export function useSessionViewCursors(enabled = true) {
   hydrate()
   const [subscribeSnapshot, readSnapshot] = useMemo(() => {

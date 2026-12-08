@@ -27,6 +27,11 @@ function sameWindowLayout(
   return true
 }
 
+type SelectionSignal = {
+  get(): string
+  subscribe(listener: () => void): () => void
+}
+
 export function useBoardSessionWindow(
   items: readonly OverviewListItem[],
   ends: readonly number[],
@@ -34,7 +39,7 @@ export function useBoardSessionWindow(
   clippedTop: number,
   topInset: number,
   overfetch: number,
-  selectedId?: string,
+  selectedId?: string | SelectionSignal,
   chatTargetId?: string,
 ) {
   const [owner] = useState(() => Symbol('board'))
@@ -43,6 +48,8 @@ export function useBoardSessionWindow(
   const settleAt = useRef(0)
   const itemsRef = useLatestRef(items)
   const endsRef = useLatestRef(ends)
+  const selectedSignal = typeof selectedId === 'object' ? selectedId : undefined
+  const selectedStatic = typeof selectedId === 'string' ? selectedId : undefined
   const commit = useCallback((y: number) => {
     const ids = overviewSessionWindow(
       itemsRef.current,
@@ -53,10 +60,11 @@ export function useBoardSessionWindow(
       topInset,
       overfetch,
     )
-    if (selectedId) ids.add(selectedId)
+    const activeId = selectedSignal ? selectedSignal.get() : selectedStatic
+    if (activeId) ids.add(activeId)
     if (chatTargetId) ids.add(chatTargetId)
     sessionDetailWindow.setOwner(owner, Array.from(ids))
-  }, [chatTargetId, clippedTop, endsRef, height, itemsRef, overfetch, owner, selectedId, topInset])
+  }, [chatTargetId, clippedTop, endsRef, height, itemsRef, overfetch, owner, selectedSignal, selectedStatic, topInset])
   const commitRef = useLatestRef(commit)
   const settle = useCallback(function settleWindow() {
     if (timerRef.current !== null) {
@@ -85,6 +93,10 @@ export function useBoardSessionWindow(
     if (previous?.commit === commit && sameWindowLayout(previous.items, previous.ends, items, ends)) return
     settle()
   }, [commit, ends, items, settle])
+  useEffect(() => {
+    if (!selectedSignal) return
+    return selectedSignal.subscribe(() => settle())
+  }, [selectedSignal, settle])
   useEffect(() => () => {
     previousLayout.current = null
     if (timerRef.current !== null) {

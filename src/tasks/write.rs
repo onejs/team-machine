@@ -1,9 +1,6 @@
 use super::*;
 
-/// A caller-chosen update identity. The first application stores a receipt in
-/// the task record's `extra`, one key per request so merges union receipts;
-/// a repeat of the same request is a no-op and a reused id with a different
-/// update is refused.
+/// one key per request in the record's `extra` so merges union receipts; a repeat is a no-op and a reused id with a different update is refused.
 #[derive(Debug, Clone)]
 pub struct UpdateRequest {
     pub(super) id: String,
@@ -13,7 +10,6 @@ pub struct UpdateRequest {
 pub(super) const UPDATE_RECEIPT_PREFIX: &str = "update_receipt.";
 
 impl UpdateRequest {
-    /// Bind `id` to everything the update does, including the claim and release.
     pub fn new(id: &str, patch: &TaskPatch, claim: Option<&str>, release: bool) -> Result<Self> {
         paths::validate_task_id(id)?;
         let fingerprint = crate::crypto::sha256_hex(serde_json::to_vec(&(patch, claim, release))?);
@@ -28,7 +24,6 @@ impl UpdateRequest {
     }
 }
 
-/// whether `request` already took effect on `record`; refuses a reused id.
 pub(super) fn update_already_applied(
     record: &TaskRecord,
     request: Option<&UpdateRequest>,
@@ -48,12 +43,7 @@ pub(super) fn update_already_applied(
     Ok(true)
 }
 
-/// a receipt proves a request already ran, never that its claimant still owns
-/// the task: the claim may have been released, swept or taken since. a claim
-/// receipt names the claim state (epoch) it took, so a replay succeeds only
-/// while that exact state is still the one shown: a release followed by a new
-/// claim of the same session is a different epoch. a receipt written before
-/// epochs were recorded falls back to the holder's session id.
+/// a receipt proves a request ran, not that its claimant still owns the task. a claim receipt names the claim epoch it took, so a replay succeeds only while that exact state holds; a receipt without an epoch falls back to the holder's session id.
 pub(super) fn ensure_replayed_claim_held(
     record: &TaskRecord,
     session_id: &str,
@@ -74,8 +64,6 @@ pub(super) fn ensure_replayed_claim_held(
     Ok(())
 }
 
-/// name the claim state a claim request just took in its receipt, so a replay
-/// can tell its own epoch from a later claim by the same session.
 pub(super) fn bind_receipt_claim(record: &mut TaskRecord, request: &UpdateRequest) {
     let epoch = shown_claim(record).map(|epoch| epoch.0);
     if let Some(receipt) = record.extra.get_mut(&request.key()) {
@@ -84,15 +72,13 @@ pub(super) fn bind_receipt_claim(record: &mut TaskRecord, request: &UpdateReques
 }
 
 pub(super) fn record_update_request(record: &mut TaskRecord, request: &UpdateRequest) {
-    // A caller can retry after any number of later writes. Dropping a receipt
-    // would let that retry append again or release a new claimant.
+    // a caller can retry after any later writes; dropping a receipt would let the retry append again or release a new claimant.
     record.extra.insert(
         request.key(),
         serde_json::json!({"fingerprint": request.fingerprint, "at": now_ms()}),
     );
 }
 
-/// Create a task in `dir`, deriving a fresh id and stamping timestamps.
 /// `project` scopes it (the containing project's id, or `None` for global).
 #[cfg(test)]
 pub fn create(dir: &Path, project: Option<&str>, patch: TaskPatch) -> Result<TaskRecord> {
@@ -101,7 +87,6 @@ pub fn create(dir: &Path, project: Option<&str>, patch: TaskPatch) -> Result<Tas
     create_as(dir, project, patch, Some(creator))
 }
 
-/// Create on behalf of the authenticated caller rather than the daemon process.
 pub(crate) fn create_as(
     dir: &Path,
     project: Option<&str>,
@@ -183,7 +168,6 @@ pub(crate) fn has_cloud_create_receipt(
     })
 }
 
-/// Create a caller-identified task once, including after a lost reply.
 pub(crate) fn create_once(
     dir: &Path,
     project: Option<&str>,
@@ -201,7 +185,6 @@ pub(crate) fn create_once(
     let _deadline = task_write_deadline();
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     if let Some(key) = cloud_lane(dir) {
-        // a retried create finds its own row and returns it.
         let (stored, created) = crate::task_store::create(&key, record)?;
         anyhow::ensure!(
             created
@@ -309,14 +292,12 @@ pub(super) fn new_task_record(
         created_at: now,
         updated_at: now,
         links: Vec::new(),
-        // the filer identifies the calling session or non-agent origin.
         extra: creator
             .map(|session| {
                 BTreeMap::from([("created_by".to_string(), serde_json::Value::String(session))])
             })
             .unwrap_or_default(),
-        // No stamps: a fresh id has no concurrent twin, and the merge
-        // reads unstamped fields as dating to creation (see `mark_of`).
+        // no stamps: a fresh id has no concurrent twin, and the merge reads unstamped fields as dating to creation (see `mark_of`).
         field_marks: BTreeMap::new(),
     };
     if let Some(order) = patch.queue_order {
@@ -330,11 +311,7 @@ pub(super) fn new_task_record(
     Ok(record)
 }
 
-/// Join an append onto the current body: one blank line between paragraphs.
-/// An empty current body yields just the addition; surrounding whitespace on
-/// either side never leaks extra blank lines into the record.
-/// refuses a task body or hand-written launch brief over the configured
-/// `tasks.body_max_bytes`.
+/// refuses a task body or hand-written launch brief over `tasks.body_max_bytes`.
 pub(crate) fn check_body_size(what: &str, body: &str, hint: &str) -> Result<()> {
     if let Some(cap) = crate::config_engine::runtime_global_engine()?
         .tasks
@@ -358,19 +335,11 @@ pub fn join_appended_body(current: &str, addition: &str) -> String {
     format!("{current}\n\n{addition}")
 }
 
-/// Apply a patch to an existing task and write it back. `add_assignees`/
-/// `add_labels` union in (deduped); `remove_labels` removes named labels.
-/// Label removals run after additions; scalar `Some` fields overwrite.
-/// `body` replaces the body; `append_body` preserves it and adds one
-/// paragraph (see [`join_appended_body`]). Passing both is ambiguous and
-/// refused here as well as at the CLI, so no caller can pick a winner by
-/// accident. The read-modify-write runs under the task lock
-/// ([`mutate_record`]), so concurrent appends serialize and all survive.
+/// `body` replaces; `append_body` adds one paragraph (see [`join_appended_body`]); passing both is refused. the read-modify-write runs under the task lock ([`mutate_record`]).
 pub fn apply_patch(dir: &Path, task_id: &str, patch: TaskPatch) -> Result<TaskRecord> {
     apply_patch_when(dir, task_id, patch, |_| Ok(()))
 }
 
-/// check a mutation's ownership premise under the same task writer lock.
 pub(crate) fn apply_patch_when(
     dir: &Path,
     task_id: &str,
@@ -433,7 +402,6 @@ pub(super) fn patch_record(
     Ok(record)
 }
 
-// apply fields to a candidate, leaving persistence to its transaction.
 pub(super) fn apply_patch_to_record(
     dir: &Path,
     task_id: &str,
@@ -547,7 +515,7 @@ pub(super) fn apply_patch_to_record(
             }),
         );
     }
-    // an assignment that changes nothing is not stamped: each stamp adds a permanent event key.
+    // an unchanged assignment is not stamped: each stamp adds a permanent event key.
     for a in patch.add_assignees {
         if !record.assignees.contains(&a) {
             stamp_mark(record, &format!("{MARK_ASSIGNED}{a}"));
@@ -562,7 +530,6 @@ pub(super) fn apply_patch_to_record(
     }
     for l in patch.add_labels {
         let l = l.trim();
-        // a label the record already holds is no change, so it is not stamped.
         if !l.is_empty() && !record.labels.iter().any(|held| held == l) {
             stamp_label(record, l, false);
             record.labels.push(l.to_string());
@@ -582,7 +549,6 @@ pub(super) fn apply_patch_to_record(
     Ok(!was_terminal && record.status.is_terminal())
 }
 
-// lifecycle git runs only after the accepted mutation and outside task locks.
 pub(super) fn finish_task_patch(record: &TaskRecord, closed: bool) {
     if closed {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -612,11 +578,7 @@ pub(super) fn normalize_parent_id(
     }
     let parent_path = paths::task_record_path(dir, parent_id)?;
     if !parent_path.exists() && load_merged_record(dir, parent_id)?.is_none() {
-        // creation does not hydrate the whole lane; a fetched parent can
-        // still be validated directly from its durable refs. the id is the
-        // link, so a parent held by the global lane or another configured
-        // project counts, as it does for show/link/update. no fetch: only
-        // observations this machine already holds.
+        // creation does not hydrate the whole lane; a parent in the global lane or another configured project counts, using only observations this machine holds.
         if !held_in_other_lanes(dir, parent_id)? {
             bail!(
                 "task `{parent_id}` does not exist in this task lane, the global lane, or configured projects' local task data; fetch it first (`tm task show {parent_id}`) if another machine holds it"
@@ -626,8 +588,6 @@ pub(super) fn normalize_parent_id(
     Ok(Some(parent_id.to_string()))
 }
 
-/// Locate the global lane or a configured project lane other than `dir` that
-/// already holds `task_id` in its durable local observations (no fetch, no reconcile).
 pub(crate) fn load_related_task(dir: &Path, task_id: &str) -> Result<Option<TaskRecord>> {
     if let Some(task) = load_cloud_record(dir, task_id, note_sync_local_error)? {
         return Ok(Some(task));
@@ -676,10 +636,7 @@ pub(super) fn fetch_and_cache_cloud_related_task(
     Ok(Some((None, stored.record)))
 }
 
-/// Resolve a related task from local observations first (cache and refs across
-/// configured lanes), falling back to one bounded authority read only on a true
-/// local cache miss in a cloud/Zero-backed lane. A fetched record is materialized
-/// into its matching local lane cache so downstream parent validation sees it.
+/// local observations first, then one bounded authority read on a true cache miss in a cloud-backed lane; a fetched record is materialized into its lane cache.
 pub(crate) fn load_related_task_local_first(
     dir: &Path,
     task_id: &str,
@@ -719,8 +676,6 @@ pub(super) fn find_in_other_lanes(dir: &Path, task_id: &str) -> Result<Option<Pa
     Ok(None)
 }
 
-/// whether the global lane or a configured project other than `dir` already
-/// holds `task_id` in its durable local observations (no fetch, no reconcile).
 pub(super) fn held_in_other_lanes(dir: &Path, task_id: &str) -> Result<bool> {
     Ok(find_in_other_lanes(dir, task_id)?.is_some())
 }
@@ -803,7 +758,6 @@ pub(super) fn mutate_record_with_home(
             cache_cloud_record(dir, &stored)?;
             return Ok(stored.record);
         }
-        // the task lives in another lane, so this lane drops its copy and that lane caches it.
         {
             let _lock = lock_task_file(dir, task_id)?;
             let path = paths::task_record_path(dir, task_id)?;
@@ -816,7 +770,6 @@ pub(super) fn mutate_record_with_home(
         }
         return Ok(stored.record);
     }
-    // Phase 1 (locks, file IO only): load, mutate, store the cache file.
     let (record, changed) = {
         let _lock = lock_task_file(dir, task_id)?;
         let mut record = load_record(dir, task_id)?;
@@ -827,8 +780,7 @@ pub(super) fn mutate_record_with_home(
         }
         (record, changed)
     };
-    // phase 2 (no cache locks): publish the ref. an independent writer's move
-    // fails the guarded transaction, whose retry rebuilds on live state.
+    // no cache locks held. an independent writer's move fails the guarded transaction, whose retry rebuilds on live state.
     if changed {
         publish_ref_record(dir, &record)?;
         if git_lane_for_write(dir)?.is_none() {
@@ -838,14 +790,7 @@ pub(super) fn mutate_record_with_home(
     Ok(record)
 }
 
-/// Store a fetched published record into the cache only, without the
-/// synchronous local-ref repair [`store_published`] performs. Claim
-/// preparation runs under one shared write budget also covering the claim
-/// object hash that follows: a slow or blocked ref transaction there exhausts
-/// the budget, and the hash then reports an already-expired `task write timed
-/// out` without git ever running. The lease push does not read the local ref
-/// (it leases the tracking ref), so the derived ref converges afterwards
-/// through the claim receipt and the scheduled detached sync.
+/// cache only, without the synchronous local-ref repair [`store_published`] does: claim preparation shares one write budget with the claim hash, and a slow ref transaction there exhausts it. the derived ref converges through the claim receipt and the detached sync.
 pub(super) fn store_published_cache(
     dir: &Path,
     task_id: &str,
@@ -875,10 +820,7 @@ pub(super) fn store_published_cache(
     Ok(merged)
 }
 
-/// Store a record origin just accepted, merged with any local write made
-/// meanwhile, without restamping `updated_at`: a fresh stamp made the cache
-/// differ from the landed blob, so every claim pushed a second time. the
-/// accepted cache is the receipt; its derived ref can await reconciliation.
+/// merged with any local write made meanwhile, without restamping `updated_at`, so the cache matches the landed blob and a claim is not pushed twice. the derived ref can await reconciliation.
 pub(super) fn store_published(
     dir: &Path,
     task_id: &str,
@@ -894,8 +836,7 @@ pub(super) fn store_published(
         }
         merged
     };
-    // retry the ref even when the cache already matches: an earlier receipt
-    // may have saved that cache before its ref update failed.
+    // retry the ref even when the cache matches: an earlier receipt may have saved it before the ref update failed.
     if let Err(error) = publish_ref_record(dir, &merged) {
         let message =
             format!("task `{task_id}` cached; local Git ref repair pending: {error:#} [{task_id}]");
@@ -905,8 +846,7 @@ pub(super) fn store_published(
     Ok(merged)
 }
 
-/// The pure lease transition: drop the claim, revert `in_progress` → `open`,
-/// Shared by `release` and the reconcile sweep so both agree.
+/// shared by `release` and the reconcile sweep.
 pub(super) fn revert_claim_in_place(record: &mut TaskRecord) {
     write_claim_state(record, None, None, |_| None);
     if record.status == TaskStatus::InProgress {
@@ -921,7 +861,3 @@ pub(super) fn push_unique(list: &mut Vec<String>, value: String) {
         list.push(value);
     }
 }
-
-// ===========================================================================
-// liveness-lease reconcile (daemon)
-// ===========================================================================

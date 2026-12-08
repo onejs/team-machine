@@ -266,9 +266,8 @@ for (const s of scenarios) {
     await page.setViewportSize({ width: 1440, height: 900 })
     results.push(await stop('resize-cross'))
   } else if (s === 'sidebar') {
-    const toggle = page.getByRole('button', { name: /sidebar/i }).first()
     await start()
-    for (let i = 0; i < 6; i++) { await toggle.click(); await page.waitForTimeout(600) }
+    for (let i = 0; i < 6; i++) { await page.keyboard.press('ControlOrMeta+Alt+S'); await page.waitForTimeout(600) }
     results.push(await stop('sidebar'))
   } else if (s === 'scrub') {
     const boxes: { id: string; y: number; x: number }[] = await page.evaluate(() => [...document.querySelectorAll('[data-testid^="overview-row:"]')].slice(0, 12).map(e => { const b = e.getBoundingClientRect(); return { id: e.getAttribute('data-testid')!.slice(13), x: b.x + b.width / 2, y: b.y + b.height / 2 } }))

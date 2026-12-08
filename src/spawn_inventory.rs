@@ -1,19 +1,11 @@
-//! In-memory inventory of accepted local `POST /api/spawn` operations.
-//!
-//! Tokened attempts settle through durable receipts
-//! (`crate::launch_attempt`); untokened ones had no pre-session record at
-//! all, so a caller whose reply never arrived could not tell "still
-//! preparing" from "never arrived". This registry tracks every accepted
-//! local spawn from handler entry (before its first await) through detached
-//! launch ownership, tokened or not, with minimal snapshot fields and no
-//! payload secrets. It is memory-only: a restart clears it, and an empty
-//! list means "no tracked active spawns", never universal absence.
+//! in-memory inventory of accepted local `POST /api/spawn` operations, tracked from handler entry through detached launch ownership.
+//! tokened attempts also settle through durable receipts (`crate::launch_attempt`); this covers untokened ones.
+//! memory-only: a restart clears it, and an empty list means "no tracked active spawns", never universal absence.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Refuse new tracking past this many live entries, loudly, instead of
-/// silently dropping or truncating.
+/// refuse new tracking past this many live entries instead of truncating.
 pub(crate) const MAX_ACTIVE_SPAWNS: usize = 128;
 
 /// What this inventory does and does not cover. Served verbatim so a reader
@@ -58,7 +50,6 @@ pub(crate) struct SpawnInventoryResponse {
     pub spawns: Vec<SpawnSnapshot>,
 }
 
-/// Explicit overflow refusal. Rendered as a 503, never a silent truncation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InventoryFull {
     pub limit: usize,
@@ -81,8 +72,7 @@ struct Inner {
     next: u64,
 }
 
-/// Shared registry held on `AppState`. `std::sync::Mutex` (never held across
-/// an await) so the guard stays `Send` and can move to the launch thread.
+/// held on `AppState`; `std::sync::Mutex` never held across an await so the guard stays `Send`.
 pub(crate) struct SpawnInventory {
     inner: Mutex<Inner>,
 }
@@ -99,8 +89,6 @@ impl SpawnInventory {
         })
     }
 
-    /// Record one accepted operation before its first await. Fails loudly at
-    /// [`MAX_ACTIVE_SPAWNS`] instead of truncating.
     pub(crate) fn track(
         self: Arc<Self>,
         started_at_ms: u64,
@@ -137,8 +125,6 @@ impl SpawnInventory {
         })
     }
 
-    /// Every live snapshot, oldest first. Errors instead of truncating when
-    /// the registry somehow exceeds its bound.
     pub(crate) fn snapshot(&self) -> Result<Vec<SpawnSnapshot>, InventoryFull> {
         let inner = self
             .inner
@@ -180,11 +166,8 @@ impl SpawnInventory {
     }
 }
 
-/// The daemon's hold on one tracked operation. Dropping it without
-/// [`ActiveSpawn::finish`] (an early return, a panic, handler cancellation
-/// before the launch thread takes ownership) releases the entry, so a dead
-/// operation never lingers. Moving it into the launch closure transfers
-/// ownership: caller disconnect can no longer erase surviving work.
+/// dropping without [`ActiveSpawn::finish`] (early return, panic, cancellation before the launch thread owns it) releases the entry.
+/// moving it into the launch closure transfers ownership.
 pub(crate) struct ActiveSpawn {
     inventory: Option<SharedSpawnInventory>,
     attempt_id: String,
@@ -203,8 +186,6 @@ impl ActiveSpawn {
         }
     }
 
-    /// The operation ended (a session id was announced or the launch
-    /// failed): remove the entry and disarm the drop.
     pub(crate) fn finish(mut self) {
         if let Some(inventory) = self.inventory.take() {
             inventory.remove(&self.attempt_id);
@@ -220,14 +201,11 @@ impl Drop for ActiveSpawn {
     }
 }
 
-/// Opaque digest of a launch token's presence. The raw token never leaves
-/// the request; only this digest is observable.
+/// only this digest of the launch token is observable; the raw token never leaves the request.
 pub(crate) fn launch_token_digest(token: &str) -> String {
     crate::federation::sha256_hex(token.as_bytes())
 }
 
-/// Fingerprint over the spawn selectors (command, runner, agent, group).
-/// Equal selectors share a fingerprint; the fingerprint reveals nothing else.
 pub(crate) fn command_fingerprint(
     command: &[String],
     runner: Option<&str>,
@@ -291,7 +269,6 @@ mod tests {
                 refused.is_err(),
                 "past-bound tracking must be refused, never truncated"
             );
-            // the full set is still served; nothing was silently dropped.
             let visible = inventory.snapshot().expect("bounded snapshot serves");
             assert_eq!(visible.len(), MAX_ACTIVE_SPAWNS);
             for guard in guards {

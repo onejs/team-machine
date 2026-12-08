@@ -1,6 +1,6 @@
 ---
 title: Inbox and shares
-description: Asynchronous questions, visual reviews, interactive markdown approvals, and durable server-stored answers across your phone, desktop and CLI.
+description: How agents ask you questions and share work for review, and how you answer from your phone, desktop or the CLI. Answers are stored on the server.
 order: 6
 ---
 
@@ -34,7 +34,7 @@ tm session inbox answer <item-id> "use the work account"
 
 If an agent stopped at an in-terminal menu rather than posting an inbox question, use `tm session answer <session>` instead.
 
-## Shares: replies, screenshots, folders, live ports and interactive cards
+## What agents can share
 
 An agent that runs `tm share` with no arguments just before its final reply gets that reply posted to your inbox when the turn ends.
 

@@ -29,7 +29,14 @@
 
 /* only a menu with something of its own to check keeps a column for the mark.
    a submenu is its own popup, so the child steps stop at it */
-.tm-menu:has(> [aria-checked], > [role='group'] > [aria-checked], > [role='group'] > [role='group'] > [aria-checked]) {
+.tm-menu:has(
+  > [aria-checked],
+  > [role='group'] > [aria-checked],
+  > [role='group'] > [role='group'] > [aria-checked],
+  > .tm-menu-scroll > [aria-checked],
+  > .tm-menu-scroll > [role='group'] > [aria-checked],
+  > .tm-menu-scroll > [role='group'] > [role='group'] > [aria-checked]
+) {
   --tm-item-start: 6px;
   --tm-mark: block;
   --tm-mark-room: 20px;
@@ -86,6 +93,14 @@
   }
 }
 
+.tm-chip-popover-flush {
+  padding: 0;
+}
+
+.tm-chip-popover-flush > .tm-chip-viewport {
+  border-radius: 9.5px;
+}
+
 .tm-chip-row {
   width: 100%;
   border: 0;
@@ -93,6 +108,20 @@
   font: inherit;
   color: inherit;
   text-align: start;
+}
+
+.tm-chip-row:not(:disabled):hover,
+.tm-chip-row:not(:disabled):focus-visible {
+  background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.09));
+}
+
+.tm-chip-row:not(:disabled):active {
+  background: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.14));
+}
+
+.tm-menu-info {
+  cursor: default;
+  user-select: text;
 }
 
 /* an adaptive popover shown as a sheet keeps the popover's light surface and edge, with
@@ -120,7 +149,14 @@
     line-height: 22px;
   }
 
-  .tm-menu:has(> [aria-checked], > [role='group'] > [aria-checked], > [role='group'] > [role='group'] > [aria-checked]) {
+  .tm-menu:has(
+    > [aria-checked],
+    > [role='group'] > [aria-checked],
+    > [role='group'] > [role='group'] > [aria-checked],
+    > .tm-menu-scroll > [aria-checked],
+    > .tm-menu-scroll > [role='group'] > [aria-checked],
+    > .tm-menu-scroll > [role='group'] > [role='group'] > [aria-checked]
+  ) {
     --tm-item-start: 8px;
   }
 
@@ -137,7 +173,7 @@
 .tm-menu-item {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   padding: 5px 10px 5px var(--tm-item-start);
   border-radius: 6px;
   flex-wrap: wrap;
@@ -146,6 +182,7 @@
 
 .tm-menu-item[data-disabled] {
   color: var(--color9);
+  cursor: default;
 }
 
 .tm-menu-item-destructive,
@@ -193,10 +230,17 @@
   color: var(--color10);
 }
 
-.tm-menu-separator {
+.tm-menu-separator,
+.tm-menu [role='group'] + [role='group']::before {
   height: 0.5px;
   margin: 4px 6px;
   background: light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14));
+}
+
+/* sections divide as native menus divide their inline groups */
+.tm-menu [role='group'] + [role='group']::before {
+  content: '';
+  display: block;
 }
 
 .tm-menu-subtitle {
@@ -220,8 +264,6 @@
 .tm-recipe-menu {
   box-sizing: border-box;
   min-width: max(180px, anchor-size(width));
-  max-height: min(480px, calc(50dvh - 24px));
-  overflow-y: auto;
 }
 
 .tm-menu-scroll {

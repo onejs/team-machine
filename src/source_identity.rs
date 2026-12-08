@@ -1,32 +1,10 @@
-//! Consumer of the land-queue source-identity chain.
-//!
-//! Some landers rewrite history on publish: the authored commit stays retained
-//! as an object but is no longer a main ancestor, while its rewritten copy
-//! lands instead. `refs/land-queue/source-identity` is the one durable record
-//! of those original-to-landed pairs. The reader mirrors the publisher's
-//! `specs/land-queue/source-identity.md` and `scripts/lib/land-identity.ts`.
-//! This module is the single
-//! Git identity boundary every Team Machine reader goes through: task commit
-//! membership, `why`/notes attribution, and `land` script preservation.
-//!
-//! Rules, shared with the landing squad:
-//! - the chain is the only authority. An `Original-Commit` trailer or a copied
-//!   note is readable provenance for humans, never membership, green-carry, or
-//!   byte-exact evidence on its own.
-//! - reads are batched (one `rev-list` per chunk, one `cat-file --batch` per
-//!   chunk) and cached in-process plus on disk with incremental extension; no
-//!   per-SHA spawns, no full-history scans, no ref per SHA.
-//! - missing, conflicting, cyclic, or unreadable identity fails closed: the
-//!   caller falls back to its plain answer, never to a guessed mapping.
-//! - a broken root (the oldest record read still names a previous record we
-//!   cannot see) is refused in cold reads and in structurally valid caches.
-//! - mappings apply only up to the newest publication whose `main` is an
-//!   ancestor of (or equal to) the checkout's selected tip, and only when the
-//!   resolved landed commit is itself an ancestor of that tip. A future
-//!   publication never counts as membership in an earlier main. Each
-//!   contributing record counts only when its own `main` sits behind the tip
-//!   and its `previousMain` sits behind its `main`; anything else is excluded
-//!   or refuses the lookup, matching the owning proof reader.
+//! consumer of the land-queue source-identity chain. some landers rewrite history on publish: the authored commit stays as an object but is no longer a main ancestor while its rewritten copy lands. `refs/land-queue/source-identity` is the one durable record of those original-to-landed pairs; the reader mirrors the publisher's `specs/land-queue/source-identity.md` and `scripts/lib/land-identity.ts`. every Team Machine reader (task commit membership, `why`/notes attribution, `land` script preservation) goes through this module.
+//! rules shared with the landing squad:
+//! - the chain is the only authority: an `Original-Commit` trailer or copied note is readable provenance, never membership, green-carry or byte-exact evidence on its own.
+//! - reads are batched (one `rev-list` and one `cat-file --batch` per chunk) and cached in-process and on disk with incremental extension; no per-SHA spawns or full-history scans.
+//! - missing, conflicting, cyclic or unreadable identity fails closed: the caller keeps its plain answer, never a guessed mapping.
+//! - a broken root (the oldest record read still names a previous record we cannot see) is refused in cold reads and in structurally valid caches.
+//! - mappings apply only up to the newest publication whose `main` is an ancestor of (or equal to) the selected tip, and only when the landed commit is itself an ancestor of that tip. each contributing record counts only when its own `main` sits behind the tip and its `previousMain` behind its `main`, matching the owning proof reader.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -246,10 +224,7 @@ fn verify_chain(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a truncated chain: a cold walk that stops before the root (oldest
-/// record still names a previous record) is broken, not partial. This is the
-/// corrected root validation the owning reader is adopting; until then the
-/// consumer fails closed here rather than accepting the prefix.
+/// refuses a truncated chain: a cold walk that stops before the root (oldest record still names a previous record) is broken, not partial.
 fn verify_root(entries: &[Entry]) -> Result<()> {
     match entries.first() {
         Some(oldest) if oldest.publication.previous.is_none() => Ok(()),
@@ -261,10 +236,7 @@ fn verify_root(entries: &[Entry]) -> Result<()> {
     }
 }
 
-/// Refuse a cache whose newest record is older than its head: a rooted but
-/// truncated cache that retains the current head must reload, never answer
-/// from incomplete history. This mirrors the owning reader, which requires
-/// the newest entry to equal the loaded head.
+/// refuses a cache whose newest record is older than its head: a rooted but truncated cache that retains the current head must reload, mirroring the owning reader, which requires the newest entry to equal the loaded head.
 fn verify_head(entries: &[Entry], head: &str) -> Result<()> {
     match entries.last() {
         Some(newest) if newest.sha == head => Ok(()),
@@ -314,10 +286,7 @@ fn is_ancestor_cached(repo: &Path, ancestor: &str, tip: &str) -> Result<bool> {
     Ok(found)
 }
 
-/// Whether one publication may contribute mappings for a checkout tip.
-/// A record counts only when its published main sits behind the tip; a
-/// counted record whose previous main sits outside its own main is refused.
-/// Both graph errors refuse: an unreadable ancestry never silently excludes.
+/// whether one publication may contribute mappings for a checkout tip: a record counts only when its published main sits behind the tip, and a counted record whose previous main sits outside its own main is refused. graph errors refuse; unreadable ancestry never silently excludes.
 fn record_authority(repo: &Path, entry: &Entry, tip: &str) -> RecordAuthority {
     let publication = &entry.publication;
     let main_selected = if publication.main == tip {
@@ -581,10 +550,6 @@ fn read_segment(
     Ok(out)
 }
 
-/// Whether one identity publication may contribute mappings for a checkout.
-/// Mirrors the owning proof reader: a record counts only when its published
-/// main sits in the checked history, and a counted record whose previous main
-/// is outside its own main fails closed instead of mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordAuthority {
     Included,
@@ -605,11 +570,7 @@ pub struct OriginalIdentity {
     pub record: String,
 }
 
-/// Validated chain with both lookup directions. Successive records fold into
-/// aliases: an original resolves through every later rewrite to its newest
-/// landed commit. Lookups walk the records newest-first with a per-record
-/// authority check, so one implementation serves both the structural unit
-/// tests (every record included) and the checkout-scoped readers.
+/// validated chain with both lookup directions. successive records fold into aliases: an original resolves through every later rewrite to its newest landed commit. lookups walk records newest-first with a per-record authority check, so one implementation serves the structural unit tests and the checkout-scoped readers.
 #[derive(Debug, Clone)]
 pub struct SourceIdentityIndex {
     head: String,
@@ -904,8 +865,6 @@ fn read_pair(value: &serde_json::Value, index: usize) -> Result<IdentityPair> {
     })
 }
 
-// ---- loading, caching, and the crate's public entry points ----
-
 /// The identity head: the exact ref, never HEAD or a guess. `None` when this
 /// repository has no identity chain to consume.
 fn identity_head_uncached(repo: &Path) -> Option<String> {
@@ -978,10 +937,7 @@ fn process_cache() -> &'static Mutex<HashMap<String, std::sync::Arc<SourceIdenti
 /// (identity head, selected tip) per repository path.
 type RepoShape = (Option<String>, Option<String>);
 
-/// Per-repo answers that cannot change under a one-shot CLI invocation:
-/// callers here are `tm task show`, `tm git why`, and the `land` script, each a single
-/// process resolving one checkout state. A long-lived caller that moves refs
-/// mid-process must not reuse these across the move.
+/// per-repo answers that cannot change under a one-shot CLI invocation (`tm task show`, `tm git why`, the `land` script); a long-lived caller that moves refs mid-process must not reuse these.
 fn repo_shape_cache() -> &'static Mutex<HashMap<String, RepoShape>> {
     static CACHE: OnceLock<Mutex<HashMap<String, RepoShape>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1027,10 +983,7 @@ fn cache_file(common: &str) -> Option<PathBuf> {
         .map(|dir| dir.join("cache").join(name))
 }
 
-/// Newest publication index at or behind `tip`, so a future publication never
-/// counts as membership in an earlier main. Memoized per chain head and tip:
-/// the common case (tip is the latest publication main) costs one spawn per
-/// process, not per lookup.
+/// newest publication index at or behind `tip`, so a future publication never counts as membership in an earlier main; memoized per chain head and tip, so the common case costs one spawn per process.
 fn cutoff_for_tip(repo: &Path, head: &str, entries: &[Entry], tip: &str) -> Option<usize> {
     let key = (repo.to_path_buf(), head.to_string(), tip.to_string());
     if let Some(hit) = cutoff_cache()
@@ -1059,12 +1012,7 @@ fn cutoff_for_tip(repo: &Path, head: &str, entries: &[Entry], tip: &str) -> Opti
     cutoff
 }
 
-/// Full chain at `head`, reusing the on-disk cache incrementally when it
-/// connects, else reading whole. Every path revalidates the chain and the
-/// root; a structurally valid cache that does not verify is discarded.
-/// Shared by refcount: a 200-commit `task show` resolves every commit against
-/// one loaded chain instead of cloning it per lookup. Structural failures
-/// after a complete read are shared; I/O failures can be retried.
+/// full chain at `head`, reusing the on-disk cache incrementally when it connects, else reading whole; every path revalidates the chain and root and discards a cache that does not verify. shared by refcount so a 200-commit `task show` resolves against one loaded chain. structural failures after a complete read are shared; I/O failures can be retried.
 fn load_full(
     repo: &Path,
     head: &str,
@@ -1231,11 +1179,7 @@ fn read_cached(
     Ok(Some(index))
 }
 
-/// One cache entry: the record exactly as `read_publication` validates it.
-/// The reader revalidates each cached record, which requires the schema, so
-/// the schema rides along here: `IdentityPublication` carries none (it is
-/// validated on read, never stored), and without this the cache could never
-/// hit and every lookup fell back to a cold read.
+/// one cache entry: the record exactly as `read_publication` validates it. the schema rides along because revalidation requires it and `IdentityPublication` carries none; without it the cache could never hit.
 fn cache_entry(entry: &Entry) -> CacheEntry {
     let mut publication =
         serde_json::to_value(&entry.publication).unwrap_or(serde_json::Value::Null);
@@ -1270,13 +1214,7 @@ fn write_cache(common: &str, index: &SourceIdentityIndex) {
     }
 }
 
-/// The crate's scoped view: the full chain, the newest-publication cutoff at
-/// or behind the checkout tip, and the tip. `None` fails closed (no ref,
-/// unreadable chain, broken root, no tip, or no publication behind the tip).
-/// Lookups additionally require each contributing record's own main behind
-/// the tip, so an off-history publication followed by a valid one cannot
-/// supply a mapping, and a future publication never counts as membership in
-/// an earlier main.
+/// the crate's scoped view: the full chain, the newest-publication cutoff at or behind the checkout tip, and the tip. `None` fails closed (no ref, unreadable chain, broken root, no tip, or no publication behind the tip). lookups also require each contributing record's own main behind the tip.
 fn scoped_view(repo: &Path) -> Option<(std::sync::Arc<SourceIdentityIndex>, usize, String)> {
     let (head, tip) = head_and_tip(repo);
     let (head, tip) = (head?, tip?);
@@ -1378,10 +1316,7 @@ pub fn resolve_landed(repo: &Path, landed: &str) -> Vec<OriginalIdentity> {
     )
 }
 
-/// publication clocks for a bounded history read at an explicit remote tip.
-/// committer dates survive some landing rewrites, so they are not publication
-/// times. reuse the validated, incremental ledger reader and its authority
-/// checks; a repository without an authoritative record keeps its Git dates.
+/// publication clocks for a bounded history read at an explicit remote tip: committer dates survive some landing rewrites, so they are not publication times. reuses the validated ledger reader; a repository without an authoritative record keeps its Git dates.
 pub(crate) fn publication_times(
     ledger: &Path,
     main: &Path,

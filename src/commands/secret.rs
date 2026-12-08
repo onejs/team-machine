@@ -18,10 +18,25 @@ use crate::inbox::{self, InboxKind, InboxPayload, NewInboxItem, SecretRequest};
 const SEALED_PREFIX: &str = "sealed:";
 const KEY_CONTEXT: &[u8] = b"tm-secret-v1";
 
-#[derive(Debug, Clone)]
+#[derive(clap::Args, Debug, Clone)]
 pub struct SecretGetRequest {
+    #[arg(
+        value_name = "NAME",
+        help = "The password's name as saved on the phone"
+    )]
     pub name: String,
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "Why the password is needed, shown with the request"
+    )]
     pub reason: Option<String>,
+    #[arg(
+        long = "timeout",
+        value_name = "SECONDS",
+        default_value_t = 300,
+        help = "Give up after this long"
+    )]
     pub timeout_seconds: u64,
 }
 

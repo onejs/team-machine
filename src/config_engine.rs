@@ -115,6 +115,30 @@ impl ConfigError {
     }
 }
 
+trait PushIf {
+    fn push_if(
+        &mut self,
+        failed: bool,
+        path: impl Into<PathBuf>,
+        pointer: impl Into<String>,
+        message: impl Into<String>,
+    );
+}
+
+impl PushIf for Vec<ConfigError> {
+    fn push_if(
+        &mut self,
+        failed: bool,
+        path: impl Into<PathBuf>,
+        pointer: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        if failed {
+            self.push(ConfigError::new(path, pointer, message));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Sourced<T> {
     pub id: String,
@@ -309,8 +333,6 @@ impl ExecutionSettings {
             && execution_receipts_default(&self.receipts)
     }
 
-    /// the configured dispatcher as an executable path, resolving a
-    /// HOME-relative staging value the same way window dispatchers resolve.
     pub fn dispatcher_path(&self) -> Option<PathBuf> {
         self.dispatcher
             .as_deref()
@@ -459,7 +481,6 @@ impl EngineFile {
         }
     }
 
-    /// Map a general effort level to the configured raw effort for a candidate model/runner.
     pub fn resolve_effort_level(
         &self,
         runner_id: &str,
@@ -855,14 +876,10 @@ pub struct MachinePolicy {
     pub quiet_lending: Option<QuietLending>,
     pub exec_window: Option<crate::windows::WindowKind>,
     pub exec_profile: Option<String>,
-    /// `None` is no cap.
     pub simulators: Option<u32>,
-    /// `None` never stops an idle claimed emulator.
     pub emulator_idle_minutes: Option<u32>,
     pub emulator_heavy_slots: u32,
-    /// `None` reserves nothing against memory.
     pub heavy_memory_mib: Option<u64>,
-    /// `None` never gates a grant on browser capacity.
     pub browser_admission: Option<BrowserAdmission>,
     pub priority_aging_secs: u64,
     pub heavy_backfill_secs: u64,
@@ -877,7 +894,6 @@ pub struct MachinePolicy {
     pub priority_aging_ceiling: Option<i32>,
     pub heavy_data_dir: Option<PathBuf>,
     pub storage_mounts: Vec<PathBuf>,
-    /// `None` is the default `~/.worktrees`.
     pub worktree_root: Option<PathBuf>,
     pub storage_fallback_root: Option<PathBuf>,
     pub cloud_writer: bool,
@@ -1192,8 +1208,7 @@ struct RunnerGroupConfig {
     who: Option<Vec<crate::launch_shorthand::LaunchSelector>>,
     keep: Option<f64>,
     tiers: Option<Vec<Vec<String>>>,
-    // the legacy form stays until every host's engine.yaml is migrated: dropping it
-    // made the daemon fail config load at boot and the runtime deploy roll back.
+    // the legacy form stays until every host's engine.yaml is migrated.
     strategy: Option<String>,
     runners: Option<Vec<String>>,
 }
@@ -1377,10 +1392,7 @@ pub struct DockItem {
 }
 
 impl PresentationSettings {
-    /// Rank for a configured id: its position in the list, or one past the end
-    /// for anything unnamed. Callers sort by `(rank, existing order)`, which is
-    /// stable, so an unnamed id never jumps ahead of a named one and never
-    /// reorders relative to its unnamed peers.
+    /// position in the list, or past the end for an unnamed id. callers sort by (rank, existing order), which is stable.
     fn rank(order: &[String], id: &str) -> usize {
         order
             .iter()
@@ -1434,7 +1446,6 @@ pub struct ProcessRule {
 }
 
 impl ProcessRule {
-    /// the `command`, `args` and `unless_command` patterns, compiled.
     pub(crate) fn compile(&self) -> Result<[Option<regex::Regex>; 3], String> {
         if self.command.is_none() && self.args.is_none() {
             return Err("a process rule needs `command` or `args`".into());
@@ -1454,17 +1465,11 @@ impl ProcessRule {
     }
 }
 
-/// empty configuration governs nothing: the daemon only renices and
-/// messages when a staged file turns the governor on.
 fn default_load_governor_enabled() -> bool {
     false
 }
 
-// empty configuration governs no class: a staged file names the former
-// classes back. a simulator stays governable only through its claim, so
-// pausing one always freezes a device its holder is driving while that
-// driver's wall-clock deadlines keep running; claims are admitted against
-// load instead.
+// empty configuration governs no class. a simulator stays governable only through its claim: pausing one freezes a device its holder is driving while that driver's deadlines keep running.
 fn default_heavy_classes() -> Vec<String> {
     Vec::new()
 }
@@ -1657,8 +1662,6 @@ impl WindowsSettings {
         self == &Self::default()
     }
 
-    /// a dispatcher path, resolving a HOME-relative staging value the way the
-    /// checkout-relative former paths resolved, leaving absolute paths alone.
     pub fn resolve_dispatcher(path: &Path) -> PathBuf {
         if path.is_absolute() {
             return path.to_path_buf();
@@ -1825,38 +1828,33 @@ fn validate_accounts_settings(accounts: &AccountsSettings, path: &Path) -> Vec<C
             message,
         ));
     }
-    if accounts
-        .usage_refresh_minutes
-        .is_some_and(|minutes| minutes == 0 || minutes > u64::MAX / 60_000)
-    {
-        errors.push(ConfigError::new(
-            path,
-            "/accounts/usage_refresh_minutes",
-            "usage_refresh_minutes must be positive and fit in milliseconds",
-        ));
-    }
-    if accounts
-        .reserve_percent
-        .is_some_and(|reserve| reserve > 100)
-    {
-        errors.push(ConfigError::new(
-            path,
-            "/accounts/reserve_percent",
-            "reserve_percent must be at most 100",
-        ));
-    }
+    errors.push_if(
+        accounts
+            .usage_refresh_minutes
+            .is_some_and(|minutes| minutes == 0 || minutes > u64::MAX / 60_000),
+        path,
+        "/accounts/usage_refresh_minutes",
+        "usage_refresh_minutes must be positive and fit in milliseconds",
+    );
+    errors.push_if(
+        accounts
+            .reserve_percent
+            .is_some_and(|reserve| reserve > 100),
+        path,
+        "/accounts/reserve_percent",
+        "reserve_percent must be at most 100",
+    );
     if let Some(bias) = &accounts.usage_bias {
         for (field, value, minimum) in [
             ("short_full_percent", bias.short_full_percent, 1.0),
             ("weekly_weight_percent", bias.weekly_weight_percent, 0.0),
         ] {
-            if !(minimum..=100.0).contains(&value) {
-                errors.push(ConfigError::new(
-                    path,
-                    format!("/accounts/usage_bias/{field}"),
-                    format!("{field} must be between {minimum} and 100"),
-                ));
-            }
+            errors.push_if(
+                !(minimum..=100.0).contains(&value),
+                path,
+                format!("/accounts/usage_bias/{field}"),
+                format!("{field} must be between {minimum} and 100"),
+            );
         }
     }
     for (provider, settings) in &accounts.providers {
@@ -1893,13 +1891,12 @@ fn validate_accounts_settings(accounts: &AccountsSettings, path: &Path) -> Vec<C
                     message,
                 ));
             }
-            if value.home.as_os_str().is_empty() {
-                errors.push(ConfigError::new(
-                    path,
-                    format!("/accounts/providers/{provider}/accounts/{account}/home"),
-                    "account home must not be empty",
-                ));
-            }
+            errors.push_if(
+                value.home.as_os_str().is_empty(),
+                path,
+                format!("/accounts/providers/{provider}/accounts/{account}/home"),
+                "account home must not be empty",
+            );
         }
         if let Some(default_account) = settings.default_account.as_deref()
             && !settings.accounts.contains_key(default_account)
@@ -2141,9 +2138,7 @@ impl RunnerSignIn {
             result.push(path.clone());
         }
         result.extend(self.paths.clone());
-        // an empty string names no credential file; drop it so validation
-        // rejects an all-empty declaration instead of failing at launch
-        // with a blank path in the refusal message.
+        // an empty string names no credential file; drop it so validation rejects an all-empty declaration.
         result
             .into_iter()
             .filter(|path| !path.as_os_str().is_empty())
@@ -2884,7 +2879,6 @@ impl PartialEq for LaunchReceipt {
     }
 }
 
-/// Inputs for freezing one configured route into a launch receipt.
 pub struct LaunchReceiptRequest<'a> {
     pub machine_id: &'a str,
     pub project_id: Option<&'a str>,
@@ -3010,10 +3004,7 @@ pub enum PermissionScope {
     },
 }
 
-/// A scope is either a bare relationship (`scope: network`) or a map naming one
-/// resource (`scope: {kind: session, resource: s-1}`).
-///
-/// parsed explicitly so malformed known fields have useful diagnostics.
+/// a scope is a bare relationship (`scope: network`) or a map naming one resource (`scope: {kind: session, resource: s-1}`).
 impl<'de> Deserialize<'de> for PermissionScope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ScopeVisitor;
@@ -3487,7 +3478,6 @@ pub struct WorkflowWorkerSelector {
 #[derive(Debug, Clone)]
 pub struct WorkflowRecord {
     pub definition: WorkflowDefinition,
-    /// the `commands/<name>.ts` module whose default export runs
     pub module: PathBuf,
     pub definition_revision: String,
     pub script_sha256: String,
@@ -3747,9 +3737,7 @@ pub struct EffectiveConfigSnapshot {
     pub effective_agents: BTreeMap<String, String>,
     pub workflows: BTreeMap<String, Sourced<WorkflowRecord>>,
     pub effective_workflows: BTreeMap<String, String>,
-    // teams are loaded, merged, and validated here, but nothing consumes the
-    // definitions until `tm team` exists. keeping them on the snapshot is what
-    // makes that command a read rather than a second loader.
+    // teams load and validate here; nothing consumes the definitions until `tm team` exists.
     #[allow(dead_code)]
     pub hooks: Vec<Sourced<tm_policy::hooks::Hook>>,
     engine_explain: Option<EngineExplainSources>,
@@ -3758,9 +3746,7 @@ pub struct EffectiveConfigSnapshot {
     /// agent files that did not validate. the snapshot still loads so
     /// launches that do not use them proceed; launches that do fail with these.
     pub warnings: Vec<ConfigError>,
-    /// qualified agent id -> errors for definitions that did not validate.
-    /// includes parse failures with no record and validation failures whose
-    /// record is kept so workflows still resolve.
+    /// qualified agent id -> errors for definitions that did not validate, including parse failures with no record.
     pub invalid_agents: BTreeMap<String, Vec<ConfigError>>,
 }
 
@@ -3788,9 +3774,7 @@ impl EffectiveConfigSnapshot {
         })
     }
 
-    /// why this machine runs no agent runner at all: its machine policy is
-    /// `excluded`, a CI and builder host. this holds for pinned launches too;
-    /// shell commands never resolve a runner, so they still run here.
+    /// why this machine runs no agent runner: its machine policy is `excluded` (a CI or builder host). pinned launches are refused too; shell commands still run.
     pub(crate) fn machine_refuses_runners(&self) -> Option<String> {
         let engine = &self.engine.as_ref()?.value;
         let machine = crate::machine::Machine::load_or_init().ok()?;
@@ -3799,7 +3783,6 @@ impl EffectiveConfigSnapshot {
         excluded_machine_refusal(label, &policy)
     }
 
-    /// why this machine never runs `adapter`, from the placement policy
     pub(crate) fn machine_excludes_adapter(&self, adapter: &str) -> Option<String> {
         let placement = &self.engine.as_ref()?.value.placement;
         if placement.machine_runner_exclusions.is_empty() {
@@ -3821,10 +3804,7 @@ impl EffectiveConfigSnapshot {
             .map(|rule| format!("`{adapter}` never runs on {label}: {}", rule.reason))
     }
 
-    /// Whether the runner brings its own credential (an API key it requires in
-    /// its environment) instead of running on the harness's machine login. Its
-    /// quota failures belong to the runner, not to whichever account the
-    /// harness has active.
+    /// whether the runner brings its own credential, so its quota failures belong to the runner rather than the harness's active account.
     pub fn runner_brings_credential(&self, runner_id: &str) -> bool {
         self.runners.get(runner_id).is_some_and(|runner| {
             !runner.value.required_environment.is_empty()
@@ -3943,8 +3923,6 @@ impl EffectiveConfigSnapshot {
         }
     }
 
-    /// Configured presentation order, or the empty default when no engine file
-    /// is loaded (which leaves every list in its existing order).
     pub fn presentation(&self) -> PresentationSettings {
         self.engine
             .as_ref()
@@ -3972,7 +3950,6 @@ impl EffectiveConfigSnapshot {
         })
     }
 
-    /// Configured groups and the model choices for each launch size.
     pub fn public_runner_groups(&self) -> Vec<PublicRunnerGroup> {
         let Some(engine) = self.engine.as_ref() else {
             return Vec::new();
@@ -4211,7 +4188,6 @@ impl EffectiveConfigSnapshot {
         self.invalid_agents.get(&format!("global:{reference}"))
     }
 
-    /// fail a launch that selects an invalid agent with its file diagnostics.
     pub fn ensure_agent_usable(&self, reference: &str) -> anyhow::Result<()> {
         if let Some(errors) = self.invalid_agent_errors(reference) {
             anyhow::bail!(
@@ -4372,8 +4348,6 @@ impl EffectiveConfigSnapshot {
         Ok(())
     }
 
-    /// An agent's runners as preference tiers and keep: its group's own, or
-    /// one runner per tier in declared order with keep 1.
     pub fn tiers_for_agent(
         &self,
         agent: &AgentDefinition,
@@ -4429,10 +4403,7 @@ impl EffectiveConfigSnapshot {
         })
     }
 
-    /// Build the versioned provider overlay from concrete launchable runner
-    /// definitions. The runner schema, not provider branding, decides which
-    /// model and effort values are valid. Route identity includes the owning
-    /// machine, so an empty identity is refused rather than hashed as "".
+    /// route identity includes the owning machine, so an empty identity is refused rather than hashed as "".
     pub fn provider_capability_catalog(
         &self,
         machine_id: &str,
@@ -4443,8 +4414,7 @@ impl EffectiveConfigSnapshot {
         Ok(provider_capability_catalog(self, machine_id))
     }
 
-    /// Resolve one exact configured route into the immutable, privacy-filtered
-    /// receipt written with a new session. This does not search or fall back.
+    /// resolve one exact configured route into the receipt written with a new session; never searches or falls back.
     pub fn launch_receipt(&self, request: LaunchReceiptRequest<'_>) -> Result<LaunchReceipt> {
         let LaunchReceiptRequest {
             machine_id,
@@ -4878,10 +4848,7 @@ fn provider_capability_catalog(
     let mut descriptors = BTreeMap::new();
     let mut entries = Vec::new();
     let public = snapshot.public_runner_catalog();
-    // Every emitted entry is one concrete configured route. Presentation
-    // surfaces may hide `create_session: false` recipes, but they are still
-    // valid exact targets for groups, resume, and server-side launches; no
-    // synthetic provider/model combinations are ever added here.
+    // every emitted entry is one concrete configured route; `create_session: false` recipes stay valid exact targets for groups, resume and server-side launches.
     for runner in snapshot.runners.values() {
         let harness = crate::harness::Harness::parse(&runner.value.adapter)
             .unwrap_or(crate::harness::Harness::Other);
@@ -5012,26 +4979,41 @@ pub struct ConfigLoadReport {
     pub sources: SourceStamps,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ConfigRequest {
+    #[command(about = "Read a value from the global settings file")]
     Get {
+        #[arg(value_name = "KEY")]
         key: Option<String>,
     },
+    #[command(about = "Set a global setting from a YAML value")]
     Set {
+        #[arg(value_name = "KEY")]
         key: String,
+        #[arg(value_name = "VALUE", allow_hyphen_values = true)]
         value: String,
     },
+    #[command(about = "Edit global settings in $VISUAL or $EDITOR")]
     Edit,
+    #[command(about = "Print the configuration JSON Schema")]
     Schema,
+    #[command(about = "Show an effective value and its source")]
     Explain {
-        cwd: PathBuf,
+        #[arg(value_name = "PATH")]
         path: String,
+        #[arg(long, value_name = "PATH", help = "Repository path (default: cwd)")]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
         json: bool,
     },
+    #[command(about = "Merge a YAML or JSON preferences file into this machine's settings.json")]
     Import {
+        #[arg(value_name = "FILE")]
         file: PathBuf,
     },
+    #[command(about = "Show context Git history for a configuration file")]
     History {
+        #[arg(value_name = "FILE")]
         file: PathBuf,
     },
 }
@@ -5046,6 +5028,7 @@ pub fn run_command(request: ConfigRequest) -> Result<i32> {
             Ok(0)
         }
         ConfigRequest::Explain { cwd, path, json } => {
+            let cwd = cwd.map_or_else(std::env::current_dir, Ok)?;
             let _ = refresh_runtime_snapshot(&cwd);
             let status = runtime_status(&cwd, Some(&path))?;
             let Some(explanation) = status.explanation else {
@@ -5323,12 +5306,7 @@ pub fn format_warnings(warnings: &[ConfigError]) -> String {
         .join("\n")
 }
 
-/// The warnings one config context last printed, with the stamps of
-/// everything that load read. Read-only commands warn on every invocation and
-/// agents run several a second per machine, so an unchanged configuration
-/// answers from a stat of its sources instead of a full load. The build that
-/// wrote them is part of the key: an upgrade that learns a key must not keep
-/// printing the old binary's unknown-key warning.
+/// the warnings one config context last printed, with the stamps of everything that load read. unchanged configuration answers from a stat instead of a full load; the build that wrote them is part of the key so an upgrade does not keep the old binary's unknown-key warning.
 #[derive(Serialize, Deserialize)]
 struct CwdWarnings {
     #[serde(default)]
@@ -5337,9 +5315,7 @@ struct CwdWarnings {
     warnings: String,
 }
 
-/// Best-effort warning emission for read-only commands: print the checkout's
-/// agent warnings to stderr and never fail. A snapshot that does not
-/// load reports its own error from the command itself.
+/// print the checkout's agent warnings to stderr and never fail; a snapshot that does not load reports its own error from the command.
 pub fn warn_for_cwd_best_effort(cwd: &Path) {
     let Ok(context) = config_context(cwd) else {
         return;
@@ -5417,39 +5393,19 @@ struct ConfigContextKey {
     project_root: Option<PathBuf>,
 }
 
-/// The files and directories a load read, compared by size and modification time.
-///
-/// Authorization refreshes the configuration on each authenticated request so a
-/// revoked grant stops working immediately. Re-reading every file and hashing
-/// every byte to answer "did anything change" costs milliseconds per request, so
-/// the ordinary answer comes from here instead: the directories the loader
-/// enumerated, plus the size and modification time of everything it saw.
-///
-/// A stamp is recorded when the path is first observed and never overwritten by
-/// a later observation, so a file modified during the load carries its
-/// pre-modification stamp and the next refresh reloads. The reverse order would
-/// pin the new stamp to the old contents and go stale permanently.
+/// the files and directories a load read, compared by size and modification time. authorization refreshes on each authenticated request, so the common answer comes from stat rather than re-reading and hashing everything.
+/// a stamp is recorded when a path is first observed and never overwritten, so a file modified during the load keeps its pre-modification stamp and the next refresh reloads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStamps {
-    /// Directories the loader enumerated, whether or not they existed. A
-    /// directory that appears later has to invalidate the stamps, which is what
-    /// per-file stat alone would miss.
+    /// directories the loader enumerated, whether or not they existed; a directory that appears later must invalidate the stamps.
     dirs: BTreeSet<PathBuf>,
-    /// `None` records a path the loader looked for and did not find, so its
-    /// later creation counts as a change. `engine.yaml` is read by path rather
-    /// than through a directory listing, so nothing else would notice it
-    /// appearing.
+    /// `None` records a path the loader looked for and did not find, so its later creation counts as a change (`engine.yaml` is read by path, not by listing).
     stamps: BTreeMap<PathBuf, Option<FileStamp>>,
 }
 
-/// Size and modification time, the standard cheap "has this file moved" pair.
 type FileStamp = (u64, std::time::SystemTime);
 
-/// Stamp what the loader would read at this path.
-///
-/// Follows symlinks, because the loader does: a stamp of the link itself would
-/// never move when its target is rewritten. A broken link still stamps, so
-/// repairing it registers as a change.
+/// stamp what the loader would read at this path. follows symlinks, as the loader does, so rewriting a link's target registers as a change.
 fn stamp_of(path: &Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path)
         .or_else(|_| std::fs::symlink_metadata(path))
@@ -5467,14 +5423,11 @@ impl SourceStamps {
             .or_insert_with(|| stamp_of(path));
     }
 
-    /// check directory membership and known contents without enumerating them.
-    /// directory metadata changes when an entry is added, removed or renamed,
-    /// even when no previously observed file changed.
+    /// check directory membership and known contents without enumerating them; directory metadata changes when an entry is added, removed or renamed.
     fn moved(&self) -> bool {
         self.moved_reporting(&mut || {})
     }
 
-    /// [`Self::moved`] for only the sources under `roots`.
     fn moved_under(&self, roots: &[PathBuf]) -> bool {
         roots.iter().any(|root| {
             self.stamps
@@ -5484,8 +5437,6 @@ impl SourceStamps {
         })
     }
 
-    // each completed stamp reports progress, so startup can bound silence
-    // without changing the early-exit order.
     fn moved_reporting(&self, progress: &mut dyn FnMut()) -> bool {
         self.stamps.iter().any(|(path, stamp)| {
             let current = stamp_of(path);
@@ -5503,20 +5454,13 @@ struct RuntimeSnapshotEntry {
     last_refresh: Option<Instant>,
 }
 
-/// What a refresh found on disk.
-///
-/// Most consumers treat `Stale` as success, because a typo in one file should
-/// not take a machine down. Authorization does not; see
-/// [`authorization_snapshot`].
+/// what a refresh found on disk. most consumers treat `Stale` as success; authorization does not, see [`authorization_snapshot`].
 enum RefreshOutcome {
-    /// The configuration loaded. This snapshot is what is on disk.
     Valid(Arc<EffectiveConfigSnapshot>),
-    /// The candidate did not load. This is the last one that did.
     Stale {
         snapshot: Arc<EffectiveConfigSnapshot>,
         errors: Vec<ConfigError>,
     },
-    /// The candidate did not load and nothing valid was ever published.
     Invalid(Vec<ConfigError>),
 }
 
@@ -5575,8 +5519,6 @@ pub(crate) fn project_config_bundle(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(trusted.then_some(bundle))
 }
 
-/// trust the repository at `repo` in this test home's settings, giving it a
-/// first commit when it has none
 #[cfg(test)]
 pub(crate) fn trust_repository_for_tests(repo: &Path) {
     let git = |args: &[&str]| {
@@ -5647,7 +5589,6 @@ fn repository_roots(bundle: &Path) -> Arc<Vec<String>> {
             })
             .unwrap_or_default(),
     );
-    // a repository with no commit yet may gain one
     if !roots.is_empty() {
         cache
             .lock()
@@ -5684,7 +5625,11 @@ fn global_config_context() -> Result<ConfigContextKey> {
     })
 }
 
-const REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
+const REFRESH_DEBOUNCE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(250)
+};
 const GLOBAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 fn recent_outcome(context: &ConfigContextKey, max_age: Duration) -> Option<RefreshOutcome> {
@@ -5744,8 +5689,7 @@ pub fn runtime_snapshot_at_revision(
     Ok(snapshot)
 }
 
-/// A request pinned to a revision that a configuration write has since
-/// replaced. Launch paths that can resolve again downcast to this.
+/// a request pinned to a revision that a configuration write has since replaced.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConfigRevisionChanged {
     pub expected: String,
@@ -5799,9 +5743,9 @@ pub(crate) fn runtime_global_project_roots() -> Result<Vec<PathBuf>> {
     let snapshot = match reusable {
         Some((snapshot, sources))
             if !sources.moved_under(&[
-                context.global_root.join("engine.yaml"),
-                context.global_root.join("engine.yml"),
-                context.global_root.join("engine.d"),
+                context.global_root.join("fleet.ts"),
+                context.global_root.join("fleet"),
+                crate::tree::local_settings_path()?,
             ]) =>
         {
             snapshot
@@ -5815,9 +5759,7 @@ pub(crate) fn runtime_global_project_roots() -> Result<Vec<PathBuf>> {
         .unwrap_or_default())
 }
 
-/// A cold boot starts without an in-process config snapshot. Tests that build
-/// durable state under a temporary `TM_HOME` must discard any snapshot read
-/// while their fixture was still writing `engine.yaml`.
+/// a cold boot starts without an in-process config snapshot; tests must discard any snapshot read while their fixture was still writing `engine.yaml`.
 #[cfg(test)]
 pub(crate) fn forget_runtime_global_snapshot_for_test() -> Result<()> {
     let context = global_config_context()?;
@@ -5874,12 +5816,7 @@ pub fn refresh_runtime_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>>
     refresh_runtime_context(global_config_context()?)
 }
 
-/// The global snapshot as current as [`refresh_runtime_global_snapshot`] for
-/// principal resolution, which reads only principal and permission-set
-/// definitions. Authorization resolves a principal on every request and
-/// socket frame and a revocation must land on the next one, but re-statting
-/// the whole configuration tree each time was the busiest daemon's largest
-/// single cost, so only those two directories are checked before reuse.
+/// the global snapshot as current as [`refresh_runtime_global_snapshot`] for principal resolution, which reads only principal and permission-set definitions. authorization resolves a principal on every request and frame and a revocation must land on the next one, so only those two directories are checked before reuse.
 pub fn principal_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>> {
     let context = global_config_context()?;
     let reusable = runtime_snapshots()
@@ -5891,7 +5828,7 @@ pub fn principal_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>> {
         && !sources.moved_under(&[
             context.global_root.join("principals"),
             context.global_root.join("principals.yaml"),
-            context.global_root.join("permissions"),
+            context.global_root.join("fleet/permissions"),
         ])
     {
         return Ok(snapshot);
@@ -5899,18 +5836,8 @@ pub fn principal_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>> {
     refresh_runtime_context(context)
 }
 
-/// The last load's outcome, when nothing it read has moved.
-///
-/// Reloading is the expensive path: it opens every configuration file and
-/// hashes every byte, which is milliseconds, and authorization asks for a fresh
-/// snapshot on every authenticated request. Stat the same paths instead and
-/// reuse the last outcome when their size and modification time are unchanged.
-/// Both outcomes are reusable, so a persistently invalid configuration does not
-/// re-read the tree on every request either.
-///
-/// `Err` is a startup stamp check that stalled or lost its worker. It carries
-/// the candidate error over the last valid snapshot, if any, and is neither
-/// published nor treated as unchanged.
+/// the last load's outcome, when nothing it read has moved. authorization asks for a fresh snapshot on every authenticated request, so stat the same paths and reuse the outcome when size and modification time are unchanged. both outcomes are reusable, so a persistently invalid configuration does not re-read the tree either.
+/// `Err` is a startup stamp check that stalled or lost its worker; it carries the candidate error over the last valid snapshot, if any, and is neither published nor treated as unchanged.
 fn unchanged_since_last_load(
     context: &ConfigContextKey,
 ) -> std::result::Result<Option<RefreshOutcome>, RefreshOutcome> {
@@ -5931,8 +5858,6 @@ fn unchanged_since_last_load(
     let moved = if crate::diag::in_startup_progress() {
         let owned = sources.clone();
         let anchor = sources.stamps.keys().next().cloned().unwrap_or_default();
-        // announced before the first stat, like every other bounded read, so a
-        // stall in that stat is attributed instead of looking like silence.
         crate::diag::startup_path("config_entry", &anchor);
         match complete_with_progress_as(
             &anchor,
@@ -5985,7 +5910,6 @@ fn refresh_outcome(context: ConfigContextKey, max_age: Duration) -> RefreshOutco
     if let Some(outcome) = recent_outcome(&context, max_age) {
         return outcome;
     }
-    // one caller checks the sources when the cached outcome expires.
     let refresh_lock = context_refresh_lock(&context);
     let _guard = refresh_lock
         .lock()
@@ -6035,45 +5959,15 @@ fn snapshot_from_refresh(
     }
 }
 
-/// The snapshot a session actor's grants are resolved from.
-///
-/// Every other consumer keeps serving the last configuration that loaded when a
-/// candidate fails, which is right for launch and presentation config: one typo
-/// should not take a machine down. It is wrong here. The repository layer is
-/// writable by the very sessions whose authority this resolves, so an agent
-/// facing revocation can drop one unparseable file into
-/// `<repo>/.team-machine/permissions/` and pin its pre-revocation grants for the
-/// lifetime of the daemon. Nothing widens, so it never reads as an escalation;
-/// the revocation simply never lands, and the only trace is
-/// `tm context check`.
-///
-/// So a session actor requires authorization inputs that actually loaded. When
-/// the complete merged candidate fails, authorization is loaded once more from
-/// only the engine, runners, permissions, and agents. An unfinished workflow or
-/// team cannot erase an otherwise valid project agent between two file writes.
-/// If that authorization projection also fails, the repository layer is
-/// dropped and the global layer is resolved on its own; when that fails too,
-/// actor construction fails. Both remaining paths fail closed: a session whose
-/// agent or permission set is invalid in the repository stops resolving until
-/// that file is fixed.
-///
-/// Principals keep the last-valid behaviour. They already resolve from the
-/// global root alone, so the attack does not reach them, and failing them
-/// closed would lock an operator out of the machine over their own typo.
-///
-/// Dropping the repository layer cannot widen anything, because a session
-/// record stores its qualified agent id (`launch_plan.rs` binds
-/// `agent.qualified_id`). A `project:`-qualified binding finds nothing in the
-/// global layer and resolves no grants; a `global:`-qualified one names exactly
-/// the definition it would have resolved anyway. A bare reference, which is the
-/// only form a repository definition could shadow, never reaches a record.
+/// the snapshot a session actor's grants are resolved from. other consumers keep serving the last configuration that loaded when a candidate fails; here that is wrong, because the repository layer is writable by the sessions whose authority this resolves, so an agent facing revocation could drop one unparseable file into `<repo>/.team-machine/permissions/` and pin its old grants for the daemon's lifetime.
+/// so a session actor requires authorization inputs that actually loaded. when the full merged candidate fails, authorization is loaded from only the engine, runners, permissions and agents, so an unfinished workflow or team cannot erase a valid project agent. if that fails too, the repository layer is dropped and the global layer resolves alone; when that fails, actor construction fails. both paths fail closed.
+/// principals keep last-valid behaviour: they resolve from the global root alone, and failing them closed would lock an operator out over their own typo.
+/// dropping the repository layer cannot widen anything: a session record stores its qualified agent id, so a `project:` binding resolves no grants in the global layer and a `global:` one names the definition it would have resolved anyway.
 pub fn session_authorization_snapshot(cwd: &Path) -> Result<Arc<EffectiveConfigSnapshot>> {
     session_authorization_for_context(config_context(cwd)?, Duration::ZERO)
 }
 
-/// Per-request authority resolution. Reuses a snapshot checked within the
-/// last debounce window instead of re-statting every config file for every
-/// session on every request; a revocation lands within that window.
+/// per-request authority resolution; reuses a snapshot checked within the last debounce window, so a revocation lands within that window.
 pub fn session_authorization_snapshot_debounced(
     cwd: &Path,
 ) -> Result<Arc<EffectiveConfigSnapshot>> {
@@ -6111,13 +6005,7 @@ fn session_authorization_for_context(
     )
 }
 
-/// The authorization projection read fresh from disk, without publishing it.
-///
-/// A session wrapper that is about to re-execute decides which macOS identity
-/// to run as from the agent and its permission set alone. The full snapshot
-/// would also enumerate workflows, teams, services and principals, then be
-/// discarded with the process image. This reads only the authorization inputs
-/// and never serves a stale outcome: any invalid input fails the decision.
+/// the authorization projection read fresh from disk, without publishing it. a session wrapper about to re-execute decides its macOS identity from the agent and its permission set alone, so only those inputs are read, and any invalid input fails the decision.
 #[cfg(target_os = "macos")]
 pub fn startup_authorization_snapshot(cwd: &Path) -> Result<Arc<EffectiveConfigSnapshot>> {
     let context = config_context(cwd)?;
@@ -6177,31 +6065,6 @@ pub(crate) fn render_config_errors(errors: &[ConfigError]) -> String {
         .join("\n")
 }
 
-/// the engine's own validation of a compiled fleet tree, before anything
-/// relies on it
-pub(crate) fn validate_tree(global_root: &Path, document: &crate::tree::Document) -> Result<()> {
-    let mut loader = Loader::new(global_root.to_path_buf(), None);
-    loader.load_document(document, ConfigScope::Global);
-    loader.load_principals();
-    loader.validate();
-    let errors = loader.finish().errors;
-    anyhow::ensure!(
-        errors.is_empty(),
-        "{}",
-        errors
-            .iter()
-            .map(|error| format!(
-                "{}{}: {}",
-                error.path.display(),
-                error.pointer,
-                error.message
-            ))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    Ok(())
-}
-
 pub fn load_from_roots(global_root: &Path, project_root: Option<&Path>) -> ConfigLoadReport {
     let mut loader = Loader::new(
         global_root.to_path_buf(),
@@ -6258,8 +6121,7 @@ struct ShadowedRunnerInfo {
     managed_variant: String,
 }
 
-// bound silence during a directory read, leaving the parent time to receive
-// a useful failure. the environment override is read before loading config.
+// bound silence during a directory read so the parent can receive a useful failure; the environment override is read before loading config.
 pub(crate) fn config_dir_startup_timeout() -> Duration {
     std::env::var("TM_CONFIG_DIR_TIMEOUT_MS")
         .ok()
@@ -6270,7 +6132,6 @@ pub(crate) fn config_dir_startup_timeout() -> Duration {
 }
 
 fn startup_dir_timeout_error(dir: &Path, silence: Duration, kind: &str) -> ConfigError {
-    // derive the volume without querying the same filesystem that stalled.
     let volume = dir
         .strip_prefix("/Volumes")
         .ok()
@@ -6298,8 +6159,7 @@ fn complete_with_progress<T: Send + 'static>(
     complete_with_progress_as(dir, "directory", "config_directory", silence, work)
 }
 
-// kind and phase label the path being read so a stalled file is not reported
-// as a directory.
+// kind and phase label the path being read so a stalled file is not reported as a directory.
 fn complete_with_progress_as<T: Send + 'static>(
     path: &Path,
     kind: &str,
@@ -6349,17 +6209,13 @@ fn read_directory(
         .collect())
 }
 
-// directory listing with its metadata captured inside the startup silence
-// bound. the directory stamp stays pre-read so a missing directory is still
-// watched; each completed syscall reports real progress.
+// directory listing with its metadata captured inside the startup silence bound; the directory stamp stays pre-read so a missing directory is still watched.
 struct StampedDirectory {
     dir_stamp: Option<FileStamp>,
     entries: std::io::Result<Vec<std::io::Result<std::fs::DirEntry>>>,
     entry_stamps: Vec<(PathBuf, Option<FileStamp>)>,
 }
 
-// file bytes with the pre-read stamp, captured inside the startup silence
-// bound. the stamp stays pre-read so a missing file is still watched.
 fn read_file_stamped(
     path: &Path,
     progress: &mut dyn FnMut(),
@@ -6488,9 +6344,7 @@ impl Loader {
         self.load();
     }
 
-    /// principals are identities the engine writes at enrollment, kept with
-    /// runtime state rather than in the tree.
-    /// this machine's identities, beside the tree and never part of it
+    /// identities the engine writes at enrollment, kept beside the tree and never part of it.
     fn load_principals(&mut self) {
         let root = self.global_root.clone();
         self.load_principals_file(&root.join("principals.yaml"));
@@ -6508,7 +6362,6 @@ impl Loader {
 
     fn load_document(&mut self, document: &crate::tree::Document, scope: ConfigScope) {
         self.watch(&document.inputs);
-        // the revision launches pin covers what the tree says, not only its stamps
         for input in &document.inputs {
             if !self.sources.dirs.contains(input)
                 && let Ok(bytes) = std::fs::read(input)
@@ -6763,8 +6616,6 @@ impl Loader {
         }
     }
 
-    // Path::is_file for a loader entry; startup runs the metadata call inside
-    // the silence bound and returns None after recording an error.
     fn entry_is_file(&mut self, path: &Path) -> Option<bool> {
         self.entry_type_is(path, std::fs::Metadata::is_file, Path::is_file)
     }
@@ -6773,8 +6624,7 @@ impl Loader {
         self.entry_type_is(path, std::fs::Metadata::is_dir, Path::is_dir)
     }
 
-    // metadata follows symlinks exactly as the Path predicates do. a missing
-    // entry is absent; any other startup failure is a ConfigError, never false.
+    // metadata follows symlinks like the Path predicates; a missing entry is absent and any other startup failure is a ConfigError, never false.
     fn entry_type_is(
         &mut self,
         path: &Path,
@@ -6823,12 +6673,8 @@ impl Loader {
         }
     }
 
-    // reads a definition payload; startup captures the stamp and bytes inside
-    // the silence bound and returns None after recording a timeout error.
     fn read_bytes(&mut self, path: &Path) -> Option<std::io::Result<Vec<u8>>> {
         crate::diag::startup_path("config_file", path);
-        // startup captures the stamp and bytes inside the silence bound; other
-        // reads keep their direct syscalls.
         let read = if crate::diag::in_startup_progress() {
             let owned = path.to_path_buf();
             match complete_with_progress_as(
@@ -6911,8 +6757,6 @@ impl Loader {
         // recorded before the read so a directory that does not exist yet is
         // still watched; its later creation is a configuration change.
         self.sources.dirs.insert(dir.to_path_buf());
-        // startup captures directory and entry metadata inside the silence
-        // bound; other reads keep their direct syscalls.
         let (entries, captured) = if crate::diag::in_startup_progress() {
             let path = dir.to_path_buf();
             let stamped =
@@ -6921,8 +6765,6 @@ impl Loader {
                 }) {
                     Ok(stamped) => stamped,
                     Err(error) => {
-                        // worker stalled: watch the directory so its later
-                        // creation invalidates; None forces a reload when it exists.
                         self.sources.stamps.entry(dir.to_path_buf()).or_insert(None);
                         self.errors.push(error);
                         return None;
@@ -7129,13 +6971,12 @@ impl Loader {
                     }
                 };
             for (pool, entry) in &engine.value.machine_pools {
-                if entry.pool.is_some() {
-                    errors.push(ConfigError::new(
-                        &engine.path,
-                        format!("/machine_pools/{pool}/pool"),
-                        "a machine pool cannot inherit from another pool",
-                    ));
-                }
+                errors.push_if(
+                    entry.pool.is_some(),
+                    &engine.path,
+                    format!("/machine_pools/{pool}/pool"),
+                    "a machine pool cannot inherit from another pool",
+                );
                 validate_machine_entry("machine_pools", pool, entry, &mut errors);
             }
             for (machine, entry) in &engine.value.machines {
@@ -7163,55 +7004,47 @@ impl Loader {
                     format!("{error:#}"),
                 ));
             }
-            if engine
-                .value
-                .windows
-                .mac_dispatcher
-                .as_ref()
-                .is_some_and(|path| path.as_os_str().is_empty())
-            {
-                errors.push(ConfigError::new(
-                    &engine.path,
-                    "/windows/mac_dispatcher",
-                    "dispatcher path must not be empty",
-                ));
-            }
+            errors.push_if(
+                engine
+                    .value
+                    .windows
+                    .mac_dispatcher
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str().is_empty()),
+                &engine.path,
+                "/windows/mac_dispatcher",
+                "dispatcher path must not be empty",
+            );
             for (name, value) in &engine.value.windows.local_heavy_environment {
-                if !valid_environment_name(name)
+                errors.push_if(
+                    !valid_environment_name(name)
                     || value.contains('\0')
-                    || matches!(name.as_str(), "TM_WINDOW" | "TM_HEAVY_DATA_DIR")
-                {
-                    errors.push(ConfigError::new(
-                        &engine.path,
+                    || matches!(name.as_str(), "TM_WINDOW" | "TM_HEAVY_DATA_DIR"),
+                    &engine.path,
                         format!("/windows/local_heavy_environment/{name}"),
                         "environment requires a valid name, a value without null bytes, and cannot replace window protocol fields",
-                    ));
-                }
+                );
             }
-            if engine
-                .value
-                .disk
-                .cleanup_minimum_idle_percent
-                .is_some_and(|percent| !(0.0..=100.0).contains(&percent))
-            {
-                errors.push(ConfigError::new(
-                    &engine.path,
-                    "/disk/cleanup_minimum_idle_percent",
-                    "must be between 0 and 100",
-                ));
-            }
+            errors.push_if(
+                engine
+                    .value
+                    .disk
+                    .cleanup_minimum_idle_percent
+                    .is_some_and(|percent| !(0.0..=100.0).contains(&percent)),
+                &engine.path,
+                "/disk/cleanup_minimum_idle_percent",
+                "must be between 0 and 100",
+            );
             if let Some(inventory) = &engine.value.disk.inventory {
                 for (index, name) in inventory.discover_child_directories.iter().enumerate() {
                     let mut components = Path::new(name).components();
-                    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-                        || components.next().is_some()
-                    {
-                        errors.push(ConfigError::new(
-                            &engine.path,
-                            format!("/disk/inventory/discover_child_directories/{index}"),
-                            "must be a directory name",
-                        ));
-                    }
+                    errors.push_if(
+                        !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                            || components.next().is_some(),
+                        &engine.path,
+                        format!("/disk/inventory/discover_child_directories/{index}"),
+                        "must be a directory name",
+                    );
                 }
             }
             if let Some(settings) = &engine.value.disk.maintenance {
@@ -7221,50 +7054,44 @@ impl Loader {
                     ("trigger_cooldown_secs", settings.trigger_cooldown_secs),
                     ("timeout_secs", settings.timeout_secs),
                 ] {
-                    if value == 0 {
-                        errors.push(ConfigError::new(
-                            &engine.path,
-                            format!("/disk/maintenance/{field}"),
-                            "duration must be positive",
-                        ));
-                    }
-                }
-                if !settings.trigger_free_gib.is_finite() || settings.trigger_free_gib < 0.0 {
-                    errors.push(ConfigError::new(
+                    errors.push_if(
+                        value == 0,
                         &engine.path,
-                        "/disk/maintenance/trigger_free_gib",
-                        "free-space trigger must be finite and nonnegative",
-                    ));
+                        format!("/disk/maintenance/{field}"),
+                        "duration must be positive",
+                    );
                 }
+                errors.push_if(
+                    !settings.trigger_free_gib.is_finite() || settings.trigger_free_gib < 0.0,
+                    &engine.path,
+                    "/disk/maintenance/trigger_free_gib",
+                    "free-space trigger must be finite and nonnegative",
+                );
                 for (field, command) in [
                     ("command", &settings.command),
                     ("preview_command", &settings.preview_command),
                 ] {
-                    if command
-                        .first()
-                        .is_none_or(|program| program.trim().is_empty())
-                    {
-                        errors.push(ConfigError::new(
-                            &engine.path,
-                            format!("/disk/maintenance/{field}"),
-                            "command must name an executable",
-                        ));
-                    }
-                }
-                if settings.working_directory.as_os_str().is_empty() {
-                    errors.push(ConfigError::new(
+                    errors.push_if(
+                        command
+                            .first()
+                            .is_none_or(|program| program.trim().is_empty()),
                         &engine.path,
-                        "/disk/maintenance/working_directory",
-                        "working directory must not be empty",
-                    ));
+                        format!("/disk/maintenance/{field}"),
+                        "command must name an executable",
+                    );
                 }
-                if settings.machines.iter().any(|name| name.trim().is_empty()) {
-                    errors.push(ConfigError::new(
-                        &engine.path,
-                        "/disk/maintenance/machines",
-                        "machine selector must not be empty",
-                    ));
-                }
+                errors.push_if(
+                    settings.working_directory.as_os_str().is_empty(),
+                    &engine.path,
+                    "/disk/maintenance/working_directory",
+                    "working directory must not be empty",
+                );
+                errors.push_if(
+                    settings.machines.iter().any(|name| name.trim().is_empty()),
+                    &engine.path,
+                    "/disk/maintenance/machines",
+                    "machine selector must not be empty",
+                );
             }
             for root in &engine.value.disk.cache_roots {
                 if root.is_empty() {
@@ -7387,45 +7214,40 @@ impl Loader {
                         message,
                     ));
                 }
-                if !(0.0..=1.0).contains(&definition.keep) {
-                    errors.push(ConfigError::new(
-                        group_path,
-                        format!("/runner_groups/{group}"),
-                        format!("keep {} must be from 0 to 1", definition.keep),
-                    ));
-                }
-                if definition.tiers.iter().any(Vec::is_empty) {
-                    errors.push(ConfigError::new(
-                        group_path,
-                        format!("/runner_groups/{group}"),
-                        "runner group tier must contain at least one runner",
-                    ));
-                }
-                if definition.tiers.is_empty() {
-                    errors.push(ConfigError::new(
-                        group_path,
-                        format!("/runner_groups/{group}"),
-                        "runner group must contain at least one runner",
-                    ));
-                }
+                errors.push_if(
+                    !(0.0..=1.0).contains(&definition.keep),
+                    group_path,
+                    format!("/runner_groups/{group}"),
+                    format!("keep {} must be from 0 to 1", definition.keep),
+                );
+                errors.push_if(
+                    definition.tiers.iter().any(Vec::is_empty),
+                    group_path,
+                    format!("/runner_groups/{group}"),
+                    "runner group tier must contain at least one runner",
+                );
+                errors.push_if(
+                    definition.tiers.is_empty(),
+                    group_path,
+                    format!("/runner_groups/{group}"),
+                    "runner group must contain at least one runner",
+                );
                 let mut seen = BTreeSet::new();
                 for runner in definition.members() {
-                    if !seen.insert(runner) {
-                        errors.push(ConfigError::new(
-                            group_path,
-                            format!("/runner_groups/{group}"),
-                            format!("runner `{runner}` appears more than once"),
-                        ));
-                    }
+                    errors.push_if(
+                        !seen.insert(runner),
+                        group_path,
+                        format!("/runner_groups/{group}"),
+                        format!("runner `{runner}` appears more than once"),
+                    );
                     let member = runner.strip_prefix("model:").unwrap_or(runner);
                     if let Some(reference) = runner.strip_prefix("group:") {
-                        if !engine.value.runner_groups.contains_key(reference) {
-                            errors.push(ConfigError::new(
-                                group_path,
-                                format!("/runner_groups/{group}"),
-                                format!("unknown runner group `{reference}`"),
-                            ));
-                        }
+                        errors.push_if(
+                            !engine.value.runner_groups.contains_key(reference),
+                            group_path,
+                            format!("/runner_groups/{group}"),
+                            format!("unknown runner group `{reference}`"),
+                        );
                         continue;
                     }
                     if runner.starts_with("profile:")
@@ -7528,15 +7350,13 @@ impl Loader {
                         message,
                     ));
                 }
-                if resolve_definition_ref(permission_set, ConfigScope::Global, &self.permissions)
-                    .is_none()
-                {
-                    errors.push(ConfigError::new(
-                        group_path,
-                        format!("/group_permissions/{group}"),
-                        format!("unknown permission set `{permission_set}`"),
-                    ));
-                }
+                errors.push_if(
+                    resolve_definition_ref(permission_set, ConfigScope::Global, &self.permissions)
+                        .is_none(),
+                    group_path,
+                    format!("/group_permissions/{group}"),
+                    format!("unknown permission set `{permission_set}`"),
+                );
             }
             for (model, group) in &engine.value.model_permission_groups {
                 if !engine.value.group_permissions.contains_key(group) {
@@ -7634,49 +7454,43 @@ impl Loader {
                 }
                 None => {}
             }
-            if matches!(
-                provider.value.adapter,
-                ProviderAdapter::OpenaiCompatible | ProviderAdapter::Anthropic
-            ) && provider.value.required_environment.is_empty()
-            {
-                errors.push(ConfigError::new(
-                    &provider.path,
-                    "/required_environment",
-                    "compatible provider requires required_environment with the API key variable",
-                ));
-            }
-            if provider.value.presentation.label.trim().is_empty() {
-                errors.push(ConfigError::new(
-                    &provider.path,
-                    "/presentation/label",
-                    "presentation label must not be empty",
-                ));
-            }
+            errors.push_if(
+                matches!(
+                    provider.value.adapter,
+                    ProviderAdapter::OpenaiCompatible | ProviderAdapter::Anthropic
+                ) && provider.value.required_environment.is_empty(),
+                &provider.path,
+                "/required_environment",
+                "compatible provider requires required_environment with the API key variable",
+            );
+            errors.push_if(
+                provider.value.presentation.label.trim().is_empty(),
+                &provider.path,
+                "/presentation/label",
+                "presentation label must not be empty",
+            );
             let mut required = BTreeSet::new();
             for name in &provider.value.required_environment {
-                if !valid_environment_name(name) {
-                    errors.push(ConfigError::new(
-                        &provider.path,
-                        "/required_environment",
-                        format!("invalid environment name `{name}`"),
-                    ));
-                }
-                if !required.insert(name) {
-                    errors.push(ConfigError::new(
-                        &provider.path,
-                        "/required_environment",
-                        format!("environment name `{name}` appears more than once"),
-                    ));
-                }
+                errors.push_if(
+                    !valid_environment_name(name),
+                    &provider.path,
+                    "/required_environment",
+                    format!("invalid environment name `{name}`"),
+                );
+                errors.push_if(
+                    !required.insert(name),
+                    &provider.path,
+                    "/required_environment",
+                    format!("environment name `{name}` appears more than once"),
+                );
             }
             for name in provider.value.environment.keys() {
-                if !valid_environment_name(name) {
-                    errors.push(ConfigError::new(
-                        &provider.path,
-                        format!("/environment/{name}"),
-                        format!("invalid environment name `{name}`"),
-                    ));
-                }
+                errors.push_if(
+                    !valid_environment_name(name),
+                    &provider.path,
+                    format!("/environment/{name}"),
+                    format!("invalid environment name `{name}`"),
+                );
             }
         }
 
@@ -7690,40 +7504,36 @@ impl Loader {
                 &mut errors,
             );
             if runner.value.harnesses.is_empty() {
-                if runner.value.options.contains_key("harness") {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        "/options/harness",
-                        "harness is reserved for a runner with alternate harnesses",
-                    ));
-                }
-                if runner.value.defaults.contains_key("harness") {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        "/defaults/harness",
-                        "harness is reserved for a runner with alternate harnesses",
-                    ));
-                }
+                errors.push_if(
+                    runner.value.options.contains_key("harness"),
+                    &runner.path,
+                    "/options/harness",
+                    "harness is reserved for a runner with alternate harnesses",
+                );
+                errors.push_if(
+                    runner.value.defaults.contains_key("harness"),
+                    &runner.path,
+                    "/defaults/harness",
+                    "harness is reserved for a runner with alternate harnesses",
+                );
             } else {
                 let choices = runner.value.options.get("harness");
-                if choices.is_none_or(|schema| schema.kind != RunnerOptionKind::Enum) {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        "/options/harness",
-                        "alternate harnesses require an enum harness option",
-                    ));
-                }
+                errors.push_if(
+                    choices.is_none_or(|schema| schema.kind != RunnerOptionKind::Enum),
+                    &runner.path,
+                    "/options/harness",
+                    "alternate harnesses require an enum harness option",
+                );
                 let selected = runner.value.defaults.get("harness");
-                if selected != Some(&OptionValue::String(runner.value.adapter.clone())) {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        "/defaults/harness",
-                        format!(
-                            "alternate harnesses must default to the top-level adapter `{}`",
-                            runner.value.adapter
-                        ),
-                    ));
-                }
+                errors.push_if(
+                    selected != Some(&OptionValue::String(runner.value.adapter.clone())),
+                    &runner.path,
+                    "/defaults/harness",
+                    format!(
+                        "alternate harnesses must default to the top-level adapter `{}`",
+                        runner.value.adapter
+                    ),
+                );
                 let choice_ids = choices
                     .filter(|schema| schema.kind == RunnerOptionKind::Enum)
                     .map(|schema| {
@@ -7738,43 +7548,39 @@ impl Loader {
                     })
                     .unwrap_or_default();
                 for adapter in runner.value.adapters() {
-                    if !choice_ids.contains(adapter) {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/options/harness",
-                            format!("harness option does not offer configured adapter `{adapter}`"),
-                        ));
-                    }
+                    errors.push_if(
+                        !choice_ids.contains(adapter),
+                        &runner.path,
+                        "/options/harness",
+                        format!("harness option does not offer configured adapter `{adapter}`"),
+                    );
                 }
                 for choice in &choice_ids {
-                    if !runner.value.adapters().contains(choice) {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/options/harness",
-                            format!("harness option `{choice}` has no configured harness"),
-                        ));
-                    }
+                    errors.push_if(
+                        !runner.value.adapters().contains(choice),
+                        &runner.path,
+                        "/options/harness",
+                        format!("harness option `{choice}` has no configured harness"),
+                    );
                 }
             }
             for (id, harness) in &runner.value.harnesses {
                 let prefix = format!("/harnesses/{id}");
-                if id == &runner.value.adapter {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        &prefix,
-                        "the top-level adapter is already the default harness",
-                    ));
-                }
-                if id != &harness.adapter {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        format!("{prefix}/adapter"),
-                        format!(
-                            "harness key `{id}` must match adapter `{}`",
-                            harness.adapter
-                        ),
-                    ));
-                }
+                errors.push_if(
+                    id == &runner.value.adapter,
+                    &runner.path,
+                    &prefix,
+                    "the top-level adapter is already the default harness",
+                );
+                errors.push_if(
+                    id != &harness.adapter,
+                    &runner.path,
+                    format!("{prefix}/adapter"),
+                    format!(
+                        "harness key `{id}` must match adapter `{}`",
+                        harness.adapter
+                    ),
+                );
                 self.validate_runner_adapter(
                     &runner.path,
                     &prefix,
@@ -7782,43 +7588,38 @@ impl Loader {
                     harness.account_provider.as_deref(),
                     &mut errors,
                 );
-                if harness.command.is_empty()
-                    || harness
-                        .command
-                        .iter()
-                        .any(|argument| argument.trim().is_empty())
-                {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        format!("{prefix}/command"),
-                        "process command must contain non-empty argv values",
-                    ));
-                }
+                errors.push_if(
+                    harness.command.is_empty()
+                        || harness
+                            .command
+                            .iter()
+                            .any(|argument| argument.trim().is_empty()),
+                    &runner.path,
+                    format!("{prefix}/command"),
+                    "process command must contain non-empty argv values",
+                );
                 let mut required_environment = BTreeSet::new();
                 for name in &harness.required_environment {
-                    if !valid_environment_name(name) {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            format!("{prefix}/required_environment"),
-                            format!("invalid environment name `{name}`"),
-                        ));
-                    }
-                    if !required_environment.insert(name) {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            format!("{prefix}/required_environment"),
-                            format!("environment name `{name}` appears more than once"),
-                        ));
-                    }
+                    errors.push_if(
+                        !valid_environment_name(name),
+                        &runner.path,
+                        format!("{prefix}/required_environment"),
+                        format!("invalid environment name `{name}`"),
+                    );
+                    errors.push_if(
+                        !required_environment.insert(name),
+                        &runner.path,
+                        format!("{prefix}/required_environment"),
+                        format!("environment name `{name}` appears more than once"),
+                    );
                 }
                 for name in harness.environment.keys() {
-                    if !valid_environment_name(name) {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            format!("{prefix}/environment/{name}"),
-                            format!("invalid environment name `{name}`"),
-                        ));
-                    }
+                    errors.push_if(
+                        !valid_environment_name(name),
+                        &runner.path,
+                        format!("{prefix}/environment/{name}"),
+                        format!("invalid environment name `{name}`"),
+                    );
                 }
                 if let Some(sign_in) = &harness.sign_in
                     && sign_in.all_paths().is_empty()
@@ -7850,12 +7651,16 @@ impl Loader {
                         .compaction
                         .as_ref()
                         .is_none_or(|c| tokens < c.context_window);
-                if !valid {
-                    errors.push(ConfigError::new(&runner.path, "/compact_at", "compact_at must be positive, below the configured context_window, and use a harness with native compaction"));
-                }
-                if runner.value.compaction.is_some() {
-                    errors.push(ConfigError::new(&runner.path, "/compact_at", "set compact_at once: use compaction.compact_at when declaring context_window"));
-                }
+                errors.push_if(
+                    !valid,
+                    &runner.path, "/compact_at", "compact_at must be positive, below the configured context_window, and use a harness with native compaction"
+                );
+                errors.push_if(
+                    runner.value.compaction.is_some(),
+                    &runner.path,
+                    "/compact_at",
+                    "set compact_at once: use compaction.compact_at when declaring context_window",
+                );
             }
             if let Some(compaction) = &runner.value.compaction {
                 if let Some(adapter) = runner.value.adapters().into_iter().find(|adapter| {
@@ -7880,95 +7685,84 @@ impl Loader {
                     "sign_in must declare at least one credential path",
                 ));
             }
-            if runner.value.request_body.is_some() {
-                errors.push(ConfigError::new(
-                    &runner.path,
-                    "/request_body",
-                    format!(
-                        "adapter `{}` does not register a request_body schema",
-                        runner.value.adapter
-                    ),
-                ));
-            }
+            errors.push_if(
+                runner.value.request_body.is_some(),
+                &runner.path,
+                "/request_body",
+                format!(
+                    "adapter `{}` does not register a request_body schema",
+                    runner.value.adapter
+                ),
+            );
             match &runner.value.execution {
                 RunnerExecution::Process => {
-                    if runner.value.provider.is_some() {
-                        errors.push(ConfigError::new(
-                            &runner.path,
+                    errors.push_if(
+                        runner.value.provider.is_some(),
+                        &runner.path,
                             "/provider",
                             "process runner owns its provider transport and cannot select a Team Machine provider route",
-                        ));
-                    }
-                    if runner.value.command.is_empty()
-                        || runner
-                            .value
-                            .command
-                            .iter()
-                            .any(|argument| argument.trim().is_empty())
-                    {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/command",
-                            "process command must contain non-empty argv values",
-                        ));
-                    }
-                    if runner.value.adapter == "fx" {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/execution",
-                            "fx is embedded in tm and cannot run as a process adapter",
-                        ));
-                    }
+                    );
+                    errors.push_if(
+                        runner.value.command.is_empty()
+                            || runner
+                                .value
+                                .command
+                                .iter()
+                                .any(|argument| argument.trim().is_empty()),
+                        &runner.path,
+                        "/command",
+                        "process command must contain non-empty argv values",
+                    );
+                    errors.push_if(
+                        runner.value.adapter == "fx",
+                        &runner.path,
+                        "/execution",
+                        "fx is embedded in tm and cannot run as a process adapter",
+                    );
                 }
                 RunnerExecution::Embedded { engine } => {
-                    if !runner.value.harnesses.is_empty() {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/harnesses",
-                            "alternate harnesses require a process runner",
-                        ));
-                    }
+                    errors.push_if(
+                        !runner.value.harnesses.is_empty(),
+                        &runner.path,
+                        "/harnesses",
+                        "alternate harnesses require a process runner",
+                    );
                     let valid_engine = matches!(
                         (runner.value.adapter.as_str(), *engine),
                         ("fx", EmbeddedEngine::Fx)
                             | ("grok", EmbeddedEngine::Grok)
                             | ("agy", EmbeddedEngine::Acp)
                     );
-                    if !valid_engine {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/execution/engine",
-                            "embedded engine must match its runner adapter",
-                        ));
-                    }
-                    if *engine == EmbeddedEngine::Fx && !runner.value.command.is_empty() {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/command",
-                            "embedded fx runner command must be empty",
-                        ));
-                    }
-                    if *engine != EmbeddedEngine::Fx
-                        && (runner.value.command.is_empty()
-                            || runner
-                                .value
-                                .command
-                                .iter()
-                                .any(|argument| argument.trim().is_empty()))
-                    {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/command",
-                            "embedded ACP runner requires a non-empty command",
-                        ));
-                    }
-                    if *engine != EmbeddedEngine::Fx && runner.value.mode != RunnerMode::Control {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            "/mode",
-                            "embedded ACP sessions require control mode",
-                        ));
-                    }
+                    errors.push_if(
+                        !valid_engine,
+                        &runner.path,
+                        "/execution/engine",
+                        "embedded engine must match its runner adapter",
+                    );
+                    errors.push_if(
+                        *engine == EmbeddedEngine::Fx && !runner.value.command.is_empty(),
+                        &runner.path,
+                        "/command",
+                        "embedded fx runner command must be empty",
+                    );
+                    errors.push_if(
+                        *engine != EmbeddedEngine::Fx
+                            && (runner.value.command.is_empty()
+                                || runner
+                                    .value
+                                    .command
+                                    .iter()
+                                    .any(|argument| argument.trim().is_empty())),
+                        &runner.path,
+                        "/command",
+                        "embedded ACP runner requires a non-empty command",
+                    );
+                    errors.push_if(
+                        *engine != EmbeddedEngine::Fx && runner.value.mode != RunnerMode::Control,
+                        &runner.path,
+                        "/mode",
+                        "embedded ACP sessions require control mode",
+                    );
                     match (*engine, runner.value.provider.as_deref()) {
                         (EmbeddedEngine::Acp | EmbeddedEngine::Grok, None) => {}
                         (EmbeddedEngine::Acp | EmbeddedEngine::Grok, Some(_)) => {
@@ -7993,51 +7787,45 @@ impl Loader {
                     }
                 }
             }
-            if runner.value.presentation.label.trim().is_empty() {
-                errors.push(ConfigError::new(
-                    &runner.path,
-                    "/presentation/label",
-                    "presentation label must not be empty",
-                ));
-            }
-            if runner
-                .value
-                .presentation
-                .provider
-                .as_deref()
-                .is_some_and(|provider| provider.trim().is_empty())
-            {
-                errors.push(ConfigError::new(
-                    &runner.path,
-                    "/presentation/provider",
-                    "presentation provider must not be empty",
-                ));
-            }
+            errors.push_if(
+                runner.value.presentation.label.trim().is_empty(),
+                &runner.path,
+                "/presentation/label",
+                "presentation label must not be empty",
+            );
+            errors.push_if(
+                runner
+                    .value
+                    .presentation
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| provider.trim().is_empty()),
+                &runner.path,
+                "/presentation/provider",
+                "presentation provider must not be empty",
+            );
             let mut environment_names = BTreeSet::new();
             for name in &runner.value.required_environment {
-                if !valid_environment_name(name) {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        "/required_environment",
-                        format!("invalid environment name `{name}`"),
-                    ));
-                }
-                if !environment_names.insert(name) {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        "/required_environment",
-                        format!("environment name `{name}` appears more than once"),
-                    ));
-                }
+                errors.push_if(
+                    !valid_environment_name(name),
+                    &runner.path,
+                    "/required_environment",
+                    format!("invalid environment name `{name}`"),
+                );
+                errors.push_if(
+                    !environment_names.insert(name),
+                    &runner.path,
+                    "/required_environment",
+                    format!("environment name `{name}` appears more than once"),
+                );
             }
             for name in runner.value.environment.keys() {
-                if !valid_environment_name(name) {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        format!("/environment/{name}"),
-                        format!("invalid environment name `{name}`"),
-                    ));
-                }
+                errors.push_if(
+                    !valid_environment_name(name),
+                    &runner.path,
+                    format!("/environment/{name}"),
+                    format!("invalid environment name `{name}`"),
+                );
             }
             for (option_id, option) in &runner.value.options {
                 if let Err(message) = validate_id(option_id) {
@@ -8047,13 +7835,12 @@ impl Loader {
                         message,
                     ));
                 }
-                if option.label.trim().is_empty() {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        format!("/options/{option_id}/label"),
-                        "option label must not be empty",
-                    ));
-                }
+                errors.push_if(
+                    option.label.trim().is_empty(),
+                    &runner.path,
+                    format!("/options/{option_id}/label"),
+                    "option label must not be empty",
+                );
                 let supported = option_id == "harness" && runner.value.has_selectable_harness()
                     || match runner.value.adapter.as_str() {
                         "claude" => matches!(option_id.as_str(), "model" | "effort" | "approval"),
@@ -8069,16 +7856,15 @@ impl Loader {
                         "pi" | "shell" => false,
                         _ => true,
                     };
-                if !supported {
-                    errors.push(ConfigError::new(
-                        &runner.path,
-                        format!("/options/{option_id}"),
-                        format!(
-                            "adapter `{}` does not encode option `{option_id}`",
-                            runner.value.adapter
-                        ),
-                    ));
-                }
+                errors.push_if(
+                    !supported,
+                    &runner.path,
+                    format!("/options/{option_id}"),
+                    format!(
+                        "adapter `{}` does not encode option `{option_id}`",
+                        runner.value.adapter
+                    ),
+                );
                 match option.kind {
                     RunnerOptionKind::Enum if option.values.is_empty() => {
                         errors.push(ConfigError::new(
@@ -8100,20 +7886,18 @@ impl Loader {
                 }
                 let mut values = BTreeSet::new();
                 for (index, choice) in option.values.iter().enumerate() {
-                    if !values.insert(choice.value.clone()) {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            format!("/options/{option_id}/values/{index}/value"),
-                            format!("duplicate option value `{}`", choice.value),
-                        ));
-                    }
-                    if choice.label.trim().is_empty() {
-                        errors.push(ConfigError::new(
-                            &runner.path,
-                            format!("/options/{option_id}/values/{index}/label"),
-                            "option value label must not be empty",
-                        ));
-                    }
+                    errors.push_if(
+                        !values.insert(choice.value.clone()),
+                        &runner.path,
+                        format!("/options/{option_id}/values/{index}/value"),
+                        format!("duplicate option value `{}`", choice.value),
+                    );
+                    errors.push_if(
+                        choice.label.trim().is_empty(),
+                        &runner.path,
+                        format!("/options/{option_id}/values/{index}/label"),
+                        "option value label must not be empty",
+                    );
                     for (other_id, allowed) in &choice.compatible_with {
                         let Some(other) = runner.value.options.get(other_id) else {
                             errors.push(ConfigError::new(
@@ -8126,15 +7910,14 @@ impl Loader {
                             continue;
                         };
                         for value in allowed {
-                            if !option_accepts(other, value) {
-                                errors.push(ConfigError::new(
-                                    &runner.path,
-                                    format!(
-                                        "/options/{option_id}/values/{index}/compatible_with/{other_id}"
-                                    ),
-                                    format!("option `{other_id}` does not accept `{value}`"),
-                                ));
-                            }
+                            errors.push_if(
+                                !option_accepts(other, value),
+                                &runner.path,
+                                format!(
+                                    "/options/{option_id}/values/{index}/compatible_with/{other_id}"
+                                ),
+                                format!("option `{other_id}` does not accept `{value}`"),
+                            );
                         }
                     }
                 }
@@ -8170,22 +7953,20 @@ impl Loader {
             );
             match permission.scope {
                 ConfigScope::Global => {
-                    if permission.value.extends.is_some() {
-                        errors.push(ConfigError::new(
-                            &permission.path,
-                            "/extends",
-                            "global permission sets cannot extend another set",
-                        ));
-                    }
+                    errors.push_if(
+                        permission.value.extends.is_some(),
+                        &permission.path,
+                        "/extends",
+                        "global permission sets cannot extend another set",
+                    );
                 }
                 ConfigScope::Project => {
-                    if permission.value.delegable_to_repository {
-                        errors.push(ConfigError::new(
-                            &permission.path,
-                            "/delegable_to_repository",
-                            "repository permission sets cannot delegate authority",
-                        ));
-                    }
+                    errors.push_if(
+                        permission.value.delegable_to_repository,
+                        &permission.path,
+                        "/delegable_to_repository",
+                        "repository permission sets cannot delegate authority",
+                    );
                     match permission.value.extends.as_deref() {
                         None => errors.push(ConfigError::new(
                             &permission.path,
@@ -8215,21 +7996,19 @@ impl Loader {
                                     ));
                                 }
                                 for (index, grant) in permission.value.grants.iter().enumerate() {
-                                    if !base
-                                        .value
-                                        .grants
-                                        .iter()
-                                        .any(|candidate| grant_is_subset(grant, candidate))
-                                    {
-                                        errors.push(ConfigError::new(
-                                            &permission.path,
-                                            format!("/grants/{index}"),
-                                            format!(
-                                                "grant {} on {:?} is not a subset of `{base_id}`",
-                                                grant.action, grant.scope
-                                            ),
-                                        ));
-                                    }
+                                    errors.push_if(
+                                        !base
+                                            .value
+                                            .grants
+                                            .iter()
+                                            .any(|candidate| grant_is_subset(grant, candidate)),
+                                        &permission.path,
+                                        format!("/grants/{index}"),
+                                        format!(
+                                            "grant {} on {:?} is not a subset of `{base_id}`",
+                                            grant.action, grant.scope
+                                        ),
+                                    );
                                 }
                             }
                         },
@@ -8256,20 +8035,18 @@ impl Loader {
                         "resource id must not be empty",
                     ));
                 }
-                if !scope_compatible(action, &grant.scope) {
-                    errors.push(ConfigError::new(
-                        &permission.path,
-                        format!("/grants/{index}/scope"),
-                        format!("scope is incompatible with action `{}`", grant.action),
-                    ));
-                }
-                if !grants.insert(grant) {
-                    errors.push(ConfigError::new(
-                        &permission.path,
-                        format!("/grants/{index}"),
-                        "duplicate grant",
-                    ));
-                }
+                errors.push_if(
+                    !scope_compatible(action, &grant.scope),
+                    &permission.path,
+                    format!("/grants/{index}/scope"),
+                    format!("scope is incompatible with action `{}`", grant.action),
+                );
+                errors.push_if(
+                    !grants.insert(grant),
+                    &permission.path,
+                    format!("/grants/{index}"),
+                    "duplicate grant",
+                );
             }
         }
 
@@ -8283,13 +8060,12 @@ impl Loader {
             );
             let identity = match principal.value.kind {
                 PrincipalKind::LocalCli => {
-                    if principal.value.subject.is_some() {
-                        errors.push(ConfigError::new(
-                            &principal.path,
-                            "/subject",
-                            "local_cli principal cannot declare a subject",
-                        ));
-                    }
+                    errors.push_if(
+                        principal.value.subject.is_some(),
+                        &principal.path,
+                        "/subject",
+                        "local_cli principal cannot declare a subject",
+                    );
                     Some("local_cli".to_string())
                 }
                 PrincipalKind::HumanDevice | PrincipalKind::Service => {
@@ -8299,13 +8075,12 @@ impl Loader {
                         .as_deref()
                         .map(str::trim)
                         .filter(|subject| !subject.is_empty());
-                    if subject.is_none() {
-                        errors.push(ConfigError::new(
-                            &principal.path,
-                            "/subject",
-                            "device and service principals require a subject",
-                        ));
-                    }
+                    errors.push_if(
+                        subject.is_none(),
+                        &principal.path,
+                        "/subject",
+                        "device and service principals require a subject",
+                    );
                     subject.map(|subject| format!("{:?}:{subject}", principal.value.kind))
                 }
             };
@@ -8347,55 +8122,50 @@ impl Loader {
             {
                 errors.push(ConfigError::new(&agent.path, "/effort_level", message));
             }
-            if definition
-                .parent
-                .as_deref()
-                .is_some_and(|parent| parent.trim().is_empty())
-            {
-                errors.push(ConfigError::new(
-                    &agent.path,
-                    "/parent",
-                    "parent must not be empty",
-                ));
-            }
-            if definition.presentation.label.trim().is_empty() {
-                errors.push(ConfigError::new(
-                    &agent.path,
-                    "/presentation/label",
-                    "presentation label must not be empty",
-                ));
-            }
+            errors.push_if(
+                definition
+                    .parent
+                    .as_deref()
+                    .is_some_and(|parent| parent.trim().is_empty()),
+                &agent.path,
+                "/parent",
+                "parent must not be empty",
+            );
+            errors.push_if(
+                definition.presentation.label.trim().is_empty(),
+                &agent.path,
+                "/presentation/label",
+                "presentation label must not be empty",
+            );
             let selectors = usize::from(definition.runner.is_some())
                 + usize::from(!definition.runners.is_empty())
                 + usize::from(definition.group.is_some());
-            if (selectors == 0) == definition.who.is_empty()
-                || (definition.runner.is_some() && !definition.runners.is_empty())
-            {
-                errors.push(ConfigError::new(
-                    &agent.path,
+            errors.push_if(
+                (selectors == 0) == definition.who.is_empty()
+                || (definition.runner.is_some() && !definition.runners.is_empty()),
+                &agent.path,
                     "/",
                     "agent must declare who, runner, runners, or group; who replaces the other selectors",
-                ));
-            }
+            );
             let permission_id =
                 resolve_definition_ref(&definition.permissions, agent.scope, &self.permissions);
             match permission_id {
                 Some(permission_id) => {
-                    if agent.scope == ConfigScope::Project
-                        && permission_id.starts_with("global:")
-                        && self
-                            .permissions
-                            .get(&permission_id)
-                            .is_some_and(|permission| !permission.value.delegable_to_repository)
-                    {
-                        errors.push(ConfigError::new(
-                            &agent.path,
-                            "/permissions",
-                            format!(
-                                "permission set `{permission_id}` is not delegable to repositories"
-                            ),
-                        ));
-                    }
+                    errors.push_if(
+                        agent.scope == ConfigScope::Project
+                            && permission_id.starts_with("global:")
+                            && self
+                                .permissions
+                                .get(&permission_id)
+                                .is_some_and(|permission| {
+                                    !permission.value.delegable_to_repository
+                                }),
+                        &agent.path,
+                        "/permissions",
+                        format!(
+                            "permission set `{permission_id}` is not delegable to repositories"
+                        ),
+                    );
                 }
                 None => errors.push(ConfigError::new(
                     &agent.path,
@@ -8403,29 +8173,25 @@ impl Loader {
                     format!("unknown permission set `{}`", definition.permissions),
                 )),
             }
-            if agent.scope == ConfigScope::Project
-                && (definition.account.is_some()
-                    || definition.account_strategy.is_some()
-                    || !definition.account_pool.is_empty())
-            {
-                errors.push(ConfigError::new(
-                    &agent.path,
-                    "/account",
-                    "repository agents cannot select machine-local account routing",
-                ));
-            }
+            errors.push_if(
+                agent.scope == ConfigScope::Project
+                    && (definition.account.is_some()
+                        || definition.account_strategy.is_some()
+                        || !definition.account_pool.is_empty()),
+                &agent.path,
+                "/account",
+                "repository agents cannot select machine-local account routing",
+            );
             match (&definition.workspace.kind, &definition.workspace.path) {
-                // `~/<dir>` expands to the login home at launch, so it is absolute too.
                 (AgentWorkspaceKind::Path, Some(path))
                     if path.is_absolute() || path.starts_with("~") =>
                 {
-                    if agent.scope == ConfigScope::Project {
-                        errors.push(ConfigError::new(
-                            &agent.path,
-                            "/workspace/path",
-                            "repository agents cannot name an absolute workspace",
-                        ));
-                    }
+                    errors.push_if(
+                        agent.scope == ConfigScope::Project,
+                        &agent.path,
+                        "/workspace/path",
+                        "repository agents cannot name an absolute workspace",
+                    );
                 }
                 (AgentWorkspaceKind::Path, Some(_)) => {}
                 (AgentWorkspaceKind::Path, None) => errors.push(ConfigError::new(
@@ -8454,13 +8220,12 @@ impl Loader {
                 Ok(runner_ids) => {
                     let mut seen = BTreeSet::new();
                     for runner_id in &runner_ids {
-                        if !seen.insert(runner_id) {
-                            errors.push(ConfigError::new(
-                                &agent.path,
-                                "/runners",
-                                format!("runner `{runner_id}` appears more than once"),
-                            ));
-                        }
+                        errors.push_if(
+                            !seen.insert(runner_id),
+                            &agent.path,
+                            "/runners",
+                            format!("runner `{runner_id}` appears more than once"),
+                        );
                         let (runner_record, spec_options) = if let Some(runner) =
                             self.runners.get(runner_id)
                         {
@@ -8527,17 +8292,15 @@ impl Loader {
                             // accounts live in machine-local engine overlays, so a
                             // fleet-synced agent may pin an account this host omits;
                             // launch checks still refuse it here.
-                            if definition
-                                .account
-                                .as_deref()
-                                .is_some_and(|account| account.trim().is_empty())
-                            {
-                                errors.push(ConfigError::new(
-                                    &agent.path,
-                                    "/account",
-                                    "account must not be empty",
-                                ));
-                            }
+                            errors.push_if(
+                                definition
+                                    .account
+                                    .as_deref()
+                                    .is_some_and(|account| account.trim().is_empty()),
+                                &agent.path,
+                                "/account",
+                                "account must not be empty",
+                            );
                             let mut seen_accounts = BTreeSet::new();
                             for account in &definition.account_pool {
                                 if account.trim().is_empty() {
@@ -8564,11 +8327,7 @@ impl Loader {
                                 format!("runner `{runner_id}`{runner_note} does not support account routing"),
                             ));
                         }
-                        // agent files may name a unique enum short (`model: sonnet`);
-                        // launches resolve those to the pinned catalogue value, so
-                        // validate the same resolution or the file check disagrees
-                        // with the launch path. unresolvable names keep their raw
-                        // value and still fail below.
+                        // agent files may name a unique enum short (`model: sonnet`) that launches resolve to the pinned catalogue value; validate the same resolution so the file check agrees with the launch path.
                         let resolve_options = |options: &BTreeMap<String, OptionValue>| {
                             options
                                 .iter()
@@ -8656,22 +8415,20 @@ impl Loader {
         for workflow in self.workflows.values() {
             let definition = &workflow.value.definition;
             require_schema(definition.schema, &workflow.path, "/schema", &mut errors);
-            if definition.title.trim().is_empty() {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/title",
-                    "workflow title must not be empty",
-                ));
-            }
+            errors.push_if(
+                definition.title.trim().is_empty(),
+                &workflow.path,
+                "/title",
+                "workflow title must not be empty",
+            );
             let is_session_workflow = definition.context.session != "none";
             let has_trigger = definition.trigger.is_some();
-            if definition.menu.surfaces.is_empty() && !has_trigger && is_session_workflow {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/menu/surfaces",
-                    "session workflow must name at least one menu surface",
-                ));
-            }
+            errors.push_if(
+                definition.menu.surfaces.is_empty() && !has_trigger && is_session_workflow,
+                &workflow.path,
+                "/menu/surfaces",
+                "session workflow must name at least one menu surface",
+            );
             let mut surfaces = BTreeSet::new();
             for surface in &definition.menu.surfaces {
                 if !matches!(surface.as_str(), "session" | "none") {
@@ -8688,16 +8445,15 @@ impl Loader {
                     ));
                 }
             }
-            if !matches!(
-                definition.context.session.as_str(),
-                "required" | "optional" | "none"
-            ) {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/context/session",
-                    "value must be `required`, `optional`, or `none`",
-                ));
-            }
+            errors.push_if(
+                !matches!(
+                    definition.context.session.as_str(),
+                    "required" | "optional" | "none"
+                ),
+                &workflow.path,
+                "/context/session",
+                "value must be `required`, `optional`, or `none`",
+            );
             if definition.context.session == "required" && definition.context.summary != "latest" {
                 errors.push(ConfigError::new(
                     &workflow.path,
@@ -8711,40 +8467,36 @@ impl Loader {
                     "value must be `latest` or `none`",
                 ));
             }
-            if !matches!(
-                definition.context.composer_text.as_str(),
-                "optional" | "none"
-            ) {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/context/composer_text",
-                    "value must be `optional` or `none`",
-                ));
-            }
-            if definition.context.recent_output_lines > 200 {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/context/recent_output_lines",
-                    "recent output line count must be at most 200",
-                ));
-            }
+            errors.push_if(
+                !matches!(
+                    definition.context.composer_text.as_str(),
+                    "optional" | "none"
+                ),
+                &workflow.path,
+                "/context/composer_text",
+                "value must be `optional` or `none`",
+            );
+            errors.push_if(
+                definition.context.recent_output_lines > 200,
+                &workflow.path,
+                "/context/recent_output_lines",
+                "recent output line count must be at most 200",
+            );
             if !definition.allowed_worker_selectors.is_empty() {
-                if definition.limits.max_concurrent_agents == 0 {
-                    errors.push(ConfigError::new(
-                        &workflow.path,
-                        "/limits/max_concurrent_agents",
-                        "workflow concurrency must be positive",
-                    ));
-                }
-                if definition.limits.max_total_agents == 0
-                    || definition.limits.max_total_agents < definition.limits.max_concurrent_agents
-                {
-                    errors.push(ConfigError::new(
-                        &workflow.path,
-                        "/limits/max_total_agents",
-                        "total workers must be positive and at least the concurrency limit",
-                    ));
-                }
+                errors.push_if(
+                    definition.limits.max_concurrent_agents == 0,
+                    &workflow.path,
+                    "/limits/max_concurrent_agents",
+                    "workflow concurrency must be positive",
+                );
+                errors.push_if(
+                    definition.limits.max_total_agents == 0
+                        || definition.limits.max_total_agents
+                            < definition.limits.max_concurrent_agents,
+                    &workflow.path,
+                    "/limits/max_total_agents",
+                    "total workers must be positive and at least the concurrency limit",
+                );
             } else if definition.limits.max_total_agents < definition.limits.max_concurrent_agents {
                 errors.push(ConfigError::new(
                     &workflow.path,
@@ -8752,44 +8504,38 @@ impl Loader {
                     "total workers must be at least the concurrency limit",
                 ));
             }
-            if definition.limits.timeout_seconds == 0
-                || definition.limits.timeout_seconds > 24 * 60 * 60
-            {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/limits/timeout_seconds",
-                    "timeout must be between 1 and 86400 seconds",
-                ));
-            }
-            if !matches!(definition.limits.exclusive.as_str(), "worktree" | "none") {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/limits/exclusive",
-                    "exclusive must be `worktree` or `none`",
-                ));
-            }
+            errors.push_if(
+                definition.limits.timeout_seconds == 0
+                    || definition.limits.timeout_seconds > 24 * 60 * 60,
+                &workflow.path,
+                "/limits/timeout_seconds",
+                "timeout must be between 1 and 86400 seconds",
+            );
+            errors.push_if(
+                !matches!(definition.limits.exclusive.as_str(), "worktree" | "none"),
+                &workflow.path,
+                "/limits/exclusive",
+                "exclusive must be `worktree` or `none`",
+            );
             if let Some(trigger) = &definition.trigger {
-                if trigger.interval_seconds.is_none() && trigger.schedule.is_none() {
-                    errors.push(ConfigError::new(
-                        &workflow.path,
-                        "/trigger",
-                        "workflow trigger must specify `interval_seconds` or `schedule`",
-                    ));
-                }
-                if trigger.interval_seconds == Some(0) {
-                    errors.push(ConfigError::new(
-                        &workflow.path,
-                        "/trigger/interval_seconds",
-                        "trigger interval must be positive",
-                    ));
-                }
-                if !matches!(trigger.scope.as_str(), "machine" | "global" | "project") {
-                    errors.push(ConfigError::new(
-                        &workflow.path,
-                        "/trigger/scope",
-                        "trigger scope must be `machine`, `global`, or `project`",
-                    ));
-                }
+                errors.push_if(
+                    trigger.interval_seconds.is_none() && trigger.schedule.is_none(),
+                    &workflow.path,
+                    "/trigger",
+                    "workflow trigger must specify `interval_seconds` or `schedule`",
+                );
+                errors.push_if(
+                    trigger.interval_seconds == Some(0),
+                    &workflow.path,
+                    "/trigger/interval_seconds",
+                    "trigger interval must be positive",
+                );
+                errors.push_if(
+                    !matches!(trigger.scope.as_str(), "machine" | "global" | "project"),
+                    &workflow.path,
+                    "/trigger/scope",
+                    "trigger scope must be `machine`, `global`, or `project`",
+                );
             }
             let mut selectors = BTreeSet::new();
             for (index, selector) in definition.allowed_worker_selectors.iter().enumerate() {
@@ -8827,33 +8573,29 @@ impl Loader {
                                 message,
                             ));
                         }
-                        if resolve_definition_ref(permissions, workflow.scope, &self.permissions)
-                            .is_none()
-                        {
-                            errors.push(ConfigError::new(
-                                &workflow.path,
-                                format!("/allowed_worker_selectors/{index}/permissions"),
-                                format!("unknown permission set `{permissions}`"),
-                            ));
-                        }
+                        errors.push_if(
+                            resolve_definition_ref(permissions, workflow.scope, &self.permissions)
+                                .is_none(),
+                            &workflow.path,
+                            format!("/allowed_worker_selectors/{index}/permissions"),
+                            format!("unknown permission set `{permissions}`"),
+                        );
                         format!("group:{group}:permissions:{permissions}")
                     }
                     (None, Some(agent), None) => {
-                        if resolve_agent_ref(
-                            agent,
-                            workflow.scope,
-                            &self.agents,
-                            &self.effective_agents,
-                            &self.invalid_agents,
-                        )
-                        .is_none()
-                        {
-                            errors.push(ConfigError::new(
-                                &workflow.path,
-                                format!("/allowed_worker_selectors/{index}/agent"),
-                                format!("unknown profile `{agent}`"),
-                            ));
-                        }
+                        errors.push_if(
+                            resolve_agent_ref(
+                                agent,
+                                workflow.scope,
+                                &self.agents,
+                                &self.effective_agents,
+                                &self.invalid_agents,
+                            )
+                            .is_none(),
+                            &workflow.path,
+                            format!("/allowed_worker_selectors/{index}/agent"),
+                            format!("unknown profile `{agent}`"),
+                        );
                         format!("profile:{agent}")
                     }
                     _ => {
@@ -8865,13 +8607,12 @@ impl Loader {
                         continue;
                     }
                 };
-                if !selectors.insert(selected.clone()) {
-                    errors.push(ConfigError::new(
-                        &workflow.path,
-                        format!("/allowed_worker_selectors/{index}"),
-                        format!("worker selector `{selected}` appears more than once"),
-                    ));
-                }
+                errors.push_if(
+                    !selectors.insert(selected.clone()),
+                    &workflow.path,
+                    format!("/allowed_worker_selectors/{index}"),
+                    format!("worker selector `{selected}` appears more than once"),
+                );
             }
             let mut host_calls = BTreeSet::<String>::new();
             for host_call in &definition.host_calls {
@@ -8897,22 +8638,19 @@ impl Loader {
                     ));
                 }
             }
-            if !definition.allowed_worker_selectors.is_empty()
-                && !host_calls.contains("agent.spawn")
-            {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/host_calls",
-                    "worker selectors require the `agent.spawn` host call",
-                ));
-            }
-            if is_session_workflow && !host_calls.contains("session.context.read") {
-                errors.push(ConfigError::new(
-                    &workflow.path,
-                    "/host_calls",
-                    "session workflows require the `session.context.read` host call",
-                ));
-            }
+            errors.push_if(
+                !definition.allowed_worker_selectors.is_empty()
+                    && !host_calls.contains("agent.spawn"),
+                &workflow.path,
+                "/host_calls",
+                "worker selectors require the `agent.spawn` host call",
+            );
+            errors.push_if(
+                is_session_workflow && !host_calls.contains("session.context.read"),
+                &workflow.path,
+                "/host_calls",
+                "session workflows require the `session.context.read` host call",
+            );
             if let Some(arguments) = &definition.arguments {
                 for (pointer, message) in workflow_argument_schema_errors(arguments) {
                     errors.push(ConfigError::new(&workflow.path, pointer, message));
@@ -8928,13 +8666,12 @@ impl Loader {
                         tier.retain(|member| member != &runner);
                     }
                     definition.tiers.retain(|tier| !tier.is_empty());
-                    if definition.tiers.is_empty() {
-                        errors.push(ConfigError::new(
-                            &error.path,
-                            error.pointer.clone(),
-                            "runner group has no resolvable runner",
-                        ));
-                    }
+                    errors.push_if(
+                        definition.tiers.is_empty(),
+                        &error.path,
+                        error.pointer.clone(),
+                        "runner group has no resolvable runner",
+                    );
                 }
                 self.runner_warnings.push(error);
             }
@@ -9338,13 +9075,12 @@ fn record_json_origins(
 }
 
 fn require_schema(actual: u16, path: &Path, pointer: &str, errors: &mut Vec<ConfigError>) {
-    if actual == 0 {
-        errors.push(ConfigError::new(
-            path,
-            pointer,
-            "schema must be positive; run `tm context check` to locate the file to repair",
-        ));
-    }
+    errors.push_if(
+        actual == 0,
+        path,
+        pointer,
+        "schema must be positive; run `tm context check` to locate the file to repair",
+    );
 }
 
 fn valid_environment_name(value: &str) -> bool {
@@ -9364,8 +9100,6 @@ pub(crate) fn option_accepts(schema: &RunnerOptionSchema, value: &OptionValue) -
     }
 }
 
-/// Resolve a retired model against the current runner's enum. Match the full
-/// family and provider route, and compare numeric versions component by component.
 pub(crate) fn inherited_model_successor<'a>(
     schema: &'a RunnerOptionSchema,
     retired: &str,
@@ -9404,11 +9138,7 @@ pub(crate) fn inherited_model_successor<'a>(
         .map(|(_, model)| model)
 }
 
-/// Resolve a caller-supplied enum value to its canonical catalogue choice.
-/// Exact value first, then label, then a unique trailing-segment short name,
-/// then a unique interior segment (`sonnet` for `claude-sonnet-5-5`). An
-/// ambiguous short name resolves to nothing so the caller reports the
-/// accepted values instead of guessing from catalogue order.
+/// resolve a caller-supplied enum value to its catalogue choice: exact value, then label, then a unique trailing segment, then a unique interior segment (`sonnet` for `claude-sonnet-5-5`). an ambiguous short name resolves to nothing so the caller reports the accepted values.
 pub(crate) fn resolve_enum_value(schema: &RunnerOptionSchema, raw: &str) -> Option<OptionValue> {
     if schema.kind != RunnerOptionKind::Enum {
         return None;
@@ -9713,7 +9443,6 @@ grants:
 "#
     }
 
-    /// a repository agent in the tree's form
     fn project_agent(permission: &str) -> String {
         format!(
             "import {{ defineAgent }} from 'team-machine'\nexport default defineAgent({{ model: 'codex', permissions: '{}', options: {{ approval: 'ask' }}, workspace: 'project' }})\n",
@@ -9913,8 +9642,6 @@ grants:
                     ),
             );
             let report = load_from_roots(global.path(), Some(project.path()));
-            // project agent errors warn and scope to that agent instead of
-            // invalidating unrelated launches.
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             let snapshot = report.snapshot.expect("snapshot warns past invalid agent");
             assert_eq!(snapshot.warnings.len(), 3, "{:?}", snapshot.warnings);
@@ -10082,7 +9809,6 @@ grants:
             "a repository layer that does not load must not pin the pre-revocation grants"
         );
 
-        // and with the operator layer broken too there is nothing left to trust.
         write(
             global.path(),
             "config/fleet/permissions/owner.yaml",
@@ -10096,13 +9822,7 @@ grants:
 mod presentation_order_tests {
     use super::*;
 
-    // the bug this exists to prevent: whichever id sorts first silently becomes
-    // what every surface offers first, and therefore its default.
-
-    // a partial list promotes what it names and leaves everything else alone,
-    // so naming one favourite does not hide the rest.
-
-    // an id that no longer exists must not shift anything or panic.
+    // whichever id sorts first would silently become what every surface offers first, and therefore its default.
 
     #[test]
     fn machine_policy_inherits_pool_between_defaults_and_own() {
@@ -10323,8 +10043,6 @@ mod provider_capability_tests {
     }
 }
 
-/// why a machine runs no agent runner: its policy is `excluded`, a CI and
-/// builder host. pinned and person launches are refused there too.
 pub(crate) fn excluded_machine_refusal(label: &str, policy: &MachinePolicy) -> Option<String> {
     (policy.placement == MachinePlacement::Excluded).then(|| {
         format!(

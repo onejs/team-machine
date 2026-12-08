@@ -1,10 +1,5 @@
-//! Drop TUI chrome from rendered rows so what survives is conversation.
-//!
-//! Each harness ships its own decorations: Claude has a welcome banner,
-//! an input box bracketed by horizontal rules, a status footer, and a
-//! spinner. Codex has its own prompt + footer. Plain shells have no
-//! chrome. The filters are conservative — when a row looks ambiguous,
-//! keep it.
+//! drop TUI chrome from rendered rows so what survives is conversation.
+//! filters are conservative: an ambiguous row is kept.
 
 use crate::harness::Harness;
 
@@ -13,8 +8,7 @@ pub fn filter_rows(harness: Harness, rows: &[String]) -> Vec<String> {
         Harness::Claude => CLAUDE_CHROME,
         Harness::Codex => CODEX_CHROME,
         Harness::Pi => PI_CHROME,
-        // For Shell + Other we don't strip anything — the user is looking
-        // at raw output and we should not guess.
+        // shell and other harnesses show raw output; nothing is stripped.
         Harness::OpenCode => OPENCODE_CHROME,
         Harness::Grok
         | Harness::Agy
@@ -23,9 +17,7 @@ pub fn filter_rows(harness: Harness, rows: &[String]) -> Vec<String> {
         | Harness::Shell
         | Harness::Other => &[],
     };
-    // Strip codex interactive-overlay blocks first, while the control-hint
-    // anchor is still present (the per-row predicates would otherwise remove
-    // the anchor and orphan a plain option line like `2. Keep current model`).
+    // strip codex overlay blocks first, while the control-hint anchor still exists; the per-row predicates would orphan a plain option line like `2. Keep current model`.
     let rows: Vec<String> = if matches!(harness, Harness::Codex) {
         strip_codex_overlay_block(rows.to_vec())
     } else {
@@ -36,14 +28,8 @@ pub fn filter_rows(harness: Harness, rows: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Remove a codex interactive overlay (rate-limit / model-switch / confirm
-/// menu) as a contiguous *block*, not just the lines an individual predicate
-/// recognizes. The per-row predicates catch the control hint and the dialog's
-/// fixed phrasing, but a plain option like `2. Keep current model` has no
-/// description column and isn't recognizable in isolation — so it would leak
-/// into the summary. Here we anchor on the control hint
-/// ("Press enter to confirm or esc to go back") and walk backward over the
-/// overlay's option/prompt/title lines, dropping the whole block.
+/// remove a codex overlay (rate-limit / model-switch / confirm menu) as a contiguous block: plain options have no description column and are not recognizable alone.
+/// anchor on the control hint ("Press enter to confirm or esc to go back") and walk backward over option, prompt and title lines.
 fn strip_codex_overlay_block(rows: Vec<String>) -> Vec<String> {
     let mut drop = vec![false; rows.len()];
     for (i, row) in rows.iter().enumerate() {
@@ -51,10 +37,7 @@ fn strip_codex_overlay_block(rows: Vec<String>) -> Vec<String> {
             continue;
         }
         drop[i] = true;
-        // Walk backward over the overlay body: numbered options, the dialog
-        // prompt (a line ending in `?`), the fixed title, and blank/decoration
-        // lines. Stop at the first line that doesn't look like part of the
-        // overlay so we never eat preceding conversation.
+        // walk back over numbered options, the `?` prompt, the fixed title and blank/decoration lines; stop at anything else so preceding conversation survives.
         let mut j = i;
         while j > 0 {
             j -= 1;
@@ -88,8 +71,6 @@ fn is_codex_overlay_control_hint(s: &str) -> bool {
         && (lower.contains("confirm") || lower.contains("go back") || lower.contains("cancel"))
 }
 
-/// Loose numbered-option match for block-walking: `N. <text>` or a
-/// `›`-selected variant, with or without a description column.
 fn is_codex_overlay_option_loose(t: &str) -> bool {
     let body = t.strip_prefix('›').map(str::trim_start).unwrap_or(t);
     let mut chars = body.chars();
@@ -134,8 +115,6 @@ const CODEX_CHROME: &[fn(&str) -> bool] = &[
     is_codex_overlay_dialog,
 ];
 
-// pi's TUI chrome: horizontal rules between sections, the `⠋ Working...`
-// spinner, and the status footer (`↑.. ↓.. (auto) ... thinking off`).
 const PI_CHROME: &[fn(&str) -> bool] = &[is_horizontal_rule, is_spinner, is_status_footer];
 
 const OPENCODE_CHROME: &[fn(&str) -> bool] = &[
@@ -145,15 +124,7 @@ const OPENCODE_CHROME: &[fn(&str) -> bool] = &[
     is_opencode_status_line,
 ];
 
-/// A row dominated by `─` (U+2500) box-drawing dashes. Pure rules
-/// (≥20 dashes, nothing else) always match. Partial rules — produced
-/// when the TUI redraws an input-box border *across* a row that still
-/// held text (vt100 honors the latest write per cell, so the result
-/// is a mostly-dashes line with a few text fragments) — also match,
-/// using a 4× dominance ratio.
-///
-/// Legitimate prose uses U+2014 `—` (em dash), not U+2500 `─`, so
-/// false positives on real content are negligible.
+/// a row dominated by `─` (U+2500). partial rules (a TUI redraw across a row that held text) match at a 4x dominance ratio; prose uses the em dash `—`, so false positives are negligible.
 pub(crate) fn is_horizontal_rule(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
@@ -164,12 +135,9 @@ pub(crate) fn is_horizontal_rule(s: &str) -> bool {
     if dashes < 20 {
         return false;
     }
-    // Pure rule, or dashes dominate (>=4x non-dash chars).
     non_dashes == 0 || dashes >= non_dashes.saturating_mul(4)
 }
 
-/// A row that is wrapped by box-drawing corners (╭╮╰╯) or wholly bracketed
-/// by `│` on both sides — i.e. a banner-interior or banner edge row.
 fn is_box_corner_or_side(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
@@ -178,28 +146,22 @@ fn is_box_corner_or_side(s: &str) -> bool {
     let first = t.chars().next().unwrap();
     let last = t.chars().last().unwrap();
     let corner = |c: char| matches!(c, '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘');
-    // banner corners
     if corner(first) || corner(last) {
         return true;
     }
-    // banner-wall row: starts and ends with vertical bar
     if first == '│' && last == '│' {
         return true;
     }
     false
 }
 
-/// A bare `❯` (waiting prompt). If the user has typed text after `❯`,
-/// that's content worth keeping, so we only drop when the prompt is empty.
+/// a bare `❯` waiting prompt; typed text after it is content and is kept.
 fn is_empty_prompt_arrow(s: &str) -> bool {
     let t = s.trim();
     t == "❯" || t == ">"
 }
 
-/// Claude's working spinner — a rotating glyph (`✻ Churned for Ns`,
-/// `✶ Concocting…`, `✽ Pondering…`, or the bare glyph) at the start of the
-/// line. These glyphs are exclusive to the animation; conversation uses
-/// `⏺`/`⎿`.
+/// claude's working spinner glyph at line start; conversation uses `⏺`/`⎿`.
 fn is_spinner(s: &str) -> bool {
     s.trim().starts_with([
         '✻', '✺', '✶', '✵', '✴', '✷', '✸', '✹', '✽', '✳', '✢', '✦', '✧', '⠋', '⠙', '⠹', '⠸', '⠼',
@@ -207,10 +169,7 @@ fn is_spinner(s: &str) -> bool {
     ])
 }
 
-/// Transient claude TUI affordances that aren't conversation: the bottom
-/// `⏵⏵ bypass permissions …` / `? for shortcuts …` footer, the
-/// `paste again to expand` hint, and `Tip:` nudges. These leak into the
-/// scrollback as the input box redraws while a reply streams.
+/// transient claude TUI affordances (bypass-permissions footer, `? for shortcuts`, paste hint, `Tip:`) that leak into scrollback as the input box redraws.
 fn is_claude_hint_line(s: &str) -> bool {
     let t = s.trim();
     t.starts_with("⏵⏵")
@@ -221,9 +180,7 @@ fn is_claude_hint_line(s: &str) -> bool {
         || t.starts_with("Tip: ")
 }
 
-/// Claude renders a pasted/captured image as a bare `[Image #N]` placeholder
-/// row. It carries nothing a text summary can use, and the summarizer model
-/// parrots the placeholders into summary bodies verbatim.
+/// the summarizer parrots bare `[Image #N]` placeholders into summary bodies verbatim.
 fn is_claude_image_placeholder(s: &str) -> bool {
     let t = s.trim();
     let Some(rest) = t.strip_prefix("[Image #") else {
@@ -235,7 +192,6 @@ fn is_claude_image_placeholder(s: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Status footer like `/Users/alex/team-machine main* Opus 4.7 (1M context) ctx:96% 5h:6%`.
 fn is_status_footer(s: &str) -> bool {
     let t = s.trim();
     if !t.starts_with('/') {
@@ -287,20 +243,14 @@ fn is_codex_status_line(s: &str) -> bool {
         || (t.contains("then select ") && contains_parenthesized_uuid(t))
 }
 
-/// Codex's own network/transport retry notice ("Falling back from WebSockets
-/// to HTTPS transport ..."). The tool's connectivity is not the session's
-/// work, and a stuck transport repeats this line until it is the only thing
-/// left to summarize (m14910's whole rolling summary, 2026-09-16).
+/// a stuck transport repeats this notice until it is all that is left to summarize.
 fn is_codex_transport_fallback(s: &str) -> bool {
     s.trim()
         .to_ascii_lowercase()
         .contains("falling back from websockets")
 }
 
-/// Codex wraps its resume hint across rows, so the tail arrives as
-/// `then select <session title> (<uuid>)` with nothing else identifying it.
-/// The parenthesized session id is what makes that line chrome rather than
-/// prose an agent might actually write.
+/// codex wraps its resume hint across rows; the parenthesized session id is what makes the tail chrome rather than prose.
 fn contains_parenthesized_uuid(s: &str) -> bool {
     let mut rest = s;
     while let Some(open) = rest.find('(') {
@@ -319,16 +269,9 @@ fn contains_parenthesized_uuid(s: &str) -> bool {
     false
 }
 
-/// A persistent rate-limit / usage-limit banner that a harness pins to the
-/// screen while the agent keeps working below it: Claude's weekly-limit banner
-/// ("You've hit your weekly limit · resets Jun 22 at 5am"), codex's usage /
-/// session-limit banner. Left in the transcript it dominates the rendered rows
-/// and gets parroted back verbatim as the session summary (real incident:
-/// every claude worker on a weekly-capped account summarized to the banner
-/// instead of its actual work) — it is environment chrome, not session work.
-/// Shared by the Claude + Codex chrome filters and the preview-headline picker.
+/// a persistent usage-limit banner pinned by a harness would otherwise dominate rendered rows and be parroted as the session summary.
+/// shared by the Claude and Codex chrome filters and the preview-headline picker.
 pub fn is_usage_limit_banner(s: &str) -> bool {
-    // Strip a leading status glyph ("■ ", "● ", "▪ ") some harnesses prepend.
     let lower = s
         .trim()
         .trim_start_matches(['■', '●', '▪', '•', '⚠'])
@@ -338,9 +281,7 @@ pub fn is_usage_limit_banner(s: &str) -> bool {
         || lower.starts_with("you've hit your monthly spend limit")
         || lower.starts_with("you've hit your usage limit")
         || lower.starts_with("you've hit your session limit")
-        // per-model caps name the model rather than "usage", e.g. "You've
-        // reached your Fable 5 limit. Run /usage-credits to continue". The
-        // model names change with the lineup, so match the shape.
+        // per-model caps name the model rather than "usage", and model names change, so match the shape.
         || (lower.starts_with("you've reached your") && lower.contains("limit"))
         || lower.contains("chatgpt.com/codex/settings/usage")
         || lower.contains("usage balance exhausted")
@@ -349,19 +290,14 @@ pub fn is_usage_limit_banner(s: &str) -> bool {
         || lower.contains("resource_exhausted")
         || lower.contains("quota exceeded")
         || lower.contains("quota balance exhausted")
-        // opencode Go reports its cap as "Go usage limit exceeded" (p50795,
-        // 2026-09-24) — none of the above arms match that wording.
+        // opencode Go reports its cap as "Go usage limit exceeded".
         || lower.contains("usage limit exceeded")
         || lower.contains("usage limit reached · wrapping up")
-        // agy on Gemini reports its cap as "Individual quota reached. Please
-        // upgrade your subscription ..." (r32337, 2026-09-16) — none of the
-        // above arms match that wording.
+        // agy on Gemini reports its cap as "Individual quota reached. Please upgrade ...".
         || lower.contains("individual quota reached")
 }
 
-/// a provider refusal that means a newly-submitted turn cannot do any model
-/// work. Keep this narrower than the transcript chrome filter: reminders and
-/// low-capacity warnings must never wedge a live session.
+/// a provider refusal meaning a newly submitted turn cannot do model work. narrower than the chrome filter: reminders and low-capacity warnings must never wedge a live session.
 pub fn is_hard_provider_limit(s: &str) -> bool {
     let lower = s
         .trim()
@@ -387,8 +323,6 @@ pub fn is_hard_provider_limit(s: &str) -> bool {
         || lower.contains("usage limit exceeded")
         || lower.contains("exceeded your current quota")
         || lower.contains("exceeded your quota")
-        // agy/Gemini wording for a hard cap; a turn submitted into this
-        // cannot do model work, so it wedges like every other arm here.
         || lower.contains("individual quota reached")
 }
 
@@ -400,12 +334,7 @@ fn is_tui_request_size_overlay(s: &str) -> bool {
         || (lower.starts_with("double press esc to go back") && lower.contains("smaller file"))
 }
 
-/// Per-row catcher for codex interactive-overlay chrome whose constituent
-/// lines are unambiguous even out of context. The contiguous overlay is
-/// removed as a block by `strip_codex_overlay_block`; this handles fragments
-/// that land in a slice without the control-hint anchor (e.g. the dialog's
-/// title/prompt rendered in one transcript slice and confirmed in the next).
-/// Limited to fixed, low-false-positive strings so it never eats prose.
+/// per-row catcher for codex overlay fragments that land without the control-hint anchor; limited to fixed low-false-positive strings so it never eats prose.
 fn is_codex_overlay_dialog(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
@@ -413,7 +342,6 @@ fn is_codex_overlay_dialog(s: &str) -> bool {
     }
     let lower = t.to_ascii_lowercase();
 
-    // Interactive control hint at the bottom of any codex confirm/select overlay.
     if lower.starts_with("press enter ")
         || lower.starts_with("press return ")
         || lower.starts_with("press esc ")
@@ -422,7 +350,6 @@ fn is_codex_overlay_dialog(s: &str) -> bool {
         return true;
     }
 
-    // Fixed strings of the rate-limit / credit-usage dialog.
     t == "Approaching rate limits"
         || (lower.starts_with("switch to ") && lower.contains("for lower credit usage"))
 }
@@ -464,13 +391,11 @@ fn is_opencode_status_line(s: &str) -> bool {
         || t == "(no notable activity)"
 }
 
-/// `Press Ctrl-C again to exit` style hint lines.
 fn is_ctrl_c_hint(s: &str) -> bool {
     let t = s.trim();
     t.starts_with("Press Ctrl-C") || t.starts_with("Press Ctrl-D") || t == "Press Enter to send"
 }
 
-/// Resume hints that claude prints when it exits via Ctrl-C.
 fn is_resume_hint(s: &str) -> bool {
     let t = s.trim();
     t == "Resume this session with:" || t.starts_with("claude --resume ")
@@ -492,7 +417,6 @@ mod tests {
                 is_usage_limit_banner(banner),
                 "agy quota must strip from summaries like every other cap banner"
             );
-            // the arm stays narrow: prose about quotas must never wedge a session.
             assert!(!is_hard_provider_limit(
                 "we reached our quota of tests for today"
             ));
@@ -502,10 +426,7 @@ mod tests {
         }
 
         {
-            // The exact dialog that leaked verbatim into a real summary
-            // (ab-mq1zf9bl-16636). The whole overlay block must be stripped,
-            // including the plain `2. Keep current model` option that has no
-            // description column and isn't recognizable row-by-row.
+            // this dialog leaked verbatim into a real summary; the whole block must go, including the plain `2. Keep current model` option.
             let rows: Vec<String> = [
             "Refresh token reuse is a hard auth failure.",
             "Approaching rate limits",
@@ -529,9 +450,7 @@ mod tests {
         }
 
         {
-            // Render a synthetic claude screen and assert: chrome lines are gone,
-            // conversation lines survive. Lines end with CR+LF like real terminal
-            // output so each row starts at column zero.
+            // lines end with CR+LF like real terminal output so each row starts at column zero.
             let bytes = concat!(
                 "╭──────────────────────────────────────╮\r\n",
                 "│ Welcome back, demo operator          │\r\n",
@@ -546,7 +465,6 @@ mod tests {
             let all = r.all_rows();
             let filtered = filter_rows(Harness::Claude, &all);
             let blob = filtered.join("\n");
-            // chrome should be gone
             assert!(!blob.contains("Welcome back, demo operator"));
             assert!(!blob.contains("✻ Churned for"));
             assert!(
@@ -561,7 +479,6 @@ mod tests {
                 "horizontal rules should be dropped"
             );
             assert!(!blob.contains("ctx:96%"), "status footer should be dropped");
-            // conversation lines should survive
             assert!(blob.contains("the demo service foundation is ready"));
             assert!(blob.contains("WS streaming demo payload"));
         }

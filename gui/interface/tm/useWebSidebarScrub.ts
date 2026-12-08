@@ -1,8 +1,21 @@
-import { useLayoutEffect, useRef, type PointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, type PointerEvent } from 'react'
 import { preloadSessionMessages } from '~/features/session/useSession'
 import { IS_MACOS } from '~/features/tm/platform'
 import type { SelectionStore } from './selectionStore'
 import { useStableCallback } from './useStableCallback'
+
+export type ScrubSelection =
+  | SelectionStore
+  | {
+      get(): string
+      set(id: string): void
+      subscribe?(listener: () => void): () => void
+    }
+
+function writeSelection(selection: ScrubSelection, id: string) {
+  if ('setActiveId' in selection) selection.setActiveId(id)
+  else if (selection.get() !== id) selection.set(id)
+}
 
 const EDGE = 48
 const SCROLL_PER_MS = 0.7
@@ -73,12 +86,13 @@ export type SidebarScrubScroll = {
 
 export type SidebarScrubOptions = {
   allowTouch: boolean
-  selection: SelectionStore
+  selection: ScrubSelection
   getSelectedId: () => string | undefined
   sessionAtOffset: (offset: number) => string | undefined
   selectSession: (id: string) => void
   preloadSession?: (id: string) => (() => void) | undefined
   getScroll?: () => SidebarScrubScroll | undefined
+  onActiveChange?: (active: boolean) => void
 }
 
 export function createSidebarScrubController(options: SidebarScrubOptions) {
@@ -117,7 +131,7 @@ export function createSidebarScrubController(options: SidebarScrubOptions) {
     if (!id || id === scrub.id) return
     scrub.id = id
     warm(id)
-    options.selection.setActiveId(id)
+    writeSelection(options.selection, id)
     commit(id)
   }
   const frame = (time: number) => {
@@ -140,14 +154,15 @@ export function createSidebarScrubController(options: SidebarScrubOptions) {
     const scrub = active
     if (!scrub) return
     active = null
+    options.onActiveChange?.(false)
     if (scrub.frame !== undefined) cancelAnimationFrame(scrub.frame)
     if (scrub.capture.hasPointerCapture(scrub.pointerId)) scrub.capture.releasePointerCapture(scrub.pointerId)
     if (released) {
       warm(scrub.id)
-      options.selection.setActiveId(scrub.id)
+      writeSelection(options.selection, scrub.id)
       commit(scrub.id)
     } else {
-      options.selection.setActiveId(options.getSelectedId() ?? '')
+      writeSelection(options.selection, options.getSelectedId() ?? '')
     }
     warm()
   }
@@ -178,8 +193,9 @@ export function createSidebarScrubController(options: SidebarScrubOptions) {
       stop(false)
       capture.setPointerCapture(event.pointerId)
       active = { pointerId: event.pointerId, capture, viewport, id, clientY: event.clientY, lastFrame: 0 }
+      options.onActiveChange?.(true)
       warm(id)
-      options.selection.setActiveId(id)
+      writeSelection(options.selection, id)
       commit(id)
       event.preventDefault()
       event.stopPropagation()
@@ -224,36 +240,59 @@ export function createSidebarScrubController(options: SidebarScrubOptions) {
   }
 }
 
+export type CommittedSelectionSignal = {
+  get(): string
+  subscribe(listener: () => void): () => void
+}
+
 export function useWebSidebarScrub(
   enabled: boolean,
-  selection: SelectionStore,
+  selection: ScrubSelection,
   selectedId: string | undefined,
   sessionAtOffset: (offset: number) => string | undefined,
   selectSession: (id: string) => void,
   scroll?: SidebarScrubScroll,
+  committedSelection?: CommittedSelectionSignal,
+  onActiveChange?: (active: boolean) => void,
 ) {
   const selectedRef = useRef(selectedId)
   selectedRef.current = selectedId
+  const committedRef = useRef(committedSelection)
+  committedRef.current = committedSelection
   const scrollRef = useRef(scroll)
   scrollRef.current = scroll
   const atOffset = useStableCallback(sessionAtOffset)
   const select = useStableCallback(selectSession)
+  const handleActiveChange = useStableCallback((active: boolean) => onActiveChange?.(active))
   const controllerRef = useRef<ReturnType<typeof createSidebarScrubController> | null>(null)
   if (!controllerRef.current) {
     controllerRef.current = createSidebarScrubController({
       allowTouch: IS_MACOS,
       selection,
-      getSelectedId: () => selectedRef.current,
+      getSelectedId: () => committedRef.current?.get() || selectedRef.current,
       sessionAtOffset: atOffset,
       selectSession: select,
       getScroll: () => scrollRef.current,
+      onActiveChange: handleActiveChange,
     })
   }
   useLayoutEffect(() => {
     const controller = controllerRef.current!
     if (!enabled) controller.reset()
-    if (!controller.isActive()) selection.setActiveId(selectedId ?? '')
-  }, [enabled, selectedId, selection])
+    if (!controller.isActive()) {
+      writeSelection(selection, committedSelection ? committedSelection.get() : (selectedId ?? ''))
+    }
+  }, [committedSelection, enabled, selectedId, selection])
+  useEffect(() => {
+    if (!committedSelection) return
+    return committedSelection.subscribe(() => {
+      // flushValues clears its changed set after notify(), so writing another
+      // signal synchronously inside subscribe re-enters notify() recursively.
+      queueMicrotask(() => {
+        if (!controllerRef.current?.isActive()) writeSelection(selection, committedSelection.get())
+      })
+    })
+  }, [committedSelection, selection])
   useLayoutEffect(() => () => controllerRef.current?.reset(), [])
 
   return enabled

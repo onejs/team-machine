@@ -89,7 +89,7 @@ function renderMenuAction(action: MenuAction, ancestorDisabled: boolean): ReactN
         <UI.Menu.SubmenuTrigger className="tm-menu-item" label={action.title} disabled={disabled}>
           {action.icon ? <UI.Menu.ItemIcon className="tm-menu-icon" ios={{ name: action.icon }} /> : null}
           {action.title}
-          {action.subtitle ? <UI.Menu.ItemSubtitle>{action.subtitle}</UI.Menu.ItemSubtitle> : null}
+          {action.subtitle ? <UI.Menu.ItemSubtitle className="tm-menu-subtitle">{action.subtitle}</UI.Menu.ItemSubtitle> : null}
         </UI.Menu.SubmenuTrigger>
         <UI.Menu.Popup className="tm-menu">{renderMenuActions(action.items, disabled)}</UI.Menu.Popup>
       </UI.Menu.SubmenuRoot>

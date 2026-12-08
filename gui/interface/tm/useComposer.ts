@@ -399,6 +399,11 @@ export function useComposer({
         completeCommand(commandMatches[selectedCommand]!.name)
         return
       }
+      if (key === 'Escape') {
+        event.preventDefault()
+        updateDraft('')
+        return
+      }
     }
     if (key === 'Escape' && generating) {
       event.preventDefault()

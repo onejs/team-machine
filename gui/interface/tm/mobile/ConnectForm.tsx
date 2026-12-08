@@ -4,6 +4,7 @@ import { XIcon } from '~/interface/icons/phosphor/XIcon'
 import { style } from 'one'
 import * as UI from 'one/ui'
 import { column, fill, row, textSize } from '~/interface/layout'
+import { ActionButton } from '../shellParts'
 
 const submitButton = style(column, {
   height: 52, alignItems: 'center', justifyContent: 'center', borderRadius: 'var(--c-radius-6)',
@@ -46,6 +47,22 @@ const settingsTextFieldInput = style(fill, {
   color: 'var(--color12)',
 })
 
+// desktop settings size the form like their compact rows
+const compactFormColumn = style(column, { gap: 10 })
+const compactFieldColumn = style(column, { gap: 4 })
+const compactFieldText = style(textSize[1], { color: 'var(--color10)', fontWeight: '600' })
+const compactFieldBox = style(settingsTextFieldBox, { height: 28, paddingLeft: 8, paddingRight: 4, borderRadius: 6 })
+const compactFieldInput = style(settingsTextFieldInput, { fontSize: 13 })
+const compactClearButton = style(column, {
+  width: 20,
+  height: 20,
+  alignItems: 'center',
+  justifyContent: 'center',
+  borderRadius: 99,
+  backgroundColor: { default: 'var(--color4)', active: 'var(--color5)' },
+})
+const compactSubmitRow = style(row, { justifyContent: 'flex-end' })
+
 const textFieldClearButton = style(column, {
   width: 32,
   height: 32,
@@ -68,6 +85,7 @@ export function ConnectForm({
   error,
   submitLabel = 'Connect',
   autoFocus,
+  compact = false,
   onConnect,
 }: {
   initialUrl?: string
@@ -78,6 +96,7 @@ export function ConnectForm({
   submitLabel?: string
   // which field to focus on mount — 'pin' after a scanned tunnel URL prefilled it
   autoFocus?: 'url' | 'pin' | 'token'
+  compact?: boolean
   onConnect: (config: { baseUrl: string; token?: string; pin?: string }) => void
 }) {
   const [url, setUrl] = useState(initialUrl ?? '')
@@ -126,8 +145,9 @@ export function ConnectForm({
 
   return (
     <div {...connectManualForm} data-testid="connect-manual-form">
-      <div {...connectFormColumn}>
+      <div {...(compact ? compactFormColumn : connectFormColumn)}>
         <SettingsTextField
+          compact={compact}
           testID="connect-url-input"
           label="Daemon URL"
           value={url}
@@ -140,6 +160,7 @@ export function ConnectForm({
           onSubmit={() => pinRef.current?.focus()}
         />
         <SettingsTextField
+          compact={compact}
           testID="connect-pin-input"
           label="PIN"
           inputRef={pinRef}
@@ -152,6 +173,7 @@ export function ConnectForm({
           onSubmit={() => tokenRef.current?.focus()}
         />
         <SettingsTextField
+          compact={compact}
           testID="connect-token-input"
           label="Token"
           inputRef={tokenRef}
@@ -175,9 +197,20 @@ export function ConnectForm({
         </span>
       ) : null}
 
+      {compact ? (
+        <div {...compactSubmitRow}>
+          <ActionButton
+            label={connecting ? 'Connecting…' : submitLabel}
+            primary
+            disabled={!trimmed || connecting}
+            onPress={submit}
+            testID="connect-submit"
+          />
+        </div>
+      ) : null}
       {/* the accent fill is the "ready to submit" affordance — a neutral solid when
           the form isn't submittable, so a dimmed accent never reads as a primary. */}
-      <UI.Button
+      {compact ? null : <UI.Button
         {...(trimmed ? submitButtonReady : submitButton)}
         data-testid="connect-submit"
         onClick={submit}
@@ -194,12 +227,13 @@ export function ConnectForm({
             {submitLabel}
           </span>
         )}
-      </UI.Button>
+      </UI.Button>}
     </div>
   )
 }
 
 export function SettingsTextField({
+  compact = false,
   label,
   inputRef,
   testID,
@@ -208,6 +242,7 @@ export function SettingsTextField({
   onSubmit,
   ...input
 }: {
+  compact?: boolean
   label: string
   inputRef?: Ref<HTMLInputElement>
   testID?: string
@@ -225,19 +260,19 @@ export function SettingsTextField({
   // never shifts it: zero width when blurred = no ring drawn at all.
   const [focused, setFocused] = useState(false)
   return (
-    <div {...settingsTextFieldColumn}>
-      <span {...settingsTextFieldText}>
+    <div {...(compact ? compactFieldColumn : settingsTextFieldColumn)}>
+      <span {...(compact ? compactFieldText : settingsTextFieldText)}>
         {label}
       </span>
       <div
-        {...settingsTextFieldBox}
+        {...(compact ? compactFieldBox : settingsTextFieldBox)}
         style={{ outlineWidth: focused ? 1 : 0, backgroundColor: focused ? 'var(--color3)' : 'var(--color2)' }}
       >
         <div {...settingsTextFieldRow}>
           <input
             ref={inputRef}
             {...input}
-            className={`${settingsTextFieldInput.className} tm-field`}
+            className={`${(compact ? compactFieldInput : settingsTextFieldInput).className} tm-field`}
             data-testid={testID}
             value={value}
             onChange={(event) => onValueChange(event.currentTarget.value)}
@@ -252,11 +287,11 @@ export function SettingsTextField({
           />
           {hasValue ? (
             <UI.Button
-              {...textFieldClearButton}
+              {...(compact ? compactClearButton : textFieldClearButton)}
               onClick={() => onValueChange('')}
               aria-label={`Clear ${label}`}
             >
-              <XIcon size={14} color="color10" />
+              <XIcon size={compact ? 10 : 14} color="color10" />
             </UI.Button>
           ) : null}
         </div>

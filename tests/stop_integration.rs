@@ -44,11 +44,13 @@ impl Daemon {
     fn spawn(home: &Path) -> Self {
         support::install_fixture_executables(&tm_exe(), home);
         support::install_local_spawn_authority(home, "stop-session");
+        fs::create_dir_all(home.join("config/permissions")).unwrap();
         fs::write(
             home.join("config/permissions/launcher.yaml"),
             "schema: 1\ngrants:\n  - action: fleet.observe\n    scope: network\n  - action: session.content.read\n    scope: network\n  - action: session.spawn\n    scope: network\n  - action: session.stop\n    scope: network\n  - action: session.interrupt\n    scope: network\n",
         )
         .expect("stop integration launcher permissions");
+        support::tree_fixture::convert(&home.join("config"));
         let child = isolated_tm_command(home)
             .args([
                 "daemon",
@@ -88,12 +90,7 @@ impl Drop for Daemon {
 }
 
 fn start_agent(home: &Path, slug: &str, parent_id: Option<&str>) -> Child {
-    // the fixture ignores HUP and INT so only an explicit stop (TERM) or a
-    // direct kill ends it, and prints `ready` once its handlers are installed:
-    // an interrupt's Ctrl-C byte landing during interpreter startup (before
-    // the handlers exist) kills with the default disposition instead, which
-    // raced the stop below against the wrapper's teardown and made it report
-    // "already stopped" instead of stopping.
+    // ignore hup/int and print ready once handlers are installed so ctrl-c cannot kill startup.
     start_agent_cmd(
         home,
         slug,
@@ -107,10 +104,6 @@ fn start_agent(home: &Path, slug: &str, parent_id: Option<&str>) -> Child {
 }
 
 fn wait_for_child_ready(home: &Path, id: &str) {
-    // the child prints `ready` after installing its signal handlers; wait for
-    // it in the PTY log (bounded by silence) so an interrupt cannot land
-    // during interpreter startup and kill the fixture before the test drives
-    // it.
     let mut last_len = 0;
     let mut last_progress = Instant::now();
     let silence_limit = Duration::from_secs(10);
@@ -164,8 +157,7 @@ fn start_agent_cmd_with_binary(
     if let Some(parent_id) = parent_id {
         command.args(["--parent-id", parent_id]);
     }
-    // exec through sh: a bare `python3` is an unknown harness, which the login
-    // home's runner.blocked_models policy refuses; exec keeps the same pid.
+    // exec via sh because bare python3 is rejected as an unknown harness.
     command
         .arg("--")
         .args(["/bin/sh", "-c", "exec \"$0\" \"$@\""])
@@ -180,8 +172,7 @@ fn start_agent_cmd_with_binary(
 }
 
 fn find_record(home: &Path, id: &str) -> Value {
-    // live records sit flat in sessions/; finalize archives them to
-    // scopes/<scope>/sessions/, so look in both.
+    // live records sit in sessions/; finalized ones move under scopes/.
     let live = home.join("sessions").join(format!("{id}.json"));
     if let Ok(body) = fs::read(&live) {
         return serde_json::from_slice(&body).expect("parse session record");
@@ -236,9 +227,7 @@ fn session_build_dir(home: &Path, name: &str) -> PathBuf {
 }
 
 fn wait_for_live_record(home: &Path, id: &str) -> Value {
-    // poll `show record` until the session reads live: one probe can miss
-    // under load and self-heal on the next read (past the 250ms liveness
-    // cache), while a session that really ended never converges.
+    // poll past the 250ms liveness cache because a single probe can miss under load.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let view = show_record(home, id);
@@ -255,8 +244,7 @@ fn wait_for_live_record(home: &Path, id: &str) -> Value {
 
 #[cfg(target_os = "macos")]
 fn wait_for_exited(home: &Path, id: &str) {
-    // the live record file is removed at finalize, so poll `show record`
-    // (which resolves archived records) until the session reads as exited.
+    // finalized records leave sessions/, so poll show record for exited status.
     wait_for_condition(Duration::from_secs(15), &format!("{id} to exit"), || {
         show_record(home, id)["live"] == false
     });
@@ -357,7 +345,6 @@ fn stop_terminates_an_idle_shell_owned_by_an_aliased_wrapper() {
     assert_eq!(record["wrapper_pid"].as_u64(), Some(agent.id() as u64));
     let (_, output) = stop(home, &id);
     if !output.status.success() {
-        // only the fixture's still-owned leader is cleaned up on the red path.
         if agent.try_wait().unwrap().is_none() {
             unsafe {
                 libc::kill(leader, libc::SIGKILL);
@@ -473,8 +460,6 @@ fn exact_slug_and_id_stops_return_promptly_and_are_idempotent() {
             .contains(&format!("removed temp build dir /tmp/{stale_name}")),
         "late cleanup should be logged"
     );
-    // re-stopping an exited session stays idempotent: it succeeds promptly
-    // reporting the session already stopped instead of killing again.
     let (elapsed, output) = stop(&home, slug);
     assert!(
         output.status.success(),
@@ -517,8 +502,6 @@ fn stop_after_leader_death_returns_promptly_and_cleans_up() {
     let tmp_name = format!("generated-{id}");
     let tmp_dir = session_build_dir(&home, &tmp_name);
 
-    // the detached entrypoint refuses a record that still reads live, so a
-    // hand invocation cannot strip a running session's resources.
     let live_cleanup = isolated_tm_command(&home)
         .args(["_cleanup-session", &id])
         .output()
@@ -534,9 +517,7 @@ fn stop_after_leader_death_returns_promptly_and_cleans_up() {
     );
     assert!(tmp_dir.exists(), "live resources must survive refusal");
 
-    // kill the leader directly instead of via tm: the wrapper is left
-    // mid-teardown with no owned processes, so `stop` must take the wrapper
-    // leg and still return promptly, handing cleanup to the detached path.
+    // kill leader directly so the wrapper is left mid-teardown and stop uses detached cleanup.
     let leader_pid = find_record(&home, &id)["pid"]
         .as_u64()
         .expect("leader pid")
@@ -576,10 +557,7 @@ fn stop_cascades_over_a_transitive_parent_cycle_at_process_level() {
     let mut grandchild = start_agent(&home, "stop-tree-grandchild", Some(&child_id));
     let grandchild_id = wait_for_record(&home, "stop-tree-grandchild");
 
-    // Close the graph into root -> child -> grandchild -> root. Real spawn
-    // records should never do this, but durable records can be repaired or
-    // corrupted independently. Stop must still terminate the full reachable
-    // process set once each and return promptly.
+    // inject a parent_id cycle to verify transitive stop terminates each pid once.
     let root_path = home.join("sessions").join(format!("{root_id}.json"));
     let mut root_record: Value =
         serde_json::from_slice(&fs::read(&root_path).expect("read root record"))
@@ -621,8 +599,6 @@ fn interrupt_records_receipt_visible_on_the_live_record() {
 
     let mut agent = start_agent(&home, "interrupt-receipt-slug", None);
     let id = wait_for_record(&home, "interrupt-receipt-slug");
-    // gate on the child's readiness (handlers installed) before injecting
-    // the interrupt's Ctrl-C byte; see `start_agent`.
     wait_for_child_ready(&home, &id);
 
     let output = isolated_tm_command(&home)
@@ -648,10 +624,6 @@ fn interrupt_records_receipt_visible_on_the_live_record() {
     assert_eq!(interrupt["actor"]["kind"], "principal");
     assert_eq!(interrupt["cause"]["reason"], "cli interrupt");
 
-    // the session stays live, so the receipt surfaces as last_interrupt. a
-    // control-socket probe can miss once under load, so wait for the live
-    // view instead of asserting a single read; a session that really died
-    // never converges and still fails, as does the stop below.
     let view = wait_for_live_record(&home, &id);
     assert_eq!(view["live"], true);
     assert!(view.get("termination").is_none());

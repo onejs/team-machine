@@ -1,6 +1,6 @@
 ---
 title: Troubleshooting
-description: Fast diagnostics and fixes for daemon, wrapper, account, mail, disk and connection issues.
+description: Diagnose and fix daemon, wrapper, account, mail, disk and connection problems.
 order: 90
 ---
 

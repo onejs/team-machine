@@ -1,6 +1,6 @@
 ---
 title: Relay and security
-description: Encrypted off-network sync, device pairing, session permission sets and macOS computer-use grants.
+description: How the encrypted relay syncs off your network, how devices pair, and how session permission sets and macOS computer-use grants work.
 order: 4
 ---
 
@@ -15,7 +15,6 @@ tm app relay status            # relay policy and writer health
 tm app relay on                # enable across paired machines
 tm app relay off               # disable and stop writers
 tm app relay status --local
-tm app relay spend inspect     # inspect current window and daily spend cap
 ```
 
 A spend limit caps relay writes. Session logs stay on the machine that ran the session, and task state stays in your configured task store.

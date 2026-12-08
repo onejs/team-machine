@@ -1,7 +1,4 @@
-//! Human presence and identity verification for interactive CLI sends.
-//!
-//! Provides Touch ID biometrics on macOS with fallback to an Argon2id-hashed PIN
-//! synced across the fleet via Team Machine's existing context mechanism.
+//! touch id and argon2id pin verification for interactive cli sends.
 
 use std::fs;
 use std::io::IsTerminal;
@@ -39,7 +36,6 @@ pub struct PinRecord {
     pub updated_at_ms: u64,
 }
 
-/// Whether Touch ID biometrics is available on this machine.
 pub fn biometrics_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -51,12 +47,7 @@ pub fn biometrics_available() -> bool {
     }
 }
 
-/// Prompt for Touch ID on macOS if available.
-///
-/// Returns:
-/// - `Some(true)` if Touch ID succeeded.
-/// - `Some(false)` if Touch ID was attempted but failed or was cancelled by user.
-/// - `None` if Touch ID is not available on this platform/session.
+/// returns Some(ok) when attempted, None when unavailable.
 pub fn try_touchid(reason: &str) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
@@ -76,7 +67,6 @@ pub fn try_touchid(reason: &str) -> Option<bool> {
     }
 }
 
-/// Hash a PIN string with Argon2id using the given salt.
 pub fn hash_pin(pin: &str, salt: &[u8]) -> Result<String> {
     let params = Params::new(
         ARGON_MEMORY_KIB,
@@ -93,7 +83,6 @@ pub fn hash_pin(pin: &str, salt: &[u8]) -> Result<String> {
     Ok(BASE64.encode(out))
 }
 
-/// Verify a PIN string against a stored PinRecord.
 pub fn verify_pin(pin: &str, record: &PinRecord) -> bool {
     let Ok(salt) = BASE64.decode(&record.salt) else {
         return false;
@@ -121,7 +110,6 @@ pub fn verify_pin(pin: &str, record: &PinRecord) -> bool {
     crate::crypto::constant_time_eq(&out, &expected_hash)
 }
 
-/// Candidate paths where pin.json may be stored or synced.
 pub fn pin_paths() -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     if let Ok(state_dir) = crate::paths::state_dir() {
@@ -142,7 +130,6 @@ pub fn pin_paths() -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Load the configured PIN record, if one exists.
 pub fn load_pin() -> Result<Option<PinRecord>> {
     for path in pin_paths()? {
         if path.is_file() {
@@ -155,7 +142,6 @@ pub fn load_pin() -> Result<Option<PinRecord>> {
     Ok(None)
 }
 
-/// Save a new PIN, hashing it with Argon2id and storing it locally and in context.
 pub fn save_pin(pin: &str) -> Result<()> {
     let trimmed = pin.trim();
     if trimmed.len() < 4 {
@@ -179,17 +165,14 @@ pub fn save_pin(pin: &str) -> Result<()> {
     let json = serde_json::to_vec_pretty(&record).context("serialize pin record")?;
     let _lock = crate::global_context::ContextLock::acquire("git")?;
 
-    // 1. Local state directory (mode 0600)
     let local_path = crate::paths::state_dir()?.join("pin.json");
     crate::paths::atomic_write_private(&local_path, &json)?;
 
-    // 2. Context state directory
     if let Ok(context_state) = crate::global_context::context_state() {
         let _ = fs::create_dir_all(&context_state);
         let _ = crate::paths::atomic_write_private(&context_state.join("pin.json"), &json);
     }
 
-    // 3. Standalone context repo accounts dir, if present (writer machine)
     if let Ok(repo) = crate::global_context::context_repo() {
         let accounts_dir = repo.join("accounts");
         if accounts_dir.is_dir() {
@@ -200,7 +183,6 @@ pub fn save_pin(pin: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remove configured PIN files.
 pub fn clear_pin() -> Result<()> {
     let _lock = crate::global_context::ContextLock::acquire("git")?;
     for path in pin_paths()? {
@@ -211,14 +193,6 @@ pub fn clear_pin() -> Result<()> {
     Ok(())
 }
 
-/// Verify that a human operator is present to authorize a CLI action.
-///
-/// Authentication order:
-/// 1. `TM_SEND_UNVERIFIED=1` bypass.
-/// 2. `TM_PIN` environment variable (for non-interactive scripts / test runs).
-/// 3. Touch ID biometrics prompt (if available).
-/// 4. PIN prompt (if Touch ID is unavailable or cancelled, and a PIN is configured).
-/// 5. Prompt to set a PIN (if Touch ID is unavailable and no PIN is yet configured in an interactive terminal).
 pub fn verify_human_presence(reason: &str) -> Result<()> {
     if std::env::var("TM_SEND_UNVERIFIED").as_deref() == Ok("1") {
         return Ok(());
@@ -234,9 +208,7 @@ pub fn verify_human_presence(reason: &str) -> Result<()> {
         }
     }
 
-    // a caller with no terminal on stdin, stdout or stderr cannot answer a
-    // Touch ID dialog or a PIN prompt; refuse before waiting on one. a piped
-    // `--stdin` send from a shell keeps its terminal stderr and still verifies.
+    // refuse non-interactive callers; piped --stdin keeps terminal stderr and still verifies.
     if !std::io::stdin().is_terminal()
         && !std::io::stdout().is_terminal()
         && !std::io::stderr().is_terminal()
@@ -246,8 +218,7 @@ pub fn verify_human_presence(reason: &str) -> Result<()> {
         );
     }
 
-    // over ssh the Touch ID dialog opens on this machine's screen, where the
-    // caller is not, and the command waits on it silently.
+    // over ssh, touch id prompts on the host screen where the caller cannot see it.
     let touchid_res = if std::env::var_os("SSH_CONNECTION").is_some() {
         None
     } else {
@@ -257,7 +228,6 @@ pub fn verify_human_presence(reason: &str) -> Result<()> {
         return Ok(());
     }
 
-    // Touch ID either failed/cancelled (Some(false)) or is not available on this machine (None).
     let existing_pin = load_pin()?;
     if let Some(record) = existing_pin {
         if std::io::stdin().is_terminal() {
@@ -275,7 +245,6 @@ pub fn verify_human_presence(reason: &str) -> Result<()> {
         }
     }
 
-    // No PIN configured
     if let Some(false) = touchid_res {
         bail!("Touch ID verification failed");
     }

@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -51,10 +53,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
     let mut chunk = [0_u8; 4096];
     let mut expected_len = None;
     loop {
-        // a stray probe from another process may connect and then send nothing
-        // or vanish. that is not this fixture's traffic, so time out into an
-        // empty request line and let the caller ignore it rather than panicking
-        // the fixture thread and taking the test down with it.
+        // a stray probe from another process may connect and send nothing: time out into an empty request line and let the caller ignore it.
         let Ok(count) = stream.read(&mut chunk) else {
             break;
         };
@@ -88,20 +87,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
         .to_string()
 }
 
-/// A one-connection-per-response fixture daemon on an ephemeral port.
-///
-/// It answers only `/api/` requests, and it keeps listening until `shutdown` is
-/// set, which the caller does after the CLI process exits.
-///
-/// Both rules exist because this binds a loopback port that other software on
-/// the machine also probes. A dev server's browser client reconnecting over
-/// localhost hit a fixture port mid-test and the recorded traffic was
-/// `["", "GET /", "GET /@vite/client", "GET /api/sessions/p999999", "GET /status"]`.
-/// The fixture used to answer whatever arrived and stop as soon as the scripted
-/// responses ran out, so a stray probe consumed the one scripted response and
-/// the CLI's real request found a closed port. The test then reported
-/// `Connection refused` instead of the structured fleet code it asserts, which
-/// is what made this suite flaky.
+/// one-connection-per-response fixture daemon on an ephemeral port. it answers only `/api/` requests and listens until `shutdown`, because other software on the machine probes loopback ports and a stray probe must not consume a scripted response.
 fn serve(
     responses: Vec<FixtureResponse>,
     shutdown: Arc<AtomicBool>,
@@ -119,8 +105,6 @@ fn serve(
             let mut stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    // stop only once the CLI is gone, so a late retry still
-                    // finds a listener rather than a closed port.
                     if shutdown.load(Ordering::SeqCst) || Instant::now() >= deadline {
                         return collapse_repeats(requests);
                     }
@@ -133,9 +117,7 @@ fn serve(
                 .set_nonblocking(false)
                 .expect("make fixture connection blocking");
             let request = read_request(&mut stream);
-            // anything that is not a Team Machine API call belongs to another
-            // process that happened to probe this port. answer it without
-            // spending a scripted response or recording it as CLI traffic.
+            // anything that is not a Team Machine API call is another process probing this port: answer it without spending a scripted response or recording it as CLI traffic.
             if !request.contains("/api/") {
                 let reply = if request.starts_with("GET /health ") {
                     format!(
@@ -150,14 +132,11 @@ fn serve(
                 continue;
             }
             requests.push(request.clone());
-            // past the scripted responses every extra connection is a retry of
-            // the last logical call, so it gets that same answer.
+            // past the scripted responses, extra connections are retries of the last logical call.
             let response = responses
                 .get(served)
                 .or_else(|| responses.last())
                 .expect("fixture needs at least one response");
-            // path-bound responses model a usable summary context while a
-            // separate owner SessionView admission refuses immediately.
             let refused = FixtureResponse {
                 status: "503 Service Unavailable", path: None,
                 body: json!({"version":1,"error":{"code":"route_unavailable","message":"owner busy SessionView at in-flight cap (fixture)"}}).to_string(),
@@ -186,9 +165,7 @@ fn serve(
     (port, handle)
 }
 
-/// Collapse consecutive identical request lines. The CLI's HTTP client may
-/// resend a request whose connection died before a response arrived; that is
-/// one logical call, and the tests assert the logical sequence.
+/// collapse consecutive identical request lines: a resend after a dead connection is one logical call.
 fn collapse_repeats(requests: Vec<String>) -> Vec<String> {
     let mut collapsed: Vec<String> = Vec::with_capacity(requests.len());
     for request in requests {
@@ -224,8 +201,11 @@ fn run_cli(
         "schema: 1\nkind: local_cli\npermissions: global:fleet-cli\n",
     )
     .expect("fleet CLI principal");
+    support::tree_fixture::convert(&home.path().join("config"));
+    let serve_info = tm_machine::paths::daemon_runtime_path_at(&home.path(), "serve.info").unwrap();
+    fs::create_dir_all(serve_info.parent().unwrap()).expect("daemon runtime directory");
     fs::write(
-        tm_machine::paths::daemon_runtime_path_at(&home.path(), "serve.info").unwrap(),
+        serve_info,
         serde_json::to_vec(&json!({
             "pid": std::process::id(),
             "addr": format!("127.0.0.1:{port}"),
@@ -264,7 +244,6 @@ fn run_cli(
         .env_remove("TM_LAUNCH_ACCOUNT_JSON")
         .output()
         .expect("run tm");
-    // the CLI has exited, so no further request can arrive.
     shutdown.store(true, Ordering::SeqCst);
     let requests = server.join().expect("join fixture daemon");
     (output, requests)
@@ -440,5 +419,3 @@ fn remote_summary_malformed_context_refuses_without_other_reads() {
         );
     }
 }
-
-// the existing stop cascade reads cross-machine descendants before the target.

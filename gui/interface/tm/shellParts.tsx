@@ -16,18 +16,12 @@ const sectionText = style(textSize[2], {
 
 const groupColumn = style(column, {
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
   backgroundColor: 'light-dark(#f8f8fa, #141519)',
   overflow: 'hidden',
-  borderStyle: 'solid',
 })
 
 const segmentedRow = style(row, {
   backgroundColor: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.07))',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.11))',
   borderRadius: 999,
   padding: 2,
   gap: 2,
@@ -82,19 +76,15 @@ const actionButton = style(row, {
   gap: 'var(--c-space-1-5)',
   padding: 'var(--c-space-1-5) var(--c-space-3)',
   borderRadius: 'var(--c-radius-3)',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.12))',
+  borderWidth: 0,
   backgroundColor: {
-    default: 'light-dark(#ffffff, #18191e)',
-    hover: 'light-dark(#f3f3f5, #22232a)',
-    active: 'light-dark(#e9e9ec, #2a2b33)',
+    default: 'light-dark(rgba(0, 0, 0, 0.055), rgba(255, 255, 255, 0.085))',
+    hover: 'light-dark(rgba(0, 0, 0, 0.095), rgba(255, 255, 255, 0.13))',
+    active: 'light-dark(rgba(0, 0, 0, 0.135), rgba(255, 255, 255, 0.17))',
   },
-  boxShadow: '0 1px 2px rgba(0, 0, 0, 0.06)',
   userSelect: 'none',
 })
 const primaryActionButton = style(actionButton, {
-  borderColor: 'var(--blue8)',
   backgroundColor: { default: 'var(--blue9)', hover: 'var(--blue10)', active: 'var(--blue11)' },
 })
 
@@ -176,7 +166,7 @@ export function Segmented({
             ) : (
               <span
                 {...textSize[2]}
-                style={{ fontWeight: active ? '600' : '400', color: active ? 'var(--color12)' : 'var(--color11)' }}
+                style={{ color: active ? 'var(--color12)' : 'var(--color11)' }}
               >
                 {option.label}
               </span>
@@ -286,10 +276,11 @@ export function Select({
   return (
     <WorkspaceMenu
       title={label}
+      triggerLabel={`${label} ${current?.label ?? ''}`}
       items={options.map((option) => ({ id: option.value, title: option.label, checked: option.value === value }))}
       onSelect={(next) => { if (next !== value) onChange(next) }}
     >
-      <div {...selectTrigger} data-testid={testID} role="button" aria-label={`${label} ${current?.label ?? ''}`}>
+      <div {...selectTrigger} data-testid={testID}>
         <span {...selectValue}>{current?.label ?? ''}</span>
         <ChevronDown size={13} color="color10" />
       </div>
@@ -302,12 +293,14 @@ export function ActionButton({
   primary,
   disabled = false,
   onPress,
+  testID,
   children,
 }: {
   label: string
   primary?: boolean
   disabled?: boolean
   onPress: () => void
+  testID?: string
   systemImage?: string
   children?: ReactNode
 }) {
@@ -316,6 +309,7 @@ export function ActionButton({
       {...(primary ? primaryActionButton : actionButton)}
       disabled={disabled}
       aria-label={label}
+      data-testid={testID}
       onClick={disabled ? undefined : onPress}
       style={disabled ? { opacity: 0.45 } : undefined}
     >

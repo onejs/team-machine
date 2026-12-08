@@ -40,8 +40,7 @@ impl ArtifactKind {
         }
     }
 
-    /// Parse a user-facing `--kind` value. `session_record` is intentionally
-    /// not selectable: the session record is never synced to a remote.
+    /// `session_record` is intentionally not selectable: it is never synced to a remote.
     pub fn parse_syncable(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "transformed" => Some(ArtifactKind::Transformed),
@@ -62,8 +61,6 @@ pub struct ArtifactFile {
     pub relative_path: String,
 }
 
-/// The outcome of the most recent sync attempt for one artifact file. Keyed
-/// in [`ArtifactManifest::last_sync`] by the file's stable `relative_path`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncAttempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,28 +85,20 @@ pub struct ArtifactManifest {
     pub effective_config: ArtifactsConfig,
     #[serde(default)]
     pub files: Vec<ArtifactFile>,
-    /// Last sync attempt per artifact `relative_path`. Preserved across
-    /// manifest rebuilds so `artifacts status` can report sync history.
     #[serde(default)]
     pub last_sync: BTreeMap<String, SyncAttempt>,
-    /// the session's sync narrowing, loaded from its own file by
-    /// [`ArtifactManifest::read_for_sync`]. shown in manifest output but never
-    /// read back from a manifest: the narrowing file is the one authority.
+    /// shown in manifest output but never read back: the narrowing file is the one authority.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub sync_narrowing: Option<SyncNarrowing>,
 }
 
-/// a one-way, per-session stop on future remote copies of some artifact
-/// kinds, applied after launch by `tm machine artifacts narrow`. every automatic and
-/// manual copy path honors it; local files and existing remote objects are
-/// left alone. there is deliberately no widening verb.
+/// one-way per-session stop on future remote copies of some artifact kinds; every copy path honors it, local files and existing remote objects stay, and there is deliberately no widening verb.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncNarrowing {
     pub kinds: Vec<ArtifactKind>,
     pub entries: Vec<SyncNarrowingEntry>,
 }
 
-/// one audited `tm machine artifacts narrow` call.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncNarrowingEntry {
     pub at_ms: u64,
@@ -121,13 +110,7 @@ pub struct SyncNarrowingEntry {
 impl SyncNarrowing {
     pub fn read(scope: &str, session_id: &str) -> Result<Option<Self>> {
         let path = crate::paths::artifact_sync_narrowing_path(scope, session_id)?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse {}", path.display()))
-                .map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
-        }
+        crate::paths::read_json_opt(&path)
     }
 
     pub fn covers(&self, kind: ArtifactKind) -> bool {
@@ -135,8 +118,7 @@ impl SyncNarrowing {
     }
 }
 
-/// narrow a session's future sync by `kinds`, recording who did it and why.
-/// kinds only accumulate, so a second call can add but never restore.
+/// kinds only accumulate: a second call can add but never restore.
 pub fn narrow_session_sync(
     record: &SessionRecord,
     kinds: &[ArtifactKind],
@@ -233,9 +215,7 @@ impl ArtifactManifest {
         Ok(())
     }
 
-    /// read a manifest together with its session's sync narrowing. every path
-    /// that plans copies loads through here, so a narrowing written while the
-    /// session runs reaches the next debounced tick and the final sync.
+    /// every path that plans copies loads through here, so a narrowing written mid-run reaches the next debounced tick and the final sync.
     pub fn read_for_sync(path: &Path) -> Result<Option<Self>> {
         let Some(mut manifest) = Self::read_if_exists(path)? else {
             return Ok(None);
@@ -251,13 +231,7 @@ impl ArtifactManifest {
     }
 
     pub fn read_if_exists(path: &Path) -> Result<Option<Self>> {
-        match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse {}", path.display()))
-                .map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
-        }
+        crate::paths::read_json_opt(path)
     }
 
     fn register_record_files(&mut self, record: &SessionRecord) -> Result<()> {
@@ -340,10 +314,7 @@ pub fn register_provider_raw_file(
     manifest.write(&manifest_path)
 }
 
-/// Resolve a session's manifest for read-only inspection. Reads the persisted
-/// manifest when present; otherwise synthesizes one from the session record so
-/// `artifacts show`/`status` still work for sessions recorded before manifests
-/// existed. The synthesized manifest is never written back.
+/// synthesizes a manifest from the session record for sessions recorded before manifests existed; never written back.
 pub fn manifest_for_session(session_id: &str) -> Result<(SessionRecord, ArtifactManifest)> {
     let record = crate::session::load_record(session_id)?;
     let path = crate::paths::artifact_manifest_path(&record.scope, &record.id)?;
@@ -369,8 +340,6 @@ fn preserve_dynamic_files(manifest: &mut ArtifactManifest, existing: &ArtifactMa
     {
         manifest.upsert_file(file.kind, file.path.clone(), file.source.as_deref());
     }
-    // Carry sync bookkeeping forward; a rebuilt manifest must not forget
-    // earlier sync attempts.
     manifest.last_sync = existing.last_sync.clone();
 }
 
@@ -457,8 +426,7 @@ fn spawn_best_effort_final_sync(record: &SessionRecord) -> Result<()> {
     let child = command
         .spawn()
         .with_context(|| format!("failed to spawn artifact final sync for {}", record.id))?;
-    // detached via setsid but still our child until it exits — reap it so it
-    // never lingers as a zombie in a long-lived caller.
+    // detached via setsid but still our child until it exits; reap so it never lingers as a zombie.
     crate::reaper::reap_detached(child);
     Ok(())
 }
@@ -473,10 +441,7 @@ fn spawn_best_effort_final_sync(record: &SessionRecord) -> Result<()> {
     Ok(())
 }
 
-/// Plan + run the configured copies for `trigger`, recording the outcome of
-/// each attempt into the manifest and persisting the bookkeeping. Preserves
-/// the historical "stop on first failure" behavior so a `required` sync still
-/// surfaces the first error.
+/// stops on the first failure so a `required` sync surfaces the first error.
 fn sync_manifest_recording(
     manifest_path: &Path,
     manifest: &mut ArtifactManifest,
@@ -487,9 +452,6 @@ fn sync_manifest_recording(
     run_recorded_copies(manifest_path, manifest, &plans, &destination_name)
 }
 
-/// Run each copy whose source exists, recording the attempt outcome into the
-/// manifest. Stops at (and returns) the first failure; the bookkeeping written
-/// so far is still flushed.
 fn run_recorded_copies(
     manifest_path: &Path,
     manifest: &mut ArtifactManifest,
@@ -502,8 +464,7 @@ fn run_recorded_copies(
         if !plan.source.exists() {
             continue;
         }
-        // a final sync copies one file at a time, so a narrowing that lands
-        // mid-run still stops every copy after it.
+        // a final sync copies one file at a time, so a narrowing that lands mid-run stops every later copy.
         match SyncNarrowing::read(&manifest.scope, &manifest.session_id) {
             Ok(Some(narrowing)) if narrowing.covers(plan.kind) => continue,
             Ok(_) => {}
@@ -529,8 +490,6 @@ fn run_recorded_copies(
     }
 }
 
-/// Stamp the most recent sync attempt for one artifact into the manifest,
-/// keyed by its stable relative path.
 pub fn record_sync_attempt(
     manifest: &mut ArtifactManifest,
     plan: &RcloneCopyPlan,
@@ -866,7 +825,6 @@ fn measure_history_namespace_with_deadline(
         }
     }
 
-    // recursive object-store listings paginate serially within each prefix.
     const LIST_WORKERS: usize = 8;
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
@@ -1001,19 +959,12 @@ pub fn prepare_retention_backup(yield_to_quiet: bool) -> Result<Option<Option<Re
     })))
 }
 
-/// the compact, redacted, gzipped conversation history of one `events.jsonl`,
-/// plus what the migration needs to judge whether it replaces provider copies.
+/// compact, redacted, gzipped history of one `events.jsonl`.
 pub struct CompactHistory {
     pub gz: Vec<u8>,
-    pub harness: String,
-    /// the log holds assistant or user prose reported by the harness itself
-    /// (transcript, hook or session log), not only text scraped off a PTY.
-    pub native_prose: bool,
 }
 
-/// normalize one session's event log into compact history. usage and diff
-/// detail are dropped; a shell session's PTY rows are command output, not
-/// agent conversation, so they are dropped too.
+/// usage and diff detail are dropped, and a shell session's PTY rows are command output, not conversation.
 pub fn compact_history(events: impl std::io::BufRead) -> Result<CompactHistory> {
     Ok(
         compact_history_for_retention(events, HistoryWork::default())?
@@ -1031,7 +982,6 @@ fn compact_history_for_retention(
 
     let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     let mut harness = String::new();
-    let mut native_prose = false;
     let can_defer = work.yield_to_quiet || work.deadline.is_some();
     let mut next_check = Instant::now();
     for line in events.lines() {
@@ -1046,7 +996,7 @@ fn compact_history_for_retention(
             compressed.write_all(b"\n")?;
             continue;
         }
-        // legacy logs can have concatenated JSON objects on one line without a newline separator.
+        // legacy logs can hold concatenated JSON objects on one line.
         for parsed in serde_json::Deserializer::from_str(&line).into_iter::<Event>() {
             let mut event = parsed.context("decode agent history")?;
             match &mut event {
@@ -1071,14 +1021,6 @@ fn compact_history_for_retention(
                 Event::Action { detail, .. } => *detail = None,
                 _ => {}
             }
-            if let Event::Activity {
-                source,
-                activity: Activity::AssistantMessage { .. } | Activity::UserMessage { .. },
-                ..
-            } = &event
-            {
-                native_prose |= source != "pi_pty";
-            }
             let encoded = serde_json::to_vec(&event)?;
             let (redacted, _) = crate::redaction::redact_bytes_counted(&encoded);
             compressed.write_all(&redacted)?;
@@ -1090,8 +1032,6 @@ fn compact_history_for_retention(
     }
     Ok(Some(CompactHistory {
         gz: compressed.finish()?,
-        harness,
-        native_prose,
     }))
 }
 
@@ -1107,80 +1047,7 @@ impl RetentionBackup {
     }
 }
 
-/// copy compressed history to `plan.destination` + `.gz` and read it back.
-fn copy_compact_history(bytes: &[u8], plan: &mut RcloneCopyPlan) -> Result<()> {
-    let compressed_source = RedactedTempFile {
-        path: write_redacted_temp_file("history.jsonl.gz", bytes)?,
-    };
-    plan.kind = ArtifactKind::ProviderRaw;
-    plan.source = compressed_source.path.clone();
-    plan.destination.push_str(".gz");
-    run_rclone_copy_inner(plan, true)
-}
-
-/// compact a legacy `events.jsonl` straight from its rclone path.
-pub fn compact_remote_history(rclone: &str, remote_events: &str) -> Result<CompactHistory> {
-    let mut cat = Command::new(rclone)
-        .args(["cat", remote_events, "--retries", "2"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .context("read legacy history")?;
-    let output = cat.stdout.take().context("legacy history pipe")?;
-    let history = compact_history(std::io::BufReader::new(output));
-    if history.is_err() {
-        // a decode failure stops reading mid-object; report it, not the SIGPIPE.
-        let _ = cat.kill();
-        let _ = cat.wait();
-        return history;
-    }
-    let status = cat.wait()?;
-    if !status.success() {
-        bail!("rclone cat {remote_events} exited with {status}");
-    }
-    history
-}
-
-/// store a migrated session's compact history at the layout a live backup
-/// uses, `<remote>/<session prefix>/logs/events.jsonl.gz`, with read-back.
-pub fn store_migrated_history(
-    backup: &std::sync::Mutex<RetentionBackup>,
-    history: &CompactHistory,
-    session_prefix: &str,
-) -> Result<()> {
-    let mut plan = {
-        let mut backup = backup.lock().expect("history backup budget poisoned");
-        backup.reserve(history.gz.len())?;
-        let destination = backup
-            .sync
-            .destinations
-            .get(&backup.sync.default_destination)
-            .context("retention backup destination is not configured")?;
-        RcloneCopyPlan {
-            kind: ArtifactKind::Transformed,
-            source: PathBuf::new(),
-            relative_path: "logs/events.jsonl".to_string(),
-            destination: format!(
-                "{}/{}/logs/events.jsonl",
-                destination.remote.trim_end_matches('/'),
-                session_prefix.trim_matches('/')
-            ),
-            rclone: backup.sync.rclone.clone(),
-            extra_args: destination.extra_args.clone(),
-        }
-    };
-    copy_compact_history(&history.gz, &mut plan)
-}
-
 impl RetentionBackup {
-    pub fn rclone(&self) -> &str {
-        &self.sync.rclone
-    }
-
-    pub fn remaining_bytes(&self) -> Option<u64> {
-        self.remaining_bytes
-    }
-
-    /// the default destination's remote, where compact history lives.
     pub fn remote(&self) -> Result<&str> {
         Ok(&self
             .sync
@@ -1790,17 +1657,8 @@ pub fn plan_rclone_copies(
     Ok(plans)
 }
 
-/// Plan copies for an explicit `tm machine artifacts sync`. Unlike the automatic
-/// planner this ignores per-kind sync modes and the `enabled` flag — a manual
-/// sync is a deliberate recovery/debug push — but it still resolves the same
-/// remote paths. `kind_filter` restricts the push to a single artifact class
-/// and the session record is never included.
-///
-/// `sync` is the caller's *current* layered sync config (not the manifest's
-/// frozen `effective_config`), so a manual sync can target destinations and an
-/// rclone binary configured after the session ran — the common recovery case.
-/// The manifest still provides the file list and the prefix-expansion identity
-/// (machine id, scope, session id, harness).
+/// a manual sync is a deliberate recovery push: it ignores per-kind sync modes and `enabled`, and never includes the session record.
+/// `sync` is the caller's current layered config, not the manifest's frozen `effective_config`, so it can target destinations configured after the session ran.
 pub fn plan_manual_copies(
     manifest: &ArtifactManifest,
     sync: &crate::config::ArtifactSyncConfig,
@@ -2026,7 +1884,6 @@ mod tests {
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let secret = "sk-1234567890abcdefghijklmnopqrstuvwxyz";
-            // Create an SQLite file containing a secret pattern in binary payload
             let db_source = dir.path().join("conversation.db");
             let mut data = b"SQLite format 3\0".to_vec();
             data.extend_from_slice(secret.as_bytes());
@@ -2041,13 +1898,11 @@ mod tests {
                 extra_args: vec![],
             };
 
-            // Must return Original directly, preserving binary integrity without reading or rewriting
             assert!(matches!(
                 redacted_copy_source(&plan).expect("binary source"),
                 RedactedCopySource::Original
             ));
 
-            // Also test non-extension binary file with null byte
             let bin_source = dir.path().join("unknown_blob");
             let mut bin_data = vec![0u8; 100];
             bin_data.extend_from_slice(secret.as_bytes());
@@ -2100,7 +1955,6 @@ mod tests {
             "\n",
         );
         let compact = compact_history(std::io::Cursor::new(input)).expect("compact concatenated");
-        assert_eq!(compact.harness, "claude");
         let mut decoder = flate2::read::GzDecoder::new(&compact.gz[..]);
         let mut decoded = String::new();
         std::io::Read::read_to_string(&mut decoder, &mut decoded).expect("gunzip");
@@ -2127,6 +1981,8 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let pids = dir.path().join("pids");
+        // a loaded host can reach the deadline before any worker records its pid.
+        fs::write(&pids, "").expect("create pids");
         let rclone = dir.path().join("rclone");
         fs::write(
             &rclone,
@@ -2199,14 +2055,14 @@ mod tests {
             .expect("first prepare")
             .expect("not quiet")
             .expect("enabled");
-        assert_eq!(first.remaining_bytes(), Some(1000));
+        assert_eq!(first.remaining_bytes, Some(1000));
         drop(first);
 
         let second = prepare_retention_backup(true)
             .expect("second prepare")
             .expect("not quiet")
             .expect("enabled");
-        assert_eq!(second.remaining_bytes(), Some(1000));
+        assert_eq!(second.remaining_bytes, Some(1000));
         drop(second);
 
         let recorded = fs::read_to_string(&calls).expect("calls");
@@ -2232,7 +2088,7 @@ mod tests {
             .expect("third prepare")
             .expect("not quiet")
             .expect("enabled");
-        assert_eq!(third.remaining_bytes(), Some(1000));
+        assert_eq!(third.remaining_bytes, Some(1000));
         drop(third);
 
         let recorded = fs::read_to_string(&calls).expect("calls after near recheck");

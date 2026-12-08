@@ -19,6 +19,12 @@ if (!process.env.ONE_V3_ROOT) throw new Error('Set ONE_V3_ROOT to the One checko
 const runtime = realpathSync(runtimePath)
 const one = realpathSync(process.env.ONE_V3_ROOT)
 const gui = resolve(import.meta.dirname, '..')
+if (target === 'ios') {
+  // the dev server bundles in this process, and One's resolver runs only under the pinned bun
+  const hostBun = join(one, 'scripts/ops/one-v3-release/host-bun.ts')
+  const { enterOneBun } = await import(pathToFileURL(hostBun).href)
+  await enterOneBun()
+}
 Object.assign(process.env, {
   ONE_V3_ROOT: one,
   TM_FIXTURE_ONLY: '1',

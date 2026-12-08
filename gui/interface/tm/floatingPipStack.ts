@@ -39,9 +39,10 @@ export function deckActionsHeight(screen: Screen) {
 export function deckSheetFoot(screen: Screen) {
   return deckActionsCompact(screen) ? 0 : 6
 }
-// clearance kept under the actions, above the home indicator: the bottom
-// row sat on the indicator, too low for a thumb to reach comfortably.
-export const EXP_BAND_BOTTOM_GAP = 30
+// the actions stay a thumb's reach above the screen's bottom edge, and at least
+// a small gap above a bottom safe area that already rises past that.
+const EXP_BAND_BOTTOM_REACH = 64
+const EXP_BAND_BOTTOM_GAP = 8
 // the reply composer's side inset from the screen edge: the card's own margin
 // plus the even inset inside the card on left, right, and bottom.
 export const DECK_COMPOSER_CARD_INSET = 12
@@ -51,25 +52,23 @@ export const DECK_COMPOSER_SIDE_INSET = EXP_MARGIN + DECK_COMPOSER_CARD_INSET
 // the expanded card's title, agent and session details sit
 // in a glass header the card's width that runs down behind the card's top,
 // mirroring the action sheet under it.
-export const DECK_HEADER_H = 74
+export const DECK_HEADER_H = 68
 export const DECK_HEADER_COMPACT_H = 40
-// wrapped titles use a smaller font and grow into the body, leaving the outer frame in place.
-export const DECK_TITLE_LINE_H = 24
-export const DECK_TITLE_WRAP_LINE_H = 20
-export function deckHeaderHeight(screen: Screen, titleLines = 1) {
-  if (deckActionsCompact(screen)) return DECK_HEADER_COMPACT_H
-  return titleLines > 1 ? DECK_HEADER_H + titleLines * DECK_TITLE_WRAP_LINE_H - DECK_TITLE_LINE_H : DECK_HEADER_H
+export function deckHeaderHeight(screen: Screen) {
+  return deckActionsCompact(screen) ? DECK_HEADER_COMPACT_H : DECK_HEADER_H
 }
-export function deckExpandedFrame(screen: Screen, insets: Insets, titleLines = 1): Rect {
-  const full = expandedFrame(screen, { ...insets, top: insets.safeTop ?? insets.top, bottom: insets.safeBottom ?? insets.bottom }, EXP_MARGIN)
-  const actions = deckActionsHeight(screen) + deckSheetFoot(screen) + (deckActionsCompact(screen) ? 8 : EXP_BAND_BOTTOM_GAP)
+export function deckExpandedFrame(screen: Screen, insets: Insets): Rect {
+  const bottom = insets.safeBottom ?? insets.bottom
+  const full = expandedFrame(screen, { ...insets, top: insets.safeTop ?? insets.top, bottom }, EXP_MARGIN)
+  const gap = deckActionsCompact(screen) ? EXP_BAND_BOTTOM_GAP : Math.max(EXP_BAND_BOTTOM_GAP, EXP_BAND_BOTTOM_REACH - bottom)
+  const actions = deckActionsHeight(screen) + deckSheetFoot(screen) + gap
   // the header starts just under the safe area, where the card's top margin was.
-  const header = deckHeaderHeight(screen, titleLines) - EXP_MARGIN + 4
+  const header = deckHeaderHeight(screen) - EXP_MARGIN + 4
   const height = full.h - actions - header
   // a portrait display with a side status rail has no bottom bar. center the
   // card, its header and its action rows together in the remaining height.
   const hasSideRail = screen.w < screen.h && (insets.left > 0 || insets.right > 0)
-  const titleTop = full.y + header - deckHeaderHeight(screen, titleLines)
+  const titleTop = full.y + header - deckHeaderHeight(screen)
   const actionsBottom = full.y + header + height + deckActionsHeight(screen)
   const verticalOffset = hasSideRail ? Math.max(0, (screen.h - actionsBottom - titleTop) / 2) : 0
   return {
@@ -357,6 +356,8 @@ export type FloatingPipStackPosition = {
   // keep the settled card hidden until react removes it or restacks it after a swipe.
   droppedKey: Value<number>
   returningPeekBlend: Value<number>
+  // 0..1 as the deck fades out under a trash throw; the throw clears the deck when it lands.
+  trashFade: Value<number>
   isHydrated: Value<number>
   // optional controller for the pull-down-left paper-crumple & 3D trashcan toss overlay.
   trash?: PipTrashController

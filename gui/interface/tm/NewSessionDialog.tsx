@@ -173,6 +173,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   launchContext = "fresh",
   hasSource = false,
   sourceSlug,
+  child = false,
   onLaunchContextChange,
   task,
   taskOptions = [],
@@ -239,6 +240,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   launchContext?: "fresh" | ApiHandoffFidelity;
   hasSource?: boolean;
   sourceSlug?: string;
+  // a child launches under its source chat rather than handing it off
+  child?: boolean;
   onLaunchContextChange?: (context: "fresh" | ApiHandoffFidelity) => void;
   task?: string;
   taskOptions?: { id: string; label: string }[];
@@ -629,8 +632,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
     [hasSource],
   );
   const isHandoffSheet = hasHandoff && hasSource;
-  const sheetTitle = isHandoffSheet ? "Handoff" : "New chat";
-  const sheetSubtitle = isHandoffSheet && sourceSlug ? `from ${sourceSlug}` : undefined;
+  const sheetTitle = child ? "New child session" : isHandoffSheet ? "Handoff" : "New chat";
+  const sheetSubtitle = !sourceSlug ? undefined : child ? `under ${sourceSlug}` : isHandoffSheet ? `from ${sourceSlug}` : undefined;
   const workspaceLabel = MOBILE_CREATE_SHEET
     ? workspaceChoices.find((option) => option.value === workspaceId)?.label
     : undefined;

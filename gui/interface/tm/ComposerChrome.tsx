@@ -106,10 +106,17 @@ export function ComposerTerminalButton({ session }: { session: SessionRow }) {
     <div
       {...(shown ? toolbarButtonOn : toolbarButton)}
       role="button"
+      tabIndex={0}
       aria-label={shown ? 'Show chat' : 'Show terminal'}
       aria-pressed={shown}
       data-testid="chat-terminal-toggle"
       onClick={terminal.toggle}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          terminal.toggle()
+        }
+      }}
     >
       <Terminal size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color={shown ? 'color12' : 'color10'} />
     </div>
@@ -122,10 +129,22 @@ export function ComposerVoiceButton({ voice }: { voice: ComposerModel['voice'] }
       {...toolbarButton}
       style={{ opacity: voice.disabled || voice.transcribing ? 0.45 : 1 }}
       role="button"
+      tabIndex={voice.disabled ? -1 : 0}
+      aria-disabled={voice.disabled || undefined}
       aria-label={voice.label}
       onPointerDown={voice.pointerDown}
       onPointerUp={voice.pointerUp}
       onPointerCancel={voice.pointerUp}
+      onKeyDown={(event) => {
+        if (voice.disabled || event.repeat) return
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          voice.pointerDown()
+        }
+      }}
+      onKeyUp={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') voice.pointerUp()
+      }}
     >
       <Mic
         size={COMPOSER_GLYPH}

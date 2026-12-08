@@ -1,7 +1,4 @@
-//! Daemon boot after a machine reboot resumes every session that was running
-//! under its exact Team Machine id with native context, with no manual
-//! `tm session respawn`. The fixture models a reboot by killing a live wrapper and
-//! restarting the daemon: sockets dead, leader dead, durable record intact.
+//! integration test for daemon boot recovery of interrupted pre-reboot sessions.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -16,7 +13,6 @@ use serde_json::Value;
 mod daemon_support;
 mod support;
 
-/// Provider-native thread the "running" session had joined before the reboot.
 const NATIVE_ID: &str = "pi-reboot-native-1";
 
 fn tm_exe() -> PathBuf {
@@ -130,9 +126,7 @@ impl Daemon {
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        // simulated OS boot clock: the fixture cannot reboot the machine, so
-        // a genuine reboot loss is a session that started before this mark.
-        // must not postdate the daemon invocation that reads it.
+        // simulated OS boot clock; must not postdate the daemon reading it
         if let Some(boot_ms) = os_boot_ms {
             command.env("TM_TEST_RECOVERY_OS_BOOT_MS", boot_ms.to_string());
         }
@@ -142,9 +136,7 @@ impl Daemon {
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .and_then(|info| info["pid"].as_u64());
         let child = command.spawn().expect("start isolated daemon");
-        // wait for a FRESH serve.info: the previous boot's file lingers, so
-        // presence alone cannot prove this daemon came up (a pidfile refusal
-        // would look ready while nothing resumed).
+        // wait for a fresh serve.info since the previous boot's file lingers
         let started = Instant::now();
         let pid = loop {
             if let Some(pid) =
@@ -184,9 +176,6 @@ fn wait_for_worker(home: &Path) -> Value {
 }
 
 fn wait_for_worker_slug(home: &Path, slug: &str) -> Value {
-    // wait for OUR worker by slug: the daemon can also run a coordinator
-    // worker in this home, and grabbing the first worker record would patch
-    // (and kill-watch) the wrong session.
     let started = Instant::now();
     loop {
         if let Ok(entries) = fs::read_dir(home.join("sessions")) {
@@ -212,9 +201,6 @@ fn wait_for_worker_slug(home: &Path, slug: &str) -> Value {
     }
 }
 
-/// Find a session record by id wherever the daemon left it: the live dir or
-/// any scope archive. A refused recovery launches nothing, and the normal
-/// reconcile may relocate (never rewrite) the record.
 fn find_record(home: &Path, id: &str) -> Value {
     let live = home.join("sessions").join(format!("{id}.json"));
     if let Some(record) = fs::read(&live)
@@ -237,14 +223,11 @@ fn find_record(home: &Path, id: &str) -> Value {
     panic!("record {id} found neither live nor archived");
 }
 
-/// The harness-native resume argv a recovered pi session relaunches with.
 fn pi_resume_argv(fake_pi: &Path) -> Value {
     serde_json::json!([fake_pi.to_str().unwrap(), "--session", NATIVE_ID])
 }
 
-/// Assert a session was NOT recovered: its command is not the native resume
-/// argv and it has no live control socket. Polls so a slow buggy resume has
-/// time to betray itself; a refused recovery stays refused the whole window.
+/// polls so a delayed buggy resume still gets caught
 fn assert_not_resumed(home: &Path, id: &str, resume_argv: &Value, what: &str) {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(20) {
@@ -265,11 +248,7 @@ fn socket_live(path: &str) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-/// SIGKILL the session's whole process tree: the recorded agent pid, the
-/// recorded wrapper pid, and every descendant of either (an orphaned wrapper
-/// finalizes the record with an exit code when its agent dies, which would
-/// archive the record before the next boot ever sees it). Only the pids in
-/// this session's tree are signalled, never a broad kill.
+/// kills agent, wrapper, and descendants together so an orphaned wrapper cannot archive the record
 fn murder_session_tree(record: &Value) {
     let mut roots = Vec::new();
     if let Some(pid) = record["pid"].as_u64() {
@@ -283,12 +262,10 @@ fn murder_session_tree(record: &Value) {
         roots.iter().all(|pid| *pid > 1),
         "reboot record has real pids"
     );
-    // descendants via the ppid table, read-only.
     let tree = process_tree_under(&roots);
     murder_pids(&tree);
 }
 
-/// All pids at or below `roots` in the ppid table.
 fn process_tree_under(roots: &[u32]) -> Vec<u32> {
     let table = std::process::Command::new("ps")
         .args(["-eo", "pid,ppid"])
@@ -316,10 +293,6 @@ fn process_tree_under(roots: &[u32]) -> Vec<u32> {
     tree
 }
 
-/// SIGKILL every process still holding the fixture home in its argv (a reboot
-/// kills the coordinators, fanouts, and tails from the previous boot too, not
-/// just the rebooted session's tree). Only the pids ps names are signalled,
-/// never the test itself and never pid 1.
 fn murder_home_processes(home: &std::path::Path) {
     let home_mark = home.to_string_lossy().into_owned();
     let table = std::process::Command::new("ps")
@@ -339,8 +312,6 @@ fn murder_home_processes(home: &std::path::Path) {
     murder_pids(&tree);
 }
 
-/// SIGKILL exactly `tree` (specific pids only, never us, never pid 1), then
-/// wait until every entry is gone or defunct.
 fn murder_pids(tree: &[u32]) {
     fn pid_live(pid: u32) -> bool {
         (unsafe { libc::kill(pid as i32, 0) }) == 0
@@ -355,9 +326,7 @@ fn murder_pids(tree: &[u32]) {
     }
     let murdered = Instant::now();
     loop {
-        // a murdered child of the still-alive CLI reads as a zombie until
-        // the CLI is reaped below: gone or defunct both mean it can never
-        // finalize the record again.
+        // zombies of an unreaped parent count as gone here
         let table = std::process::Command::new("ps")
             .args(["-eo", "pid,stat"])
             .output()
@@ -387,17 +356,13 @@ fn murder_pids(tree: &[u32]) {
 }
 
 fn tail_daemon_log(home: &Path) -> String {
-    // tracing goes to stdout, `[tm serve]` markers to stderr; the second boot
-    // truncates both, so the lines below are the rebooted daemon's own story.
-    // recovery runs once at boot, so its lines scroll far above any tail:
-    // surface every recovery line plus the closing tail.
     let mut text =
         String::from_utf8_lossy(&fs::read(home.join("daemon-stdout.log")).unwrap_or_default())
             .into_owned();
     text.push_str(&String::from_utf8_lossy(
         &fs::read(home.join("daemon-stderr.log")).unwrap_or_default(),
     ));
-    // tracing decorates with ANSI colors; strip them for readable output.
+    // strip ANSI colors
     let mut clean = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(char) = chars.next() {
@@ -482,8 +447,6 @@ fn tail_daemon_log(home: &Path) -> String {
     out.join("\n")
 }
 
-/// Wait for the rebooted session to come back: same Team Machine id, relaunched
-/// through the harness-native resume argv, with a live control socket.
 fn wait_for_resumed(
     home: &Path,
     id: &str,
@@ -577,20 +540,9 @@ fn reboot_recovery_resumes_a_running_session_under_its_exact_id() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // the reboot: the daemon dies first and fully (its ticks stop with it,
-    // so nothing observes what follows), then every surviving process dies
-    // unobserved, the way a reboot murders them with no daemon around to
-    // archive. killing the wrapper first instead would let the live daemon
-    // archive the record before the reboot, which is not a reboot at all.
+    // kill the daemon before session processes so nothing archives the record mid-teardown
     daemon.take().expect("daemon1").kill_preserving_info();
-    // a reboot murders every session process with no daemon around to watch:
-    // the agent, the wrapper (which would otherwise finalize the record with
-    // an exit code the moment the agent dies), and any orphaned descendants.
-    // murdering only the agent lets the surviving wrapper archive the record
-    // before the next boot, which is not a reboot at all.
     murder_session_tree(&record);
-    // the viewport CLI may own session processes the record does not name
-    // (a foreground wrapper): murder its whole subtree first, then reap it.
     let cli_tree: Vec<u32> = process_tree_under(&[original.id()])
         .into_iter()
         .filter(|pid| *pid != original.id())
@@ -598,10 +550,7 @@ fn reboot_recovery_resumes_a_running_session_under_its_exact_id() {
     murder_pids(&cli_tree);
     original.kill().expect("kill original wrapper");
     original.wait().expect("reap original wrapper");
-    // everything else from the previous boot (coordinators, fanouts, tails)
-    // dies in the reboot too: an orphaned coordinator reconciling direct
-    // from disk would archive the record before the next boot sees it. match
-    // the sandbox root, since argv carries the bin path, not the home path.
+    // kill orphaned processes under the sandbox root so they cannot archive the record
     murder_home_processes(sandbox.path());
     let mut stored: Value = serde_json::from_slice(
         &fs::read(home.join("sessions").join(format!("{id}.json"))).expect("original record"),
@@ -617,15 +566,9 @@ fn reboot_recovery_resumes_a_running_session_under_its_exact_id() {
     )
     .expect("write reboot record");
 
-    // prove the reboot record is on disk before the next boot reads it.
     let reboot_path = home.join("sessions").join(format!("{id}.json"));
     let reboot_bytes = fs::read(&reboot_path).expect("reboot record present");
-    // watch the live dir from a background thread until the rebooted daemon
-    // reports: this pins the exact millisecond the record disappears, if it
-    // disappears before recovery can read it.
-    // fast inode-level poll: catches a delete+recreate flap (different ino)
-    // that a 50ms presence check would miss, and timestamps the archive's
-    // appearance against the live file's disappearance.
+    // poll inode+archive so delete+recreate flaps cannot hide when a record disappears
     let poll_home = home.to_path_buf();
     let poll_id = id.clone();
     let poller = std::thread::spawn(move || {
@@ -670,10 +613,6 @@ fn reboot_recovery_resumes_a_running_session_under_its_exact_id() {
         "reboot record carries the native thread id"
     );
 
-    // no manual `tm session respawn`: the next boot resumes it by itself.
-    // the fixture cannot reboot the machine, so the simulated OS boot is
-    // sampled now: strictly after the session started, at or before the next
-    // daemon's dispatch clock read. a genuine previous-boot loss.
     let session_started_ms = stored["started_at_ms"].as_u64().expect("session start");
     let simulated_boot_ms = test_now_ms();
     assert!(
@@ -772,7 +711,6 @@ fn reboot_recovery_resumes_a_running_session_under_its_exact_id() {
     let _ = poller.join();
 }
 
-/// A second provider-native thread, distinct from [`NATIVE_ID`].
 const NATIVE_ID_SAME_BOOT: &str = "pi-reboot-native-same-boot";
 
 fn pi_resume_argv_for(fake_pi: &Path, native_id: &str) -> Value {
@@ -786,8 +724,7 @@ fn test_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Isolated home with the reboot fixture installed. The sandbox tempdir is
-/// retained so every borrowed path stays alive for the test.
+/// retains the sandbox tempdir so borrowed paths stay valid
 struct RefusalFixture {
     _sandbox: tempfile::TempDir,
     home: PathBuf,
@@ -860,9 +797,6 @@ fn wait_for_socket_ready(record: &Value) {
     }
 }
 
-/// Murder one session's tree the way a reboot does, with no daemon around
-/// to observe: agent, wrapper, viewport CLI subtree, then everything else
-/// from the previous boot holding this sandbox in its argv.
 fn murder_rebooted_session(fx: &RefusalFixture, original: &mut Child, record: &Value) {
     murder_session_tree(record);
     let cli_tree: Vec<u32> = process_tree_under(&[original.id()])
@@ -875,8 +809,6 @@ fn murder_rebooted_session(fx: &RefusalFixture, original: &mut Child, record: &V
     murder_home_processes(fx._sandbox.path());
 }
 
-/// Rewrite a murdered worker's record as a reboot loss: dead socket/leader,
-/// durable pi native thread, no launch account. Returns the stored record.
 fn patch_reboot_record(home: &Path, id: &str, native_id: &str) -> Value {
     let path = home.join("sessions").join(format!("{id}.json"));
     let mut stored: Value =
@@ -974,13 +906,12 @@ fn reboot_recovery_restores_an_archived_shutdown_session() {
         }
     });
     fs::write(
-        fx.home.join("reboot-shutdown.json"),
+        fx.home.join("state/sessions/reboot-shutdown.json"),
         serde_json::to_vec(&snapshot).unwrap(),
     )
     .unwrap();
-    // the first daemon's repair passes left their own ledger, which the next
-    // boot would retain over this inventory.
-    let _ = fs::remove_file(fx.home.join("shutdown-live.json"));
+    // drop first daemon's shutdown ledger so the next boot uses this patched inventory
+    let _ = fs::remove_file(fx.home.join("state/sessions/shutdown-live.json"));
     daemon = Some(Daemon::spawn_with_path(
         &fx.home,
         Some(&fx.path_env),
@@ -1026,7 +957,6 @@ fn recovery_leaves_finished_and_desired_stopped_sessions_alone() {
     murder_rebooted_session(&fx, &mut stopped_cli, &stopped);
     let finished_record = patch_reboot_record(&fx.home, &finished_id, NATIVE_ID);
     patch_reboot_record(&fx.home, &stopped_id, NATIVE_ID);
-    // a finish backstop closes the lane before the next boot.
     let finish_ms = test_now_ms();
     let path = fx.home.join("sessions").join(format!("{finished_id}.json"));
     let mut stored: Value =
@@ -1037,12 +967,9 @@ fn recovery_leaves_finished_and_desired_stopped_sessions_alone() {
         serde_json::to_vec_pretty(&stored).expect("serialize"),
     )
     .expect("write finish");
-    // an explicit stop lands before the next boot.
     let agent = stopped["agent"].as_str().expect("record agent").to_string();
     write_desired_stop(&fx.home, &local_machine_id(&fx.home), &agent);
 
-    // both sessions predate the simulated boot: without the lifecycle proofs
-    // this daemon would resume both under their exact ids.
     let finished_started = finished_record["started_at_ms"].as_u64().expect("start");
     let stopped_started = stopped["started_at_ms"].as_u64().expect("start");
     let boot_ms = test_now_ms();
@@ -1058,7 +985,6 @@ fn recovery_leaves_finished_and_desired_stopped_sessions_alone() {
     let expected = pi_resume_argv(&fx.fake_pi);
     assert_not_resumed(&fx.home, &finished_id, &expected, "finished lane");
     assert_not_resumed(&fx.home, &stopped_id, &expected, "desired-stopped lane");
-    // markers preserved: the finish survives and neither lane relaunched.
     let current = find_record(&fx.home, &finished_id);
     assert_eq!(
         current["finished_at_ms"].as_u64(),
@@ -1089,8 +1015,6 @@ fn recovery_rejects_same_boot_death_but_resumes_prior_boot_loss() {
     murder_rebooted_session(&fx, &mut prior_cli, &prior);
     patch_reboot_record(&fx.home, &same_id, NATIVE_ID_SAME_BOOT);
     patch_reboot_record(&fx.home, &prior_id, NATIVE_ID);
-    // the simulated boot falls between the two deaths: the same-boot record
-    // died unobserved under a live machine, the prior-boot record in reboot.
     let boot_ms = test_now_ms() - 30_000;
     patch_record_started(&fx.home, &same_id, boot_ms + 10_000);
     patch_record_started(&fx.home, &prior_id, boot_ms - 3_600_000);
@@ -1101,7 +1025,6 @@ fn recovery_rejects_same_boot_death_but_resumes_prior_boot_loss() {
         Some(boot_ms),
     ));
     let daemon2_pid = daemon.as_ref().expect("daemon2").pid;
-    // genuine previous-boot loss resumes under its exact id with native context.
     let prior_expected = pi_resume_argv(&fx.fake_pi);
     let resumed = wait_for_resumed(
         &fx.home,
@@ -1112,7 +1035,6 @@ fn recovery_rejects_same_boot_death_but_resumes_prior_boot_loss() {
     );
     assert_eq!(resumed["id"].as_str(), Some(prior_id.as_str()));
     assert_eq!(resumed["runner"].as_str(), Some("reboot-pi"));
-    // same-boot unobserved death is never relaunched.
     let same_expected = pi_resume_argv_for(&fx.fake_pi, NATIVE_ID_SAME_BOOT);
     assert_not_resumed(&fx.home, &same_id, &same_expected, "same-boot death");
 

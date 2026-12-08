@@ -17,10 +17,8 @@ pub fn run(request: AttachRequest) -> Result<i32> {
         bail!("attach requires an interactive terminal");
     }
 
-    // Attach latency has only ever reproduced on the user's own terminal, so
-    // every phase is timed from a real attach and logged once the first screen
-    // paints. A probe run from another session measures a different machine
-    // state and has repeatedly reported a healthy number for a slow attach.
+    // attach latency only reproduces on the user's own terminal, so each phase is
+    // timed from a real attach and logged once the first screen paints.
     let started = Instant::now();
     let mut phases = AttachPhases::default();
 
@@ -64,8 +62,7 @@ pub fn run(request: AttachRequest) -> Result<i32> {
             }
         }
         let attempt = (|| -> Result<()> {
-            // One route decision per attach: cached LAN first, tailnet
-            // fallback, same resolver the REST path uses.
+            // one route decision per attach: cached LAN first, tailnet fallback.
             let base = crate::commands::federated::coordinator_base(&network)?;
             let mut websocket_url = reqwest::Url::parse(&base).context("parse coordinator URL")?;
             let websocket_scheme = match websocket_url.scheme() {
@@ -99,12 +96,9 @@ pub fn run(request: AttachRequest) -> Result<i32> {
             }
         }
     } else {
-        // A coordinator has no `network.json`, so it has no paired coordinator
-        // to relay through — but it is the machine already holding a live
-        // socket to every participant. Its own daemon routes the terminal lens
-        // over that socket, so attaching is one local hop. Without this branch
-        // the coordinator skipped straight to the cloud capability and could
-        // not attach to any participant at all while the cloud writer was down.
+        // a coordinator has no `network.json` to relay through, but already holds a
+        // live socket to every participant; its own daemon routes the terminal lens
+        // over that socket.
         let daemon = crate::commands::federated::DaemonClient::load()?;
         phases.daemon_client_ms = started.elapsed().as_millis();
         let websocket_url = daemon.websocket_url("/ws/attach")?;
@@ -125,12 +119,9 @@ pub fn run(request: AttachRequest) -> Result<i32> {
 
     let client = crate::commands::federated::DaemonClient::load()?;
     phases.daemon_client_ms = started.elapsed().as_millis();
-    // Opening the terminal capability already resolves the session, and answers
-    // an id that does not exist with `unknown_target` in about 200ms, so attach
-    // does not first fetch a session view it then throws away. That read went out
-    // as an addressed command to the owning peer and took 1.3-5.4s against a 5s
-    // deadline, so attaching to a healthy remote session failed about half the
-    // time, and the deadline it tripped also invalidated the fleet registration.
+    // opening the terminal capability already resolves the session and answers an
+    // unknown id quickly; a separate session fetch went out as an addressed
+    // command and routinely hit its deadline.
     let path = crate::commands::federated::session_path(&id, "capability/terminal");
     let capability: fleet::CapabilityOpenResponse =
         crate::commands::federated::session_lookup_context(
@@ -160,9 +151,7 @@ pub fn run(request: AttachRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// LAN, then that machine's Tailscale, when the sibling directory is present.
-/// An empty directory, the coordinator's own sessions, and a remembered 401
-/// stay on the existing relay and cost nothing.
+/// an empty directory, the coordinator's own sessions, and a remembered 401 stay on the relay.
 fn direct_owner_websocket(
     session_id: &str,
     machine: &machine::Machine,
@@ -236,8 +225,7 @@ fn terminal_websocket_url(base: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Up to two LAN urls, then up to two tailnet urls. Tunnel and public hosts
-/// stay on the relay. This machine's own addresses are not candidates.
+/// tunnel and public hosts stay on the relay; this machine's own addresses are not candidates.
 fn direct_terminal_urls(urls: &[String]) -> Vec<String> {
     let own: HashSet<String> = crate::netif::reachable_ipv4s()
         .into_iter()

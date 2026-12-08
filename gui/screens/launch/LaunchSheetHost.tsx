@@ -525,6 +525,7 @@ export function useLaunchForm({
     onLaunchContextChange: setContext,
     hasSource: !isNewChat && !!source,
     sourceSlug: !isNewChat ? (source?.slug || source?.id) : undefined,
+    child: request.mode === 'child',
     task,
     taskOptions,
     onTaskChange: setTask,

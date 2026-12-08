@@ -133,6 +133,7 @@ async function runOne(spec: RunSpec) {
   const receipt = {
     scenario: spec.label,
     ...events.find((event) => event.mainMs !== undefined),
+    ...events.find((event) => event.chatContentMs !== undefined),
     ...events.find((event) => event.idleMissedDisplayTicks !== undefined),
     ...events.find((event) => event.windowViews !== undefined),
     ...modeMetrics,

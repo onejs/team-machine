@@ -1,24 +1,6 @@
-//! `tm daemon tunnel` provides Cloudflare Tunnel integration for phone access.
-//!
-//! Exposes the local daemon (`127.0.0.1:7777`) on a public Cloudflare URL,
-//! gated by a PIN. A tiny TCP proxy validates the PIN (`X-Team-Machine-Pin` header,
-//! `agentbus_pin` query param, an `Authorization: Bearer` bearer, or Zero's
-//! auth-bearing WebSocket subprotocol) on
-//! **every** request — not just the first on a connection, so HTTP keep-alive
-//! can't smuggle a request past the check — and injects the daemon's own bearer
-//! token so the phone only ever needs the PIN.
-//! Normal requests are forwarded with `Connection: close` and their response
-//! streamed back; a WebSocket upgrade switches to a transparent bidirectional
-//! relay for the session.
-//!
-//! ## Lifecycle (one path)
-//!
-//! The proxy + cloudflared run inside a single long-lived **supervisor**
-//! process (`tm daemon tunnel run`, hidden). Both `tunnel start` and the
-//! daemon's auto-start spawn that supervisor *detached* (its own session), so
-//! it outlives the launching command and survives daemon restarts. The
-//! supervisor owns cloudflared, restarts it with backoff if it dies, and tears
-//! everything down on SIGTERM/SIGINT.
+//! `tm daemon tunnel`: Cloudflare Tunnel access for phones. A tiny TCP proxy gates the local daemon (`127.0.0.1:7777`) behind a PIN (`X-Team-Machine-Pin` header, `agentbus_pin` query param, an `Authorization: Bearer`, or Zero's WebSocket subprotocol), checked on every request so keep-alive cannot smuggle one past it, and injects the daemon's own bearer so the phone only needs the PIN. Normal requests are forwarded with `Connection: close`; a WebSocket upgrade becomes a transparent relay.
+//! ## Lifecycle
+//! the proxy and cloudflared run inside one long-lived detached supervisor (`tm daemon tunnel run`, hidden), spawned by `tunnel start` and the daemon's auto-start so it outlives the launcher and daemon restarts. it restarts cloudflared with backoff and tears down on SIGTERM/SIGINT.
 //!
 //! ## Files
 //!
@@ -45,63 +27,35 @@ use base64::Engine as _;
 use crate::config::{Config, TunnelConfig};
 use crate::crypto::constant_time_eq;
 
-/// The local daemon's TCP address. The auth proxy forwards approved requests
-/// here.
 const DAEMON_ADDR: &str = "127.0.0.1:7777";
-/// The encrypted capability sidecar. Capability-bearing requests bypass the
-/// PIN proxy path and are authorized cryptographically by this listener.
+/// the encrypted capability sidecar: capability-bearing requests bypass the PIN proxy path and are authorized cryptographically by this listener.
 pub(crate) const CAPABILITY_SIDECAR_PORT: u16 = 5_853;
-/// How long we wait for cloudflared's first URL line before giving up on it.
 const CLOUDFLARED_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Header cap for the proxy — we only need request headers before deciding.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// match the encrypted carrier's request limit (`CAPABILITY_MAX_BODY_BYTES` in
-/// gui/features/tm/cloud/capabilityCarrier.ts) so unauthenticated tunnel peers
-/// cannot make the proxy buffer or relay an arbitrarily large body, while a
-/// 10 MiB attachment upload, encrypted, still fits.
+/// matches the encrypted carrier's request limit (`CAPABILITY_MAX_BODY_BYTES` in gui/features/tm/cloud/capabilityCarrier.ts) so unauthenticated peers cannot make the proxy buffer an arbitrarily large body, while a 10 MiB encrypted attachment still fits.
 const MAX_REQUEST_BODY_BYTES: usize = 12 * 1024 * 1024;
-/// bound accepted proxy connections before any per-connection thread or
-/// upstream sidecar socket is created.
+/// bounds accepted connections before any per-connection thread or sidecar socket exists.
 const MAX_PROXY_CONNECTIONS: usize = 128;
-/// absolute budget for receiving a request's headers from an unauthenticated
-/// public peer.
+/// absolute budget for receiving headers from an unauthenticated public peer.
 const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(15);
-/// absolute budget for one non-websocket request and response.
 const PROXY_HTTP_DEADLINE: Duration = Duration::from_secs(60);
-/// how long the carrier's own loopback port gets to accept a connection before
-/// we call it dead. it is this host answering itself, so a working carrier
-/// connects in microseconds and a dead one refuses immediately.
+/// this host answering itself: a working carrier connects in microseconds and a dead one refuses at once.
 const CARRIER_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-/// Minimum/maximum PIN length. 6 alphanumeric chars (62^6 ≈ 5.7e10) plus the
-/// per-failure delay below makes online brute force infeasible.
+/// 6 alphanumeric chars (62^6 ≈ 5.7e10) plus the failure delay makes online brute force infeasible.
 const PIN_MIN: usize = 6;
 const PIN_MAX: usize = 128;
-/// Fixed delay applied to every failed PIN attempt — the primary online
-/// brute-force brake (caps guesses to a few per second per connection).
+/// fixed delay on every failed attempt, the primary online brute-force brake.
 const FAILURE_DELAY: Duration = Duration::from_millis(300);
-/// Consecutive failures (per client IP) before that client is locked out.
+/// consecutive failures per client IP before lockout.
 const LOCKOUT_THRESHOLD: u32 = 5;
-/// How long `status` waits on the public URL before calling the edge dead.
 const EDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-/// How often the supervisor asks the edge whether the tunnel is really serving.
 const EDGE_HEALTH_INTERVAL: Duration = Duration::from_secs(60);
-/// Grace after a spawn before an unanswered probe counts. cloudflared has to
-/// register with the edge and, for a named tunnel, wait for DNS — probing
-/// inside that window would restart a tunnel that was merely still coming up.
+/// grace after a spawn before an unanswered probe counts: cloudflared must register with the edge (and wait for DNS for a named tunnel), and probing inside that window would restart a tunnel still coming up.
 const EDGE_HEALTH_GRACE: Duration = Duration::from_secs(120);
-/// Consecutive unanswered probes before the supervisor restarts cloudflared.
-/// Three at the interval above means ~3 minutes of the edge not reaching us at
-/// all, which no transient blip survives.
+/// unanswered probes before the supervisor restarts cloudflared; three at the interval above is ~3 minutes of the edge not reaching us, which no transient blip survives.
 const EDGE_HEALTH_FAILURES: u32 = 3;
-/// How often the supervisor checks whether cloudflared exited. Kept far below
-/// the edge interval on purpose: the fast-exit backoff below classifies an exit
-/// by how soon it happened, so noticing one a minute late would erase the
-/// crash-loop brake entirely.
+/// kept far below the edge interval because the fast-exit backoff classifies an exit by how soon it happened, so noticing one late would erase the crash-loop brake.
 const CHILD_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-// ---------------------------------------------------------------------------
-// Public request types — consumed by cli.rs and daemon.rs
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum TunnelRequest {
@@ -115,14 +69,9 @@ pub enum TunnelRequest {
         follow: bool,
         lines: u64,
     },
-    /// Hidden: become the long-lived supervisor (proxy + cloudflared).
     Run,
-    /// Hidden: become the direct carrier, the LAN/tailnet auth proxy on its
-    /// fixed port. Runs with or without cloudflared installed.
     Carrier,
-    /// Hidden: run a standalone PIN auth proxy on a fixed port. Used to give a
-    /// second (named) tunnel its own auth proxy, independent of the quick
-    /// tunnel's supervisor.
+    /// hidden: run a standalone PIN auth proxy on a fixed port, giving a second (named) tunnel its own proxy independent of the quick tunnel's supervisor.
     Proxy {
         port: u16,
         target: std::net::SocketAddr,
@@ -137,8 +86,6 @@ pub enum TunnelSetup {
     },
     Cloudflare {
         cf_type: Option<String>,
-        domain: Option<String>,
-        account: Option<String>,
         tunnel_name: Option<String>,
         hostname: Option<String>,
         tunnel_id: Option<String>,
@@ -147,8 +94,6 @@ pub enum TunnelSetup {
     AutoStart {
         value: String,
     },
-    /// Set (or clear, with `None`) the stable public HTTPS endpoint that
-    /// `tm app connect` advertises.
     PublicUrl {
         url: Option<String>,
     },
@@ -172,22 +117,13 @@ pub fn run(request: TunnelRequest) -> Result<i32> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tunnel info file
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TunnelInfo {
     url: String,
     auth_port: u16,
-    /// The supervisor process (`tunnel run`). Killing this tears the tunnel
-    /// down cleanly; it is what `stop` targets.
+    /// the supervisor process (`tunnel run`); `stop` targets it.
     supervisor_pid: u32,
-    /// The supervisor's process start time, so a recycled pid is not taken for
-    /// it. After a reboot primary-128's record named pid 1035, which a system
-    /// extension had inherited: `ensure_running` saw it "live", never started
-    /// cloudflared, and phones lost the tunnel until the record was cleared.
-    /// Records written before this field have none and fall back to the pid.
+    /// the supervisor's process start time, so a recycled pid is not taken for it (after a reboot a recorded pid had been inherited by a system extension, which `ensure_running` saw as live and never restarted cloudflared). older records have none and fall back to the pid.
     #[serde(default)]
     supervisor_started_ms: Option<u64>,
     cloudflared_pid: u32,
@@ -199,12 +135,10 @@ pub(crate) struct TunnelInfo {
 }
 
 impl TunnelInfo {
-    /// Whether the recorded supervisor is still the process that wrote this.
     fn supervisor_is_live(&self) -> bool {
         same_process(self.supervisor_pid, self.supervisor_started_ms)
     }
 
-    /// Whether the recorded cloudflared is still the child the supervisor spawned.
     fn cloudflared_is_live(&self) -> bool {
         same_process(self.cloudflared_pid, self.cloudflared_started_ms)
     }
@@ -230,25 +164,7 @@ fn read_tunnel_info() -> Result<Option<TunnelInfo>> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Direct carrier: the LAN/tailnet auth proxy, independent of Cloudflare
-// ---------------------------------------------------------------------------
-
-/// State for the direct carrier: the auth proxy bound on every interface that
-/// serves the LAN/tailnet route.
-///
-/// This used to be a side effect of the Cloudflare supervisor: the proxy was
-/// bound inside `run_supervisor` and its port was published only through
-/// `tunnel.info`, which is written after cloudflared yields a URL. So a machine
-/// with no cloudflared, or with the tunnel merely stopped, advertised **zero**
-/// tailnet route candidates and every direct fleet read against it failed with
-/// "no authenticated fleet route available", regardless of a perfectly healthy
-/// tailnet link. Measured across the fleet on 2026-08-04: stopping alpha-24's
-/// tunnel reproduced the failure exactly, and starting alpha-32's fixed it.
-///
-/// Reachability over the tailnet has nothing to do with Cloudflare, so the
-/// carrier now owns its own lifetime and its own file, and the Cloudflare
-/// supervisor consumes it rather than creating one.
+/// state for the direct carrier: the auth proxy bound on every interface for the LAN/tailnet route. it owns its own lifetime and file, independent of Cloudflare, because it used to be a side effect of the supervisor and its port was published only through `tunnel.info`, written after cloudflared yields a URL: a machine with no cloudflared or a stopped tunnel advertised no tailnet route and every direct fleet read failed with "no authenticated fleet route available". the supervisor now consumes it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DirectCarrierInfo {
     port: u16,
@@ -284,18 +200,7 @@ fn write_direct_carrier_info(info: &DirectCarrierInfo) -> Result<()> {
     Ok(())
 }
 
-/// Whether the carrier's recorded port is actually being served.
-///
-/// A recorded pid is not evidence. Pids are recycled, and `pid_is_live` cannot
-/// tell the carrier apart from whatever unrelated process inherited its number.
-/// alpha-32 spent four days advertising a dead carrier for exactly that reason:
-/// the recorded supervisor pid had been reused by a system launch agent, so
-/// `ensure_direct_carrier` kept concluding one was already running and never
-/// restarted it, `direct_proxy_port` kept handing phones a port nothing
-/// listened on, and a daemon restart did not clear it because the stale record
-/// survived. This is the same rule session liveness already uses: the socket
-/// answering is the source of truth, because a port that answers is the whole
-/// of what callers need.
+/// whether the carrier's recorded port is actually served. a recorded pid is not evidence: pids are recycled and `pid_is_live` cannot tell the carrier from an unrelated process that inherited its number (a reused pid once made `ensure_direct_carrier` keep a dead carrier for days). the answering socket is the source of truth, as in session liveness.
 fn carrier_port_answers(port: u16) -> bool {
     if port == 0 {
         return false;
@@ -304,7 +209,6 @@ fn carrier_port_answers(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, CARRIER_PROBE_TIMEOUT).is_ok()
 }
 
-/// The carrier's record when its port is still being served, else `None`.
 fn running_direct_carrier() -> Option<DirectCarrierInfo> {
     read_direct_carrier_info()
         .ok()
@@ -312,14 +216,12 @@ fn running_direct_carrier() -> Option<DirectCarrierInfo> {
         .filter(|info| carrier_port_answers(info.port))
 }
 
-/// The port the LAN/tailnet route is served on, or `None` when no carrier is
-/// live. `serve.rs` builds every tailnet route candidate from this.
+/// `serve.rs` builds every tailnet route candidate from this; `None` when no carrier is live.
 pub(crate) fn direct_proxy_port() -> Result<Option<u16>> {
     Ok(running_direct_carrier().map(|info| info.port))
 }
 
-/// Start or refresh the direct carrier. It has its own lifetime, so a daemon
-/// restart alone does not replace its HTTP reader.
+/// the carrier has its own lifetime, so a daemon restart alone does not replace its HTTP reader.
 pub fn ensure_direct_carrier() -> Result<bool> {
     if let Some(info) = running_direct_carrier() {
         if info.header_revision == DIRECT_CARRIER_HEADER_REVISION {
@@ -337,8 +239,7 @@ pub fn ensure_direct_carrier() -> Result<bool> {
     Ok(true)
 }
 
-/// Bind the auth proxy on its fixed port and park. The daemon respawns this if
-/// it dies; it holds no child process of its own.
+/// the daemon respawns this if it dies; it holds no child process.
 fn run_direct_carrier() -> Result<i32> {
     let config = Config::load().context("load config")?;
     let (pin, port) = if let Some(ref cfg) = config.tunnel {
@@ -361,20 +262,12 @@ fn run_direct_carrier() -> Result<i32> {
             existing.supervisor_pid
         );
     }
-    // The PIN is shared, not cloned: `setup pin` only persists config, so a
-    // carrier started before the change would otherwise gate on the old PIN
-    // until it is restarted. The watcher below swaps in the newly configured
-    // PIN within seconds, with no restart, no per-request disk read, and no
-    // change to the bound port, throttle, or supervision.
+    // the PIN is shared, not cloned: `setup pin` only persists config, so a carrier started earlier would gate on the old PIN. the watcher below swaps in the new PIN within seconds with no restart.
     let pin: SharedPin = Arc::new(RwLock::new(pin));
     let throttle: Throttle = Arc::new(Mutex::new(HashMap::new()));
     let bound = match start_auth_proxy(&pin, DAEMON_ADDR, port, throttle.clone()) {
         Ok(bound) => bound,
-        // a predecessor carrier can outlive its record (ovh-dedicated-1 kept
-        // one from before the record existed), holding the port with a stale
-        // PIN while every respawn died on "address in use". replace only a
-        // listener proven to be a `tm daemon tunnel carrier`; anything else
-        // keeps failing loudly.
+        // a predecessor can outlive its record and hold the port with a stale PIN while every respawn dies on "address in use"; replace only a listener proven to be a `tm daemon tunnel carrier`, anything else keeps failing loudly.
         Err(error) if bind_in_use(&error) && evict_carrier_predecessor(port, None) => {
             start_auth_proxy(&pin, DAEMON_ADDR, port, throttle)?
         }
@@ -393,11 +286,9 @@ fn run_direct_carrier() -> Result<i32> {
     }
 }
 
-/// A carrier younger than this may still be writing its record, so it is never
-/// treated as a stale predecessor.
+/// a younger carrier may still be writing its record, so it is never treated as a stale predecessor.
 const CARRIER_PREDECESSOR_MIN_AGE: Duration = Duration::from_secs(60);
 
-/// Replace a known incompatible carrier or an unrecorded predecessor.
 fn evict_carrier_predecessor(port: u16, expected: Option<&DirectCarrierInfo>) -> bool {
     if running_direct_carrier().as_ref() != expected {
         return false;
@@ -465,7 +356,6 @@ fn is_carrier_process(pid: u32, min_age: Duration) -> bool {
         && args.ends_with(&["daemon", "tunnel", "carrier"])
 }
 
-/// `ps` elapsed time: `[[dd-]hh:]mm:ss`.
 fn parse_etime(text: &str) -> Option<Duration> {
     let (days, rest) = match text.split_once('-') {
         Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
@@ -519,14 +409,10 @@ fn bind_in_use(error: &anyhow::Error) -> bool {
         .any(|cause| cause.kind() == io::ErrorKind::AddrInUse)
 }
 
-/// How often the direct carrier re-reads the configured tunnel PIN. One small
-/// config load per interval in a background thread — never on the request path.
+/// one small config load per interval in a background thread, never on the request path.
 const CARRIER_PIN_POLL: Duration = Duration::from_secs(5);
 
-/// Watch the configured tunnel PIN and swap it into the live carrier when
-/// `setup pin` changes it. Only a configured, valid PIN ever replaces the
-/// current one, so the old PIN stops working the moment the new one applies;
-/// a missing or invalid config keeps the carrier on its current PIN.
+/// swap in a changed `setup pin` PIN so the old one stops working at once; a missing or invalid config keeps the current PIN.
 fn spawn_pin_watcher(pin: SharedPin) {
     thread::spawn(move || {
         loop {
@@ -546,8 +432,7 @@ fn spawn_pin_watcher(pin: SharedPin) {
     });
 }
 
-/// The currently configured tunnel PIN, or `None` when no tunnel (or no PIN)
-/// is configured. An invalid PIN is an error, never a value to serve.
+/// an invalid PIN is an error, never a value to serve.
 fn configured_pin() -> Result<Option<String>> {
     let config = Config::load().context("load config")?;
     let Some(cfg) = config.tunnel else {
@@ -560,9 +445,7 @@ fn configured_pin() -> Result<Option<String>> {
     Ok(Some(cfg.pin))
 }
 
-/// The carrier's port, starting one and waiting for it if necessary. The
-/// Cloudflare supervisor points cloudflared at this rather than binding a
-/// second proxy, so there is exactly one auth surface on the machine.
+/// the Cloudflare supervisor points cloudflared here rather than binding a second proxy, so the machine has one auth surface.
 fn direct_carrier_port_blocking() -> Result<u16> {
     if let Some(info) = running_direct_carrier() {
         return Ok(info.port);
@@ -595,7 +478,6 @@ fn remove_tunnel_info() {
     }
 }
 
-/// `tunnel.info` for a tunnel whose supervisor is still alive, else `None`.
 fn running_info() -> Option<TunnelInfo> {
     match read_tunnel_info().ok().flatten() {
         Some(info) if info.active && info.supervisor_is_live() => Some(info),
@@ -603,8 +485,7 @@ fn running_info() -> Option<TunnelInfo> {
     }
 }
 
-/// Whether a PID is alive. Close enough for tunnel supervision (a zombie
-/// supervisor still means "we already launched one", and `stop` reaps it).
+/// close enough for supervision: a zombie supervisor still means one was launched, and `stop` reaps it.
 fn pid_is_live(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
 }
@@ -620,10 +501,6 @@ fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("team-machine"))
 }
 
-// ---------------------------------------------------------------------------
-// Validation helpers (shared by start / setup / supervisor)
-// ---------------------------------------------------------------------------
-
 fn validate_pin(pin: &str) -> Result<()> {
     if pin.len() < PIN_MIN || pin.len() > PIN_MAX {
         bail!("PIN must be {PIN_MIN}-{PIN_MAX} characters");
@@ -634,9 +511,7 @@ fn validate_pin(pin: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a stable public endpoint for the QR. It must be a bare HTTPS origin:
-/// the phone appends its own paths and carries the PIN separately, so a path,
-/// query, or credentials here would silently produce an unusable pairing.
+/// a bare HTTPS origin only: the phone appends its own paths and carries the PIN separately, so a path, query or credentials would produce an unusable pairing.
 fn normalize_public_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let url =
@@ -662,7 +537,6 @@ fn normalize_public_url(raw: &str) -> Result<String> {
     Ok(url.origin().ascii_serialization())
 }
 
-/// Resolve + validate the configured PIN.
 fn resolve_pin(cfg: &TunnelConfig) -> Result<String> {
     if cfg.pin.is_empty() {
         bail!("no PIN set. Run `tm daemon tunnel setup pin <PIN>` first");
@@ -671,7 +545,6 @@ fn resolve_pin(cfg: &TunnelConfig) -> Result<String> {
     Ok(cfg.pin.clone())
 }
 
-/// "quick" (default) or "named".
 fn cf_type_of(cfg: &TunnelConfig) -> &'static str {
     match cfg.cloudflare.cf_type.as_str() {
         "named" => "named",
@@ -690,20 +563,12 @@ fn validate_cloudflared() -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Spawning the detached supervisor
-// ---------------------------------------------------------------------------
-
-/// Spawn `tm daemon tunnel run` as a detached process (own session, all
-/// stdio → tunnel.log) and return its pid. Used by both the CLI `start` and the
-/// daemon auto-start — the single way a tunnel is launched.
+/// detached (own session, stdio to tunnel.log); the single way a tunnel is launched, for CLI `start` and daemon auto-start.
 fn spawn_detached_runner() -> Result<u32> {
     spawn_detached(&["daemon", "tunnel", "run"], "tunnel supervisor")
 }
 
-/// Spawn one of this binary's long-lived tunnel processes detached, logging to
-/// the shared tunnel log. Shared by the Cloudflare supervisor and the direct
-/// carrier so both get the same session/reaping treatment.
+/// shared by the Cloudflare supervisor and the direct carrier so both get the same session/reaping treatment.
 fn spawn_detached(args: &[&str], label: &str) -> Result<u32> {
     let log_path = crate::paths::tunnel_log_path()?;
     if let Some(parent) = log_path.parent() {
@@ -726,15 +591,12 @@ fn spawn_detached(args: &[&str], label: &str) -> Result<u32> {
 
     let child = cmd.spawn().with_context(|| format!("spawn {label}"))?;
     let pid = child.id();
-    // the daemon auto-starts this supervisor and never exits, so a dropped
-    // handle would leave the supervisor a zombie under `tm serve` the
-    // moment it restarts or stops. reap it in the background.
+    // the daemon never exits, so a dropped handle would leave a zombie under `tm serve` after it restarts; reap in the background.
     crate::reaper::reap_detached(child);
     Ok(pid)
 }
 
-// the daemon and tunnel have independent lifetimes. do not let a detached
-// tunnel keep its launcher's listener or any other non-stdio descriptor alive.
+// the daemon and tunnel have independent lifetimes: a detached tunnel must not keep its launcher's listener or any non-stdio descriptor alive.
 fn detach_tunnel_command(cmd: &mut Command) -> Result<()> {
     crate::process_env::isolate_descriptors(cmd)?;
     unsafe {
@@ -748,9 +610,7 @@ fn detach_tunnel_command(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Start the tunnel if it is not already running. Returns `true` if it spawned
-/// a supervisor, `false` if one was already live. Called from `serve.rs`
-/// auto-start; errors are surfaced to the caller for logging.
+/// `true` if it spawned a supervisor, `false` if one was live; errors go to the caller for logging.
 pub fn ensure_running() -> Result<bool> {
     if running_info().is_some() {
         return Ok(false);
@@ -769,17 +629,13 @@ pub fn ensure_running() -> Result<bool> {
     Ok(true)
 }
 
-// ---------------------------------------------------------------------------
-// start (CLI) — spawn the supervisor, wait for a URL, print instructions
-// ---------------------------------------------------------------------------
-
 fn start() -> Result<i32> {
     let config = Config::load().context("load config")?;
     let cfg = config.tunnel.as_ref().ok_or_else(|| {
         anyhow!("tunnel is not configured. Run `tm daemon tunnel setup pin <PIN>` first.")
     })?;
 
-    // preflight so the user sees errors synchronously rather than only in logs.
+    // preflight so errors show synchronously rather than only in logs.
     let pin = resolve_pin(cfg)?;
     validate_cloudflared()?;
 
@@ -793,7 +649,6 @@ fn start() -> Result<i32> {
     spawn_detached_runner()?;
     eprintln!("starting tunnel…");
 
-    // poll tunnel.info until the supervisor publishes a resolved URL.
     let deadline = Instant::now() + CLOUDFLARED_STARTUP_TIMEOUT + Duration::from_secs(5);
     let info = loop {
         if let Some(info) = read_tunnel_info()? {
@@ -819,9 +674,7 @@ fn start() -> Result<i32> {
     Ok(0)
 }
 
-/// The public-facing URL a phone uses to reach the daemon through the tunnel.
-/// Named tunnels resolve to their stable configured hostname; quick tunnels to
-/// the live `*.trycloudflare.com` URL the supervisor captured.
+/// named tunnels resolve to their configured hostname; quick tunnels to the live `*.trycloudflare.com` URL the supervisor captured.
 fn public_url(info: &TunnelInfo, cfg: &TunnelConfig) -> String {
     if info.cf_type == "named" {
         cfg.cloudflare
@@ -834,9 +687,7 @@ fn public_url(info: &TunnelInfo, cfg: &TunnelConfig) -> String {
     }
 }
 
-/// Whether the public tunnel origin actually answers from the internet side.
-///
-/// A supervised `cloudflared` staying ALIVE says nothing about the tunnel
+/// shared client for edge probes.
 fn edge_probe_client() -> Option<&'static reqwest::blocking::Client> {
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -847,13 +698,7 @@ fn edge_probe_client() -> Option<&'static reqwest::blocking::Client> {
     CLIENT.get()
 }
 
-/// working. This machine ran one for eight days whose control stream failed
-/// every sixty seconds and whose hostname had stopped resolving entirely, while
-/// its supervisor pid stayed healthy and `tunnel.info` still read
-/// `"active": true` — so every reachability answer derived from that file was
-/// confidently wrong. Any HTTP status here proves the edge reached us, including
-/// the 403 an unauthenticated probe should get; only a transport failure means
-/// the tunnel is down.
+/// whether the public tunnel origin answers from the internet side. a live supervised `cloudflared` proves nothing: one ran eight days with a failing control stream and an unresolvable hostname while `tunnel.info` read active. any HTTP status, including the 403 an unauthenticated probe gets, proves the edge reached us; only a transport failure means down.
 pub(crate) fn tunnel_answers(url: &str) -> bool {
     let Some(client) = edge_probe_client() else {
         return false;
@@ -861,29 +706,20 @@ pub(crate) fn tunnel_answers(url: &str) -> bool {
     client.get(format!("{url}/health")).send().is_ok()
 }
 
-/// The live public endpoint `(url, pin)` if a tunnel is currently running and a
-/// PIN is set, else `None`. `tm app connect` embeds this in the QR so a phone
-/// away from home reaches the daemon through the tunnel with one scan.
+/// `tm app connect` embeds this in the QR so a phone away from home reaches the daemon with one scan.
 pub fn public_endpoint() -> Option<(String, String)> {
     let cfg = Config::load().ok()?.tunnel?;
     if cfg.pin.is_empty() {
         return None;
     }
-    // This machine's own running tunnel wins. `public_url` used to outrank it
-    // unconditionally, and a stale value is not a harmless one: alpha-32 carried
-    // `https://tunnel-epsilon.example.invalid`, which is primary-128's hostname, so every
-    // pairing with alpha-32 handed the phone a DIFFERENT machine's URL behind a
-    // different machine's PIN gate. Live truth beats remembered config.
+    // this machine's own running tunnel wins: a stale configured `public_url` once handed the phone a different machine's URL behind a different machine's PIN gate. live truth beats remembered config.
     if let Some(info) = running_info() {
         let url = public_url(&info, &cfg);
         if !url.is_empty() {
             return Some((url, cfg.pin));
         }
     }
-    // The configured endpoint still covers the case it was added for: a tunnel
-    // managed outside Team Machine (under launchd, say) publishes no
-    // `tunnel.info` at all, and without this the QR would carry only LAN and
-    // tailnet candidates and be useless away from home.
+    // the configured endpoint covers a tunnel managed outside Team Machine (launchd, say), which publishes no `tunnel.info` and would leave the QR with only LAN and tailnet candidates.
     let configured = cfg.public_url.as_deref()?.trim().trim_end_matches('/');
     if configured.is_empty() {
         return None;
@@ -903,16 +739,11 @@ fn print_start_banner(info: &TunnelInfo, pin: &str, cfg: &TunnelConfig) {
     println!("Stop it with `tm daemon tunnel stop`.");
 }
 
-// ---------------------------------------------------------------------------
-// stop
-// ---------------------------------------------------------------------------
-
 fn stop() -> Result<i32> {
     let info =
         read_tunnel_info()?.ok_or_else(|| anyhow!("tunnel is not running (no tunnel.info)"))?;
 
     if info.supervisor_is_live() {
-        // the supervisor reaps cloudflared and removes tunnel.info on SIGTERM.
         eprintln!("stopping tunnel supervisor (pid {})…", info.supervisor_pid);
         unsafe {
             libc::kill(info.supervisor_pid as i32, libc::SIGTERM);
@@ -929,7 +760,6 @@ fn stop() -> Result<i32> {
             }
         }
     } else if info.cloudflared_is_live() {
-        // supervisor already gone but left cloudflared orphaned — clean it up.
         eprintln!("supervisor gone; killing orphaned cloudflared…");
         unsafe {
             libc::kill(info.cloudflared_pid as i32, libc::SIGTERM);
@@ -940,10 +770,6 @@ fn stop() -> Result<i32> {
     println!("tunnel stopped");
     Ok(0)
 }
-
-// ---------------------------------------------------------------------------
-// status
-// ---------------------------------------------------------------------------
 
 fn status(json: bool) -> Result<i32> {
     let failed = crate::supervisor::failure_path(&crate::paths::state_dir()?, "tunnel");
@@ -970,9 +796,12 @@ fn status(json: bool) -> Result<i32> {
 
     let supervisor_alive = info.supervisor_is_live();
     let cloudflared_alive = info.cloudflared_is_live();
-    // Live PIDs are necessary but nowhere near sufficient — ask the edge.
+    // live PIDs are necessary but not sufficient: ask the edge.
     let serving = if supervisor_alive && cloudflared_alive {
-        probe_public(&info)
+        Config::load()
+            .ok()
+            .and_then(|config| config.tunnel)
+            .and_then(|cfg| probe_public(&info, &cfg))
     } else {
         None
     };
@@ -1015,9 +844,7 @@ fn status(json: bool) -> Result<i32> {
         if !active {
             println!();
             match serving {
-                // A quick tunnel that Cloudflare has reclaimed looks exactly
-                // like this: both PIDs up, nothing served. Restarting mints a
-                // new URL, so the phone has to be re-paired.
+                // a quick tunnel Cloudflare has reclaimed looks like this: both PIDs up, nothing served. restarting mints a new URL, so the phone must be re-paired.
                 None => println!(
                     "the tunnel is down. Run `tm daemon tunnel start` to restart \
                      (a quick tunnel gets a NEW url — re-pair the phone with it)."
@@ -1036,21 +863,10 @@ fn alive_str(alive: bool) -> &'static str {
     if alive { "running" } else { "not running" }
 }
 
-/// HTTP status from a real request to the public URL, or `None` if the edge
-/// never answered (or we have no PIN to authenticate with).
-///
-/// Two live PIDs prove nothing. When a quick tunnel expires, cloudflared stays
-/// up retrying its control stream forever and serves nothing — `status` called
-/// that "Active: yes" for 10 days while the phone app was dead. Only a real
-/// round trip through the edge distinguishes the two.
-///
-/// The probe carries the PIN on purpose: an unauthenticated probe would count
-/// as a failed attempt and, since a phone on home wifi shares this machine's
-/// public IP, repeated `status` calls could lock the phone out. Authenticating
-/// clears the throttle entry instead.
-fn probe_public(info: &TunnelInfo) -> Option<u16> {
-    let cfg = Config::load().ok()?.tunnel?;
-    let url = public_url(info, &cfg);
+/// HTTP status from a real request to the public URL, or `None` if the edge never answered or there is no PIN. the caller's config is passed in: a long-lived supervisor must never re-read config files a later layout move can strand. two live PIDs prove nothing: an expired quick tunnel leaves cloudflared retrying its control stream and serving nothing.
+/// the probe carries the PIN on purpose: an unauthenticated one counts as a failed attempt, and a phone on home wifi shares this machine's public IP, so repeated `status` could lock it out; authenticating clears the throttle entry.
+fn probe_public(info: &TunnelInfo, cfg: &TunnelConfig) -> Option<u16> {
+    let url = public_url(info, cfg);
     if url.is_empty() || cfg.pin.is_empty() {
         return None;
     }
@@ -1063,37 +879,16 @@ fn probe_public(info: &TunnelInfo) -> Option<u16> {
     Some(resp.status().as_u16())
 }
 
-/// Whether a status came from Cloudflare failing to reach any origin, rather
-/// than from us.
-///
-/// The distinction decides whether restarting cloudflared can possibly help.
-/// 530 (Cloudflare error 1033) is the edge saying this hostname has no
-/// connected origin — it is produced INSTEAD of reaching us, and it is the
-/// permanent signature of a dead NAMED tunnel: the hostname never expires, so
-/// unlike the quick tunnel there is no DNS failure to notice. Measured on
-/// alpha-32 while its named tunnel was down: `GET https://tunnel-charlie.example.invalid/…`
-/// answered 530. The 520-527 family is the same class (the edge could not get
-/// a valid response from an origin) and nothing in our stack can emit those
-/// codes, so counting them cannot cause a false restart.
-///
-/// 502 and 504 are deliberately NOT here. Our own auth proxy returns 502 when
-/// it cannot connect to the local daemon (see the RESP_502 write below), so a
-/// 502 proves cloudflared is registered and the edge routed to us — the daemon
-/// is what is down, and respawning cloudflared fixes nothing while churning a
-/// working tunnel. 504 is the same story with a slow daemon instead of an
-/// absent one. Likewise 403: that is our PIN gate answering, which is proof the
-/// whole path works.
+/// whether a status came from Cloudflare failing to reach any origin rather than from us, which decides whether restarting cloudflared can help. 530 (error 1033) means no connected origin and is the permanent signature of a dead named tunnel, whose hostname never expires so no DNS failure appears. the 520-527 family is the same class and nothing in our stack emits those codes.
+/// 502 and 504 are not here: our own proxy returns them when the local daemon is unreachable or slow (see RESP_502), which proves cloudflared is registered and the daemon is down, and respawning would only churn a working tunnel. likewise 403 is our PIN gate answering.
 fn edge_origin_failure(code: u16) -> bool {
     matches!(code, 520..=527 | 530)
 }
 
-/// How the tunnel is really doing, for humans.
 fn serving_str(code: Option<u16>) -> String {
     match code {
         Some(200) => "yes (HTTP 200 through the public URL)".to_string(),
-        // Spelled out because this line was the one true signal nobody acted on
-        // for 12 days, and "degraded" badly undersells it: 530 means no origin
-        // is connected at all, which is total outage, not a partial one.
+        // 530 means no origin is connected at all: total outage, so "degraded" would undersell it.
         Some(c) if edge_origin_failure(c) => format!(
             "no (edge answered HTTP {c} — cloudflared is not connected, so nothing reaches this machine)"
         ),
@@ -1103,10 +898,6 @@ fn serving_str(code: Option<u16>) -> String {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// setup — persists config changes to ~/.team-machine/config/config.yaml
-// ---------------------------------------------------------------------------
 
 fn setup(cmd: TunnelSetup) -> Result<i32> {
     match cmd {
@@ -1119,16 +910,12 @@ fn setup(cmd: TunnelSetup) -> Result<i32> {
         }
         TunnelSetup::Cloudflare {
             cf_type,
-            domain,
-            account,
             tunnel_name,
             hostname,
             tunnel_id,
             credentials_file,
         } => {
-            let wants_named = domain.is_some()
-                || account.is_some()
-                || tunnel_name.is_some()
+            let wants_named = tunnel_name.is_some()
                 || hostname.is_some()
                 || tunnel_id.is_some()
                 || credentials_file.is_some();
@@ -1147,7 +934,7 @@ fn setup(cmd: TunnelSetup) -> Result<i32> {
             if cf_type == "quick" {
                 if wants_named {
                     bail!(
-                        "quick tunnels do not take --domain, --account, --tunnel-name, --hostname, --tunnel-id, or --credentials-file"
+                        "quick tunnels do not take --tunnel-name, --hostname, --tunnel-id, or --credentials-file"
                     );
                 }
                 tunnel.cloudflare = crate::config::CloudflareConfig::default();
@@ -1156,81 +943,44 @@ fn setup(cmd: TunnelSetup) -> Result<i32> {
                 return Ok(0);
             }
 
-            // Adopt a tunnel that already exists on Cloudflare rather than
-            // creating a second one. Provisioning needs an API token, which a
-            // machine that was set up once and then re-imaged no longer has —
-            // and without this branch the only way back to a stable hostname
-            // was to mint a duplicate tunnel for a DNS record that already
-            // points at the old one. The credentials file is the whole
-            // authority for running a tunnel by UUID; no token, cert.pem, or
-            // API call is involved.
-            if let Some(tunnel_id) = tunnel_id {
-                let hostname =
-                    hostname.ok_or_else(|| anyhow!("--tunnel-id also requires --hostname"))?;
-                let credentials = match credentials_file {
-                    Some(path) => PathBuf::from(path),
-                    None => crate::commands::cf_provision::default_credentials_path(&tunnel_id)?,
-                };
-                // Fail here rather than at the first supervisor spawn: a bad
-                // credentials path only shows up as cloudflared exiting in a
-                // restart loop, minutes later, in a log nobody is watching.
-                let raw = std::fs::read_to_string(&credentials)
-                    .with_context(|| format!("read credentials file {}", credentials.display()))?;
-                let parsed: serde_json::Value = serde_json::from_str(&raw)
-                    .with_context(|| format!("parse {}", credentials.display()))?;
-                match parsed.get("TunnelID").and_then(|v| v.as_str()) {
-                    Some(id) if id == tunnel_id => {}
-                    Some(id) => bail!(
-                        "{} holds credentials for tunnel {id}, not {tunnel_id}",
-                        credentials.display()
-                    ),
-                    None => bail!("{} has no TunnelID field", credentials.display()),
-                }
-                tunnel.cloudflare.cf_type = "named".to_string();
-                tunnel.cloudflare.tunnel_name = tunnel_name;
-                tunnel.cloudflare.tunnel_id = Some(tunnel_id.clone());
-                tunnel.cloudflare.credentials_file =
-                    Some(credentials.to_string_lossy().into_owned());
-                tunnel.cloudflare.hostname = Some(hostname.clone());
-                config.save_tunnel().context("save config")?;
-                println!("adopted existing cloudflare named tunnel");
-                println!("  hostname:    {hostname}");
-                println!("  tunnel id:   {tunnel_id}");
-                println!("  credentials: {}", credentials.display());
-                println!();
-                println!("Run `tm daemon tunnel start` to serve it.");
-                return Ok(0);
+            // the credentials file alone is the authority for running a tunnel by UUID; create the tunnel with `cloudflared tunnel create`.
+            let tunnel_id = tunnel_id.ok_or_else(|| {
+                anyhow!("named tunnels require --tunnel-id (create one with `cloudflared tunnel create`)")
+            })?;
+            let hostname =
+                hostname.ok_or_else(|| anyhow!("--tunnel-id also requires --hostname"))?;
+            let credentials = match credentials_file {
+                Some(path) => PathBuf::from(path),
+                None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                    .join(".cloudflared")
+                    .join(format!("{tunnel_id}.json")),
+            };
+            // fail here rather than at the first supervisor spawn, where a bad credentials path shows only as a restart loop in a log nobody watches.
+            let raw = std::fs::read_to_string(&credentials)
+                .with_context(|| format!("read credentials file {}", credentials.display()))?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("parse {}", credentials.display()))?;
+            match parsed.get("TunnelID").and_then(|v| v.as_str()) {
+                Some(id) if id == tunnel_id => {}
+                Some(id) => bail!(
+                    "{} holds credentials for tunnel {id}, not {tunnel_id}",
+                    credentials.display()
+                ),
+                None => bail!("{} has no TunnelID field", credentials.display()),
             }
-
-            let api_token = std::env::var("CLOUDFLARE_API_TOKEN").context(
-                "named tunnels require CLOUDFLARE_API_TOKEN, or --tunnel-id to adopt an existing one",
-            )?;
-            let domain = domain.ok_or_else(|| anyhow!("named tunnels require --domain"))?;
-            let provisioned = crate::commands::cf_provision::provision(
-                crate::commands::cf_provision::ProvisionRequest {
-                    api_token,
-                    account_id: account,
-                    domain,
-                    hostname,
-                    tunnel_name,
-                    credentials_path: None,
-                },
-            )?;
             tunnel.cloudflare.cf_type = "named".to_string();
-            tunnel.cloudflare.tunnel_name = Some(provisioned.tunnel_name.clone());
-            tunnel.cloudflare.tunnel_id = Some(provisioned.tunnel_id.clone());
-            tunnel.cloudflare.credentials_file =
-                Some(provisioned.credentials_path.to_string_lossy().into_owned());
-            tunnel.cloudflare.hostname = Some(provisioned.hostname.clone());
+            tunnel.cloudflare.tunnel_name = tunnel_name;
+            tunnel.cloudflare.tunnel_id = Some(tunnel_id.clone());
+            tunnel.cloudflare.credentials_file = Some(credentials.to_string_lossy().into_owned());
+            tunnel.cloudflare.hostname = Some(hostname.clone());
             config.save_tunnel().context("save config")?;
-            println!("cloudflare named tunnel provisioned");
-            println!("  hostname:    {}", provisioned.hostname);
-            println!("  account id:  {}", provisioned.account_id);
-            println!("  zone id:     {}", provisioned.zone_id);
-            println!("  tunnel name: {}", provisioned.tunnel_name);
-            println!("  tunnel id:   {}", provisioned.tunnel_id);
-            println!("  credentials: {}", provisioned.credentials_path.display());
-            println!("  DNS record:  {}", provisioned.dns_record_id);
+            println!("cloudflare named tunnel configured");
+            println!("  hostname:    {hostname}");
+            println!("  tunnel id:   {tunnel_id}");
+            println!("  credentials: {}", credentials.display());
+            println!();
+            println!("Run `tm daemon tunnel start` to serve it.");
+            return Ok(0);
         }
         TunnelSetup::AutoStart { value } => {
             let auto = match value.to_lowercase().as_str() {
@@ -1300,10 +1050,6 @@ fn setup(cmd: TunnelSetup) -> Result<i32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
-// logs
-// ---------------------------------------------------------------------------
-
 fn logs(follow: bool, lines: u64) -> Result<i32> {
     let path = crate::paths::tunnel_log_path()?;
     if follow {
@@ -1333,20 +1079,11 @@ fn logs(follow: bool, lines: u64) -> Result<i32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
-// Supervisor — the long-lived `tunnel run` process
-// ---------------------------------------------------------------------------
-
 fn log_line(msg: &str) {
     eprintln!("[tunnel] {msg}");
 }
 
-/// Run a standalone PIN auth proxy on a fixed port and block. This is the
-/// independent auth surface for a second, named tunnel: it reuses the exact
-/// same PIN check and daemon forwarding as the quick tunnel's proxy, but binds
-/// a caller-chosen fixed port and is not tied to the quick tunnel's supervisor,
-/// so the named tunnel keeps working even when the quick tunnel is down. A
-/// supervisor (userland keepalive or launchd) restarts it on exit.
+/// an independent auth surface for a second, named tunnel: the same PIN check and daemon forwarding as the quick tunnel's proxy on a caller-chosen fixed port, so the named tunnel works while the quick one is down. a supervisor (userland keepalive or launchd) restarts it on exit.
 fn run_standalone_proxy(
     port: u16,
     target: std::net::SocketAddr,
@@ -1362,8 +1099,7 @@ fn run_standalone_proxy(
     let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("bind standalone auth proxy on 127.0.0.1:{port}"))?;
     let throttle: Throttle = Arc::new(Mutex::new(HashMap::new()));
-    // Fixed at startup: only the direct carrier watches the config for PIN
-    // changes, so this proxy keeps its previous clone semantics.
+    // fixed at startup: only the direct carrier watches config for PIN changes.
     let pin: SharedPin = Arc::new(RwLock::new(pin));
     serve_auth_proxy(
         listener,
@@ -1373,8 +1109,7 @@ fn run_standalone_proxy(
         throttle,
     );
     eprintln!("standalone auth proxy listening on 127.0.0.1:{port}");
-    // Serve on the background thread; park the main thread until a signal ends
-    // the process (the supervisor then restarts it).
+    // serve on the background thread and park until a signal ends the process.
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
@@ -1396,14 +1131,10 @@ fn run_supervisor() -> Result<i32> {
     validate_cloudflared()?;
     let cf_type = cf_type_of(&cfg);
 
-    // point cloudflared at the direct carrier instead of binding a second auth
-    // proxy here. One auth surface per machine, and the carrier outlives this
-    // supervisor. Stopping the Cloudflare tunnel must not take the fleet's
-    // LAN/tailnet route down with it.
+    // point cloudflared at the direct carrier instead of binding a second proxy: one auth surface per machine, and stopping the Cloudflare tunnel must not take the LAN/tailnet route down.
     let auth_port = direct_carrier_port_blocking()?;
     log_line(&format!("using direct carrier on 0.0.0.0:{auth_port}"));
 
-    // shutdown coordination: SIGTERM/SIGINT kills cloudflared and breaks the loop.
     let shutdown = Arc::new(AtomicBool::new(false));
     let cloudflared_pid = Arc::new(AtomicU32::new(0));
     install_signal_handler(shutdown.clone(), cloudflared_pid.clone())?;
@@ -1457,26 +1188,9 @@ fn run_supervisor() -> Result<i32> {
         write_tunnel_info(&info)?;
         log_line(&format!("cloudflared up (pid {}) — {url}", child.id()));
 
-        // Supervise on whether the edge can REACH us, not on whether the
-        // cloudflared process exists. cloudflared outlives its own usefulness:
-        // when Cloudflare reclaims a quick hostname the process stays up
-        // retrying its control stream forever, so a plain `child.wait()` blocks
-        // on a tunnel that has been dead for days. This machine sat exactly
-        // there for 12 days, hostname no longer resolving, supervisor healthy.
-        //
-        // Restart when the probe gets no answer, or when the answer came from
-        // Cloudflare failing to reach an origin (see `edge_origin_failure`).
-        // Anything our own stack produced means cloudflared is registered and
-        // the edge routed to us, so a 502 or a 403 is a daemon or PIN problem
-        // that respawning cloudflared cannot fix — and for a quick tunnel a
-        // needless respawn mints a new URL and strands the phone, making things
-        // actively worse.
-        //
-        // The probe is `probe_public`, the same authenticated round trip
-        // `status` uses: one health definition, not two. Authenticating matters
-        // beyond reuse — an unauthenticated probe counts as a failed PIN
-        // attempt, and since a phone on home wifi shares this machine's public
-        // IP, a probe every minute would eventually lock the phone out.
+        // supervise on whether the edge can reach us, not on whether cloudflared exists: when Cloudflare reclaims a quick hostname the process retries its control stream forever, so a plain `child.wait()` blocks on a long-dead tunnel.
+        // restart when the probe gets no answer or Cloudflare failed to reach an origin (see `edge_origin_failure`). anything our own stack produced (502, 403) is a daemon or PIN problem a respawn cannot fix, and a needless quick-tunnel respawn mints a new URL and strands the phone.
+        // the probe is `probe_public`, the one authenticated health definition `status` also uses; an unauthenticated probe each minute would count as failed PIN attempts and lock out a phone sharing the public IP.
         let mut next_probe = Instant::now() + EDGE_HEALTH_INTERVAL;
         let waited = loop {
             if !sleep_interruptible(CHILD_POLL_INTERVAL, &shutdown) {
@@ -1491,7 +1205,7 @@ fn run_supervisor() -> Result<i32> {
                 continue;
             }
             next_probe = Instant::now() + EDGE_HEALTH_INTERVAL;
-            let probed = probe_public(&info);
+            let probed = probe_public(&info, &cfg);
             let reached_us = matches!(probed, Some(code) if !edge_origin_failure(code));
             if reached_us {
                 if unhealthy_probes > 0 {
@@ -1511,8 +1225,7 @@ fn run_supervisor() -> Result<i32> {
                 }
             });
             if unhealthy_probes >= EDGE_HEALTH_FAILURES {
-                // Restart through the normal path: kill it and let the loop
-                // respawn, so the crash budget and backoff still apply.
+                // restart through the normal path (kill and let the loop respawn) so the crash budget and backoff apply.
                 log_line("cloudflared is alive but unreachable from the edge; restarting it");
                 let _ = child.kill();
                 break Some(child.wait());
@@ -1530,11 +1243,7 @@ fn run_supervisor() -> Result<i32> {
             Err(error) => format!("failed to wait for cloudflared: {error}"),
         };
 
-        // cloudflared cannot discover an edge without DNS and cannot reach one
-        // without a route, so an exit taken while this machine has neither says
-        // nothing about cloudflared and must not spend the crash budget. the
-        // backoff below still runs, so it keeps retrying and comes back on its
-        // own when the network does.
+        // cloudflared cannot find an edge without DNS or a route, so an exit with neither says nothing about cloudflared and must not spend the crash budget; the backoff below still runs and it returns when the network does.
         if crash_budget.record_exit(
             Instant::now(),
             "tunnel",
@@ -1545,7 +1254,6 @@ fn run_supervisor() -> Result<i32> {
             break;
         }
 
-        // cloudflared exited on its own: back off, then restart.
         if started.elapsed() < Duration::from_secs(10) {
             consecutive_fast_exits += 1;
         } else {
@@ -1558,7 +1266,6 @@ fn run_supervisor() -> Result<i32> {
         }
     }
 
-    // teardown
     let pid = cloudflared_pid.load(Ordering::SeqCst);
     if pid_is_live(pid) {
         unsafe {
@@ -1570,8 +1277,7 @@ fn run_supervisor() -> Result<i32> {
     Ok(exit_code)
 }
 
-/// Escalating restart backoff for a crash-looping cloudflared: 0, 2, 4, 8…
-/// capped at 60s. Only fast exits (<10s) accumulate.
+/// 0, 2, 4, 8… capped at 60s; only fast exits (<10s) accumulate.
 fn restart_backoff(fast_exits: u32) -> Duration {
     if fast_exits == 0 {
         return Duration::from_secs(0);
@@ -1580,8 +1286,7 @@ fn restart_backoff(fast_exits: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Sleep, waking early if shutdown is signalled. Returns `false` if shutdown
-/// fired (caller should stop).
+/// returns `false` if shutdown fired.
 fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool) -> bool {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
@@ -1617,13 +1322,7 @@ fn install_signal_handler(
 fn spawn_cloudflared(cf_type: &str, auth_port: u16, cfg: &TunnelConfig) -> Result<Child> {
     let proxy_url = format!("http://127.0.0.1:{auth_port}");
     let mut cmd = Command::new("cloudflared");
-    // http2 instead of the default quic. quic keepalives are read off a UDP
-    // socket by a userspace loop, so when this machine is saturated by agent
-    // workloads cloudflared gets scheduled late, the edge idle timer fires, and
-    // every connection dies with "timeout: no recent network activity" and
-    // reconnects on a ~30s cycle. That drops the phone off tunnel-alpha.example.invalid
-    // exactly when the fleet is busiest. http2 rides a kernel-managed TCP
-    // socket and survives the same scheduling delay.
+    // http2 instead of the default quic: quic keepalives are read off a UDP socket by a userspace loop, so on a machine saturated by agent workloads cloudflared is scheduled late, the edge idle timer fires and every connection drops and reconnects on a ~30s cycle. http2 rides a kernel-managed TCP socket and survives the delay.
     match cf_type {
         "named" => {
             let tunnel_id = cfg
@@ -1632,7 +1331,7 @@ fn spawn_cloudflared(cf_type: &str, auth_port: u16, cfg: &TunnelConfig) -> Resul
                 .as_deref()
                 .ok_or_else(|| {
                     anyhow!(
-                        "named tunnel requires tunnel_id in config. Set CLOUDFLARE_API_TOKEN and run `tm daemon tunnel setup cloudflare --domain <domain>`"
+                        "named tunnel requires tunnel_id in config. run `tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname <host>`"
                     )
                 })?;
             let credentials_file = cfg
@@ -1641,11 +1340,10 @@ fn spawn_cloudflared(cf_type: &str, auth_port: u16, cfg: &TunnelConfig) -> Resul
                 .as_deref()
                 .ok_or_else(|| {
                     anyhow!(
-                        "named tunnel requires credentials_file in config. Set CLOUDFLARE_API_TOKEN and run `tm daemon tunnel setup cloudflare --domain <domain>`"
+                        "named tunnel requires credentials_file in config. run `tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname <host>`"
                     )
                 })?;
-            // `--url` forces ingress through our auth proxy so the PIN cannot
-            // be bypassed by the named tunnel's own config.
+            // `--url` forces ingress through our auth proxy so a named tunnel's own config cannot bypass the PIN.
             cmd.args([
                 "tunnel",
                 "--protocol",
@@ -1662,15 +1360,12 @@ fn spawn_cloudflared(cf_type: &str, auth_port: u16, cfg: &TunnelConfig) -> Resul
             cmd.args(["tunnel", "--protocol", "http2", "--url", &proxy_url]);
         }
     }
-    // cloudflared logs everything (incl. the tunnel URL) to STDERR; stdout stays
-    // empty. Pipe stderr so we can scrape the URL + tee it to tunnel.log.
+    // cloudflared logs everything, the URL included, to stderr; pipe it to scrape the URL and tee to tunnel.log.
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     cmd.spawn().context("spawn cloudflared")
 }
 
-/// Drain cloudflared stderr (logging every line) and return the first resolved
-/// tunnel URL, or a descriptive fallback. The drain thread keeps running after
-/// we return so the pipe never fills.
+/// the drain thread keeps running after return so the pipe never fills.
 fn capture_url(child: &mut Child, cf_type: &str, cfg: &TunnelConfig) -> String {
     let stderr = match child.stderr.take() {
         Some(s) => s,
@@ -1689,7 +1384,7 @@ fn capture_url(child: &mut Child, cf_type: &str, cfg: &TunnelConfig) -> String {
         }
     });
 
-    // named tunnels don't print a trycloudflare URL — use the configured host.
+    // named tunnels print no trycloudflare URL; use the configured host.
     if cf_type == "named" {
         return fallback_url(cf_type, cfg);
     }
@@ -1716,9 +1411,7 @@ fn fallback_url(cf_type: &str, cfg: &TunnelConfig) -> String {
     }
 }
 
-/// Extract a `*.trycloudflare.com` URL from a cloudflared stdout line. Only
-/// trycloudflare hosts match — named tunnels resolve via config, so we never
-/// guess at arbitrary `https://` links in cloudflared's banner.
+/// only trycloudflare hosts match: named tunnels resolve via config, so never guess at other `https://` links in the banner.
 fn extract_tunnel_url(line: &str) -> Option<String> {
     let start = line.find("https://")?;
     let tail = &line[start..];
@@ -1733,44 +1426,26 @@ fn extract_tunnel_url(line: &str) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PIN auth proxy — transparent, byte-faithful, throttled
-// ---------------------------------------------------------------------------
-
 type Throttle = Arc<Mutex<HashMap<String, Attempt>>>;
 
-/// The PIN the auth proxy gates on. Shared (not cloned) so the direct carrier
-/// can swap in a newly configured PIN without rebinding or restarting; every
-/// connection reads the current value once from memory, never from disk.
+/// shared, not cloned, so the direct carrier can swap in a new PIN without rebinding; each connection reads it from memory once.
 type SharedPin = Arc<RwLock<String>>;
 
-/// One client key's lockout state within a single credential class.
 #[derive(Default)]
 struct Gate {
     fails: u32,
     locked_until: Option<Instant>,
 }
 
-/// A client key is throttled in two independent classes.
-///
-/// Presenting a WRONG credential is a guess, and stopping guesses is the whole
-/// point of the lockout. Presenting NO credential guesses nothing, so it cannot
-/// be brute force, and letting it drive the same lockout hands any
-/// unauthenticated party a way to deny service to a legitimate client that
-/// merely shares its address. That is not hypothetical here: every machine in
-/// this fleet and the owner's phone leave home behind one NAT address, so
-/// routine unauthenticated agent probes against the tunnel were locking the
-/// phone out of the capability and paired-machine routes, which consult the
-/// lockout before their own credential is checked.
+/// a client key is throttled in two independent classes. a wrong credential is a guess, which the lockout exists to stop; no credential guesses nothing, and letting it drive the lockout would let any unauthenticated party deny service to a client sharing its address (the fleet and the owner's phone leave home behind one NAT address, so routine agent probes locked the phone out of the capability and paired-machine routes, which consult the lockout before their own credential).
 #[derive(Default)]
 struct Attempt {
-    /// wrong credentials. the only class that may refuse a credentialed client.
+    /// wrong credentials: the only class that may refuse a credentialed client.
     credentialed: Gate,
     /// requests that presented nothing to check.
     anonymous: Gate,
 }
 
-/// Whether a refused request presented a credential at all.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CredentialClass {
     Presented,
@@ -1794,12 +1469,7 @@ Access-Control-Allow-Headers: Authorization, Content-Type, X-Team-Machine-Pin\r\
 Content-Length: 0\r\n\
 Connection: close\r\n\r\n";
 
-/// Bind the proxy on every host interface and serve it on a background thread.
-/// Every request still enters the same PIN/capability authorization gate; this
-/// listener is also the direct LAN/Tailscale carrier advertised to paired devices.
-/// the bound port.
-/// Bind the auth proxy on `port` (`0` picks a free one) and serve it. Returns
-/// the bound port.
+/// bind the auth proxy on every host interface at `port` (`0` picks a free one) and serve it on a background thread; returns the bound port. every request enters the same PIN/capability gate, and this is also the direct LAN/Tailscale carrier advertised to paired devices.
 fn start_auth_proxy(pin: &SharedPin, target: &str, port: u16, throttle: Throttle) -> Result<u16> {
     start_auth_proxy_with_capability(
         pin,
@@ -1823,8 +1493,7 @@ fn start_auth_proxy_with_capability(
     Ok(bound)
 }
 
-// direct LAN and tailnet carriers need every interface. tests stay on loopback, the
-// one address the macOS application firewall never prompts about for a new test binary.
+// direct LAN and tailnet carriers need every interface; tests stay on loopback, the one address the macOS firewall never prompts about for a new test binary.
 const AUTH_PROXY_HOST: std::net::Ipv4Addr = if cfg!(test) {
     std::net::Ipv4Addr::LOCALHOST
 } else {
@@ -1836,9 +1505,7 @@ fn bind_auth_proxy_listener(port: u16) -> Result<TcpListener> {
         .with_context(|| format!("bind auth proxy listener on {AUTH_PROXY_HOST}:{port}"))
 }
 
-/// Serve the PIN auth proxy on an already-bound listener. Shared by the quick
-/// tunnel supervisor (random port) and the standalone named-tunnel proxy (fixed
-/// port), so both run the exact same auth + forwarding path.
+/// shared by the quick-tunnel supervisor (random port) and the standalone named-tunnel proxy (fixed port) so both run the same auth and forwarding path.
 fn serve_auth_proxy(
     listener: TcpListener,
     pin: &SharedPin,
@@ -1903,15 +1570,12 @@ fn handle_connection(
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_default();
-    // The relayed socket is the public and carrier path for a terminal.
-    // Nagle on either side holds keystrokes behind the previous packet.
+    // this socket is the public and carrier path for a terminal; Nagle on either side holds keystrokes behind the previous packet.
     let _ = stream.set_nodelay(true);
-    // bound total header time, including peers that keep dribbling bytes before
-    // each socket timeout expires.
+    // bounds total header time, including peers dribbling bytes before each socket timeout expires.
     let header_deadline = Instant::now() + PROXY_HEADER_DEADLINE;
 
-    // read one request's header block (up to the blank line), capped. Body bytes
-    // that arrive in the same read stay in `buf[headers_end..total]`.
+    // read one header block (to the blank line), capped; body bytes from the same read stay in `buf[headers_end..total]`.
     let mut buf = vec![0u8; MAX_HEADER_BYTES];
     let mut total = 0;
     let headers_end = loop {
@@ -1945,38 +1609,16 @@ fn handle_connection(
         return;
     }
 
-    // answer browser preflights here instead of forwarding them into the daemon.
-    // the response is deliberately route-agnostic, so an unauthenticated caller
-    // cannot use OPTIONS to enumerate axum's per-route method sets.
+    // answer browser preflights here, route-agnostic so an unauthenticated caller cannot use OPTIONS to enumerate per-route method sets.
     if is_cors_preflight(&header_block) {
         let _ = stream.write_all(RESP_CORS_PREFLIGHT);
         return;
     }
 
-    // cloudflared connects from loopback and supplies the original client IP.
-    // direct LAN/Tailscale callers can supply any header they want, so they are
-    // always throttled by their socket peer. Ambiguous, duplicate, or malformed
-    // Cloudflare headers also collapse to the loopback peer instead of creating
-    // attacker-selected throttle buckets.
+    // cloudflared connects from loopback and supplies the original client IP; direct LAN/Tailscale callers can send any header, so they are throttled by socket peer. ambiguous, duplicate or malformed Cloudflare headers collapse to the loopback peer rather than creating attacker-chosen buckets.
     let client_key = client_throttle_key(&header_block, &peer_ip);
 
-    // Capability requests carry their own proof (verified by the sidecar) and
-    // never present the PIN, so they obey the CREDENTIALED lockout up front: they
-    // are a presented credential this proxy cannot check itself. They are
-    // deliberately not exposed to the anonymous class, because an unauthenticated
-    // probe from the same address proves nothing about them. For the PIN path we
-    // authenticate the PIN BEFORE consulting the lockout: a valid credential must
-    // never be refused because the same IP was previously locked, and a correct
-    // PIN clears both classes. Only a genuine wrong or missing credential counts
-    // toward, and is refused by, the lockout.
-    // The PIN may arrive as a header (REST) or a query param (WebSocket / the
-    // terminal WebView can't set request headers), mirroring the daemon's own
-    // access_token.
-    // A signed peer machine is in the same position as a capability request: it
-    // carries its own cryptographic credential, never presents the PIN, and is
-    // authorized upstream rather than here.
-    // snapshot at authentication so incomplete headers cannot retain a revoked
-    // credential; keep this value consistent through the rest of this request.
+    // capability requests carry their own proof (verified by the sidecar) and never present the PIN, so they obey the credentialed lockout up front and are not exposed to the anonymous class. for the PIN path, authenticate the PIN before consulting the lockout: a valid credential must never be refused because the IP was previously locked, and a correct PIN clears both classes. the PIN arrives as a header (REST) or query param (WebSocket/WebView cannot set headers), mirroring the daemon's access_token. a signed peer machine is like a capability request: its own credential, authorized upstream. snapshot at authentication so incomplete headers cannot retain a revoked credential.
     let pin = pin.read().unwrap().clone();
     let paired_machine = is_paired_machine_request(&header_block);
     if capability || paired_machine {
@@ -2059,9 +1701,7 @@ fn handle_connection(
     }
     let http_deadline = Instant::now() + PROXY_HTTP_DEADLINE;
     if empty_chunked {
-        // cloudflared's go transport sends an empty unknown-length GET as
-        // chunked when its body probe exceeds 200ms. consume exactly its empty
-        // body before normalizing; nonempty chunks and trailers stay refused.
+        // cloudflared's go transport sends an empty unknown-length GET as chunked when its body probe exceeds 200ms; consume exactly its empty body before normalizing, nonempty chunks and trailers stay refused.
         let Some(timeout) = remaining_before(http_deadline) else {
             return;
         };
@@ -2111,17 +1751,7 @@ fn handle_connection(
         }
     };
 
-    // A PIN-authenticated remote client doesn't carry the daemon's bearer token,
-    // so inject it on their behalf — the phone only ever needs the PIN. A PIN is
-    // not a daemon credential, so a client that presented it as `Authorization`
-    // (Zero's HTTP sync transport has no other header to put it in) is treated
-    // exactly like one that sent none: the header is replaced on the way
-    // through. Any other Authorization is the client's own and is left as-is.
-    // A paired machine is deliberately excluded: it authenticates on its own
-    // signature, so it never needs the bearer, and this proxy has not verified
-    // anything about it. Injecting the daemon's credential into a request we
-    // have not authenticated would hand it whatever the signature check was
-    // supposed to decide.
+    // inject the daemon's bearer for a PIN-authenticated client, which has none. a PIN is not a daemon credential, so one presented as `Authorization` (Zero's HTTP sync has no other header) is replaced like no header; any other Authorization is the client's own. a paired machine is excluded: it authenticates by signature, and injecting the daemon's credential into a request we have not verified would hand it what the signature check decides.
     let authorization_carried_the_pin = authorization_bearer(&header_block)
         .is_some_and(|value| constant_time_eq(value.as_bytes(), pin.as_bytes()));
     let token = if !capability
@@ -2134,21 +1764,7 @@ fn handle_connection(
     };
 
     if websocket {
-        // WebSocket: forward the handshake (token injected, Upgrade preserved).
-        //
-        // Whether to RELAY is decided by what the daemon answered, never by what
-        // the client asked for. Relay mode pipes bytes both ways for the life of
-        // the connection with no further PIN check, so entering it on the
-        // strength of a client-supplied `Upgrade` header meant any request to a
-        // path that does not actually upgrade (a 404, a 401, an unknown route)
-        // turned the connection into an unauthenticated pipe. A second request
-        // written on it was then forwarded straight to the daemon, bypassing the
-        // gate the normal-request branch below explicitly protects. Worse in
-        // practice than the bypass: cloudflared pools connections to this proxy,
-        // so a poisoned pipe could later swallow an unrelated client's
-        // legitimate request and answer it without the injected bearer.
-        //
-        // A 101 is the only answer that means a WebSocket session exists.
+        // forward the handshake with the token injected and Upgrade preserved. whether to relay is decided by what the daemon answered, never by the client's `Upgrade` header: relay pipes bytes both ways with no further PIN check, so entering it on a request to a path that does not upgrade (404, 401) made the connection an unauthenticated pipe, a second request on it bypassed the gate, and cloudflared's pooled connections could let a poisoned pipe answer an unrelated client's request without the bearer. only a 101 means a WebSocket session exists.
         let req = build_forwarded(
             &header_block,
             &buf[headers_end..total],
@@ -2185,10 +1801,7 @@ fn handle_connection(
             return;
         }
         if !upgraded {
-            // No session was established, so there is nothing to relay. Pass the
-            // daemon's answer through and let both sockets close, exactly as the
-            // normal-request path does. The client→daemon direction is never
-            // pumped, which is what keeps the connection from becoming a pipe.
+            // no session was established: pass the daemon's answer through and close both sockets as the normal path does; client to daemon is never pumped, so the connection cannot become a pipe.
             loop {
                 let Some(timeout) = remaining_before(deadline) else {
                     return;
@@ -2205,10 +1818,7 @@ fn handle_connection(
                 }
             }
         }
-        // Clear the deadline used while reading the handshake response. A live
-        // session is idle for long stretches by nature, and leaving that timeout
-        // on the socket makes the relay's copy loop error out the moment the
-        // daemon goes quiet, which reads to the user as the terminal dropping.
+        // clear the handshake read deadline: a live session idles for long stretches and the timeout would error the relay's copy loop when the daemon goes quiet, which reads as the terminal dropping.
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         let _ = upstream.set_read_timeout(None);
@@ -2217,12 +1827,7 @@ fn handle_connection(
         return;
     }
 
-    // normal request: forward exactly the declared, bounded body with Connection:
-    // close (so the daemon ends the response with EOF), then copy the response. We
-    // deliberately do NOT relay the
-    // client→daemon direction beyond this single request — otherwise a reused
-    // keep-alive connection could smuggle a second, unauthenticated request past
-    // the PIN check. Each request re-enters this function and is re-validated.
+    // normal request: forward exactly the declared, bounded body with `Connection: close` (so the daemon ends with EOF), then copy the response. the client to daemon direction is not relayed past this request, or a reused keep-alive connection could smuggle a second unauthenticated request past the PIN check; each request is re-validated.
     let Some(timeout) = remaining_before(http_deadline) else {
         return;
     };
@@ -2257,11 +1862,7 @@ fn handle_connection(
             left -= read;
         }
     }
-    // Do NOT half-close the write side here. The daemon's HTTP server treats an
-    // early write-FIN as a client cancellation and aborts the in-flight response
-    // (the client gets zero bytes). We already force `Connection: close` on the
-    // forwarded request, so the daemon closes the socket after it finishes
-    // responding, and the copy loop below sees that EOF on its own.
+    // do not half-close the write side: the daemon's HTTP server treats an early write-FIN as a client cancellation and aborts the response. `Connection: close` makes the daemon close after responding and the copy loop sees that EOF.
     let mut chunk = [0u8; 8192];
     loop {
         let Some(timeout) = remaining_before(http_deadline) else {
@@ -2314,10 +1915,7 @@ fn client_throttle_key(header_block: &str, peer_ip: &str) -> String {
     value.to_string()
 }
 
-/// A browser CORS preflight: an `OPTIONS` request carrying the preflight marker
-/// header. The proxy answers these without consulting a route or forwarding a
-/// daemon bearer, then the browser's real request still passes the ordinary PIN
-/// gate.
+/// an `OPTIONS` request carrying the preflight marker header; answered without a route or daemon bearer, and the browser's real request still passes the PIN gate.
 fn is_cors_preflight(header_block: &str) -> bool {
     header_block
         .lines()
@@ -2326,16 +1924,13 @@ fn is_cors_preflight(header_block: &str) -> bool {
         && header_value(header_block, "access-control-request-method").is_some()
 }
 
-/// Whether the request is a WebSocket upgrade (`Upgrade: websocket`).
 fn is_websocket_upgrade(header_block: &str) -> bool {
     header_value(header_block, "upgrade")
         .map(|v| v.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false)
 }
 
-/// Route any request that presents capability credentials to the sidecar. A
-/// malformed or partial credential still goes there and fails closed; it never
-/// falls through to the PIN-authenticated plaintext daemon path.
+/// any request presenting capability credentials goes to the sidecar; a malformed or partial one fails closed there and never falls through to the PIN-authenticated plaintext path.
 fn is_capability_request(header_block: &str) -> bool {
     if header_value(header_block, "x-team-machine-capability").is_some()
         || header_value(header_block, "x-team-machine-capability-proof").is_some()
@@ -2352,20 +1947,8 @@ fn is_capability_request(header_block: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Does this request carry a complete paired-machine credential set?
-///
-/// Another Mac in the fleet reaching its coordinator over the tunnel signs every
-/// request with the ed25519 key recorded at pairing time. It has no reason to
-/// know the phone's PIN, and demanding one would mean either handing the fleet a
-/// human secret or leaving `list`, `send`, and `attach` with no tunnel route at
-/// all — which is what they had.
-///
-/// This proxy does NOT verify the signature and must not be read as trusting the
-/// caller: it only declines to block, and the daemon is the authority.
-/// `request_actor` re-derives the identity from these same headers and answers
-/// 401 for a bad signature, a stale timestamp, a rotated bearer, or a machine
-/// that was never paired. All four headers are required so a caller cannot skip
-/// the PIN by naming a machine and omitting the proof.
+/// a complete paired-machine credential set: another Mac signs every request with the ed25519 key recorded at pairing and has no reason to know the phone's PIN (demanding one would hand the fleet a human secret or leave `list`, `send` and `attach` without a tunnel route).
+/// this proxy does not verify the signature and must not be read as trusting the caller; the daemon (`request_actor`) re-derives identity from the same headers and answers 401 for a bad signature, stale timestamp, rotated bearer or unpaired machine. all four headers are required so naming a machine without proof does not skip the PIN.
 fn is_paired_machine_request(header_block: &str) -> bool {
     [
         crate::federation::MACHINE_ID_HEADER,
@@ -2377,12 +1960,7 @@ fn is_paired_machine_request(header_block: &str) -> bool {
     .all(|name| header_value(header_block, name).is_some())
 }
 
-/// rebuild a request to forward upstream: mark it as tunnel-originated,
-/// inject `Authorization: Bearer <token>` when the caller supplies one
-/// (replacing whatever the client sent, because the caller only supplies a
-/// token once it has decided the client's own Authorization is not a daemon
-/// credential) and, when `force_close`, set `Connection: close` (replacing any
-/// client value). The body is appended unchanged.
+/// rebuild a request to forward upstream, marked tunnel-originated: inject `Authorization: Bearer <token>` when supplied (replacing the client's, since the caller supplies one only once the client's is judged not a daemon credential) and, when `force_close`, set `Connection: close`. the body is appended unchanged.
 fn build_forwarded(
     header_block: &str,
     body: &[u8],
@@ -2422,18 +2000,12 @@ fn build_forwarded(
     out
 }
 
-/// The running daemon's bearer token from `serve.info`, if it requires one. Read
-/// per request (a small 0600 file) so token rotation or a late daemon start are
-/// handled without restarting the tunnel; only consulted when the client sent no
-/// Authorization of its own.
+/// read per request (a small 0600 file) so token rotation or a late daemon start needs no tunnel restart; only consulted when the client sent no Authorization of its own.
 fn daemon_bearer_token() -> Option<String> {
     crate::serve::ServeInfo::load().ok().and_then(|i| i.token)
 }
 
-/// Transparent bidirectional relay. Writes the already-buffered request bytes
-/// (headers + any body that arrived) to the daemon, then copies both
-/// directions until EOF — so request bodies, chunked responses, and WebSocket
-/// frames all pass through unmodified.
+/// writes the buffered request bytes to the daemon then copies both directions until EOF, so bodies, chunked responses and WebSocket frames pass unmodified.
 fn relay(mut client: TcpStream, mut upstream: TcpStream, initial: &[u8]) {
     if upstream.write_all(initial).is_err() {
         return;
@@ -2442,20 +2014,16 @@ fn relay(mut client: TcpStream, mut upstream: TcpStream, initial: &[u8]) {
         (Ok(c), Ok(u)) => (c, u),
         _ => return,
     };
-    // client → upstream
     let pump = thread::spawn(move || {
         let _ = io::copy(&mut client_rd, &mut upstream);
         let _ = upstream.shutdown(Shutdown::Write);
     });
-    // upstream → client
     let _ = io::copy(&mut upstream_rd, &mut client);
     let _ = client.shutdown(Shutdown::Write);
     let _ = pump.join();
 }
 
-/// First matching header value (case-insensitive name), trimmed. Anchored to a
-/// real `Name: value` header line — a string appearing in the body or request
-/// line will not match.
+/// anchored to a real `Name: value` header line, so a string in the body or request line does not match.
 fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
     for line in headers.lines() {
         if line.is_empty() {
@@ -2470,13 +2038,9 @@ fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// The `agentbus_pin` query parameter from the request line
-/// (`GET /ws?agentbus_pin=123456 HTTP/1.1`), if present. PINs are alphanumeric,
-/// so no percent-decoding is needed. Used so WebSocket / WebView clients that
-/// cannot set headers can still authenticate.
+/// PINs are alphanumeric so no percent-decoding is needed; lets WebSocket/WebView clients that cannot set headers authenticate.
 fn request_query_pin(headers: &str) -> Option<&str> {
     let request_line = headers.lines().next()?;
-    // METHOD SP target SP VERSION — the target carries the query.
     let target = request_line.split(' ').nth(1)?;
     let query = target.split_once('?')?.1;
     for pair in query.split('&') {
@@ -2488,21 +2052,14 @@ fn request_query_pin(headers: &str) -> Option<&str> {
     None
 }
 
-/// The bearer value of an `Authorization` header, if it is a bearer at all.
-///
-/// Zero's HTTP sync transport POSTs `/zero/pull` and `/zero/push` with its auth
-/// token here, which is the tunnel PIN for a tunnel client. That is a fourth
-/// place the PIN arrives, alongside the header, the query param, and the
-/// WebSocket subprotocol the same client used before it moved off WebSockets.
+/// Zero's HTTP sync transport POSTs `/zero/pull` and `/zero/push` with its auth token here, the tunnel PIN for a tunnel client: a fourth place the PIN arrives, alongside the header, query param and WebSocket subprotocol.
 fn authorization_bearer(headers: &str) -> Option<&str> {
     let value = header_value(headers, "authorization")?;
     let bearer = value.strip_prefix("Bearer ")?.trim();
     (!bearer.is_empty()).then_some(bearer)
 }
 
-/// Zero cannot put auth in a custom WebSocket header or query string, so the
-/// mobile client puts the tunnel PIN in the same encoded subprotocol field Zero
-/// already uses for its auth token. This proxy validates it before forwarding.
+/// Zero cannot put auth in a custom WebSocket header or query string, so the mobile client puts the PIN in the encoded subprotocol field Zero uses for its token.
 fn zero_subprotocol_pin(headers: &str) -> Option<String> {
     let raw = header_value(headers, "sec-websocket-protocol")?;
     for part in raw.split(',') {
@@ -2590,15 +2147,9 @@ fn record_failure(throttle: &Throttle, key: &str, class: CredentialClass) {
     }
 }
 
-/// A proven credential clears both classes: the client is exactly the thing the
-/// lockout exists to let through.
 fn record_success(throttle: &Throttle, key: &str) {
     throttle.lock().unwrap().remove(key);
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -2606,9 +2157,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
-    /// A minimal stand-in "daemon": for each connection, read the full HTTP
-    /// request (headers + Content-Length body) and respond echoing the body,
-    /// then close. Lets us assert the proxy delivers request bodies intact.
+    /// stand-in daemon that echoes each request body, to assert the proxy delivers bodies intact.
     fn spawn_echo_daemon() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -2618,7 +2167,6 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; 8192];
                     let mut total = 0;
-                    // read headers
                     let header_end = loop {
                         match stream.read(&mut buf[total..]) {
                             Ok(0) => return,
@@ -2749,15 +2297,13 @@ mod tests {
         }
 
         {
-            // The keep-alive bypass: an authenticated first request must not open the
-            // door for a second, unauthenticated request smuggled onto the same
-            // connection. The proxy must forward only the validated first request.
+            // the keep-alive bypass: an authenticated first request must not open the door for a second, unauthenticated one on the same connection; only the validated first request is forwarded.
             let seen = Arc::new(Mutex::new(Vec::new()));
             let upstream = spawn_recording_upstream(seen.clone());
             let throttle: Throttle = Arc::new(Mutex::new(HashMap::new()));
             let port = start_auth_proxy(&shared_pin("secret12"), &upstream, 0, throttle).unwrap();
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            // req1 (valid PIN) + req2 (NO PIN) pipelined on one connection.
+            // req1 (valid PIN) and req2 (no PIN) pipelined on one connection.
             s.write_all(
             b"GET /first HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nX-Team-Machine-Pin: secret12\r\n\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n",
         )
@@ -2785,14 +2331,13 @@ mod tests {
             start_auth_proxy_with_capability(&shared_pin(""), &daemon, &capability, 0, throttle)
                 .unwrap();
 
-        // Empty PIN header cannot match empty configured PIN
+        // an empty PIN header cannot match an empty configured PIN.
         let empty_pin_req = "GET /api/sessions HTTP/1.1\r\nHost: h\r\nX-Team-Machine-Pin: \r\n\r\n";
         assert!(send_request(port, empty_pin_req).contains("403"));
 
         let no_pin_req = "GET /api/sessions HTTP/1.1\r\nHost: h\r\n\r\n";
         assert!(send_request(port, no_pin_req).contains("403"));
 
-        // Signed peer machine request still succeeds
         let signed = format!(
             "GET /api/sessions HTTP/1.1\r\nHost: h\r\n{}: alpha-24\r\n{}: tok\r\n{}: 1785880000000\r\n{}: sig\r\n\r\n",
             crate::federation::MACHINE_ID_HEADER,
@@ -2802,24 +2347,19 @@ mod tests {
         );
         assert!(send_request(port, &signed).starts_with("HTTP/1.1 200 OK"));
 
-        // Capability request still succeeds
         let cap = "POST /api/sessions/s/terminal HTTP/1.1\r\nHost: h\r\nX-Team-Machine-Capability: req\r\nContent-Length: 4\r\n\r\ntest";
         assert!(send_request(port, cap).starts_with("HTTP/1.1 200 OK"));
     }
 
-    /// Upstream that answers one request then records every byte the proxy
-    /// forwarded onto that connection — so a test can see whether a second
-    /// pipelined request was relayed.
+    /// answers one request then records every byte the proxy forwards on that connection, so a test can see whether a second pipelined request was relayed.
     fn spawn_recording_upstream(seen: Arc<Mutex<Vec<u8>>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
-            // Read the forwarded head before answering, so a port sweep cannot be
-            // mistaken for the proxy; the head is still part of what we record.
+            // read the forwarded head before answering so a port sweep cannot be mistaken for the proxy.
             let (mut stream, mut all) =
                 crate::test_loopback::accept_http_request(&listener, "GET /first ");
-            // answer + close our write half so the proxy's response copy ends,
-            // then drain whatever else it forwarded.
+            // answer and close our write half so the proxy's response copy ends, then drain what else it forwarded.
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = stream.shutdown(Shutdown::Write);
@@ -2831,15 +2371,7 @@ mod tests {
 
     #[test]
     fn upgrade_to_a_non_upgrading_path_does_not_become_an_unauthenticated_pipe() {
-        // The same bypass as the pipelined test above, reached through the
-        // WebSocket door instead. Relay mode pipes both directions for the life
-        // of the connection with no further PIN check, and it used to be entered
-        // on the strength of the CLIENT's `Upgrade` header. So an upgrade aimed
-        // at a path that never upgrades (a 404, a 401, an unknown route) turned
-        // the connection into an open pipe, and a second unauthenticated request
-        // rode it straight to the daemon.
-        //
-        // This upstream answers 200, never 101, which is precisely that case.
+        // the same bypass through the WebSocket door: relay mode pipes both directions with no further PIN check and used to be entered on the client's `Upgrade` header, so an upgrade aimed at a path that never upgrades turned the connection into an open pipe. this upstream answers 200, never 101.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let upstream = spawn_recording_upstream(seen.clone());
         let throttle: Throttle = Arc::new(Mutex::new(HashMap::new()));
@@ -2865,10 +2397,7 @@ mod tests {
         );
     }
 
-    /// A changed tunnel PIN reaches the running carrier: swapping the shared
-    /// PIN (exactly what the carrier's config watcher does after `setup pin`)
-    /// makes the new PIN pass and the old one fail, while the capability and
-    /// paired-machine routes and the throttle keep working on the same port.
+    /// a changed tunnel PIN reaches the running carrier: swapping the shared PIN (as the config watcher does after `setup pin`) passes the new PIN and fails the old one, while capability and paired-machine routes and the throttle keep working on the same port.
     #[test]
     fn carrier_pin_swap_rejects_old_and_accepts_new() {
         let daemon = spawn_echo_daemon();
@@ -2883,7 +2412,6 @@ mod tests {
         assert!(send_request(port, old_req).contains("200 OK"));
         assert!(send_request(port, new_req).contains("403"));
 
-        // The watcher applying a `setup pin` change: same primitive, same port.
         *pin.write().unwrap() = "newpin2".to_string();
 
         assert!(
@@ -2895,7 +2423,7 @@ mod tests {
             "old PIN must stop working after the update"
         );
 
-        // A correct PIN still clears a lockout built up by wrong guesses.
+        // a correct PIN still clears a lockout built up by wrong guesses.
         let wrong = "GET /api/version HTTP/1.1\r\nHost: x\r\nX-Team-Machine-Pin: wrong12\r\n\r\n";
         for _ in 0..LOCKOUT_THRESHOLD {
             send_request(port, wrong);
@@ -2905,8 +2433,7 @@ mod tests {
             "a proven credential must clear the throttle"
         );
 
-        // Capability and paired-machine auth never present the PIN, so the swap
-        // must not disturb them.
+        // capability and paired-machine auth never present the PIN, so the swap must not disturb them.
         let cap = "POST /api/sessions/s/terminal HTTP/1.1\r\nHost: h\r\nX-Team-Machine-Capability: malformed\r\nContent-Length: 7\r\n\r\nsidecar";
         assert!(send_request(port, cap).starts_with("HTTP/1.1 200 OK"));
         let signed = format!(

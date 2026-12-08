@@ -1,19 +1,4 @@
-//! `tm finish` (alias `tm finish`): a spawned agent's end of life.
-//!
-//! A child calls this as its last act. It records the final result (or a
-//! handoff content), notifies the parent once, marks the session finished, and
-//! frees the session's simulators and automation browsers immediately. An
-//! eligible self-finish (a headless worker with no live worker children and
-//! no agent opt-out) ends its session at once; anything else closes after a
-//! short grace window, unless a human attaches or a message lands first —
-//! either cancels the close and the session stays open. A finished session
-//! stays resumable (`tm session resume <id>`).
-//!
-//! Children that never call finish are covered by the daemon backstop
-//! (`serve.rs`): an idle child with no children, no pending question, no
-//! human attached, no owned running service, and no recent CPU work in its
-//! descendant process tree is finished the same way.
-//! Top-level sessions are never auto-finished.
+//! `tm finish`: a spawned agent's end of life. a child calls it last: it records the result (or handoff), notifies the parent once, marks the session finished and frees its simulators and browsers. an eligible self-finish (headless worker, no live worker children, no agent opt-out) ends at once; anything else closes after a grace window unless a human attaches or a message lands first. a finished session stays resumable. children that never call finish are covered by the daemon backstop (`serve.rs`); top-level sessions are never auto-finished.
 
 use anyhow::{Context, Result};
 
@@ -21,44 +6,26 @@ use crate::session::{self, SessionRecord};
 
 #[derive(Debug, Clone)]
 pub struct FinishRequest {
-    /// Session to finish. Defaults to the caller's own session.
     pub session: Option<String>,
-    /// Final result text, recorded in the event log and sent to the parent.
     pub message: Option<String>,
-    /// Handoff file whose content is recorded and sent to the parent.
     pub handoff: Option<String>,
-    /// Grace before the daemon closes the session (`30s`, `5m`, ...).
-    /// `None` means the default.
     pub grace: Option<String>,
     pub force: bool,
-    /// Who asked for the finish, when that is not this process's own session:
-    /// a finish routed to the owning daemon carries the caller's attribution
-    /// so the parent notice and the recorded action read exactly like a
-    /// finish run locally by that caller. `None` means the caller is this
-    /// process (the ambient `TM_SESSION`).
+    /// set when a finish routed to the owning daemon carries the caller's attribution, so the notice and recorded action read like a local finish by that caller. `None` means this process's own `TM_SESSION`.
     pub caller: Option<crate::events::ActionActor>,
 }
 
-/// full result text is the parent's durable copy, but the injected prompt is
-/// trimmed: a finishing child should not burn the parent's whole window.
+/// the full result is the parent's durable copy; the injected prompt is trimmed so a finishing child does not burn the parent's window.
 const NOTICE_BODY_LIMIT: usize = 4000;
 
-/// a handoff is what the parent or a successor reads first: goal, branch, next
-/// step, open blockers. past this size it has become a ledger that every later
-/// turn re-reads at full context, so finish refuses it rather than trimming it.
+/// a handoff past this size becomes a ledger every later turn re-reads at full context, so finish refuses it rather than trimming.
 const HANDOFF_FILE_LIMIT: u64 = 4096;
 
-/// refuse a handoff file that is unreadable or over [`HANDOFF_FILE_LIMIT`].
 pub(crate) fn check_handoff_file(path: &str) -> Result<()> {
     read_handoff_file(path).map(|_| ())
 }
 
-/// a handoff is read when finish runs, so a file in a directory every session
-/// writes to can be replaced between the write and the finish, and the parent
-/// receives another session's handoff. refuse a file sitting directly in such a
-/// directory unless it names the finishing session; a nested per-session
-/// directory (a harness scratchpad) is private. `-m` carries the text with no
-/// file at all.
+/// a handoff is read when finish runs, so a file in a directory every session writes to can be replaced in between and the parent receives another session's handoff. refuse a file directly in such a directory unless it names the finishing session; a nested per-session directory is private. `-m` carries the text with no file.
 fn check_handoff_path_is_private(path: &str, session_id: &str) -> Result<()> {
     let expanded = crate::paths::expand_home(path);
     let resolved = std::fs::canonicalize(&expanded).unwrap_or_else(|_| expanded.clone().into());
@@ -92,9 +59,7 @@ fn check_handoff_path_is_private(path: &str, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-// the refusal leads with its verdict and quotes at most a short prefix of the
-// argument: an agent that passes its handoff text as the path and trims the
-// output would otherwise see only its own words and believe it finished.
+// the refusal leads with its verdict and quotes a short prefix: an agent that passes its handoff text as the path and trims the output would otherwise see only its own words and believe it finished.
 fn shown_handoff(path: &str) -> String {
     const SHOWN: usize = 60;
     match path.char_indices().nth(SHOWN) {
@@ -133,16 +98,7 @@ fn read_handoff_file(path: &str) -> Result<String> {
     })
 }
 
-/// Whether a session that finishes itself ends now instead of lingering
-/// through the default grace: a headless worker with no live worker children
-/// of its own and no agent opt-out. A finished worker's harness sitting alive
-/// through the grace only invites a withdraw (grace activity clears the mark)
-/// and then lingers idle, so an eligible self-finish stops its leader at
-/// mark time and the sweep finalizes the record. Only an agent key resolving
-/// `auto_reap: false` vetoes; a session without an agent key has no
-/// definition saying otherwise. Evaluated once at mark time; the closer
-/// rechecks activity, presence, preservation and live worker children, so a
-/// lead with children is held open there rather than closed by grace.
+/// whether a self-finish ends now instead of lingering through the grace: a headless worker with no live worker children and no agent opt-out (an agent key resolving `auto_reap: false` vetoes). a worker's harness sitting alive through the grace only invites a withdraw, so an eligible self-finish stops its leader at mark time. the closer rechecks activity, presence, preservation and children, so a lead with children is held open.
 pub(crate) fn self_finish_exit_eligible(
     record: &SessionRecord,
     has_live_worker_child: bool,
@@ -153,16 +109,11 @@ pub(crate) fn self_finish_exit_eligible(
         && session::agent_auto_reap_optin(record) != Some(false)
 }
 
-/// Whether `id` has a direct worker child whose record has not exited. A
-/// corpse record vetoes until it reconciles; that only ever delays a close.
-/// A census that cannot be read in full answers `true`: a destructive gate
-/// treats a child it could not see as present.
+/// whether `id` has a direct worker child that has not exited. an unreadable census answers `true`: a destructive gate treats a child it could not see as present.
 pub(crate) fn has_live_worker_child(id: &str) -> bool {
     live_worker_child_ids(id).map_or(true, |children| !children.is_empty())
 }
 
-/// The direct worker children of `id` whose records have not exited; the
-/// census behind [`has_live_worker_child`], kept so a finish can name them.
 fn live_worker_child_ids(id: &str) -> Result<Vec<String>> {
     Ok(
         crate::commands::control_verbs::live_descendants_complete(id)?
@@ -176,11 +127,7 @@ fn live_worker_child_ids(id: &str) -> Result<Vec<String>> {
     )
 }
 
-/// session close signals every process carrying the session's `TM_SESSION`,
-/// and `setsid` does not change the environment. a process reparented to init
-/// is one the session deliberately detached; unless it set
-/// `TM_PROCESS_LIFETIME=independent` it dies with the session, so say so while
-/// the finisher can still relaunch it marked.
+/// session close signals every process carrying the session's `TM_SESSION`, and `setsid` does not change it. a process reparented to init dies with the session unless it set `TM_PROCESS_LIFETIME=independent`; say so while the finisher can still relaunch it marked.
 fn warn_detached_processes(session_id: &str) {
     let own_pid = std::process::id();
     let detached = crate::process_env::session_owned_pids(session_id)
@@ -200,8 +147,6 @@ fn warn_detached_processes(session_id: &str) {
     );
 }
 
-/// an explicit finish acknowledges the preceding conversation. new input
-/// and attached clients still cancel the close during its grace window.
 fn note_recent_human_conversation(record: &SessionRecord, now_ms: u64) -> Result<()> {
     let since = now_ms.saturating_sub(crate::events::HUMAN_CONVERSATION_MS);
     if let Some(at) = crate::events::human_send_since(&record.events_path, since)? {
@@ -223,10 +168,7 @@ fn check_finish_ownership(
         && record.parent_id.is_none()
         && record.spawner_id.is_none()
         && !record.lifecycle_managed
-        // a launch the wrapper verified as an agent session or service was not
-        // typed by a person. local_cli stays human: a bare shell is
-        // indistinguishable from a person's terminal, and an unstamped legacy
-        // record has no provenance to say otherwise.
+        // a launch the wrapper verified as an agent session or service was not typed by a person. local_cli stays human: a bare shell is indistinguishable from a terminal, and an unstamped legacy record has no provenance.
         && !matches!(
             record.launch_actor_kind,
             Some(
@@ -297,7 +239,6 @@ fn hand_off_open_tasks(
             .collect();
         if task.assignees.contains(&record.id) {
             let (dir, id) = crate::tasks::locate_for_read(cwd, &task.id)?;
-            // another finisher can be removing its assignment at the same time.
             if !live_owners.is_empty()
                 && return_assignment(&dir, &id, &record.id, None, |current| {
                     current
@@ -331,7 +272,6 @@ fn hand_off_open_tasks(
                 needs_owner.join(", ")
             )
         })?;
-    // queue before releasing the last assignment or marking finished.
     let notice = render_finish_notice(record, request, handoff_content, &needs_owner);
     let key = finish_notice_key(&record.id, &notice);
     handoff::deliver_handoff_mail(&lead, &record.id, &notice, Some(&key)).with_context(|| {
@@ -398,7 +338,6 @@ fn return_assignment(
 }
 
 fn slot_staffed(dir: &std::path::Path, mut ancestor: Option<String>) -> bool {
-    // assigning a series or piece to the lead prevents its slots from restaffing.
     for _ in 0..2 {
         let Some(record) = ancestor
             .as_deref()
@@ -414,12 +353,7 @@ fn slot_staffed(dir: &std::path::Path, mut ancestor: Option<String>) -> bool {
     false
 }
 
-/// A finishing worker must not abandon unpublished work: `tm stop
-/// --successor` already verifies worktree adoption, but finish runs without
-/// one, and the exit release would snapshot exactly these trees ownerless.
-/// Refuse while a tree holds uncommitted or unpublished work with no other
-/// live holder and no open task naming it. A person finishing deliberately
-/// is never refused, matching the task guard above.
+/// a finishing worker must not abandon unpublished work: finish runs without the worktree adoption check `tm stop --successor` does, and the exit release would snapshot these trees ownerless. refuse while a tree holds uncommitted or unpublished work with no other live holder and no open task naming it. a person finishing deliberately is never refused.
 fn check_finish_custody(record: &SessionRecord, actor: &crate::events::ActionActor) -> Result<()> {
     if actor.speaks_for_a_person() {
         return Ok(());
@@ -440,7 +374,6 @@ fn check_finish_custody(record: &SessionRecord, actor: &crate::events::ActionAct
     Ok(())
 }
 
-/// the wait job ids a result names: each `w-` followed by a run of id characters.
 fn named_wait_ids(result: &str) -> Vec<&str> {
     let mut ids = Vec::new();
     for (start, _) in result.match_indices("w-") {
@@ -458,8 +391,6 @@ fn named_wait_ids(result: &str) -> Vec<&str> {
     ids
 }
 
-/// Who hears a session's finish: its parent, or its launcher when the parent
-/// is a folder (a shell or plain command session, which reads no mail).
 fn notice_parent(record: &SessionRecord) -> Option<String> {
     let parent = record.parent_id.as_deref();
     if parent.is_some_and(|parent| !reads_mail(parent)) {
@@ -483,13 +414,7 @@ fn reads_mail(id: &str) -> bool {
     agent || harness.is_none_or(crate::harness::Harness::has_conversation_turns)
 }
 
-/// A wait the finishing session names in its result is the lane's pending
-/// watcher: move it to the live parent before cleanup cancels the rest, so the
-/// successor inherits it. Cleanup cancels every wait left on the finishing
-/// session, so a named wait that cannot be read or moved refuses the finish
-/// before anything is marked; the finisher fixes the target or drops the name.
-/// Each named id is read on its own, so an unreadable record is an error
-/// rather than a job the scan silently skipped.
+/// a wait the finishing session names in its result is the lane's pending watcher: move it to the live parent before cleanup cancels the rest. a named wait that cannot be read or moved refuses the finish before anything is marked. each named id is read on its own, so an unreadable record is an error rather than a silently skipped job.
 fn hand_off_named_waits(record: &SessionRecord, result: Option<&str>) -> Result<()> {
     let Some(result) = result else { return Ok(()) };
     let notified = notice_parent(record);
@@ -524,9 +449,7 @@ fn hand_off_named_waits(record: &SessionRecord, result: Option<&str>) -> Result<
 }
 
 pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
-    // agents read "finish with tm finish --handoff" as the result itself and
-    // pass their text there. text with whitespace that names no file is that
-    // result, so it goes out as the message; a mistyped path still refuses.
+    // agents read "finish with tm finish --handoff" as the result itself and pass their text there. text with whitespace that names no file is that result; a mistyped path still refuses.
     if let Some(text) = request.handoff.take_if(|value| {
         value.trim().contains(char::is_whitespace)
             && std::fs::symlink_metadata(crate::paths::expand_home(value)).is_err()
@@ -536,10 +459,7 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
             _ => text,
         });
     }
-    // a worker that finishes bare and prints its verdict afterwards sends its
-    // parent "(no result recorded)": the notice is built at finish, before the
-    // verdict exists (r48967, a Muse reviewer). finishing yourself carries the
-    // result; finishing another session may stay bare.
+    // a worker that finishes bare and prints its verdict afterwards would send its parent "(no result recorded)", since the notice is built at finish. finishing yourself carries the result; finishing another session may stay bare.
     let blank = |value: &Option<String>| value.as_deref().is_none_or(|v| v.trim().is_empty());
     if request.session.is_none() && blank(&request.message) && blank(&request.handoff) {
         anyhow::bail!(
@@ -552,9 +472,7 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
         .clone()
         .or_else(crate::authorization::current_session)
         .context("finish needs a session: run it from inside tm or pass one")?;
-    // A reference that resolves to no local record belongs to a peer: the
-    // finish has to run where the session lives, exactly as `tm stop` routes a
-    // non-local target through the daemon to its owner.
+    // a reference that resolves to no local record belongs to a peer: the finish runs where the session lives, as `tm stop` routes a non-local target to its owner.
     let id = session::resolve_id(&session_arg).unwrap_or_else(|_| session_arg.clone());
     let Some(record) = local_finish_record(&id) else {
         return run_remote_finish(&id, &request);
@@ -567,9 +485,7 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
         .caller
         .clone()
         .unwrap_or_else(crate::events::ActionActor::current_or_local);
-    // a refused self-finish stays on the record: a caller that stopped reading
-    // before the refusal (a Codex exec yield shorter than the finish) hears it
-    // from idle maintenance instead of idling as if it had finished.
+    // a refused self-finish stays on the record: a caller that stopped reading before the refusal hears it from idle maintenance instead of idling as if finished.
     let self_finish = request.session.is_none();
     let actor_is_self = matches!(
         &actor,
@@ -614,11 +530,7 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
         }
     }
     let open_tasks = check_finish_tasks(&record, &actor, request.force).map_err(&refused)?;
-    // a remote-shell tree is a mirror: files sync to the Mac at once but the
-    // Mac branch only catches up to the host's commits when the adapter
-    // verifies or finishes, so a clean pushed tree reads as uncommitted until
-    // then. preflight joins heads and verifies clean trees without ending
-    // them; commit tears them down only after every finish check passes.
+    // a remote-shell tree is a mirror: the Mac branch only catches up to the host's commits when the adapter verifies or finishes, so a clean pushed tree reads as uncommitted until then. preflight joins heads and verifies clean trees without ending them; commit tears them down only after every finish check passes.
     let mut execution_finish = if record.finished_at_ms.is_none() || record.finish_backstop {
         Some(crate::execution_target::preflight_finish(&record).map_err(&refused)?)
     } else {
@@ -660,15 +572,10 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
         .as_deref()
         .map(crate::timeutil::parse_duration_ms)
         .transpose()?;
-    // the close waits for live worker children (serve.rs finish_close_session),
-    // so they are named as of this read instead of promising the grace. an
-    // unreadable census holds the close too: stopping the leader while live
-    // children hang off it orphans them.
+    // the close waits for live worker children (serve.rs finish_close_session), so they are named as of this read. an unreadable census holds the close too: stopping the leader while children hang off it orphans them.
     let worker_kids = live_worker_child_ids(&record.id);
     let child_hold = worker_kids.as_ref().map_or(true, |ids| !ids.is_empty());
-    // an eligible self-finish ends now instead of lingering through the
-    // default grace. explicit targets (a session arg, including every
-    // daemon-side and federated finish) and explicit graces keep it.
+    // an eligible self-finish ends now instead of lingering through the default grace; explicit targets (including daemon-side and federated finishes) and explicit graces keep it.
     let grace_ms = if grace_ms.is_none()
         && request.session.is_none()
         && self_finish_exit_eligible(&record, child_hold)
@@ -677,8 +584,7 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
     } else {
         grace_ms
     };
-    // capture on the owning machine before marking finished, so retries never
-    // depend on a file that the parent cannot read or cleanup may remove.
+    // capture on the owning machine before marking finished, so retries never depend on a file the parent cannot read or cleanup may remove.
     let handoff_content = request
         .handoff
         .as_deref()
@@ -789,16 +695,13 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
     }
 
     if record.finish_backstop && !open_tasks_notified {
-        // the backstop notice goes out only when its grace closes; withdraw
-        // it only if it already did.
         if let Some(provisional_at) = record.finished_at_ms
             && record.finish_notified_at_ms.is_some()
             && let Err(error) = daemon_notify_backstop_withdrawn(&record, provisional_at)
         {
             eprintln!("warning: could not withdraw provisional finish notice: {error:#}");
         }
-        // Keep the correction and actual result in mailbox order. A live
-        // injection here could overtake the correction's durable delivery.
+        // keep the correction and actual result in mailbox order: a live injection could overtake the correction's durable delivery.
         let mut completed = record.clone();
         completed.finished_at_ms = Some(now);
         completed.finish_backstop = false;
@@ -826,9 +729,6 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
             ),
         }
     } else if grace_ms == Some(0) {
-        // an eligible self-finish ends the session now so it drops from live
-        // listings instead of sitting through a grace its own activity can
-        // withdraw. the sweep finalizes the record either way.
         println!(
             "finished {} (ended; resumable with `tm session resume {}`)",
             record.id, record.id
@@ -837,17 +737,14 @@ pub fn run_finish(mut request: FinishRequest) -> Result<i32> {
             use std::io::Write as _;
             let _ = std::io::stdout().flush();
         }
-        // a resume that arrived while this finish ran (notify, handoff reads)
-        // clears the mark; the live leader is then a new turn this late finish
-        // must not end.
+        // a resume that arrived while this finish ran clears the mark; the live leader is then a new turn this late finish must not end.
         if session::load_record(&record.id)
             .map_or(true, |current| current.finished_at_ms != Some(now))
         {
             return Ok(0);
         }
         let wrapper = crate::process_env::proven_session_wrapper(&record);
-        // the finish signal is ours, so attribute it before sending: without a
-        // stop receipt the pty exit reads the term as an external kill.
+        // attribute the finish signal before sending: without a stop receipt the pty exit reads the term as an external kill.
         if let Err(error) = crate::events::record_action(
             &record.id,
             &record.scope,
@@ -897,19 +794,11 @@ fn configured_finish_grace_ms() -> Option<u64> {
         .finish_grace_ms
 }
 
-/// The local record a finish would run against, or `None` when this machine
-/// does not hold the session and the finish must route to its owner. This is
-/// the whole local/remote decision: the records are the authority, exactly as
-/// they are for `tm stop`.
 fn local_finish_record(id: &str) -> Option<SessionRecord> {
     session::load_record(id).ok()
 }
 
-/// The attribution of whoever asked for a finish, when it is not this
-/// process's own session: the verified actor when it names a session,
-/// otherwise the session id a machine-authenticated caller reported. Mirrors
-/// the local finish, where the ambient `TM_SESSION` names the caller, so the
-/// parent notice and the recorded action read the same however it arrived.
+/// the attribution of whoever asked for a finish when it is not this process's own session: the verified actor when it names a session, else the session id a machine-authenticated caller reported.
 pub(crate) fn caller_actor(
     actor: &crate::authorization::Actor,
     claimed: Option<&str>,
@@ -923,15 +812,9 @@ pub(crate) fn caller_actor(
         .map(crate::events::ActionActor::agent_session)
 }
 
-/// Route a finish to the daemon that owns the session. A target with no local
-/// record is a peer's: the daemon carries the message, handoff, and the
-/// caller's own session identity to the owner, which then runs the same finish
-/// logic it would run for a local call.
 fn run_remote_finish(id: &str, request: &FinishRequest) -> Result<i32> {
     let client = crate::commands::federated::DaemonClient::load_for_session(id)
         .context("finish needs the daemon that owns the session")?;
-    // Prove the route reaches the session before mutating, so a bad reference
-    // fails with the daemon's message instead of a request that applied nowhere.
     crate::commands::federated::session_lookup_context(
         crate::commands::federated::get_session_view_with_client(&client, id, None),
         id,
@@ -968,9 +851,6 @@ fn run_remote_finish(id: &str, request: &FinishRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// The session id behind an attribution actor, when it names one: the notice
-/// suppression (a parent finishing its own child needs no notice) only applies
-/// to a session caller.
 fn caller_session_id(actor: &crate::events::ActionActor) -> Option<String> {
     match actor {
         crate::events::ActionActor::Principal {
@@ -982,13 +862,7 @@ fn caller_session_id(actor: &crate::events::ActionActor) -> Option<String> {
     }
 }
 
-/// tell the current parent or independent launcher once, live or queued. it gets one
-/// injection and no durable mail; anything else (offline, failed inject, or a
-/// held send the daemon already queued itself) gets one durable mail and no
-/// inject. writing both is the duplicate every manager saw: the parent woke
-/// for the live notice, then the idle nudge submitted the durable copy as
-/// queued mail a few seconds later. a missing parent still marks notified —
-/// there is nobody to retry for.
+/// tell the current parent or independent launcher once: a live inject gets one injection and no durable mail; anything else (offline, failed inject, or a held send the daemon queued itself) gets one durable mail and no inject. writing both woke the parent for the live notice and then the idle nudge submitted the durable copy again. a missing parent still marks notified: nobody is left to retry for.
 fn notify_parent(
     record: &SessionRecord,
     request: &FinishRequest,
@@ -1010,8 +884,6 @@ fn notify_parent(
             return Ok(());
         }
     };
-    // the daemon attributes a live send to the verified caller, which is the
-    // finishing session itself or whoever finished it (usually its parent).
     let caller = match request.caller.as_ref().and_then(caller_session_id) {
         Some(caller) => Some(caller),
         None => crate::authorization::current_session()
@@ -1035,8 +907,6 @@ fn notify_parent(
     }
     if recipient.live {
         let source = caller.as_deref().unwrap_or(&record.id);
-        // a finish notice is the result the parent launched this child for,
-        // so it may wake a cold parent, while still joining its throttle window.
         match crate::commands::handoff::inject_handoff(
             &recipient,
             source,
@@ -1081,12 +951,7 @@ fn notify_parent(
     Ok(())
 }
 
-/// a live inject that already put the words in the parent's input path — or
-/// queued them durably itself — needs no durable mail on top. only an inject
-/// that recorded nothing (`Offline`, self-target, or a `ColdTarget` refusal a
-/// hop returned although the finish notice asks to wake a cold parent) falls
-/// back to it. an `Err` never recorded anything either; the caller treats it
-/// the same way.
+/// a live inject that already reached the parent's input path, or queued durably itself, needs no durable mail. only an inject that recorded nothing (`Offline`, self-target, or a `ColdTarget` refusal a hop returned although the notice asks to wake a cold parent) falls back to it; so does an `Err`.
 pub(crate) fn needs_durable_fallback(delivery: &crate::delivery::SendDelivery) -> bool {
     matches!(
         delivery,
@@ -1131,7 +996,6 @@ fn render_finish_notice(
     out
 }
 
-/// messages may be trimmed, but capped handoffs must reach the parent intact.
 fn finish_result_body(
     message: Option<&str>,
     handoff_content: Option<&str>,
@@ -1154,10 +1018,7 @@ fn finish_result_body(
     body
 }
 
-/// a finish with no recorded result still owes the parent what the worker
-/// said: reviewers often print their verdict and finish without a message,
-/// and the parent would otherwise have to dig it out of the raw terminal.
-/// the last assistant message is labelled, since it may not be the result.
+/// a finish with no recorded result still owes the parent what the worker said (reviewers often print a verdict and finish bare). the last assistant message is labelled, since it may not be the result.
 fn no_result_body(record: &SessionRecord, label: &str) -> String {
     let last = crate::events::read_all(&record.events_path)
         .ok()
@@ -1189,11 +1050,7 @@ fn truncate_body(message: &str) -> String {
     )
 }
 
-/// the daemon's half of once-notify: a finish whose CLI died between marking
-/// and notifying, or a backstop mark, still reaches its parent. `Ok` means
-/// notified or nobody left to notify (the caller marks it); `Err` means retry
-/// on a later sweep. durable mail only — the parent's idle nudge presents
-/// held mail, so the sweep never injects live turns into a session.
+/// the daemon's half of once-notify: a finish whose CLI died between marking and notifying, or a backstop mark, still reaches its parent. `Ok` means notified or nobody left; `Err` means retry on a later sweep. durable mail only: the sweep never injects live turns.
 pub(crate) fn daemon_complete_finish_notify(record: &SessionRecord) -> Result<()> {
     let notified = notice_parent(record);
     let Some(parent_id) = notified.as_deref() else {
@@ -1215,7 +1072,6 @@ pub(crate) fn daemon_complete_finish_notify(record: &SessionRecord) -> Result<()
         )?;
         return Ok(());
     }
-    // the mute is the parent's, set any time before this sweep: read it fresh.
     if !crate::tasks::board::is_blocker(&notice, Some(&key))
         && crate::session::load_record(&record.id).map_or(record.finish_notice_muted, |current| {
             current.finish_notice_muted
@@ -1227,9 +1083,7 @@ pub(crate) fn daemon_complete_finish_notify(record: &SessionRecord) -> Result<()
     Ok(())
 }
 
-/// A provisional backstop notice can be withdrawn during the grace window.
-/// Deliver the correction durably so the parent sees it even when asleep;
-/// the worker's later real finish uses a new mark and reaches it separately.
+/// a provisional backstop notice can be withdrawn during the grace window; deliver the correction durably so the parent sees it even when asleep.
 pub(crate) fn daemon_notify_backstop_withdrawn(
     record: &SessionRecord,
     finished_at_ms: u64,
@@ -1257,8 +1111,6 @@ pub(crate) fn daemon_notify_backstop_withdrawn(
     Ok(())
 }
 
-/// The newest turn's failure reason, when that turn failed: a worker whose
-/// model call died is otherwise indistinguishable from one that went quiet.
 fn failed_turn_reason(events: &[crate::events::Event]) -> Option<String> {
     events
         .iter()
@@ -1337,20 +1189,12 @@ pub(crate) fn format_provider_limit_alert(
     (title, message)
 }
 
-/// One notice text, one delivery: the key is the session plus a digest of the
-/// rendered notice, so the CLI, the backstop, the retry sweep and a resumed
-/// worker finishing again with an unchanged result all key alike, and the
-/// receiving daemon's mailbox (pending and consumed) accepts the text once.
+/// one notice text, one delivery: the key is the session plus a digest of the rendered notice, so the CLI, backstop, retry sweep and a resumed worker finishing again all key alike and the receiving mailbox accepts the text once.
 fn finish_notice_key(session_id: &str, notice: &str) -> String {
     let digest = crate::federation::sha256_hex(notice.as_bytes());
     format!("finish:{session_id}:{}", &digest[..16])
 }
 
-/// the backstop's notice reuses the recorded result when the CLI wrote one
-/// before dying mid-notify, and says so when the backstop marked the session
-/// itself (no result was ever recorded). the backstop records its own
-/// result-less mark first, so newest-first would always find that one and
-/// claim nothing was recorded: prefer the newest mark that carries a result.
 /// why this session failed to start, when its launch never delivered a prompt
 fn startup_failure_reason<'a>(
     record: &'a SessionRecord,
@@ -1715,7 +1559,6 @@ grants:
         };
         crate::commands::wait::store_job(&job_target).expect("store target job");
 
-        // a human-started conversation must survive the agent's turn-end finish.
         let parent = rec.parent_id.take();
         session::write_record(&rec).unwrap();
         let error = run_finish(FinishRequest {
@@ -1751,7 +1594,6 @@ grants:
             label: None,
             message: None,
             session: Some("s-other".to_string()),
-            // past check-in grace, so liveness comes from the child alone.
             started_at_ms: session::now_ms() - 31_000,
             timeout_ms: 60_000,
             wall_timeout_ms: None,
@@ -1812,7 +1654,6 @@ grants:
         std::fs::remove_file(&handoff_path).unwrap();
         let completed = session::load_record(&rec.id).unwrap();
         assert!(completed.finished_at_ms.is_some());
-        // the record carries the handoff itself, readable after the file is gone
         assert_eq!(
             completed.finish_result.as_deref(),
             Some("landed fix; deploy owner: rsi")

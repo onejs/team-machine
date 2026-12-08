@@ -1,5 +1,4 @@
-//! `tm show turns <session>`, the W1a user-visible deliverable: a
-//! session's conversation turns with the activity grouped under each.
+//! `tm show turns <session>`: a session's turns with the activity grouped under each.
 
 use super::truncate_one_line as truncate;
 use std::io::{self, Write};
@@ -46,8 +45,6 @@ pub fn run(request: TurnsRequest) -> Result<i32> {
     render(&request, &record_id, turns, remote_trimmed, &finish)
 }
 
-/// The last `last` turns of a session on any machine, the open one included
-/// with whatever it has produced so far.
 pub(crate) fn recent(session: &str, last: usize) -> Result<Vec<Turn>> {
     let request = TurnsRequest {
         session: session.to_string(),
@@ -69,10 +66,7 @@ pub(crate) fn recent(session: &str, last: usize) -> Result<Vec<Turn>> {
 
 fn load(request: &TurnsRequest) -> Result<(String, Vec<Turn>, bool, FinishAttribution)> {
     let id = session::resolve_id(&request.session).unwrap_or_else(|_| request.session.clone());
-    // An explicit native Codex id has a direct filename lookup. Use it
-    // before the daemon like `tm show summary` does: team-machine session ids
-    // never carry the `cx-` prefix, so this cannot shadow a live record,
-    // and it keeps a local archive read from paying a peer round trip.
+    // an explicit native Codex id has a direct filename lookup; session ids never carry `cx-`, so this cannot shadow a live record and skips a peer round trip.
     if request.machine.is_none()
         && id.starts_with("cx-")
         && let Some(external) = crate::external_codex::find(&id)?
@@ -114,10 +108,7 @@ fn load(request: &TurnsRequest) -> Result<(String, Vec<Turn>, bool, FinishAttrib
                     &id,
                     Some(&local_err),
                 );
-                // The daemon only knows team-machine records. A miss falls
-                // through to the native archive like `tm show summary` does, so a
-                // `cx-` id the fast path above missed (or a bare native id)
-                // still resolves. An explicit machine stays authoritative.
+                // the daemon knows only team-machine records; a miss falls through to the native archive. an explicit machine stays authoritative.
                 if request.machine.is_none()
                     && let Some(external) = crate::external_codex::find(&id)?
                 {
@@ -134,8 +125,6 @@ fn load(request: &TurnsRequest) -> Result<(String, Vec<Turn>, bool, FinishAttrib
     })
 }
 
-/// The turn count text output keeps: `--last`, else the default unless `--all`.
-/// Machine readable output stays complete unless `--last` is given.
 fn turn_limit(request: &TurnsRequest) -> Option<usize> {
     match request.last {
         Some(last) => Some(last),
@@ -150,7 +139,6 @@ fn turn_limit(request: &TurnsRequest) -> Option<usize> {
     }
 }
 
-/// Returns whether the owner trimmed the list, which leaves the total unknown.
 fn fetch_remote_turns(
     id: &str,
     request: &TurnsRequest,
@@ -182,7 +170,7 @@ fn fetch_remote_turns(
         path.push_str(&query.join("&"));
     }
     let turns: Vec<Turn> = client.get_json(&path)?;
-    // an older owner ignores `last` and answers the whole list, so the total is known
+    // an older owner ignores `last` and answers the whole list, so the total is known.
     let trimmed = limit.is_some_and(|limit| turns.len() == limit);
     let record_id = view
         .as_ref()
@@ -197,26 +185,19 @@ fn fetch_remote_turns(
     Ok((record_id, turns, trimmed, finish))
 }
 
-/// Project a native Codex archive session into turns through the same
-/// [`build_turns`] fold team-machine sessions use, so `show turns` groups
-/// identically no matter which store the session came from. Each
-/// `user_message` opens a turn; a `turn_end` closes it. Native rows carry
-/// no turn bracketing of their own.
+/// native archive rows have no turn bracketing: each `user_message` opens a turn and a `turn_end` closes it, folded through [`build_turns`] like team-machine sessions.
 fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
     use crate::events::{Confidence, Event, TurnStatus, TurnTrigger};
     const SOURCE: &str = "codex_native";
     let mut events = Vec::new();
     let mut counter = 0u32;
     let mut open: Option<String> = None;
-    // Whether the open turn already holds a row. A second `user_message`
-    // rotates the turn; the first row of a turn never closes it.
     let mut open_has_row = false;
     for entry in &session.entries {
         match entry.kind.as_str() {
             "user_message" => {
                 if open_has_row && let Some(turn_id) = open.take() {
-                    // A new prompt is not proof the old turn finished
-                    // cleanly; mirror the tracker's rotation status.
+                    // a new prompt is not proof the old turn finished.
                     events.push(Event::TurnEnd {
                         ts_ms: entry.ts_ms,
                         turn_id,
@@ -264,8 +245,6 @@ fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
             }
             "assistant_message" | "tool_call" => {
                 if open.is_none() {
-                    // Leading rows before any user message still belong to a
-                    // turn; nothing observed what opened it.
                     counter += 1;
                     let turn_id = format!("turn-{}-{counter}", session.id);
                     events.push(Event::TurnStart {
@@ -278,7 +257,6 @@ fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
                     open = Some(turn_id);
                 }
                 let activity = if entry.kind == "tool_call" {
-                    // Native tool rows serialize as `{name}: {args}`.
                     let (tool, args) = entry
                         .text
                         .split_once(": ")
@@ -287,7 +265,6 @@ fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
                         call_id: None,
                         tool: tool.to_string(),
                         args_preview: args.to_string(),
-                        // Archive rows are completed calls by construction.
                         status: crate::activity::ToolStatus::Done,
                         result: None,
                     }
@@ -313,10 +290,7 @@ fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
     build_turns(&events)
 }
 
-/// Text output is a bounded summary: the newest turns, each with its newest
-/// activity rows. `--all` lifts both bounds; `--last N` sets the turn count.
-/// Machine readable output (`--json`, `--final`) stays complete unless
-/// `--last` is given.
+/// text output is bounded to the newest turns and rows; `--all` lifts both, and machine-readable output stays complete unless `--last` is given.
 const DEFAULT_TURNS: usize = 10;
 const DEFAULT_ROWS_PER_TURN: usize = 5;
 
@@ -347,10 +321,7 @@ fn render(
             println!("{json}");
             return Ok(0);
         }
-        // a final taken from an older turn, or from a turn still in flight, reads as
-        // the session's latest answer unless the note says otherwise. with no
-        // message in scope stdout stays empty, so the open-turn and empty cases
-        // get a note too instead of exiting silent.
+        // a final from an older or in-flight turn reads as the latest answer unless a note says otherwise.
         let newest = turns.last();
         match (&final_output, newest) {
             (Some(output), Some(newest)) => {
@@ -390,7 +361,6 @@ fn render(
             (None, None) => {
                 eprintln!("note: session has no turns yet");
             }
-            // unreachable: the output is drawn from these turns.
             (Some(_), None) => {}
         }
         if let Some(output) = final_output {
@@ -472,7 +442,6 @@ fn write_turn_header(out: &mut impl Write, turn: &Turn) -> io::Result<()> {
     Ok(())
 }
 
-/// A one-line summary of an activity row for the human view.
 fn summarize_activity(activity: &Activity) -> String {
     match activity {
         Activity::ToolCall {
@@ -585,13 +554,11 @@ mod tests {
             let turns = external_turns(&session);
             assert_eq!(turns.len(), 2);
             assert_eq!(turns[0].trigger, Some(TurnTrigger::UserPrompt));
-            // rotating on a new prompt is not proof the old turn finished.
             assert_eq!(turns[0].status, Some(TurnStatus::Unknown));
             assert_eq!(turns[0].activities.len(), 3);
             assert_eq!(turns[1].trigger, Some(TurnTrigger::UserPrompt));
             assert_eq!(turns[1].status, Some(TurnStatus::Completed));
             assert_eq!(turns[1].activities.len(), 2);
-            // native tool rows parse into tool + args preview.
             match &turns[0].activities[2].activity {
                 Activity::ToolCall {
                     tool,
@@ -617,7 +584,6 @@ mod tests {
             assert_eq!(turns[0].trigger, Some(TurnTrigger::Unknown));
             assert_eq!(turns[0].activities.len(), 1);
             assert_eq!(turns[1].trigger, Some(TurnTrigger::UserPrompt));
-            // no close signal in the log: the trailing turn stays honestly open.
             assert_eq!(turns[1].status, None);
         }
     }

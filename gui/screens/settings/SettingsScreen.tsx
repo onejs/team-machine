@@ -49,6 +49,8 @@ import { MOBILE_CONNECTION_DOT_SIZE } from '~/interface/tm/mobile/mobileVisualTo
 import { showFeedback } from '~/interface/platform/toastFeedback'
 import {
   PreferenceChoices,
+  appVersionLabel,
+  compactSettings,
   InfoRow,
   NavRow,
   PressRow,
@@ -68,7 +70,7 @@ import { SEND_LATER_CHOICES, setSendLaterMinutes, useSendLaterMinutes } from '~/
 import { FEED_HISTORY_OPTIONS, setFeedHistoryLoad, useFeedHistoryLoad } from '~/interface/tm/mobile/feedHistoryPref'
 import { MAIN_SURFACE_OPTIONS, setDefaultMainSurface, useDefaultMainSurface } from '~/features/session/mainSurfacePref'
 import { ATTENTION_PLACEMENT_OPTIONS, setAttentionPlacement, useAttentionPlacement } from '~/interface/tm/attentionPref'
-import { SettingsPane, SettingsScreenChrome, isMacSettings } from './SettingsScreenChrome'
+import { SettingsPane, SettingsScreenChrome, isMacSettings, settingsGround } from './SettingsScreenChrome'
 import { MachineHealthSection } from './SettingsMachine'
 import { MacChatsPreviewCard, MacShortcutsSettingsPane, MacWindowSettingsPane } from './MacSettingsPreviews'
 import { NativeChoice } from '~/ui/NativeChoice'
@@ -105,7 +107,7 @@ const selectedSegmentedTab = style(segmentedTab, {
   backgroundColor: { default: 'var(--color1)', active: 'var(--color4)' },
 })
 
-const settingsScreen = style(column, fill, { backgroundColor: isMacSettings ? 'transparent' : One.platform === 'android' ? 'var(--color2)' : 'var(--color1)' })
+const settingsScreen = style(column, fill, { backgroundColor: settingsGround })
 
 const connectionDetails = style(column, fill, { gap: 'var(--c-space-0-5)' })
 
@@ -117,7 +119,8 @@ const connectionAddress = style(textSize[3], singleLine, {
 // UISegmentedControl's own height.
 const nativeSegmented = style(column, { height: 32 })
 
-const connectionEditor = style(column, { padding: 'var(--c-space-3-5)' })
+// the editor's fields share the rows' leading edge
+const connectionEditor = style(column, { padding: compactSettings ? 14 : 'var(--c-space-3-5)' })
 
 const dictationSettings = style(column, fill, { gap: 'var(--c-space-2)' })
 
@@ -278,8 +281,6 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
     setActive(activeTransport())
   }, [activeUrl, status, profile, cloudTransport])
 
-  const appVersion = One.AppInfo.version ?? '—'
-  const buildNumber = One.AppInfo.build ?? '—'
   const perksUnlocked = usePerksUnlocked()
   const supporter = useIsSupporter()
   const speechConfig = speech.speechConfig
@@ -582,6 +583,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
               status={status}
               error={connection.error}
               submitLabel="Save & connect"
+              compact={compactSettings}
               onConnect={(config) => {
                 // a manual "Save & connect" is an explicit single-URL choice —
                 // clear any saved failover profile so re-resolution can't switch
@@ -677,7 +679,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
     <Section
       footer={sttEngineOptions.find((o) => o.id === sttEngine)?.description}
     >
-      {isMacSettings ? (
+      {compactSettings ? (
         <SegmentedTabs
           accessibilityLabel="STT engine tabs"
           options={sttEngineOptions.map((item) => ({ id: item.id, label: item.label }))}
@@ -722,7 +724,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
   const chatsSections = (
     <>
       <MacChatsPreviewCard />
-      <Section title={isMacSettings ? undefined : 'Open chats in'}>
+      <Section title={compactSettings ? undefined : 'Open chats in'}>
         <PreferenceChoices label="Open chats in" options={MAIN_SURFACE_OPTIONS.map((option) => ({
           testID: `settings-open-chats-in-${option.id}`,
           title: option.label,
@@ -730,7 +732,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
           onPress: () => setDefaultMainSurface(option.id),
         }))} />
       </Section>
-      <Section title={isMacSettings ? undefined : 'Chats that need you'}>
+      <Section title={compactSettings ? undefined : 'Chats that need you'}>
         <PreferenceChoices label="Chats that need you" options={ATTENTION_PLACEMENT_OPTIONS.map((option) => ({
           testID: `settings-attention-${option.id}`,
           title: option.label,
@@ -738,7 +740,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
           onPress: () => setAttentionPlacement(option.id),
         }))} />
       </Section>
-      <Section title={isMacSettings ? undefined : 'Chat history'}>
+      <Section title={compactSettings ? undefined : 'Chat history'}>
         <PreferenceChoices label="Chat history" options={FEED_HISTORY_OPTIONS.map((option) => ({
           testID: `settings-chat-history-${option.id}`,
           title: option.label,
@@ -749,10 +751,10 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
       </Section>
 
       <Section
-        title={isMacSettings ? undefined : 'Send later'}
-        footer={isMacSettings ? undefined : 'Long-press send to hold a message.'}
+        title={compactSettings ? undefined : 'Send later'}
+        footer={compactSettings ? undefined : 'Long-press send to hold a message.'}
       >
-        <PreferenceChoices label="Send later" showLabel options={SEND_LATER_CHOICES.map((choice) => ({
+        <PreferenceChoices label="Send later" options={SEND_LATER_CHOICES.map((choice) => ({
           testID: `settings-send-later-${choice}`,
           title: `${choice} minutes`,
           selected: sendLaterMinutes === choice,
@@ -765,7 +767,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
   const appearanceSections = (
     <>
       <Section>
-        {One.platform === 'ios' ? <PreferenceChoices label="Appearance" showLabel options={APPEARANCE_OPTIONS.map((option) => ({
+        {One.platform === 'ios' ? <PreferenceChoices label="Appearance" options={APPEARANCE_OPTIONS.map((option) => ({
           testID: `settings-appearance-${option}`,
           title: option[0].toUpperCase() + option.slice(1),
           selected: appearance === option,
@@ -788,7 +790,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
         ) : null}
       </Section>
 
-      <Section title="Skin">
+      <Section title={compactSettings ? undefined : 'Skin'}>
         {perksUnlocked ? (
           <PreferenceChoices
             label="Skin"
@@ -879,7 +881,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
         <InfoRow
           testID="settings-version-row"
           label="Version"
-          value={`${appVersion} (${buildNumber})`}
+          value={appVersionLabel()}
         />
         <CheckForUpdatesRow />
         {One.platform === 'ios' ? (
@@ -1073,7 +1075,7 @@ function SegmentedTabs<Id extends string>({
   accessibilityLabel: string
   compact?: boolean
 }) {
-  if (isMacSettings) {
+  if (compactSettings) {
     return (
       <PreferenceChoices label="Dictation" options={options.map((item) => ({
         testID: `${testIDPrefix}-${item.id}`,
@@ -1112,7 +1114,7 @@ function SegmentedTabs<Id extends string>({
           >
             <span
               {...(compact ? compactSegmentLabel : segmentLabel)}
-              style={{ color: selected ? 'var(--color12)' : 'var(--color10)', fontWeight: selected ? '700' : '600' }}
+              style={{ color: selected ? 'var(--color12)' : 'var(--color10)', fontWeight: '600' }}
             >
               {item.label}
             </span>

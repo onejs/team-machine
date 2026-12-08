@@ -1,6 +1,6 @@
 ---
 title: Synced settings
-description: Keep prompts, skills, profiles, policy scripts and workflows identical across every Mac and Linux machine, with live change notices.
+description: Keep prompts, skills, agents, rules, schedules and scripts identical across every Mac and Linux machine, with live change notices.
 order: 3
 ---
 

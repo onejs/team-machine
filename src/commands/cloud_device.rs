@@ -1,13 +1,6 @@
-//! `tm app relay device approve|deny <request-id>`, the human half of phone
-//! pairing.
-//!
-//! A phone POST can only ever create a *pending* request. Promotion happens
-//! here, in an ordinary local terminal, after the owner has compared the printed
-//! fingerprint with the one the phone displays. That out-of-band comparison is
-//! the whole security property: someone who photographs or relays the connect QR
-//! can create a pending request, but they are not standing at this keyboard.
-//!
-//! A captured terminal needs biometric confirmation before it can grant trust.
+//! `tm app relay device approve
+//! deny <request-id>`, the human half of phone pairing.
+//! a phone POST only creates a pending request. approval happens in a local terminal after the owner compares the printed fingerprint with the phone's: someone who relays the connect QR is not at this keyboard. a captured terminal needs biometric confirmation to grant trust.
 
 use std::io::{IsTerminal, Write};
 
@@ -22,8 +15,7 @@ pub fn approve(request_id: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// denying grants nothing, so unlike approve it needs no human fingerprint
-/// check and an agent may clear a request it left pending.
+/// denying grants nothing, so it needs no fingerprint check and an agent may clear its own pending request.
 pub fn deny(request_id: &str) -> Result<i32> {
     if !cloud_devices::valid_request_id(request_id) {
         bail!("`{request_id}` is not a pairing request id");
@@ -39,9 +31,6 @@ pub fn deny(request_id: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// Untrust an approved device.
-///
-/// revocation only removes trust and can run from an agent session.
 pub fn revoke(device_id: &str, yes: bool) -> Result<i32> {
     let Some(device) = cloud_devices::active_device(device_id)? else {
         bail!("`{device_id}` is not an approved device on this machine");
@@ -85,8 +74,7 @@ fn begin(request_id: &str) -> Result<PendingDeviceV1> {
     println!("pairing request {}", pending.request_id);
     println!("  network:     {}", pending.network_id);
     println!("  device:      {}", pending.device_id);
-    // printed in full, never truncated: a prefix-only comparison is exactly the
-    // check a key-substituting attacker would want.
+    // printed in full: a prefix comparison is what a key-substituting attacker wants.
     println!(
         "  fingerprint: {}",
         display_fingerprint(&pending.key_fingerprint)
@@ -157,7 +145,6 @@ fn confirm(prompt: &str) -> Result<()> {
     Ok(())
 }
 
-/// arm the pairing window for the designated phone.
 pub fn pair_open() -> Result<i32> {
     verify_wrapped_pairing("Open Team Machine pairing for the designated phone")?;
     let window = cloud_devices::open_pairing_window(crate::session::now_ms())?;
@@ -180,9 +167,7 @@ pub fn pair_open() -> Result<i32> {
     Ok(0)
 }
 
-/// Closing only removes permission, so like `revoke` it runs anywhere including
-/// a captured session. An agent that notices an unattended window must be able
-/// to shut it.
+/// closing only removes permission, so it runs anywhere, including a captured session.
 pub fn pair_close() -> Result<i32> {
     cloud_devices::close_pairing_window()?;
     println!(

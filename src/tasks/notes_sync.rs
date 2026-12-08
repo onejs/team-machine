@@ -1,7 +1,6 @@
 use super::*;
 
-/// Clones of one repository on the same machine share that machine's notes
-/// ref; size retries above how many such clones sync at once.
+/// clones of one repository on a machine share its notes ref; size retries above how many sync at once.
 pub(super) const MAX_NOTES_PUSH_ATTEMPTS: u32 = 8;
 
 #[derive(Debug)]
@@ -15,12 +14,9 @@ impl std::fmt::Display for NotesPushReadOnly {
 
 impl std::error::Error for NotesPushReadOnly {}
 
-/// The one notes sync: fetch into owned tracking, union-merge into the
-/// writable ref, lease-push with bounded fetch-merge retry. Local git only
-/// except the bounded network ops. Never force-updates [`NOTES_REF`] from the
-/// network and never discards a note: the merge is `cat_sort_uniq` (union),
-/// every ref install is guarded by its expected old, and a failure leaves
-/// local and tracking for the next sync.
+/// fetch into owned tracking, union-merge (`cat_sort_uniq`) into the writable ref, lease-push
+/// with bounded fetch-merge retry. never force-updates [`NOTES_REF`] or discards a note; a
+/// failure leaves local and tracking for the next sync.
 pub(super) fn sync_notes_for_lane(lane: &GitTaskLane, remote: &str) -> Result<Option<String>> {
     sync_notes_with_archive(lane, remote, None)
 }
@@ -30,9 +26,7 @@ pub(super) fn sync_notes_with_archive(
     remote: &str,
     archive: Option<(&TaskRecord, BTreeMap<String, String>)>,
 ) -> Result<Option<String>> {
-    // per-lane, never fleet-wide: one notes sync runs at a time in this repo.
-    // held across fetch+merge+push so two syncs never interleave their
-    // tracking reads and lease pushes on the same ref.
+    // held across fetch+merge+push so two syncs never interleave tracking reads and lease pushes.
     let _notes_lock = lock_task_file_timeout(
         &lane_cache_dir(lane),
         "notes-sync",
@@ -58,8 +52,6 @@ pub(super) fn sync_notes_with_archive(
     push_notes_converging(lane, remote, &shard, &tracking, archive)
 }
 
-/// Explicit notes sync for `repo`. Tests drive the same engine the lane sync
-/// runs inline via [`sync_notes_for_lane`].
 #[cfg(test)]
 pub(crate) fn sync_notes(repo: &Path, remote: &str) -> Result<()> {
     let git_dir = git_common_dir_complete(repo)?;
@@ -71,13 +63,10 @@ pub(crate) fn sync_notes(repo: &Path, remote: &str) -> Result<()> {
     sync_notes_for_lane(&lane, remote).map(|_| ())
 }
 
-/// One notes fetch round trip into owned tracking, bounded, unthrottled.
-/// Shares tracking-ref parents with task fetches; contention retries inside
-/// [`fetch_refspecs`] under its tracking lock.
+/// bounded, unthrottled; contention on shared tracking-ref parents retries inside [`fetch_refspecs`].
 pub(super) fn fetch_notes_oneshot(lane: &GitTaskLane, remote: &str) -> Result<()> {
     let fetch = format!("+{}", notes_fetch_refspec(remote));
-    // the notes history hangs off one tracking tip; negotiating from every
-    // task tracking ref made each round walk thousands of unrelated tips.
+    // negotiating from every task tracking ref made each round walk thousands of unrelated tips.
     let tip = format!("{}*", notes_tracking_ref(remote));
     fetch_refspecs(lane, remote, &[&fetch], &[&tip], "notes fetch")
 }
@@ -147,7 +136,6 @@ pub(super) fn notes_oids(
     Ok((local, remote))
 }
 
-/// returns the exact union installed locally and the remote tip it was built on.
 pub(super) fn reconcile_notes(
     lane: &GitTaskLane,
     remote: &str,
@@ -174,7 +162,6 @@ pub(super) fn reconcile_notes(
     }
     let mut unmerged = Vec::new();
     for tip in tips {
-        // the previous publication already retained the archives it merged.
         if let Some(own) = own
             && notes_ancestor(lane, tip, own)?
         {
@@ -256,8 +243,7 @@ fn merge_notes_tip(lane: &GitTaskLane, local: String, incoming: &str) -> Result<
         }
         git_input(&isolated, &["update-ref", NOTES_REF, &local], b"")?;
     }
-    // a git notes writer can commit a stale tree with the current tip as its
-    // parent. merge both snapshots from an empty base to preserve their contents.
+    // a git notes writer can commit a stale tree with the current tip as parent: merge both from an empty base.
     fs::write(
         store.path().join("shallow"),
         format!("{local}\n{incoming}\n"),
@@ -265,11 +251,8 @@ fn merge_notes_tip(lane: &GitTaskLane, local: String, incoming: &str) -> Result<
     merge()
 }
 
-/// Lease-push the notes ref, refetching and re-merging on rejection so a
-/// burst of racing writers converges instead of one of them losing. A writer
-/// landing mid-push stays local on this pass and rides the next attempt: the
-/// push names an explicit oid, never a moving ref, so it cannot sweep a note
-/// it never read.
+/// lease-push, refetching and re-merging on rejection so racing writers converge. the push
+/// names an explicit oid, so a writer landing mid-push rides the next attempt and no unread note is swept.
 fn isolated_notes_push_lane(
     lane: &GitTaskLane,
     remote: &str,
@@ -364,9 +347,8 @@ fn push_notes_converging(
                 "-c",
                 "maintenance.auto=false",
                 "push",
-                // the status table abbreviates every advertised ref against
-                // the shared store (13s of CPU per push in one repository); a
-                // rejection still prints it for the reason match below.
+                // the status table abbreviates every advertised ref against the shared store (13s of CPU per
+                // push); a rejection still prints it for the reason match below.
                 "-q",
                 "--no-verify",
                 &push_remote,
@@ -389,7 +371,6 @@ fn push_notes_converging(
             || stderr.contains("(fetch first)")
             || stderr.contains("cannot lock ref")
             || stderr.contains("(non-fast-forward)");
-        // a writer may have landed our exact target after advertisement when transport failed.
         let landed = !definite_ref_rejection
             && git_output_timeout(
                 lane,
@@ -426,9 +407,8 @@ fn push_notes_converging(
     }
 }
 
-/// A push that landed is also our newest remote observation. Advancing the
-/// tracking ref makes the next push's lease precise without another fetch.
-/// Best effort under git's own ref locking; the next fetch corrects a skip.
+/// a landed push is our newest remote observation: advancing tracking makes the next lease
+/// precise without a fetch. best effort; the next fetch corrects a skip.
 fn advance_notes_tracking(lane: &GitTaskLane, tracking: &str, oid: &str) {
     let Ok(_refs_lock) = lock_task_refs(lane, "tracking-refs") else {
         return;

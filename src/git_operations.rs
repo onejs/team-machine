@@ -1,9 +1,7 @@
-//! Durable, daemon-owned Git and managed-worktree mutations.
-//!
-//! Callers provide product identities, never mutation paths. Every operation is
-//! serialized under the repository common directory and leaves a receipt that
-//! can be reconciled after a crash. Existing, externally-created worktrees are
-//! intentionally inspectable elsewhere but cannot be mutated here.
+//! durable, daemon-owned Git and managed-worktree mutations. callers provide product identities, never
+//! mutation paths. every operation is serialized under the repository common directory and leaves a
+//! receipt reconcilable after a crash. externally-created worktrees are inspectable elsewhere but never
+//! mutated here.
 
 pub(crate) mod review;
 mod setup;
@@ -19,7 +17,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
-/// unfinished setup is durable until every command succeeds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingSetup {
     pub(crate) slug: String,
@@ -28,7 +25,6 @@ pub struct PendingSetup {
     #[serde(default)]
     hydrate_remaining: bool,
 }
-/// the owner publishes these phases while retaining the one setup lock.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupPhase {
@@ -112,7 +108,6 @@ fn setup_input(path: &Path) -> Result<SetupInput> {
     })
 }
 
-/// a point-in-time observation, never permission to start another installer.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WorktreeSetupStatus {
     pub worktree_id: String,
@@ -124,8 +119,9 @@ pub struct WorktreeSetupStatus {
     pub full_setup_ready: bool,
 }
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
+use crate::paths::read_json;
 use crate::projects::ProjectRecord;
 use crate::recovery::TemporaryGitIndex;
 
@@ -258,15 +254,14 @@ pub struct ManagedWorktree {
     pub pending_setup: Option<PendingSetup>,
     #[serde(default)]
     pub attached_sessions: Vec<String>,
-    /// latest exit, cleared when a session attaches again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ended_at_ms: Option<u64>,
     #[serde(default)]
     pub safety_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement: Option<WorktreeRetirement>,
-    /// canonical managed root chosen for this tree. absent on trees created
-    /// under the machine policy, which keep following that policy.
+    /// canonical managed root chosen for this tree; absent on trees created under the machine policy, which
+    /// keep following that policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_root: Option<String>,
     pub ownership_version: u32,
@@ -274,7 +269,6 @@ pub struct ManagedWorktree {
     pub updated_at_ms: u64,
 }
 
-/// an exact session incarnation, never just a reusable session id.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AdoptionSession {
     pub id: String,
@@ -358,13 +352,12 @@ pub struct CreateWorktree {
     pub request_id: String,
     pub detach: bool,
     pub no_hydrate: bool,
-    /// managed root for this create. absent uses the configured machine root.
     pub root: Option<PathBuf>,
-    /// Check out `branch` when it already exists instead of refusing; the
-    /// tree starts at the branch tip and `base_ref` is ignored.
+    /// check out `branch` when it already exists instead of refusing; the tree starts at the branch tip and
+    /// `base_ref` is ignored.
     pub existing_branch: bool,
-    /// exact directory name under the root instead of `<project>-<slug>`.
-    /// recovery recreates a tree named under an earlier project name.
+    /// exact directory name under the root instead of `<project>-<slug>`, so recovery can recreate a tree
+    /// named under an earlier project name.
     pub directory: Option<String>,
 }
 
@@ -416,24 +409,17 @@ pub struct ArchiveWorktree {
     pub request_id: String,
 }
 
-/// how the registry record for a live tree compares to the live git source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReconcileKind {
-    /// the record matches, or the tree is unregistered and synthesized fresh.
     Current,
-    /// an active record with stale identity fields, patched in memory; the
-    /// payload names the drifted fields.
     Patched(Vec<&'static str>),
-    /// an interrupted transition owns the record; it must resolve first.
     LifecycleRefused,
 }
 
-/// one validated ledger selection and its live source identity. a retired
-/// receipt can select a path whose live tree is a new, unregistered incarnation.
+/// one validated ledger selection and its live source identity. a retired receipt can select a path
+/// whose live tree is a new, unregistered incarnation.
 pub(crate) struct WorktreeSourcePlan {
     pub recorded: Option<ManagedWorktree>,
-    /// the recorded receipt no longer governs the live tree: the live root is
-    /// a new incarnation at a reused path.
     pub receipt_retired: bool,
     pub source: ManagedWorktree,
     kind: ReconcileKind,
@@ -460,13 +446,10 @@ impl WorktreeSourcePlan {
     }
 }
 
-/// which of two records claiming one path governs its live tree. retiring
-/// then recreating a tree reuses the path, so a retired receipt and the live
-/// record collide: the live tree always belongs to an active record, an
-/// unfinished record outranks a finished retirement (a finished one owns its
-/// trash entry only, and a newer one must not hide a pending receipt the
-/// resume still has to finalize), and the newest touch breaks a same-rank
-/// tie, so the answer never depends on directory order.
+/// which of two records claiming one path governs its live tree. retiring then recreating a tree reuses
+/// the path, so a retired receipt and the live record collide: the live tree belongs to an active record,
+/// an unfinished record outranks a finished retirement (which owns only its trash entry), and the newest
+/// touch breaks a same-rank tie, so the answer never depends on directory order.
 fn prefer_managed_record(candidate: &ManagedWorktree, current: &ManagedWorktree) -> bool {
     let rank = |managed: &ManagedWorktree| match managed.lifecycle {
         ManagedLifecycle::Active => 2,
@@ -484,10 +467,9 @@ fn prefer_managed_record(candidate: &ManagedWorktree, current: &ManagedWorktree)
     )
 }
 
-/// select among repeated incarnations before touching their recorded paths.
-/// retired receipts remain evidence, but resolving the same path for every
-/// incarnation adds no information. aliases are still resolved independently
-/// and compared again by the caller, with the same lifecycle/timestamp order.
+/// select among repeated incarnations before touching their recorded paths: retired receipts remain
+/// evidence, but resolving the same path for every incarnation adds nothing. aliases are still resolved
+/// independently and compared again by the caller.
 fn preferred_managed_records(records: Vec<ManagedWorktree>) -> Vec<ManagedWorktree> {
     let mut by_path = std::collections::HashMap::new();
     for managed in records {
@@ -501,10 +483,9 @@ fn preferred_managed_records(records: Vec<ManagedWorktree>) -> Vec<ManagedWorktr
     by_path.into_values().collect()
 }
 
-/// the canonical form of a recorded path, or the record's own text when the
-/// path no longer resolves. records share a few parent directories, so each
-/// parent is resolved once per read and only the final component is looked at;
-/// a symlinked final component resolves in full.
+/// the canonical form of a recorded path, or the record's own text when it no longer resolves. records
+/// share a few parent directories, so each is resolved once per read and only the final component is
+/// looked at; a symlinked final component resolves in full.
 fn canonical_record_path(
     recorded: &str,
     parents: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
@@ -539,7 +520,6 @@ pub struct GitOperations {
     store: PathBuf,
 }
 
-/// disk estimates a creation redoes when its base moves under the lock.
 const CREATION_ESTIMATE_ATTEMPTS: u32 = 3;
 
 impl GitOperations {
@@ -562,7 +542,6 @@ impl GitOperations {
         Ok(service)
     }
 
-    // resolving identity and reading the ledger must not create it.
     pub(crate) fn resolve(
         project: ProjectRecord,
         local_machine_id: &str,
@@ -576,9 +555,8 @@ impl GitOperations {
             bail!("project {} belongs to another machine", project.project_id);
         }
         let root = project.git_root.as_deref().ok_or_else(|| {
-            // no git root is either not a checkout, or a checkout git could
-            // not read. the marker tells them apart, so a transient stall
-            // reads as retryable instead of not-a-repository.
+            // no git root is either not a checkout, or one git could not read. the marker tells them apart, so a
+            // transient stall reads as retryable instead of not-a-repository.
             if crate::scope::in_git_project(Path::new(&project.cwd)) {
                 anyhow::anyhow!(
                     "could not read Git state for {}; retry the command",
@@ -652,8 +630,6 @@ impl GitOperations {
         let mut parents = std::collections::HashMap::new();
         let mut paths = std::collections::HashMap::new();
         let mut found: Option<ManagedWorktree> = None;
-        // archived paths are receipts for an old checkout, so a symlink
-        // created later at that path does not move the receipt with it.
         for managed in read_managed_dir_with(
             &self.store.join("worktrees"),
             true,
@@ -677,10 +653,8 @@ impl GitOperations {
         Ok(found)
     }
 
-    /// every managed worktree keyed by its canonical path, from one ledger
-    /// read. a caller looking up many paths (the worktree sweep) uses this
-    /// instead of [`Self::find_managed_by_path`], which rereads the whole
-    /// ledger per lookup.
+    /// every managed worktree keyed by its canonical path, from one ledger read, for callers looking up many
+    /// paths (the worktree sweep) instead of [`Self::find_managed_by_path`], which rereads the ledger per lookup.
     pub fn managed_by_canonical_path(
         &self,
     ) -> Result<std::collections::HashMap<PathBuf, ManagedWorktree>> {
@@ -702,13 +676,10 @@ impl GitOperations {
         atomic_json(&self.worktree_path(&managed.managed_worktree_id), managed)
     }
 
-    /// drop archived retirement receipts whose tree and retired entry are gone and whose
-    /// recovery window (`expire_after_ms` since the last touch, the same
-    /// configured trash/archive expiry the drain uses) has passed. an
-    /// archived record is evidence for its trash entry while recovery is
-    /// still possible; after that it only taxes every registry read, and
-    /// nothing removed it — thousands of receipts per live tree. a path any
-    /// non-archived record still claims keeps all of its receipts, and an
+    /// drop archived retirement receipts whose tree and retired entry are gone and whose recovery window
+    /// (`expire_after_ms` since the last touch, the drain's trash/archive expiry) has passed. an archived
+    /// record is evidence for its trash entry only while recovery is possible; after that it taxes every
+    /// registry read. a path any non-archived record still claims keeps all of its receipts, and an
     /// unconfigured expiry (`u64::MAX`) prunes nothing.
     pub(crate) fn prune_archived_managed(
         &self,
@@ -731,7 +702,6 @@ impl GitOperations {
                 || live_paths.contains(record.canonical_path.as_str())
                 || now_ms.saturating_sub(record.updated_at_ms) < expire_after_ms
                 || fs::symlink_metadata(&record.canonical_path).is_ok()
-                // the record is the drain's only proof of custody for its entry.
                 || record
                     .retirement
                     .as_ref()
@@ -746,9 +716,8 @@ impl GitOperations {
         Ok(removed)
     }
 
-    // authenticate before creating even a ledger lock, then refresh again
-    // under that lock. waiting for another operation must not preserve a
-    // revoked grant. the verifier is internal, never a caller-supplied actor.
+    // authenticate before creating even a ledger lock, then refresh again under it: waiting for another
+    // operation must not preserve a revoked grant. the verifier is internal, never a caller-supplied actor.
     pub(crate) fn adopt_existing(
         &self,
         path: &Path,
@@ -850,9 +819,8 @@ impl GitOperations {
         Ok(managed)
     }
 
-    // called only under the adoption ledger lock, after authenticated attachment.
-    // remote holds remain valid holds; terminal local respawn proof requires the
-    // owning machine's actual session record, not a mirrored session row.
+    // called only under the adoption ledger lock, after authenticated attachment. remote holds remain valid;
+    // terminal local respawn proof requires the owning machine's actual session record, not a mirrored row.
     fn persist_adoption_proof(&self, managed: &ManagedWorktree, owner: &str) -> Result<()> {
         let (id, machine) = owner
             .split_once('@')
@@ -927,9 +895,8 @@ impl GitOperations {
             .join(format!("create-{}.lock", fingerprint(&request_id)?)))
     }
 
-    // creation owns this lock through checkout, hydration and publication.
-    // a free lock fences that writer; the receipt separately qualifies recovery
-    // or explicit preserving retirement of an unowned, unpublished creation.
+    // creation owns this lock through checkout, hydration and publication: a free lock fences that writer,
+    // and the receipt separately qualifies recovery or preserving retirement of an unpublished creation.
     pub(crate) fn lock_interrupted_creation(
         &self,
         candidate: &ManagedWorktree,
@@ -958,9 +925,8 @@ impl GitOperations {
                     receipt.state,
                     OperationState::Planned | OperationState::Running
                 ) && crate::worktree_lifecycle::planned_creator_has_ended(&current))
-                // the free creation lock proves the creating process is gone,
-                // so a creator session that outlived it (the agent whose add
-                // stalled and was killed) must not strand an explicit remove.
+                // the free creation lock proves the creating process is gone, so a creator session that outlived it
+                // must not strand an explicit remove.
                 || (purpose == PlannedCreationUse::Retire
                     && receipt.state == OperationState::Running
                     && receipt.post.is_none()
@@ -983,9 +949,8 @@ impl GitOperations {
         Ok(verified)
     }
 
-    // identity, jail and branch checks without demanding a finished checkout.
-    // retiring an interrupted creation preserves every file, so it needs the
-    // tree to be the registered one, not to be complete.
+    // identity, jail and branch checks without demanding a finished checkout: retiring an interrupted
+    // creation preserves every file, so the tree must be the registered one, not complete.
     pub(crate) fn verify_planned_registration(
         &self,
         managed: &ManagedWorktree,
@@ -1014,8 +979,6 @@ impl GitOperations {
         self.finish_planned_creation(path, candidate, authorize)
     }
 
-    /// finish a creation whose creating process is gone. `authorize` runs again
-    /// under the ledger lock on the current record.
     pub(crate) fn finish_planned_creation(
         &self,
         path: &Path,
@@ -1029,8 +992,6 @@ impl GitOperations {
         if current != *candidate {
             bail!("planned worktree changed during verification; retain its files for recovery");
         }
-        // the normal creation publisher verifies the checkout, finishes ignored
-        // inputs and records pending setup before any owner can use the tree.
         drop(lock);
         let verified = self.verify_planned_source(&current)?;
         let lock = self.lock()?;
@@ -1049,10 +1010,9 @@ impl GitOperations {
         self.existing_worktree_source(path)
     }
 
-    /// the source a relaunch or retirement must find unchanged. project_id derives from a
-    /// git read that can differ between the restoring call and the original
-    /// creation; with repo_id and the admin directory matching it is not
-    /// ownership evidence, so a project_id-only drift leaves the record as is.
+    /// the source a relaunch or retirement must find unchanged. project_id derives from a git read that can
+    /// differ between the restoring call and the original creation; with repo_id and the admin directory
+    /// matching it is not ownership evidence, so a project_id-only drift leaves the record as is.
     pub(crate) fn relaunch_source(&self, path: &Path) -> Result<ManagedWorktree> {
         let plan = self.reconcile_plan(path)?;
         match (&plan.kind, plan.recorded.clone()) {
@@ -1069,12 +1029,10 @@ impl GitOperations {
         self.reconcile_plan(path)?.active_source()
     }
 
-    /// bring a drifted active record to current live-git identity under owner
-    /// auth. the grant check runs before any write, and the write itself
-    /// happens under a brief repository lock, so callers hold no lock (adopt
-    /// before its lock, explicit remove before its release locks). lifecycle
-    /// never reconciles: interrupted transitions defer to their own recovery,
-    /// and retired receipts never govern a live tree.
+    /// bring a drifted active record to current live-git identity under owner auth. the grant check runs
+    /// before any write, and the write happens under a brief repository lock, so callers hold no lock. lifecycle
+    /// never reconciles: interrupted transitions defer to their own recovery, and retired receipts never
+    /// govern a live tree.
     pub(crate) fn reconcile_drifted_source(
         &self,
         path: &Path,
@@ -1084,9 +1042,8 @@ impl GitOperations {
         Ok((plan.source, plan.kind))
     }
 
-    /// explicit release needs both the recorded lifecycle and the validated
-    /// source for authorization. share their selection until a lock or write
-    /// requires a fresh ledger read; never cache this across release phases.
+    /// explicit release needs both the recorded lifecycle and the validated source for authorization:
+    /// share their selection until a lock or write requires a fresh read; never cache across release phases.
     pub(crate) fn reconcile_managed_source(
         &self,
         path: &Path,
@@ -1117,8 +1074,6 @@ impl GitOperations {
         }
         authorize(&plan.source)?;
         let _lock = self.lock()?;
-        // re-derive under the lock: a concurrent attach or detach lands in
-        // the fresh record instead of being clobbered by the stale candidate.
         let mut plan = self.reconcile_plan(path)?;
         if let ReconcileKind::Patched(drifted) = &plan.kind {
             self.persist_managed(&plan.source)?;
@@ -1171,9 +1126,6 @@ impl GitOperations {
             ));
         };
         if Self::receipt_retired(&managed, git_dir) {
-            // a retired receipt never governs a live tree: the live root is a
-            // new incarnation at a reused path and registers fresh below,
-            // leaving the receipt's trash linkage intact.
             return Ok((
                 self.synthesize_unregistered(canonical, git_dir)?,
                 ReconcileKind::Current,
@@ -1187,9 +1139,8 @@ impl GitOperations {
         let drifted_machine = managed.machine_id != self.machine_id;
         let drifted_git = Path::new(&managed.git_dir) != git_dir;
         if drifted_git {
-            // the admin directory name is lineage: a moved primary keeps it,
-            // so only its parent reconciles. a different name is a different
-            // tree the record does not describe.
+            // the admin directory name is lineage: a moved primary keeps it, so only its parent reconciles. a
+            // different name is a different tree the record does not describe.
             let same_admin = Path::new(&managed.git_dir)
                 .file_name()
                 .is_some_and(|name| Some(name) == git_dir.file_name());
@@ -1227,9 +1178,6 @@ impl GitOperations {
         Ok((patched, ReconcileKind::Patched(drifted)))
     }
 
-    /// the live git facts a registry record must match: the exact worktree
-    /// root, this repository's store, a registered linked worktree, and its
-    /// current admin directory.
     fn live_source_facts(&self, path: &Path) -> Result<(PathBuf, PathBuf)> {
         let canonical = canonical_existing(path)?;
         let root = canonical_existing(Path::new(&git_path(
@@ -1263,10 +1211,9 @@ impl GitOperations {
         Ok((canonical, git_dir))
     }
 
-    /// a source record for a live tree the registry never governed. the id is
-    /// deterministic on the tree, unless a retired receipt already owns it —
-    /// then the new incarnation mints its own so the receipt keeps its trash
-    /// linkage.
+    /// a source record for a live tree the registry never governed. the id is deterministic on the tree,
+    /// unless a retired receipt already owns it, then the new incarnation mints its own so the receipt keeps
+    /// its trash linkage.
     fn synthesize_unregistered(&self, canonical: &Path, git_dir: &Path) -> Result<ManagedWorktree> {
         let head = git_path(canonical, &["rev-parse", "HEAD"])?;
         let branch = git_optional(canonical, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
@@ -1289,7 +1236,6 @@ impl GitOperations {
             branch,
             requested_base: head.clone(),
             created_head: head,
-            // the original creator of an unmanaged root is unknown.
             creator_actor: "external".into(),
             creator_session: None,
             task_id: None,
@@ -1307,11 +1253,9 @@ impl GitOperations {
         })
     }
 
-    /// whether a pending retirement receipt no longer governs its path's live
-    /// tree. the live tree is a new incarnation at a reused path when its
-    /// admin directory differs from the recorded one, so the receipt owns its
-    /// trash entry only, never the live tree. the comparison mirrors the
-    /// resume's own identity check exactly, so superseded here means the
+    /// whether a pending retirement receipt no longer governs its path's live tree: the live tree is a new
+    /// incarnation at a reused path when its admin directory differs from the recorded one, so the receipt
+    /// owns its trash entry only. mirrors the resume's own identity check, so superseded here means the
     /// resume would refuse there.
     pub(crate) fn superseded_pending_receipt(
         recorded: &ManagedWorktree,
@@ -1322,27 +1266,23 @@ impl GitOperations {
                 != fs::canonicalize(live_git_dir).ok()
     }
 
-    /// whether a record is only a retirement receipt for its path: finished,
-    /// or pending and superseded by a new incarnation. such a record owns its
-    /// trash entry, never the live tree.
+    /// whether a record is only a retirement receipt for its path (finished, or pending and superseded by
+    /// a new incarnation): it owns its trash entry, never the live tree.
     pub(crate) fn receipt_retired(recorded: &ManagedWorktree, live_git_dir: &Path) -> bool {
         recorded.lifecycle == ManagedLifecycle::Archived
             || Self::superseded_pending_receipt(recorded, live_git_dir)
     }
 
-    /// [`Self::receipt_retired`] against the live tree at `path`; false when
-    /// the tree's git facts cannot be read, so an unreadable tree keeps its
-    /// record's own lifecycle.
+    /// [`Self::receipt_retired`] against the live tree at `path`; false when the tree's git facts cannot be
+    /// read, so an unreadable tree keeps its record's own lifecycle.
     pub(crate) fn receipt_retired_at(&self, recorded: &ManagedWorktree, path: &Path) -> bool {
         self.live_source_facts(path)
             .is_ok_and(|(_, git_dir)| Self::receipt_retired(recorded, &git_dir))
     }
 
-    /// release identity for a tree the recorded entry does not govern: a
-    /// fresh synthesized source when a pending receipt was superseded by a
-    /// new incarnation, `None` otherwise. the removal registers its own
-    /// receipt under the fresh id, leaving the old receipt's trash linkage
-    /// intact for the drain.
+    /// release identity for a tree the recorded entry does not govern: a fresh synthesized source when a
+    /// pending receipt was superseded by a new incarnation, `None` otherwise. the removal registers its
+    /// own receipt under the fresh id, leaving the old receipt's trash linkage intact for the drain.
     pub(crate) fn superseding_release_source(
         &self,
         path: &Path,
@@ -1405,30 +1345,26 @@ impl GitOperations {
         read_json(&self.checkpoint_path(checkpoint_id))
     }
 
-    /// the checkout returns as soon as git and hydration publish it. setup
-    /// stays durable in `pending_setup` until a caller that needs installed
-    /// dependencies runs [`Self::ensure_worktree_setup`]; pending commands
-    /// survive failure or exit.
+    /// the checkout returns as soon as git and hydration publish it. setup stays durable in `pending_setup`
+    /// until a caller that needs installed dependencies runs [`Self::ensure_worktree_setup`].
     pub fn create_worktree(&self, request: CreateWorktree) -> Result<OperationReceipt> {
         let _creation = RepoLock::acquire(&self.creation_lock_path(&request.request_id)?)?;
         let receipt = self.create_worktree_locked(request)?;
         self.inspect_operation(&receipt.operation_id)
     }
 
-    /// observe only an exact, currently registered managed root. no setup,
-    /// repair, ledger creation or lock-file writes occur on this path.
+    /// observe only an exact, currently registered managed root: no setup, repair, ledger creation or
+    /// lock-file writes.
     pub fn worktree_setup_status(&self, tree: &Path) -> Result<WorktreeSetupStatus> {
         let plan = self
             .managed_source_plan(tree)?
             .ok_or_else(|| anyhow::anyhow!("not a managed worktree: {}", tree.display()))?;
-        // a retired receipt never governs a live tree: the live root is a new
-        // incarnation at a reused path, so it is not a managed tree either.
-        // without this the fresh incarnation synthesizes an id no record
-        // carries, and the lookup below reports a missing record for it.
+        // a retired receipt never governs a live tree: the live root is a new incarnation at a reused path,
+        // so it is not managed either. otherwise the fresh incarnation synthesizes an id no record carries and
+        // the lookup below reports a missing record.
         if plan.receipt_retired {
             anyhow::bail!("not a managed worktree: {}", tree.display());
         }
-        // names the drifted fields or the lifecycle instead of an opaque refusal.
         let managed = plan.active_source()?;
         if managed.lifecycle != ManagedLifecycle::Active {
             bail!(
@@ -1504,11 +1440,10 @@ impl GitOperations {
         self.store.join("setup-progress").join(format!("{id}.json"))
     }
 
-    /// verified setup progress for a join waiter, or none when it cannot be
-    /// proven. only a generation that matches the holder record, the managed
-    /// incarnation and a live owner pid counts; a live pid, log output or an
-    /// unverified mtime alone never does. a retired tree aborts the wait here
-    /// instead of queueing behind a stale holder.
+    /// verified setup progress for a join waiter, or none when it cannot be proven. only a generation that
+    /// matches the holder record, the managed incarnation and a live owner pid counts; a live pid, log output
+    /// or an unverified mtime alone never does. a retired tree aborts the wait instead of queueing behind a
+    /// stale holder.
     fn verified_setup_follow_token(
         &self,
         worktree_id: &str,
@@ -1552,9 +1487,8 @@ impl GitOperations {
         validate_id(worktree_id, "worktree")?;
         let pending = self.inspect_worktree(worktree_id)?;
         if pending.pending_setup.is_some() {
-            // only the detached background launcher creates the log, so a
-            // missing file is reported as observed, without naming the mode
-            // of the setup owner.
+            // only the detached background launcher creates the log, so a missing file is reported as observed,
+            // without naming the mode of the setup owner.
             let log = self.setup_log_path(worktree_id);
             if log.is_file() {
                 eprintln!(
@@ -1570,12 +1504,10 @@ impl GitOperations {
                 );
             }
         }
-        // serialize retries for this tree without blocking other trees' setup.
-        // a join follows verified setup progress under the default timeout: each
-        // new generation-bound phase restarts the silence clock, so a progressing
-        // install longer than the default still completes. an explicit caller
-        // timeout stays absolute. a stalled or silent holder still times out,
-        // and observation never grants ownership.
+        // serialize retries for this tree without blocking other trees' setup. a join follows verified setup
+        // progress under the default timeout: each new generation-bound phase restarts the silence clock, so a
+        // progressing install longer than the default still completes. an explicit caller timeout stays
+        // absolute, and observation never grants ownership.
         let setup_lock_path = self.setup_lock_path(worktree_id);
         let mut follow = || self.verified_setup_follow_token(worktree_id, &setup_lock_path);
         let setup_lock = RepoLock::acquire_following(&setup_lock_path, &mut follow)?;
@@ -1630,8 +1562,8 @@ impl GitOperations {
             .pending_setup
             .as_ref()
             .context("pending setup missing")?;
-        // read under the setup lock: a tree released while an earlier copy
-        // held it is refused, never set up again unowned.
+        // read under the setup lock: a tree released while an earlier copy held it is refused, never set up
+        // again unowned.
         if managed.lifecycle != ManagedLifecycle::Active {
             bail!("worktree {worktree_id} is no longer active; its setup is not run");
         }
@@ -1663,8 +1595,8 @@ impl GitOperations {
             for _attempt in 0..2 {
                 publish_phase(SetupPhase::Roots, None)?;
                 let input = setup_input(&path)?;
-                // finish declared roots, then install, before independent trees.
-                // even a root directory clone can take minutes on a busy volume.
+                // finish declared roots, then install, before independent trees: even a root directory clone can take
+                // minutes on a busy volume.
                 if setup.hydrate_remaining {
                     eprintln!(
                         "worktree: hydrating dependency roots for {}",
@@ -1739,7 +1671,6 @@ impl GitOperations {
             )
         })();
         let _lock = self.lock()?;
-        // reload so session ownership changes during setup are preserved.
         let mut managed = self.inspect_worktree(worktree_id)?;
         let mut receipt = self.inspect_operation(&managed.creation_operation)?;
         let (warnings, input) = match result {
@@ -1782,8 +1713,8 @@ impl GitOperations {
         Ok(managed)
     }
 
-    /// whether the request checks out an existing branch, and the commit the
-    /// new tree starts from. refuses a branch that exists without being asked for.
+    /// whether the request checks out an existing branch, and the commit the new tree starts from. refuses
+    /// a branch that exists without being asked for.
     fn creation_base(&self, request: &CreateWorktree) -> Result<(bool, String)> {
         let branch_exists = !request.detach
             && git_success(
@@ -1821,8 +1752,7 @@ impl GitOperations {
             validate_branch(&self.repo_root, &request.branch)?;
             refuse_protected_branch(&request.branch)?;
         }
-        // an absent root stays out of the hash so a retry of a policy create
-        // still matches the receipt written before per-invocation roots existed.
+        // an absent root stays out of the hash so a retry of a policy create still matches its receipt.
         let fingerprint = match &request.root {
             Some(root) => fingerprint(&(
                 "create_worktree",
@@ -1860,8 +1790,8 @@ impl GitOperations {
                 detail.as_deref().unwrap_or("destination is unresponsive")
             );
         }
-        // estimate without the repository lock. if the base moves, only a disk
-        // estimate for the new base may authorize that checkout.
+        // estimate without the repository lock: if the base moves, only a disk estimate for the new base may
+        // authorize that checkout.
         let guard = crate::windows::WorktreeDiskGuard::resolve(&jail)?;
         #[cfg(target_os = "macos")]
         let volume_checkout = if let Some(mount) = jail
@@ -2018,9 +1948,8 @@ impl GitOperations {
                 &request.branch,
             ]
         };
-        // claim the branch and directory atomically so failed-add cleanup only
-        // removes what this operation positively created. a caller racing past
-        // the absent checks makes these claims fail instead of being deleted.
+        // claim the branch and directory atomically so failed-add cleanup only removes what this operation
+        // created: a caller racing past the absent checks fails its claims instead of being deleted.
         let mut owns_branch = false;
         let mut owns_dir = false;
         let claim = (|| -> Result<()> {
@@ -2057,21 +1986,14 @@ impl GitOperations {
             .and_then(|_| create_git(&path, &["read-tree", &base_oid]));
         let add = match add {
             Ok(_) => {
-                // publish the full index before filters run. checkout-index leaves
-                // it intact on interruption and refuses to overwrite raced files.
-                // registration is serialized; checkout owns only this new tree.
-                // -u records each file's stat data: without it the first status
-                // re-reads and hashes every file, which stalled verification for
-                // minutes on a loaded volume while holding the creation lock.
+                // publish the full index before filters run. checkout-index leaves it intact on interruption and refuses to overwrite raced files. `-u` records each file's stat data: without it the first status re-reads and hashes every file.
                 drop(lock);
-                // sizing already hydrates the blobs when disk floors are enabled.
                 let preflight = if objects_ready {
                     Ok(())
                 } else {
                     prefetch_missing_objects(&path, &base_oid, &remaining_budget)
                 };
                 let checkout = preflight.and_then(|_| {
-                    // a 49k-file tree took 11-36s serial and 6-10s with 8 workers.
                     create_git(
                         &path,
                         &[
@@ -2088,7 +2010,6 @@ impl GitOperations {
                 #[cfg(target_os = "macos")]
                 drop(volume_checkout);
                 let checkout = checkout.and_then(|_| {
-                    // the hook may start another worktree on the same volume.
                     create_git(
                         &path,
                         &[
@@ -2103,9 +2024,8 @@ impl GitOperations {
                         ],
                     )
                 });
-                // status can wait on a filesystem or fsmonitor after checkout has
-                // finished. verification owns only this planned tree, so it must
-                // finish before taking the shared ledger lock again.
+                // status can wait on a filesystem or fsmonitor after checkout finished. verification owns only this
+                // planned tree, so it finishes before taking the shared ledger lock again.
                 let verified = checkout.map(|_| {
                     self.verify_created_worktree(
                         &path,
@@ -2113,7 +2033,6 @@ impl GitOperations {
                         &base_oid,
                         request.detach,
                         &jail,
-                        // a slow checkout still leaves verification a minimum
                         git_timeout
                             .saturating_sub(started.elapsed())
                             .max(Duration::from_secs(30)),
@@ -2144,11 +2063,9 @@ impl GitOperations {
             Ok(verified) => verified,
             Err(error) => {
                 let git_created = path.join(".git").exists();
-                // a checkout that timed out or failed leaves a registered partial
-                // tree holding the branch, so the next launch is refused with
-                // "already checked out". this operation just created it, so it
-                // retires it as it does a failed verification; only a rollback
-                // that cannot run falls through to retaining it for recovery.
+                // a checkout that timed out or failed leaves a registered partial tree holding the branch, so the next
+                // launch is refused with "already checked out". this operation created it, so it retires it as it does
+                // a failed verification; only a rollback that cannot run retains it for recovery.
                 if git_created
                     && self
                         .rollback_created_worktree(
@@ -2170,7 +2087,6 @@ impl GitOperations {
                     let _ = git_output_owned(&self.repo_root, &["worktree", "prune"], None);
                     crate::worktrees::invalidate_worktree_list_cache(&self.repo_root);
                     if owns_branch {
-                        // delete only while the ref still holds the tip this operation created
                         let ref_name = format!("refs/heads/{}", request.branch);
                         if git_success(
                             &self.repo_root,
@@ -2378,8 +2294,6 @@ impl GitOperations {
             request_id: create_request_id,
             ..Default::default()
         })?;
-        // The materialization is one durable operation to clients even though
-        // it deliberately reuses the single managed-create transaction.
         receipt.kind = kind;
         receipt.checkpoint_id = Some(request.checkpoint_id);
         receipt.request_id = request.request_id;
@@ -2618,8 +2532,8 @@ impl GitOperations {
         Ok(receipt)
     }
 
-    /// Running records are never guessed successful after restart. The durable
-    /// Git facts and safety refs remain available for explicit repair.
+    /// running records are never guessed successful after restart: the durable Git facts and safety refs
+    /// remain available for explicit repair.
     pub fn reconcile_interrupted(&self) -> Result<Vec<OperationReceipt>> {
         let _lock = self.lock()?;
         let mut reconciled = Vec::new();
@@ -2750,10 +2664,9 @@ impl GitOperations {
             .unwrap_or_else(|| self.repo_root.clone())
     }
 
-    /// git creation has been verified. hydration copies ignored files and does
-    /// not mutate shared git or ledger state, so it runs without the repository
-    /// lock. publishing the ledger, and rolling the tree back, take the lock
-    /// again and reload the record so an attach during the copy survives.
+    /// git creation has been verified. hydration copies ignored files without mutating shared git or ledger
+    /// state, so it runs without the repository lock. publishing the ledger and rolling the tree back take
+    /// the lock again and reload the record so an attach during the copy survives.
     fn publish_created_worktree(
         &self,
         mut repo_lock: RepoLock,
@@ -2764,8 +2677,8 @@ impl GitOperations {
         operation_id: &str,
     ) -> Result<OperationReceipt> {
         let hydrated = if no_hydrate {
-            // no hydration still leaves the checkout's tracked mise config; trust it
-            // when it matches the trusted donor, so plain shells and detached windows run.
+            // no hydration still leaves the checkout's tracked mise config: trust it when it matches the trusted
+            // donor, so plain shells and detached windows run.
             Ok(PreparedHydration {
                 warnings: crate::worktree_hydrate::trust_matching_mise_config(
                     &self.primary_checkout(),
@@ -2803,8 +2716,8 @@ impl GitOperations {
             .clone()
             .context("create receipt missing worktree id")?;
         let mut managed = self.inspect_worktree(&worktree_id)?;
-        // a concurrent attach or retirement landed while the copy ran. writing
-        // the pre-copy record would drop that owner or undo the retirement.
+        // a concurrent attach or retirement landed while the copy ran: writing the pre-copy record would drop
+        // that owner or undo the retirement.
         if managed.creation_operation != operation_id
             || managed.lifecycle != ManagedLifecycle::Planned
         {
@@ -2880,9 +2793,8 @@ impl GitOperations {
         Ok(receipt)
     }
 
-    /// Remove a just-created worktree after a post-create failure (bad verify
-    /// or failed hydration) so a retry starts clean instead of hitting
-    /// "branch already exists". Rolls the managed record to Archived when the
+    /// remove a just-created worktree after a post-create failure (bad verify or failed hydration) so a
+    /// retry starts clean instead of hitting "branch already exists". rolls the record to Archived when
     /// owned cleanup works, NeedsRecovery when it does not.
     fn rollback_created_worktree(
         &self,
@@ -2913,7 +2825,6 @@ impl GitOperations {
                 )
             }
             Err(error) => {
-                // never replace a pending receipt after an uncertain rename.
                 *managed = self.inspect_worktree(&managed.managed_worktree_id)?;
                 if managed.lifecycle != ManagedLifecycle::ArchivePending {
                     managed.lifecycle = ManagedLifecycle::NeedsRecovery;
@@ -2968,11 +2879,10 @@ impl GitOperations {
         crate::disk_cache::MaintenanceLock::try_acquire(&self.lock_path())
     }
 
-    /// the ownership of one worktree's retirement from its pending receipt to
-    /// its recorded finish. the finalizer works outside the repository lock, so
-    /// a resume or drain that holds that lock must find this fence free before
-    /// it may treat the pending record as interrupted. a dead owner's flock
-    /// frees itself, which is what lets a crashed retirement resume.
+    /// the ownership of one worktree's retirement from its pending receipt to its recorded finish. the
+    /// finalizer works outside the repository lock, so a resume or drain holding that lock must find this
+    /// fence free before treating the pending record as interrupted. a dead owner's flock frees itself,
+    /// which lets a crashed retirement resume.
     pub(crate) fn try_retirement_fence(
         &self,
         worktree_id: &str,
@@ -3182,45 +3092,40 @@ pub(crate) struct RepoLock {
     held_since: Instant,
 }
 
-/// what the exclusive holder writes into the lock file so a waiter can say who
-/// it is queued behind and what that holder is doing. flock reports no holder,
-/// and lsof only lists openers.
+/// what the exclusive holder writes into the lock file so a waiter can say who it is queued behind and
+/// what that holder is doing: flock reports no holder, and lsof only lists openers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LockHolder {
     pid: u32,
-    /// the call site that took the lock (file:line).
     operation: String,
     started_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
 }
 
-/// a hold longer than this is logged when it ends, naming the call site, so
-/// the paths that queue worktree removal behind them show up in the daemon log.
+/// a hold longer than this is logged when it ends, naming the call site, so paths that queue worktree
+/// removal behind them show up in the daemon log.
 const SLOW_LOCK_HOLD: Duration = Duration::from_secs(5);
 
-/// longest a releasing holder waits for a queued waiter to take the lock.
 const WAITER_YIELD: Duration = Duration::from_millis(250);
 
-/// a waiter holds this file's exclusive lock while it waits for the main lock,
-/// so a releasing holder can see that someone is queued.
+/// a waiter holds this file's exclusive lock while it waits for the main lock, so a releasing holder
+/// can see that someone is queued.
 fn queue_path(path: &Path) -> PathBuf {
     let mut queue = path.as_os_str().to_owned();
     queue.push(".queue");
     PathBuf::from(queue)
 }
 
-/// a loop that takes and releases the lock per item re-takes it within
-/// microseconds, so a poller never lands in the gap and starves for minutes.
-/// after unlocking, a holder waits here until the queued waiter has the lock
-/// (it drops the queue lock on acquiring), or the cap passes.
+/// a loop that takes and releases the lock per item re-takes it within microseconds, so a poller never
+/// lands in the gap and starves for minutes: after unlocking, a holder waits here until the queued
+/// waiter has the lock (it drops the queue lock on acquiring), or the cap passes.
 fn yield_to_waiter(path: &Path) {
     let Ok(queue) = File::open(queue_path(path)) else {
         return;
     };
     let start = Instant::now();
     while start.elapsed() < WAITER_YIELD {
-        // SAFETY: flock only observes the valid descriptor owned by `queue`.
         let rc = unsafe { libc::flock(queue.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
         if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
             return;
@@ -3229,8 +3134,8 @@ fn yield_to_waiter(path: &Path) {
     }
 }
 
-/// the recorded holder of `path`, when its process is still alive. a record
-/// left by a crashed holder is ignored: its flock died with it.
+/// the recorded holder of `path`, when its process is still alive; a record left by a crashed holder
+/// is ignored since its flock died with it.
 fn recorded_lock_holder(path: &Path) -> Option<String> {
     live_lock_holder(path).map(|holder| {
         format!(
@@ -3244,17 +3149,14 @@ fn recorded_lock_holder(path: &Path) -> Option<String> {
 
 fn live_lock_holder(path: &Path) -> Option<LockHolder> {
     let holder: LockHolder = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    // SAFETY: signal 0 only probes for the process.
     let alive = unsafe { libc::kill(holder.pid as libc::pid_t, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     alive.then_some(holder)
 }
 
-/// Whether this tree's setup lock is held. `Free` includes a missing lock and
-/// a probe that took the flock itself. `Held { pid: None }` means the flock
-/// is busy and the recorded pid is missing or dead, so the caller cannot
-/// tell which process owns the copy. `Unknown` preserves lookup and probe
-/// failures; these must never be treated as evidence of a free setup lock.
+/// whether this tree's setup lock is held. `Free` includes a missing lock and a probe that took the
+/// flock itself. `Held { pid: None }` means the flock is busy and the recorded pid is missing or dead.
+/// `Unknown` preserves lookup and probe failures, which are never evidence of a free setup lock.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SetupLockState {
@@ -3306,8 +3208,6 @@ fn probe_setup_lock(path: &Path) -> SetupLockState {
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return SetupLockState::Unknown;
     }
-    // SAFETY: flock only observes the descriptor this function owns, and the
-    // unlock runs before that descriptor closes. the probe never writes.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
@@ -3391,8 +3291,7 @@ fn hydrate_ignored(
     })
 }
 
-/// who has the lock file open. flock on macOS does not report a holder pid, so
-/// the openers are the evidence: one of them holds the exclusive lock.
+/// who has the lock file open: flock on macOS reports no holder pid, so the openers are the evidence.
 fn describe_lock_holders(path: &Path) -> String {
     let mut command = Command::new("lsof");
     command
@@ -3512,10 +3411,9 @@ impl RepoLock {
         Self::acquire_inner(path, std::panic::Location::caller(), None)
     }
 
-    /// setup joins follow verified owner progress. each new token restarts
-    /// the silence timeout so a progressing install can finish. a stalled
-    /// holder, an unverifiable owner and a follower error keep the bounded
-    /// wait; following never grants ownership.
+    /// setup joins follow verified owner progress: each new token restarts the silence timeout so a
+    /// progressing install can finish. a stalled holder, an unverifiable owner and a follower error keep
+    /// the bounded wait; following never grants ownership.
     #[track_caller]
     fn acquire_following(
         path: &Path,
@@ -3534,8 +3432,8 @@ impl RepoLock {
         }
         let file = OpenOptions::new()
             .create(true)
-            // a lock file holds no content and another holder may have it open;
-            // truncating it would be a write to someone else's descriptor.
+            // a lock file holds no content and another holder may have it open: truncating would write to someone
+            // else's descriptor.
             .truncate(false)
             .read(true)
             .write(true)
@@ -3549,10 +3447,8 @@ impl RepoLock {
         let mut last_follow: Option<Instant> = None;
         let mut last_beat = Instant::now();
         let mut announced = false;
-        // held while queued so a releasing holder yields; dropped on acquiring.
         let mut queue: Option<File> = None;
         loop {
-            // SAFETY: flock only observes the valid descriptor owned by `file`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 drop(queue);
@@ -3562,9 +3458,6 @@ impl RepoLock {
                     started_ms: now_ms(),
                     generation: Some(new_id("lock")),
                 };
-                // best effort: the record is evidence, never a precondition.
-                // only the exclusive holder writes it, so the empty-file
-                // contract for other openers still holds.
                 if let Ok(record) = serde_json::to_vec(&holder) {
                     use std::os::unix::fs::FileExt;
                     let _ = file.set_len(0).and_then(|()| file.write_all_at(&record, 0));
@@ -3584,15 +3477,12 @@ impl RepoLock {
                 && last_follow.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
             {
                 last_follow = Some(Instant::now());
-                // a follower error (a retired tree) aborts even an explicit wait.
                 let token = follow()?;
                 if following {
                     match token {
                         Some(token) if last_token.as_ref() != Some(&token) => {
                             let first = last_token.is_none();
                             last_token = Some(token.clone());
-                            // the first verified observation anchors the wait; only
-                            // a later change proves the holder moved forward.
                             if !first {
                                 progress_at = Instant::now();
                                 eprintln!(
@@ -3606,9 +3496,8 @@ impl RepoLock {
                     }
                 }
             }
-            // a contention shorter than this is a normal handoff, and the
-            // holder's record lands just after its flock, so naming it from
-            // the first line needs the short delay.
+            // a contention shorter than this is a normal handoff, and the holder's record lands just after its
+            // flock, so naming it from the first line needs the short delay.
             if !announced && acquire_start.elapsed() >= Duration::from_millis(250) {
                 eprintln!(
                     "worktree: waiting for repository lock {} (timeout {}s) behind {}; called from {}:{}",
@@ -3646,7 +3535,6 @@ impl RepoLock {
                 last_beat = Instant::now();
             }
             if queue.is_none() {
-                // best effort: without the queue the waiter polls as before.
                 queue = OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -3655,7 +3543,6 @@ impl RepoLock {
                     .open(queue_path(path))
                     .ok()
                     .filter(|queue| {
-                        // SAFETY: flock only observes the valid descriptor owned by `queue`.
                         let rc = unsafe {
                             libc::flock(queue.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
                         };
@@ -3684,34 +3571,21 @@ impl RepoLock {
                     path.display()
                 );
             }
-            // the holder's release is a gap of microseconds: poll finely.
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
-/// Run `git -C <path> <args>` with a wall-clock timeout. A stalled transport
-/// or a wedged index lock must fail fast with a clear error, never hang the
-/// `tm git worktree` command silently.
-/// The ssh transport for git commands no one can answer: never prompt (a
-/// passphrase or host-key prompt on the session's terminal stalls until the
-/// caller's timeout), give up on an unreachable host quickly, and drop a
-/// connection that stops answering mid-transfer. `GIT_SSH_COMMAND` replaces
-/// the repository's own ssh command outright, so these options extend it: a
-/// checkout that reaches its remote only through a configured deploy key
-/// (`core.sshCommand -i <key>`) was refused every task fetch without them.
-/// ssh keeps the first value it sees for an option, so they go directly after
-/// the program word, ahead of any conflicting `-o` the configured command
-/// carries; everything after that word is left untouched.
-/// `repo` selects the repository the way the caller's git invocation does
-/// (`-C <path>` or `--git-dir=<dir>`).
+/// run `git -C <path> <args>` with a wall-clock timeout: a stalled transport or wedged index lock must
+/// fail fast with a clear error, never hang the `tm git worktree` command silently.
+///
+/// the ssh transport for git commands no one can answer: never prompt, give up on an unreachable host quickly, and drop a connection that stops answering mid-transfer. `GIT_SSH_COMMAND` replaces the repository's own ssh command outright, so these options extend it. ssh keeps the first value it sees for an option, so they go directly after the program word, ahead of any conflicting `-o`. `repo` selects the repository the way the caller's git invocation does (`-C <path>` or `--git-dir=<dir>`).
 pub(crate) fn noninteractive_git_ssh(repo: &[&std::ffi::OsStr]) -> String {
     git_ssh_with_options(repo, SshProfile::Noninteractive)
 }
 
-/// the bounded option sets that extend a repository's ssh command. the
-/// fleet-sync profile is what `fleet-sync-realign.ts` runs on every host: it
-/// also refuses connection multiplexing, which a worker pass must not share.
+/// the bounded option sets that extend a repository's ssh command. the fleet-sync profile also refuses
+/// connection multiplexing, which a worker pass must not share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SshProfile {
     Noninteractive,
@@ -3739,8 +3613,8 @@ impl SshProfile {
     }
 }
 
-/// `tm _git-ssh-command <profile>`: the ssh command for the repository in the
-/// current directory, printed for a shell caller. needs no daemon.
+/// `tm _git-ssh-command <profile>`: the ssh command for the repository in the current directory, printed
+/// for a shell caller. needs no daemon.
 pub(crate) fn run_git_ssh_command(profile: &str) -> anyhow::Result<i32> {
     let profile = SshProfile::parse(profile)
         .ok_or_else(|| anyhow::anyhow!("unknown ssh profile {profile:?}"))?;
@@ -3775,14 +3649,10 @@ pub(crate) fn git_ssh_with_options(repo: &[&std::ffi::OsStr], profile: SshProfil
     format!("{head} {}{rest}", profile.options())
 }
 
-/// byte offset just past the program word of a shell command line. Words are
-/// split the way a shell does (quotes and backslashes keep characters inside
-/// one word). Leading `NAME=value` assignments are skipped, and so is an `env`
-/// wrapper with its options and their operands (`-i`, `-u NAME`, `-C dir`,
-/// `-P path`, `--unset=NAME`, `--`, `NAME=value`), so the program word is the
-/// one that finally runs. An `env -S` / `--split-string` operand is itself a
-/// command line that env splits, so the program word is found inside it and
-/// the offset points at that spot in the original text.
+/// byte offset just past the program word of a shell command line. words are split the way a shell
+/// does, leading `NAME=value` assignments are skipped, and so is an `env` wrapper with its options and
+/// operands, so the program word is the one that finally runs. an `env -S` operand is itself a command
+/// line env splits, so the program word is found inside it and the offset points into the original text.
 fn program_word_end(command: &str) -> usize {
     program_word_end_in(
         command,
@@ -3792,31 +3662,25 @@ fn program_word_end(command: &str) -> usize {
     )
 }
 
-/// the environment an `env -S` string expands `${NAME}` from: env's own
-/// starting environment (this process's, as changed by the leading shell
-/// assignments and by an outer `env` whose `-i`, `-u` and `NAME=value`
-/// precede a nested `env`, inside an `-S` string included). An env's own
-/// options never affect its own `-S`.
+/// the environment an `env -S` string expands `${NAME}` from: env's own starting environment (this
+/// process's, as changed by leading shell assignments and by an outer `env`'s `-i`, `-u` and `NAME=value`).
+/// an env's own options never affect its own `-S`.
 #[derive(Clone, Default)]
 struct ExpansionEnv {
     cleared: bool,
     changes: Vec<(String, Option<String>)>,
 }
 
-/// `env_split` lexes `command` as an `env -S` string instead of a shell line:
-/// `\_` separates words (or is a space inside double quotes), `\c` ends the
-/// string (the word before it ends at the `\c`), `#` at a word start begins a
-/// comment, and inside single quotes only `\\` and `\'` are escapes.
-/// `base` is the environment this line's `${NAME}` expand from and `inherited`
-/// what its first env passes on (the outer env's options before an `-S` string).
+/// `env_split` lexes `command` as an `env -S` string instead of a shell line: `\_` separates words (or is
+/// a space inside double quotes), `\c` ends the string, `#` at a word start begins a comment, and inside
+/// single quotes only `\\` and `\'` are escapes. `base` is the environment this line's `${NAME}` expand
+/// from and `inherited` what its first env passes on.
 fn program_word_end_in(
     command: &str,
     env_split: bool,
     base: &ExpansionEnv,
     inherited: &ExpansionEnv,
 ) -> usize {
-    // next word at or after `at`: (end offset, unquoted text, raw offset of
-    // each unquoted byte, raw offset just past the last one); None at the end
     fn word(
         command: &str,
         at: usize,
@@ -3873,9 +3737,6 @@ fn program_word_end_in(
                 continue;
             }
             match (quote, c) {
-                // env -S expands `${NAME}` (unset is empty) into the word's
-                // text from env's own environment; the expansion is not
-                // re-split and maps back to the `$` in the raw text
                 (None | Some('"'), '$') if env_split && command[i + 1..].starts_with('{') => {
                     let name_len = command[i + 2..]
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -3932,16 +3793,12 @@ fn program_word_end_in(
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     };
-    // `env` options that consume an operand; the rest are bare flags
-    // --default-signal, --block-signal and --ignore-signal take only an
-    // attached optional =SIG, so they never consume the next word
     const ENV_OPERAND_FLAGS: [char; 5] = ['u', 'C', 'P', 'S', 'a'];
     const ENV_OPERAND_LONG: [&str; 4] = ["--unset", "--chdir", "--argv0", "--split-string"];
     let mut at = 0;
     let mut end = 0;
     let mut in_env = false;
     let mut options_done = false;
-    // `scope` expands this env's `-S`; `pending` is what its program inherits
     let mut scope = inherited.clone();
     let mut pending = inherited.clone();
     while let Some((word_end, text, raw, text_end)) = word(command, at, env_split, base) {
@@ -3964,7 +3821,6 @@ fn program_word_end_in(
             continue;
         }
         if options_done || !text.starts_with('-') || text == "-" {
-            // a nested env runs with what this one set and unset
             if !is_env {
                 return end;
             }
@@ -3985,8 +3841,6 @@ fn program_word_end_in(
                 changes: Vec::new(),
             };
         }
-        // where the option's operand starts in this word's text, or the next
-        // word when nothing follows it in this one
         let (operand_flag, operand_from) = if text == "--" {
             options_done = true;
             continue;
@@ -4000,8 +3854,6 @@ fn program_word_end_in(
                 attached,
             )
         } else {
-            // a short cluster: the first operand flag takes the rest of the
-            // word, or the next word when nothing follows it
             match text[1..].find(ENV_OPERAND_FLAGS) {
                 Some(i) => (
                     Some(text[1 + i..2 + i].to_string()),
@@ -4047,19 +3899,15 @@ pub(crate) fn run_git_with_stdin(
     stdin: Stdio,
     timeout: Duration,
 ) -> Result<Output> {
-    // every call here names its target with -C: strip the invoker's repo
-    // routing (GIT_DIR/GIT_WORK_TREE/...) so a stale export cannot move
-    // the read onto another repo or fail it as bare.
+    // every call here names its target with -C: strip the invoker's repo routing (GIT_DIR/GIT_WORK_TREE/...)
+    // so a stale export cannot move the read onto another repo or fail it as bare.
     let mut child = tm_machine::git::command("git");
-    // checkout runs lfs hooks, which need git-lfs from the login PATH
     if let Some(tools) = crate::headless_cli::path_with_login_tools() {
         child.env("PATH", tools);
     }
-    // t-mv9nldpn-1yqd0: reads through here (the release sweep's
-    // `status` in every tree included) must never take index.lock: a
-    // plain status rewrites the index, failing a concurrent rebase's
-    // picks. the flag precedes the subcommand; the env covers git
-    // children. required locks (commit, add, merge) are unaffected.
+    // reads through here (the release sweep's `status` in every tree included) must never take index.lock:
+    // a plain status rewrites the index and fails a concurrent rebase's picks. the flag precedes the
+    // subcommand; the env covers git children. required locks (commit, add, merge) are unaffected.
     child.env("GIT_OPTIONAL_LOCKS", "0");
     child
         .arg("-C")
@@ -4069,9 +3917,8 @@ pub(crate) fn run_git_with_stdin(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // the runner drains both pipes while it waits: reading only after exit let
-    // output past the pipe buffer (a tamagui tree's `status --ignored` is 67KB)
-    // block git until the timeout, so a fast command read as a hang.
+    // the runner drains both pipes while it waits: reading only after exit let output past the pipe buffer
+    // (a `status --ignored` can be 67KB) block git until the timeout, so a fast command read as a hang.
     crate::session_resources::run_command_with_timeout(child, timeout).map_err(|error| {
         anyhow::anyhow!(
             "git {args:?} in {} failed: {error:#} (timeout {}s)",
@@ -4179,11 +4026,9 @@ pub(crate) fn fetch_promisor_objects(
     run_git_with_stdin(path, &args, stdin, timeout)
 }
 
-/// fetch every blob the base tree lacks in one request before checkout-index.
-/// checkout-index lazy-fetches a missing blob through its own fetch, about a
-/// second each over ssh: 79 missing blobs took 109s of a 300s budget and each
-/// extra fetch is another chance for the transport to fail. git checkout
-/// batches this itself; checkout-index does not. a complete clone lists none.
+/// fetch every blob the base tree lacks in one request before checkout-index, which lazy-fetches each
+/// missing blob through its own fetch (about a second each over ssh, and each is another chance for the
+/// transport to fail). git checkout batches this itself; checkout-index does not. a complete clone lists none.
 fn prefetch_missing_objects(
     path: &Path,
     base_oid: &str,
@@ -4220,7 +4065,6 @@ fn prefetch_missing_objects(
     oids.write_all(missing.as_bytes())
         .and_then(|_| oids.rewind())
         .context("write prefetch object list")?;
-    // exact objects need no haves, and refetch skips git's complete-ref scan.
     let fetched = fetch_promisor_objects(
         path,
         &remote,
@@ -4260,8 +4104,8 @@ fn git_checked_timeout(path: &Path, args: &[&str], timeout: Duration) -> Result<
     Ok(output)
 }
 
-/// a setup write landed between the reads of one status observation. that
-/// write also raises a filesystem event, so an event waiter re-observes on it.
+/// a setup write landed between the reads of one status observation; it also raises a filesystem event,
+/// so an event waiter re-observes on it.
 #[derive(Debug)]
 struct SetupObservationRace;
 
@@ -4284,9 +4128,7 @@ impl Drop for RepoLock {
                 "repository lock held long"
             );
         }
-        // the record goes before the lock so no waiter reads a finished holder.
         let _ = self.file.set_len(0);
-        // SAFETY: the descriptor remains valid until after this drop body.
         let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
         yield_to_waiter(&self.path);
     }
@@ -4296,17 +4138,12 @@ fn facts(path: &Path) -> Result<GitFacts> {
     facts_within(path, git_budget())
 }
 
-/// the status walk is the one slow read: a stalled volume must fail the
-/// caller, which holds the creation lock, instead of blocking it unbounded.
+/// the status walk is the one slow read: a stalled volume must fail the caller, which holds the creation
+/// lock, instead of blocking it unbounded.
 fn facts_within(path: &Path, status_timeout: Duration) -> Result<GitFacts> {
     let head = git_path(path, &["rev-parse", "HEAD"])?;
     let branch = git_optional(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    // Asked through `rev-parse @{upstream}`, a branch with no upstream is exit
-    // 128 with "no upstream configured" — indistinguishable from a broken repo,
-    // and `git_optional` only treats exit 1 as absence. Every freshly created
-    // managed worktree therefore looked like a failed post-create verification
-    // and rolled itself straight back. `for-each-ref` answers the same question
-    // by printing nothing and exiting 0, so absence stays absence.
+    // `rev-parse @{upstream}` exits 128 for a branch with no upstream, indistinguishable from a broken repo (`git_optional` only treats exit 1 as absence); `for-each-ref` prints nothing and exits 0.
     let upstream = match branch.as_deref() {
         Some(branch) => {
             let output = git_checked(
@@ -4400,9 +4237,8 @@ fn worktree_paths(repo: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn restore_capture_files(path: &Path, capture: &StateCapture) -> Result<()> {
-    // This restores every tracked/untracked byte from the temporary-index
-    // snapshot without moving HEAD. Phase 1 intentionally flattens the prior
-    // staged/unstaged layers; the manifest retains those facts for the receipt.
+    // restores every tracked/untracked byte from the temporary-index snapshot without moving HEAD. phase 1
+    // flattens the prior staged/unstaged layers; the manifest retains those facts for the receipt.
     git_checked(
         path,
         &["read-tree", "--reset", "-u", &capture.snapshot_commit],
@@ -4416,9 +4252,9 @@ fn validate_branch(repo: &Path, branch: &str) -> Result<()> {
         bail!("invalid branch name");
     }
     git_checked(repo, &["check-ref-format", "--branch", branch], None)?;
-    // a local branch named `origin/main` shadows the remote-tracking ref, so
-    // every later `origin/main` in that checkout is ambiguous. callers asking
-    // for a remote branch mean it as the base, not the new branch's name.
+    // a local branch named `origin/main` shadows the remote-tracking ref, making every later `origin/main`
+    // in that checkout ambiguous. callers asking for a remote branch mean it as the base, not as the new
+    // branch's name.
     let remotes = git_checked(repo, &["remote"], None)?;
     for remote in String::from_utf8_lossy(&remotes.stdout).lines() {
         if let Some(rest) = branch.strip_prefix(&format!("{remote}/")) {
@@ -4554,20 +4390,17 @@ fn git_optional(path: &Path, args: &[&str]) -> Result<Option<String>> {
     )
 }
 
-/// Managed worktree records for a repository, read without opening the service.
-///
-/// `GitOperations::open` provisions the operation store and needs a machine
-/// identity, which `Machine::load_or_init` will WRITE if the state directory has
-/// none. A projection rebuild lists worktrees and must create neither, so this is
-/// the read-only door onto the same files `list_managed` reads.
+/// managed worktree records for a repository, read without opening the service: `GitOperations::open`
+/// provisions the operation store and needs a machine identity, which `Machine::load_or_init` would write
+/// if the state directory has none. a projection rebuild must create neither, so this is the read-only
+/// door onto the files `list_managed` reads.
 pub fn list_managed_for_repo(repo_root: &Path) -> Result<Vec<ManagedWorktree>> {
     read_managed_dir(&managed_ledger_dir(repo_root)?)
 }
 
 fn managed_ledger_dir(repo_root: &Path) -> Result<PathBuf> {
-    // placement reads this ledger for every project per request window, so
-    // the common-dir lookup is bounded like other metadata reads; a timeout
-    // degrades to no managed rows at the caller instead of hanging placement.
+    // placement reads this ledger for every project per request window, so the common-dir lookup is
+    // bounded: a timeout degrades to no managed rows at the caller instead of hanging placement.
     let output = crate::git::git_output(
         repo_root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -4586,8 +4419,8 @@ fn managed_ledger_dir(repo_root: &Path) -> Result<PathBuf> {
     Ok(Path::new(&common_dir).join("team-machine/git-operations/worktrees"))
 }
 
-/// a projection's view of the ledger lives this long without a re-read when the
-/// ledger directory has not moved.
+/// a projection's view of the ledger lives this long without a re-read when the ledger directory has
+/// not moved.
 const PROJECTION_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct ProjectionMemo {
@@ -4602,13 +4435,7 @@ static PROJECTION_MEMOS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, ProjectionMemo>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// `list_managed_for_repo` for the inventory and worktree projections that run
-/// every few seconds per project. `list_managed_for_repo` stats every record
-/// (about a thousand per repository) and spawns git on each call, which was a
-/// quarter of a busy daemon's CPU. Records are published by atomic replace, so
-/// an unmoved ledger directory mtime means no record was added, removed or
-/// rewritten; an in-place edit that leaves it alone is picked up after
-/// `PROJECTION_RECHECK`. Lifecycle decisions keep the exact reader.
+/// `list_managed_for_repo` for the inventory and worktree projections that run every few seconds per project: that reader stats every record and spawns git per call. records are published by atomic replace, so an unmoved directory mtime means none was added, removed or rewritten; an in-place edit that leaves it alone is picked up after `PROJECTION_RECHECK`. lifecycle decisions keep the exact reader.
 pub fn list_managed_for_projection(
     repo_root: &Path,
 ) -> Result<std::sync::Arc<Vec<ManagedWorktree>>> {
@@ -4654,9 +4481,8 @@ pub fn list_managed_for_projection(
     Ok(rows)
 }
 
-/// what a ledger file looked like when it was parsed. a rewrite replaces the
-/// file (new inode) or moves its mtime or size, so an unchanged stamp is an
-/// unchanged record.
+/// what a ledger file looked like when it was parsed. a rewrite replaces the file (new inode) or moves
+/// its mtime or size, so an unchanged stamp is an unchanged record.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 struct RecordStamp {
     device: u64,
@@ -4680,9 +4506,8 @@ impl RecordStamp {
         }
     }
 
-    /// a file written within the timestamp granularity of now could be
-    /// rewritten again without moving its mtime, so it is parsed every time
-    /// until it has aged past that.
+    /// a file written within the timestamp granularity of now could be rewritten again without moving its
+    /// mtime, so it is parsed every time until it has aged past that.
     fn settled(&self) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4710,8 +4535,8 @@ struct ManagedLedgerCache {
 
 fn managed_ledger_cache_path(dir: &Path) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    // a projection may run without machine state. caching must never create it
-    // or write into a repository that the caller opened only for observation.
+    // a projection may run without machine state: caching must never create it or write into a
+    // repository the caller opened only for observation.
     let state = crate::paths::require_state_dir().ok()?;
     Some(
         state
@@ -4755,22 +4580,16 @@ fn store_managed_ledger_cache(path: &Path, dir: &Path, records: &LedgerRecords) 
             })
             .collect(),
     };
-    // this is disposable parsed content, never a second authority. an absent,
-    // damaged or unwritable cache costs a cold ledger read, not a failed lookup.
-    // atomic publication also lets concurrent readers publish in either order:
-    // every consumer revalidates all filenames and stamps against the ledger.
+    // this is disposable parsed content, never a second authority: an absent, damaged or unwritable cache
+    // costs a cold ledger read, not a failed lookup. atomic publication lets concurrent readers publish in
+    // either order since every consumer revalidates all filenames and stamps against the ledger.
     let _ = atomic_json(path, &cache);
 }
 
-/// parsed records survive CLI invocations, but the ledger remains authoritative:
-/// every read enumerates and stats all records, including nonmatches. internal
-/// atomic writers and external in-place edits both invalidate their own stamps;
-/// only unchanged content can skip an open. a cold legacy ledger is read in full.
-///
-/// the saved set holds every record, so republishing it costs the whole ledger
-/// (megabytes at thousands of records). a few changed or removed records are
-/// cheaper to parse again next time than to rewrite the set after each read,
-/// which a removal's many reads of one churning record paid every time.
+/// parsed records survive CLI invocations, but the ledger remains authoritative: every read enumerates
+/// and stats all records, and only unchanged content skips an open. the saved set holds every record, so
+/// republishing costs the whole ledger (megabytes at thousands of records): a few changed or removed
+/// records are cheaper to parse again next time than to rewrite the set after each read.
 const CACHE_REPUBLISH_DELTA: usize = 32;
 
 static MANAGED_RECORDS: std::sync::LazyLock<std::sync::Mutex<LedgerCache>> =
@@ -4787,9 +4606,9 @@ fn read_managed_dir_matching(
     read_managed_dir_with(dir, false, matches, read_json)
 }
 
-/// `trust_inode` skips the per-record stat when the directory entry's inode
-/// matches the cached stamp: every ledger write is an atomic replace whose temp
-/// file exists beside the old record, so a rewrite always lands a new inode.
+/// `trust_inode` skips the per-record stat when the directory entry's inode matches the cached stamp:
+/// every ledger write is an atomic replace whose temp file exists beside the old record, so a rewrite
+/// always lands a new inode.
 fn read_managed_dir_with(
     dir: &Path,
     trust_inode: bool,
@@ -4881,10 +4700,8 @@ fn read_managed_dir_with(
             }
         }
     }
-    // the stamp is read before the content, so a rewrite between the two
-    // leaves a stamp that no longer matches and the next read parses again.
-    // never publish partial reconciliation after a ledger error. deletions,
-    // additions and changed files all replace the saved set on success.
+    // the stamp is read before the content, so a rewrite between the two leaves a stamp that no longer
+    // matches and the next read parses again. never publish partial reconciliation after a ledger error.
     if result.is_ok()
         && (cache_miss || parsed + known.len() > CACHE_REPUBLISH_DELTA)
         && let Some(path) = cache_path.as_deref()
@@ -4940,7 +4757,6 @@ fn git_output(path: &Path, args: &[&str], index: Option<&Path>) -> Result<Output
     }
     command.arg("-C").arg(path).args(args);
     if let Some(index) = index {
-        // set after the routing strip above, which clears ambient GIT_INDEX_FILE.
         command.env("GIT_INDEX_FILE", index);
     }
     command
@@ -4970,11 +4786,6 @@ fn update_ref_absent(path: &Path, refname: &str, oid: &str) -> Result<()> {
 
 fn delete_ref_expected(path: &Path, refname: &str, oid: &str) -> Result<()> {
     git_checked(path, &["update-ref", "-d", refname, oid], None).map(|_| ())
-}
-
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))
 }
 
 fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -5075,7 +4886,6 @@ mod tests {
             .count()
         };
         assert_eq!(missing(&clone), 20);
-        // a broken url-only promisor section before origin must not shadow origin
         git(
             &clone,
             &[
@@ -5111,7 +4921,6 @@ mod tests {
             .is_empty()
         );
 
-        // a repository without a promisor remote names the gap instead of fetching
         let plain = root.path().join("plain");
         git(
             root.path(),
@@ -5155,8 +4964,6 @@ mod tests {
         fs::create_dir(&bare).unwrap();
         git(&bare, &["init", "-q", "--bare"]);
         let missing = root.path().join("no-such-worktree");
-        // poison after the fixtures exist: stale routing from the invoker
-        // must not move an explicit -C read onto the bare repo.
         let mut env = crate::test_env::EnvGuard::new();
         env.set_var("GIT_DIR", &bare)
             .set_var("GIT_WORK_TREE", &missing);
@@ -5191,7 +4998,6 @@ mod tests {
         let repo = root.path().join("repo");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
-        // a checkout git could not read keeps its marker: retryable, not absent.
         let mut unreadable =
             crate::projects::ProjectRecord::derive(&repo, Some("mc-resolve-probe"));
         unreadable.git_root = None;

@@ -311,7 +311,6 @@ pub struct TaskRecord {
     #[serde(default = "default_backend")]
     pub backend: String,
 
-    // claim / lease — liveness-based (see module docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,7 +322,6 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_by_machine: Option<String>,
 
-    // provenance + evidence — the durability payload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -549,10 +547,6 @@ pub fn new_task_id() -> String {
     )
 }
 
-// ===========================================================================
-// file format — YAML frontmatter + markdown body
-// ===========================================================================
-
 /// Render a task to its on-disk form: `---\n<yaml>\n---\n<body>\n`. The YAML
 /// carries every structured field except `body`; the body is appended verbatim.
 pub fn to_file_string(record: &TaskRecord) -> Result<String> {
@@ -617,7 +611,3 @@ pub(super) fn split_frontmatter(content: &str) -> Result<(String, String)> {
     }
     Ok((yaml, body_lines.join("\n")))
 }
-
-// ===========================================================================
-// task lane resolution
-// ===========================================================================

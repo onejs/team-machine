@@ -1,8 +1,4 @@
-//! End-to-end tests for `tm serve`: REST + WebSocket.
-//!
-//! Each test spawns the Team Machine binary as a subprocess, a worker session,
-//! and (where relevant) connects a WS client. TM_HOME is sandboxed
-//! per test so we don't pollute the user's ~/.team-machine.
+//! end-to-end tests for `tm serve`: REST and WebSocket against a sandboxed TM_HOME per test.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -23,8 +19,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-/// The bearer every fixture daemon is started with; a loopback daemon always
-/// requires one, so REST and websocket clients present it like the CLI does.
+/// every fixture daemon starts with this bearer; a loopback daemon always requires one.
 const FIXTURE_BEARER: &str = "fixture-daemon-bearer";
 
 fn authed_curl() -> Command {
@@ -53,6 +48,7 @@ fn tm_command(home: &Path) -> Command {
 }
 
 fn tm_command_using(home: &Path, executable: &Path) -> Command {
+    support::tree_fixture::convert_if_legacy(&home.join("config"));
     let mut command = Command::new(executable);
     command
         .current_dir(home)
@@ -69,20 +65,24 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
+/// writes a legacy-layout file under the state home's config and converts it into the tree, so a daemon already running sees the change.
+fn write_config(home: &Path, relative: &str, body: impl AsRef<[u8]>) {
+    let path = home.join("config").join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).expect("write config");
+    support::tree_fixture::convert(&home.join("config"));
+}
+
 fn configure_projects(home: &Path, paths: &[&Path]) {
-    // project roots moved out of config.json into the engine file; the loader
-    // refuses a config.json that still carries the migrated field.
+    // project roots live in the engine file; the loader refuses a config.json still carrying them.
     let mut engine = String::from("schema: 1\nprojects:\n  roots:\n");
     for path in paths {
         engine.push_str(&format!("    - {}\n", path.display()));
     }
-    fs::write(home.join("engine.yaml"), engine).expect("write project config");
+    write_config(home, "engine.yaml", engine);
 }
 
-/// Point the machine's daemon-client service principal at `permission_set`.
-///
-/// Every tokenless loopback caller authenticates as this principal, so this is
-/// what decides whether reaching the daemon is enough to use it.
+/// every tokenless loopback caller authenticates as this principal, so its grants decide whether reaching the daemon is enough to use it.
 fn set_daemon_client_permissions(home: &Path, permission_set: &str) {
     let machine: Value =
         serde_json::from_slice(&fs::read(home.join("machine.json")).expect("machine identity"))
@@ -97,19 +97,15 @@ fn set_daemon_client_permissions(home: &Path, permission_set: &str) {
     .expect("daemon client principal");
 }
 
-/// Reaching the daemon over loopback must not by itself authorize a product
-/// route. The daemon accepts a tokenless local caller and resolves it to a
-/// configured principal; if that principal holds no grants, every product route
-/// has to refuse it, and granting the one action the route names is what turns
-/// it into a 200.
+/// reaching the daemon over loopback must not by itself authorize a product route: a principal with no grants is refused, and granting the route's one action turns it into a 200.
 #[test]
 fn loopback_access_alone_does_not_authorize_a_product_route() {
     let (_tmp, home) = sandbox("route-authz");
-    fs::write(
-        home.join("config/permissions/unprivileged.yaml"),
+    write_config(
+        &home,
+        "permissions/unprivileged.yaml",
         "schema: 1\ngrants: []\n",
-    )
-    .expect("empty permission set");
+    );
     let daemon = Daemon::spawn(&home);
 
     set_daemon_client_permissions(&home, "global:unprivileged");
@@ -118,19 +114,18 @@ fn loopback_access_alone_does_not_authorize_a_product_route() {
         403,
         "a principal with no grants must not read the session list"
     );
-    // the negative control: the transport did not change, only the grant, so a
-    // 200 here is the grant doing the work rather than loopback access.
+    // negative control: only the grant changed, not the transport.
     assert_eq!(
         curl_status(&daemon.url("/health")),
         200,
         "health is public and stays reachable throughout"
     );
 
-    fs::write(
-        home.join("config/permissions/unprivileged.yaml"),
+    write_config(
+        &home,
+        "permissions/unprivileged.yaml",
         "schema: 1\ngrants:\n  - action: fleet.observe\n    scope: network\n",
-    )
-    .expect("granted permission set");
+    );
     let started = Instant::now();
     loop {
         if curl_status(&daemon.url("/api/sessions")) == 200 {
@@ -144,22 +139,15 @@ fn loopback_access_alone_does_not_authorize_a_product_route() {
     }
 }
 
-/// A held claim expires, while the live session bearer can mint a fresh claim
-/// after the configured lifetime and a daemon restart.
-///
-/// The daemon mints a claim when it verifies a caller and refreshes it on each
-/// later operation, so the lifetime bounds a claim a live connection is already
-/// holding. Configuring a short one is what makes that reachable in a test;
-/// before `authorization.session_actor_ttl_ms` existed, the only lifetime was a
-/// compiled 24h constant and nothing exercised expiry at all.
+/// a held claim expires, while the live session bearer can mint a fresh claim after the configured lifetime and a daemon restart. a short `authorization.session_actor_ttl_ms` makes expiry reachable in a test.
 #[tokio::test]
 async fn session_bearer_reauthenticates_after_held_claim_expiry_and_daemon_restart() {
     let (tmp, home) = sandbox("actor-ttl");
-    fs::write(
-        home.join("engine.yaml"),
+    write_config(
+        &home,
+        "engine.yaml",
         "schema: 1\nauthorization:\n  session_actor_ttl_ms: 3000\n",
-    )
-    .expect("write engine config");
+    );
     set_session_permissions(
         &home,
         "  - action: fleet.observe\n    scope: network\n  - action: session.content.read\n    scope: self\n  - action: session.control\n    scope: self\n",
@@ -216,9 +204,7 @@ async fn session_bearer_reauthenticates_after_held_claim_expiry_and_daemon_resta
         "a fresh claim must authorize its own session, got {inside}"
     );
 
-    // outlive the configured lifetime, then reuse the SAME connection. The
-    // input sequence makes this response unique: an earlier queued term.ready
-    // frame cannot make the expiry control pass.
+    // outlive the lifetime, then reuse the same connection; the input sequence makes the response unique so an earlier queued term.ready frame cannot pass the expiry control.
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     let expired_input_seq = 41;
     let expired_input = serde_json::json!({
@@ -260,9 +246,7 @@ async fn session_bearer_reauthenticates_after_held_claim_expiry_and_daemon_resta
         "a claim past its configured lifetime must stop authorizing, got {outside}"
     );
 
-    // restarting the daemon discards every in-memory actor. the CLI still
-    // authenticates because it presents the live session bearer on its new
-    // request, and the receiver mints a fresh claim from the durable binding.
+    // a restart discards every in-memory actor; the CLI still authenticates with the live session bearer and the receiver mints a fresh claim from the durable binding.
     drop(daemon);
     fs::remove_file(tm_machine::paths::daemon_runtime_path_at(&home, "serve.info").unwrap())
         .expect("remove stopped daemon endpoint");
@@ -286,9 +270,7 @@ async fn session_bearer_reauthenticates_after_held_claim_expiry_and_daemon_resta
         "the freshly authenticated coordinator did not see the online fleet: {reported}"
     );
 
-    // the same credential also establishes a new websocket. what expired was
-    // the unrenewed claim, not the bearer, and the bearer remains the
-    // revocation boundary.
+    // the same credential opens a new websocket: what expired was the unrenewed claim, and the bearer remains the revocation boundary.
     let mut reconnect = authed(daemon.ws_url());
     reconnect.headers_mut().insert(
         "x-team-machine-actor-id",
@@ -321,9 +303,7 @@ async fn session_bearer_reauthenticates_after_held_claim_expiry_and_daemon_resta
     );
 }
 
-/// A graceful (deploy-like) daemon restart must not end a live session: the
-/// wrapper is a detached process, and the new daemon's repair pass must keep
-/// a record whose leader still proves itself.
+/// a graceful (deploy-like) restart must not end a live session: the wrapper is detached and the repair pass must keep a record whose leader still proves itself.
 #[tokio::test]
 async fn daemon_restart_keeps_live_session_records() {
     let (tmp, home) = sandbox("restart-keep");
@@ -343,11 +323,10 @@ async fn daemon_restart_keeps_live_session_records() {
 
     daemon.shutdown_graceful();
     assert!(
-        home.join("shutdown-live.json").exists(),
+        home.join("state/sessions/shutdown-live.json").exists(),
         "a graceful shutdown must leave the live set for the next boot"
     );
-    // a graceful shutdown already drops its pidfile; a kill would leave a
-    // stale one behind, so clear either way before the reboot.
+    // a graceful shutdown drops its pidfile but a kill leaves a stale one, so clear either way.
     let _ =
         fs::remove_file(tm_machine::paths::daemon_runtime_path_at(&home, "serve.info").unwrap());
     let _daemon = Daemon::spawn(&home);
@@ -367,16 +346,15 @@ async fn daemon_restart_keeps_live_session_records() {
     );
 }
 
-/// If the wrapper is killed during the outage, it cannot finalize its own
-/// record. The new daemon's repair pass must still name the restart death.
+/// a wrapper killed during the outage cannot finalize its record; the repair pass must still name the restart death.
 #[tokio::test]
 async fn daemon_repair_names_wrapper_killed_while_it_was_down() {
     let (tmp, home) = sandbox("restart-killed-wrapper");
-    fs::write(
-        home.join("config/engine.yaml"),
+    write_config(
+        &home,
+        "engine.yaml",
         "schema: 1\nsession:\n  restart_death_window_ms: 60000\n",
-    )
-    .unwrap();
+    );
     let script = tmp.path().join("killed-wrapper-worker.sh");
     write_exec(
         &script,
@@ -429,7 +407,6 @@ async fn daemon_repair_names_wrapper_killed_while_it_was_down() {
     );
 }
 
-/// Read frames until one settles the last operation, returning "ok" or "error".
 async fn next_ws_verdict(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -453,16 +430,13 @@ async fn next_ws_verdict(
     .unwrap_or_else(|_| "timeout".to_string())
 }
 
-/// Replace the permission set this sandbox's sessions run under.
-///
-/// A session holds no grants by default, so a test whose worker must read or
-/// drive anything states exactly what it needs.
+/// a session holds no grants by default, so a test states exactly what its worker needs.
 fn set_session_permissions(home: &Path, grants: &str) {
-    fs::write(
-        home.join("config/permissions/serve.yaml"),
+    write_config(
+        home,
+        "permissions/serve.yaml",
         format!("schema: 1\ngrants:\n{grants}"),
-    )
-    .expect("session permission set");
+    );
 }
 
 fn sandbox(prefix: &str) -> (tempfile::TempDir, PathBuf) {
@@ -473,17 +447,13 @@ fn sandbox(prefix: &str) -> (tempfile::TempDir, PathBuf) {
         .expect("serve fixture directory");
     let home = tmp.path().join("h");
     fs::create_dir_all(&home).unwrap();
-    // these tests drive the REST and websocket surface as the machine's local
-    // operator, so the CLI principal holds every action. session-scope
-    // enforcement is exercised through actor bearers, whose grants come from
-    // the session's own (empty) permission set.
+    // these tests drive the surface as the local operator, so the CLI principal holds every action; session-scope enforcement goes through actor bearers whose grants come from the session's empty permission set.
     support::install_fixture_executables(&tm_exe(), &home);
     support::install_fixture_contract(&tm_exe(), &home);
     support::install_local_operator_authority(&home, "serve");
     (tmp, home)
 }
 
-/// Spawn `tm serve` and wait for `/health` to answer.
 struct Daemon {
     child: Child,
     port: u16,
@@ -592,9 +562,7 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
-    /// Deploy-like stop: SIGTERM and wait for the graceful shutdown to
-    /// finish, so shutdown hooks (live-set snapshot) run. `drop` kills,
-    /// which models a crash instead.
+    /// deploy-like stop: SIGTERM and wait so shutdown hooks run; `drop` kills, modeling a crash.
     fn shutdown_graceful(mut self) {
         unsafe {
             libc::kill(self.child.id() as i32, libc::SIGTERM);
@@ -635,10 +603,7 @@ impl Worker {
                 "bash",
                 script.to_str().unwrap(),
             ])
-            // slash commands are gated on the runner's declared control
-            // surface, which `tm run` states at launch. these
-            // inline workers stand in for control-surface agents, so they
-            // declare it the same way.
+            // slash commands are gated on the runner's declared control surface, which `tm run` states at launch; these inline workers declare it the same way.
             .env("TM_RUNNER_MODE", "control")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -651,8 +616,7 @@ impl Worker {
         }
     }
 
-    /// Spawn a worker whose cwd is `dir` so the daemon discovers `dir`'s git
-    /// repo as a project (project inventory derives from live session cwds).
+    /// cwd is `dir` so the daemon discovers its git repo as a project (inventory derives from live session cwds).
     fn spawn_in_dir(home: &Path, dir: &Path, script: &Path) -> Self {
         Self::spawn_in_dir_with_harness(home, dir, "claude", script)
     }
@@ -669,10 +633,7 @@ impl Worker {
                 script.to_str().unwrap(),
             ])
             .current_dir(dir)
-            // slash commands are gated on the runner's declared control
-            // surface, which `tm run` states at launch. these
-            // inline workers stand in for control-surface agents, so they
-            // declare it the same way.
+            // slash commands are gated on the runner's declared control surface, which `tm run` states at launch; these inline workers declare it the same way.
             .env("TM_RUNNER_MODE", "control")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -701,7 +662,6 @@ impl Worker {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        // Dump stderr for diagnostics before panicking.
         let mut buf = String::new();
         if let Some(mut e) = self.child.stderr.take() {
             use std::io::Read;
@@ -721,8 +681,6 @@ impl Drop for Worker {
     }
 }
 
-/// Locate a session's record JSON, checking the live directory first and then
-/// the per-scope archive used after the session exits.
 fn session_record_path(home: &Path, session_id: &str) -> Option<PathBuf> {
     let live = home.join("sessions").join(format!("{session_id}.json"));
     if live.exists() {
@@ -743,7 +701,6 @@ fn session_record_path(home: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// Every live and archived session record JSON path under `home`.
 fn all_session_records(home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let live = home.join("sessions");
@@ -773,7 +730,6 @@ fn all_session_records(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Read a session's `pty_log_path` straight off its record JSON.
 fn pty_log_path(home: &Path, session_id: &str) -> PathBuf {
     let record = session_record_path(home, session_id).expect("session record");
     let json: Value = serde_json::from_slice(&fs::read(&record).expect("read session record"))
@@ -999,7 +955,6 @@ fn curl_status(url: &str) -> u16 {
         .unwrap_or(0)
 }
 
-/// GET a URL and return the raw body as text (for HTML proxy assertions).
 fn curl_text(url: &str) -> String {
     let out = authed_curl()
         .args(["-fsS", url])
@@ -1013,7 +968,6 @@ fn curl_text(url: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Run a `tm` subcommand against the sandboxed home, asserting success.
 fn tm_cli(home: &Path, args: &[&str]) {
     let out = tm_command(home).args(args).output().expect("run tm cli");
     assert!(
@@ -1093,8 +1047,6 @@ fn post_json_body_status(url: &str, body: &Value) -> u16 {
         .unwrap_or(0)
 }
 
-/// POST `url` and return only the HTTP status code — for routes like
-/// `/stop` that reply 204 with no JSON body.
 fn post_status(url: &str) -> u16 {
     let out = authed_curl()
         .args([
@@ -1171,9 +1123,7 @@ fn zero_health_covers_the_embedded_router_that_serves_a_real_session() {
 #[test]
 fn worker_actor_list_send_and_control_scope_is_enforced_end_to_end() {
     let (tmp, home) = sandbox("actor-scope");
-    // this actor gets the shape a worker actually has: observe and message the
-    // fleet, but read and drive only itself. that split is the whole point of
-    // the test, and it used to come from a role's built-in capabilities.
+    // the shape a worker actually has: observe and message the fleet, read and drive only itself.
     set_session_permissions(
         &home,
         "  - action: fleet.observe\n    scope: network\n  - action: session.send\n    scope: network\n  - action: session.content.read\n    scope: self\n  - action: session.control\n    scope: self\n",
@@ -1302,9 +1252,7 @@ fn worker_actor_list_send_and_control_scope_is_enforced_end_to_end() {
             .is_empty()
     );
     assert_eq!(sibling["cwd"], "");
-    // the bearer hash is the only durable credential a record carries, and it
-    // must never leave the daemon. assert it is present on disk first, or this
-    // only proves the field was renamed.
+    // the bearer hash is the only durable credential on a record and must never leave the daemon; assert it is on disk first, or this only proves the field was renamed.
     let own_record: Value = serde_json::from_slice(
         &fs::read(session_record_path(&home, actor_id).expect("actor record")).expect("read"),
     )
@@ -1369,13 +1317,12 @@ fn worker_actor_list_send_and_control_scope_is_enforced_end_to_end() {
 #[tokio::test]
 async fn terminal_attach_reauth_preserves_scope_and_first_post_expiry_input() {
     let (tmp, home) = sandbox("ws-actor-expiry");
-    fs::write(
-        home.join("engine.yaml"),
+    write_config(
+        &home,
+        "engine.yaml",
         "schema: 1\nauthorization:\n  session_actor_ttl_ms: 4000\n",
-    )
-    .expect("write engine config");
-    // self-scoped grants, so the sibling attachment below is refused on scope
-    // rather than on the worker holding no authority at all.
+    );
+    // self-scoped grants, so the sibling attachment is refused on scope rather than for lack of authority.
     set_session_permissions(
         &home,
         "  - action: fleet.observe\n    scope: network\n  - action: session.content.read\n    scope: self\n  - action: session.control\n    scope: self\n  - action: session.send\n    scope: network\n",
@@ -1422,10 +1369,7 @@ async fn terminal_attach_reauth_preserves_scope_and_first_post_expiry_input() {
         thread::sleep(Duration::from_millis(25));
     };
 
-    // a claim is minted per verification, so its lifetime is configuration
-    // rather than a field on the record, and it starts when a connection
-    // authenticates. Four seconds runs both the attach-only reconnect deadline
-    // and the claim expiry inside the test.
+    // a claim is minted per verification and starts when a connection authenticates, so its lifetime is configuration; four seconds covers the attach-only reconnect deadline and the claim expiry.
     let daemon = Daemon::spawn(&home);
     let request = |url: String| {
         let mut request = authed(url);
@@ -1451,8 +1395,7 @@ async fn terminal_attach_reauth_preserves_scope_and_first_post_expiry_input() {
         .await
         .expect("terminal websocket connect");
 
-    // the attach-only verifier refreshes time, never grants. This worker can
-    // still control only its own session.
+    // the attach-only verifier refreshes time, never grants; this worker still controls only its own session.
     ws.send(Message::Text(
         serde_json::json!({
             "op": "term.attach",
@@ -1537,17 +1480,10 @@ async fn terminal_attach_reauth_preserves_scope_and_first_post_expiry_input() {
     while now_ms() <= expires_at_ms {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    // whether an ordinary connection should outlive the claim it authenticated
-    // with, or be dropped so the client re-authenticates the way the attach
-    // socket deliberately does through `reauthenticate_at_ms`, is unsettled.
-    // This test therefore asserts nothing about the held connection and only
-    // proves a reconnect re-authenticates.
+    // whether an ordinary connection should outlive its claim or be dropped (as the attach socket does through `reauthenticate_at_ms`) is unsettled, so this asserts nothing about the held connection and only proves a reconnect re-authenticates.
     drop(ordinary_ws);
 
-    // a reconnect mints a fresh claim, so expiry bounds a claim already held
-    // rather than the session's ability to authenticate again. What an expired
-    // held claim stops authorizing is
-    // `a_held_actor_claim_stops_working_at_the_configured_lifetime`.
+    // a reconnect mints a fresh claim, so expiry bounds a claim already held, not the ability to authenticate again; see `a_held_actor_claim_stops_working_at_the_configured_lifetime`.
     let (reconnected, _) = tokio_tungstenite::connect_async(request(daemon.ws_url()))
         .await
         .expect("ordinary websocket could not mint a fresh claim after expiry");
@@ -1783,8 +1719,7 @@ fn attach_signal_cleanup_case(home: &Path, session_id: &str, actor_token: &str, 
 #[test]
 fn attach_sigterm_and_sighup_restore_terminal_modes() {
     let (tmp, home) = sandbox("attach-signals");
-    // `tm attach` runs as the session's own actor: it reads the terminal and
-    // drives input, both against the session itself.
+    // `tm attach` runs as the session's own actor: it reads the terminal and drives input against itself.
     set_session_permissions(
         &home,
         "  - action: session.content.read\n    scope: self\n  - action: session.control\n    scope: self\n",
@@ -1819,8 +1754,7 @@ fn attach_sigterm_and_sighup_restore_terminal_modes() {
 }
 
 fn spawn_fixture_http_server() -> u16 {
-    // discovery only probes fixed ports below 20000 (never ephemeral ones), so
-    // the fixture must listen in that range.
+    // discovery only probes fixed ports below 20000, so the fixture must listen in that range.
     let start = 10_000 + (std::process::id() % 9_000) as u16;
     let listener = (0..9_000u16)
         .find_map(|offset| {
@@ -1850,7 +1784,6 @@ fn spawn_fixture_http_server() -> u16 {
     port
 }
 
-/// A session's `events_path` straight off its record JSON.
 fn events_path(home: &Path, session_id: &str) -> PathBuf {
     let record = session_record_path(home, session_id).expect("session record");
     let json: Value = serde_json::from_slice(&fs::read(&record).expect("read session record"))
@@ -1911,8 +1844,6 @@ fn git(repo: &Path, args: &[&str]) {
     assert!(ok, "git {args:?} failed in {}", repo.display());
 }
 
-/// Init a git repo at `repo` with one committed tracked file, then modify it
-/// so `git status` reports exactly one tracked modification (no untracked).
 fn init_dirty_repo(repo: &Path) {
     fs::create_dir_all(repo).unwrap();
     git(repo, &["init", "-q"]);
@@ -1922,16 +1853,11 @@ fn init_dirty_repo(repo: &Path) {
     fs::write(repo.join("README.md"), "hi\n").unwrap();
     git(repo, &["add", "."]);
     git(repo, &["commit", "-q", "-m", "seed"]);
-    // dirty the tracked file — a tracked modification, not an untracked add,
-    // so the assertion holds even under `--untracked-files=no`.
+    // a tracked modification, not an untracked add, so the assertion holds under `--untracked-files=no`.
     fs::write(repo.join("README.md"), "changed\n").unwrap();
 }
 
-/// M1: `/api/sessions/{id}/turns` groups activity rows by their W1a
-/// `turn_id`, and `/changes` surfaces the per-tool file mutations. We drive
-/// it by appending synthetic W1a rows to a live session's event log, then
-/// reading them back over HTTP — the same path a real claude/codex session
-/// produces.
+/// `/turns` groups activity rows by `turn_id` and `/changes` surfaces per-tool file mutations, driven by appending synthetic rows to a live session's event log.
 #[test]
 fn rest_serves_turns_and_changes() {
     use std::io::Write as _;
@@ -1950,9 +1876,7 @@ sleep 30
     let mut worker = Worker::spawn(&home, &worker_script);
     let worker_id = worker.wait_for_session();
 
-    // Append a complete synthetic turn: start → tool call → file change →
-    // end. Append-only, line-delimited — safe alongside the worker's own
-    // writes.
+    // a complete synthetic turn; the log is append-only and line-delimited, safe alongside the worker's writes.
     let log = events_path(&home, &worker_id);
     let rows = [
         format!(
@@ -1979,7 +1903,6 @@ sleep 30
         }
     }
 
-    // /turns groups the rows under turn-<id>-1.
     let turns = curl_json(&daemon.url(&format!("/api/sessions/{worker_id}/turns")));
     let arr = turns.as_array().expect("turns is an array");
     let turn = arr
@@ -2000,7 +1923,6 @@ sleep 30
         .expect("turn has activities");
     assert_eq!(acts.len(), 2, "expected tool_call + file_change: {turn}");
 
-    // /changes surfaces the file mutation with its turn linkage.
     let changes = curl_json(&daemon.url(&format!("/api/sessions/{worker_id}/changes")));
     let carr = changes.as_array().expect("changes is an array");
     let change = carr
@@ -2014,8 +1936,7 @@ sleep 30
         Some(format!("turn-{worker_id}-1").as_str())
     );
 
-    // /diff normalizes those same evidence rows into the canonical
-    // ChangeSet shape consumed by the app's diff rail.
+    // /diff normalizes the same evidence rows into the canonical ChangeSet shape for the app's diff rail.
     let diff = curl_json(&daemon.url(&format!("/api/sessions/{worker_id}/diff")));
     assert_eq!(diff.get("scope").and_then(|v| v.as_str()), Some("session"));
     let files = diff
@@ -2048,10 +1969,7 @@ sleep 30
     );
 }
 
-/// Regression: a session can finish while the daemon is unavailable. The
-/// daemon's first reconcile must fold that archived event log into the local
-/// durable sync projection; there is no live fanout transition left to trigger
-/// a final history pass.
+/// a session can finish while the daemon is down; the first reconcile must fold its archived event log into the durable sync projection, since no live fanout transition remains to trigger a final history pass.
 #[test]
 fn sync_reconcile_projects_session_that_exited_during_daemon_downtime() {
     let (tmp, home) = sandbox("cloud-exited");
@@ -2132,9 +2050,7 @@ sleep 2
     );
 
     let _daemon = Daemon::spawn(&home);
-    let store_path = tm_machine::paths::versioned_home_path(&home, "state", "sync")
-        .unwrap()
-        .join("zero.sqlite");
+    let store_path = home.join("state/sync/zero.sqlite");
     let started = Instant::now();
     loop {
         let projected = rusqlite::Connection::open_with_flags(
@@ -2237,10 +2153,7 @@ sleep 30
     );
 }
 
-/// The public CLI parser, session-less origin attribution, live delivery,
-/// and final PTY bytes are one contract. A helper-only test missed this path
-/// before: the renderer was correct in isolation while the live CLI leaked
-/// `--message` into the body and could omit or mislabel its source.
+/// the public CLI parser, session-less origin attribution, live delivery and final PTY bytes are one contract; a helper-only test missed the live CLI leaking `--message` into the body.
 #[test]
 fn cli_message_flag_preserves_sessionless_origin_in_delivery() {
     let (_tmp, home) = sandbox("cli-send-header");
@@ -2554,25 +2467,19 @@ async fn server_tunnel_proxies_discovered_http_server() {
     );
 }
 
-/// End-to-end for the opt-in **sites** feature (`src/sites.rs`): a live session
-/// exposes a localhost dev server, the daemon surfaces it on `/api/sites`, and
-/// the reverse-proxy serves the page with root-absolute URLs mapped through the
-/// proxy plus its sub-paths. This is the exact path the phone WebView loads on a
-/// real device, so a regression here would silently turn the in-app Site into a
-/// blank box again.
+/// end-to-end for the opt-in sites feature (`src/sites.rs`): a live session's localhost dev server surfaces on `/api/sites` and the reverse proxy serves it with root-absolute URLs mapped through the proxy, the path the phone WebView loads.
 #[tokio::test]
 async fn sites_expose_surfaces_in_api_and_reverse_proxies_the_dev_server() {
     let (_tmp, home) = sandbox("sites-proxy");
     let fixture_port = spawn_fixture_http_server();
     let daemon = Daemon::spawn(&home);
 
-    // a live session owns the site (read_live gates on session liveness).
+    // a live session owns the site (read_live gates on liveness).
     let script = _tmp.path().join("worker.sh");
     write_exec(&script, "#!/bin/bash\nsleep 30\n");
     let mut worker = Worker::spawn_with_harness(&home, "shell", &script);
     let session_id = worker.wait_for_session();
 
-    // opt the dev server in as a browsable site for that session.
     tm_cli(
         &home,
         &["share", &fixture_port.to_string(), "--session", &session_id],
@@ -2604,8 +2511,7 @@ async fn sites_expose_surfaces_in_api_and_reverse_proxies_the_dev_server() {
         thread::sleep(Duration::from_millis(150));
     };
 
-    // the daemon reverse-proxies the site root and maps root-absolute imports
-    // through the proxy origin without changing relative URL depth.
+    // the proxy maps root-absolute imports through its origin without changing relative URL depth.
     let proxy_base = format!("/api/sites/{site_id}/proxy");
     let root = curl_text(&daemon.url(&format!("{proxy_base}/")));
     assert!(
@@ -2619,15 +2525,12 @@ async fn sites_expose_surfaces_in_api_and_reverse_proxies_the_dev_server() {
         "proxy did not map static and runtime root URLs: {root}"
     );
 
-    // sub-paths proxy through too (the fixture's /hello route). Assert the
-    // upstream body made it through rather than byte-equality because HTML is
-    // rewritten on every path.
+    // sub-paths proxy too; assert the upstream body arrived rather than byte-equality, since HTML is rewritten on every path.
     assert!(
         curl_text(&daemon.url(&format!("{proxy_base}/hello"))).contains("team-machine tunnel ok"),
         "sub-path proxied through to the dev server"
     );
 
-    // ending the owning session drops the site from /api/sites.
     drop(worker);
     let gone_deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -2670,7 +2573,6 @@ sleep 30
     let daemon = Daemon::spawn(&home);
     let mut _worker = Worker::spawn(&home, &worker_script);
     let worker_id = _worker.wait_for_session();
-    // Give the manager loop a moment to spawn the fanout.
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(authed(daemon.ws_url()))
@@ -2986,9 +2888,7 @@ fn wait_for_send_ready(home: &Path, session_id: &str) {
     }
 }
 
-/// `tm session input type` (raw text, no Enter) followed by `tm session input key
-/// enter` (a real Enter key) drives a session's PTY directly over its control
-/// socket — no daemon involved — and the worker's `read` sees the line.
+/// `tm session input type` (raw text) then `key enter` drives the PTY over its control socket with no daemon, and the worker's `read` sees the line.
 #[test]
 fn input_type_then_key_enter_reach_worker() {
     let (_tmp, home) = sandbox("input");
@@ -3007,7 +2907,6 @@ sleep 30
     let worker_id = worker.wait_for_session();
     wait_for_send_ready(&home, &worker_id);
 
-    // raw text, no submit
     let status = tm_command(&home)
         .args(["session", "input", "type", &worker_id, "payload-from-input"])
         .stdin(Stdio::null())
@@ -3015,7 +2914,6 @@ sleep 30
         .expect("run `input type`");
     assert!(status.success(), "`input type` exited non-zero");
 
-    // a real Enter key submits the line to `read`
     let status = tm_command(&home)
         .args(["session", "input", "key", &worker_id, "enter"])
         .stdin(Stdio::null())
@@ -3182,7 +3080,6 @@ fn security_rest_token_auth_requires_the_configured_bearer_even_on_loopback() {
         "expected loopback request without the configured bearer to be refused"
     );
 
-    // Authenticated request must succeed.
     let auth = Command::new("curl")
         .args([
             "-s",
@@ -3202,7 +3099,6 @@ fn security_rest_token_auth_requires_the_configured_bearer_even_on_loopback() {
         "expected 200 with valid bearer token"
     );
 
-    // Wrong token must be rejected with 401.
     let wrong = Command::new("curl")
         .args([
             "-s",
@@ -3223,8 +3119,6 @@ fn security_rest_token_auth_requires_the_configured_bearer_even_on_loopback() {
     );
 }
 
-/// Encode bytes as standard base64 — small helper so the test can build
-/// `term.input` payloads without pulling in a crate.
 fn b64(bytes: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -3256,8 +3150,6 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// decode standard base64 used to verify a `term.state` carries the
-/// expected on-screen text.
 fn unb64(input: &str) -> Vec<u8> {
     fn v(c: u8) -> Option<u8> {
         match c {
@@ -3284,19 +3176,12 @@ fn unb64(input: &str) -> Vec<u8> {
     out
 }
 
-/// R1 terminal lens, end-to-end over WS:
-///   - `term.attach` → one authoritative `term.state` frame arrives with a
-///     non-empty, decodable `screen_b64` carrying the worker's on-screen banner.
-///   - `term.input` → the bytes reach the worker's PTY (its `read` loop
-///     echoes them back into the PTY log).
-///   - `term.resize` → a `term.resize` frame echoes back to the client.
+/// terminal lens over WS: `term.attach` yields one `term.state` with a decodable `screen_b64` of the banner, `term.input` bytes reach the PTY (echoed into its log), and `term.resize` echoes a `term.resize` frame.
 #[tokio::test]
 async fn ws_terminal_lens_attach_input_resize() {
     let (_tmp, home) = sandbox("ws-term");
     let worker_script = home.join("worker.sh");
-    // Print a distinctive banner, then read lines forever — each line read
-    // is echoed straight back so injected `term.input` is observable in
-    // the PTY log.
+    // print a banner, then echo each line read so injected `term.input` is observable in the PTY log.
     write_exec(
         &worker_script,
         r#"#!/usr/bin/env bash
@@ -3311,14 +3196,13 @@ sleep 5
     let daemon = Daemon::spawn(&home);
     let mut worker = Worker::spawn(&home, &worker_script);
     let worker_id = worker.wait_for_session();
-    // let the worker print its banner before the wrapper state handshake.
+    // let the worker print its banner before the state handshake.
     tokio::time::sleep(Duration::from_millis(1200)).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(authed(daemon.ws_url()))
         .await
         .expect("ws connect");
 
-    // term.attach with a viewport.
     let attach = serde_json::json!({
         "op": "term.attach",
         "session": worker_id,
@@ -3328,7 +3212,6 @@ sleep 5
         .await
         .unwrap();
 
-    // expect the wrapper's authoritative state to contain the banner.
     let mut snapshot_ok = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < deadline {
@@ -3348,7 +3231,6 @@ sleep 5
                 screen.contains("TERMLENS-BANNER-READY"),
                 "term.state should carry the worker banner; got:\n{screen}"
             );
-            // Dimensions reflect the negotiated size (sole client drives it).
             assert_eq!(obj.get("cols").and_then(|v| v.as_u64()), Some(100));
             assert_eq!(obj.get("rows").and_then(|v| v.as_u64()), Some(30));
             snapshot_ok = true;
@@ -3360,7 +3242,6 @@ sleep 5
         "never received authoritative term.state for {worker_id}"
     );
 
-    // term.input — raw bytes (with a trailing newline) into the PTY.
     let input = serde_json::json!({
         "op": "term.input",
         "session": worker_id,
@@ -3372,8 +3253,7 @@ sleep 5
         .await
         .unwrap();
 
-    // term.resize — a smaller viewport. The sole/active client drives the
-    // size, so this should echo a term.resize frame back to the client.
+    // a smaller viewport; the sole client drives the size, so a term.resize frame echoes back.
     let resize = serde_json::json!({
         "op": "term.resize",
         "session": worker_id,
@@ -3383,8 +3263,7 @@ sleep 5
         .await
         .unwrap();
 
-    // An attach-time term.resize (the 100x30 negotiation) may still be in
-    // flight; keep reading until the post-resize frame settles at <=70.
+    // an attach-time resize (the 100x30 negotiation) may still be in flight; read until the post-resize frame settles at <=70.
     let mut got_resize = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
@@ -3397,7 +3276,7 @@ sleep 5
             let cols = obj.get("cols").and_then(|v| v.as_u64()).unwrap_or(0);
             let rows = obj.get("rows").and_then(|v| v.as_u64()).unwrap_or(0);
             assert!(cols > 0 && rows > 0, "term.resize carries zero dims");
-            // The 70x20 renegotiation — min(viewport, local).
+            // renegotiation is min(viewport, local).
             if cols <= 70 && rows <= 20 {
                 got_resize = true;
                 break;
@@ -3411,8 +3290,7 @@ sleep 5
 
     let _ = ws.close(None).await;
 
-    // The injected input should have reached the worker's PTY — its read
-    // loop echoes `echo:TERMLENS-INJECTED` back into the PTY log.
+    // the worker's read loop echoes `echo:TERMLENS-INJECTED` into the PTY log.
     let pty_log = pty_log_path(&home, &worker_id);
     let started = Instant::now();
     let mut found = false;
@@ -3432,9 +3310,7 @@ sleep 5
     );
 }
 
-/// R4 — `GET /api/sessions/<id>/source` resolves a tapped summary
-/// segment back to its source: rendered transcript lines for a chunk
-/// range, and `activity.*` events for a seq range.
+/// `GET /api/sessions/<id>/source` resolves a summary segment to rendered transcript lines for a chunk range and `activity.*` events for a seq range.
 #[test]
 fn rest_source_expands_transcript_and_activity() {
     use std::io::Write;
@@ -3452,7 +3328,6 @@ sleep 30
     let mut worker = Worker::spawn(&home, &worker_script);
     let worker_id = worker.wait_for_session();
 
-    // Wait for the worker's echoed output to reach the pty log.
     let pty_log = pty_log_path(&home, &worker_id);
     let started = Instant::now();
     loop {
@@ -3470,8 +3345,7 @@ sleep 30
     }
     let pty_size = fs::metadata(&pty_log).unwrap().len();
 
-    // Seed a summary chunk spanning the whole transcript. /source
-    // re-renders pty.log[since..until] to resolve the requested range.
+    // seed a summary chunk spanning the transcript; /source re-renders pty.log[since..until] for the range.
     let summaries_dir = pty_log
         .parent()
         .unwrap()
@@ -3487,7 +3361,6 @@ sleep 30
     )
     .unwrap();
 
-    // Append an activity event row to the worker's events.jsonl.
     let record: Value = serde_json::from_slice(
         &fs::read(session_record_path(&home, &worker_id).expect("session record")).unwrap(),
     )
@@ -3513,7 +3386,6 @@ sleep 30
 
     let daemon = Daemon::spawn(&home);
 
-    // transcript expansion: a line range resolves to rendered lines.
     let src = curl_json(&daemon.url(&format!(
         "/api/sessions/{worker_id}/source?kind=transcript&chunk=1&from=1&to=80"
     )));
@@ -3531,7 +3403,6 @@ sleep 30
         "transcript source missing seeded marker; got:\n{joined}"
     );
 
-    // activity expansion: a seq range resolves to activity events.
     let act = curl_json(&daemon.url(&format!(
         "/api/sessions/{worker_id}/source?kind=activity&from_seq=1&to_seq=999"
     )));
@@ -3548,9 +3419,7 @@ sleep 30
     drop(worker);
 }
 
-/// `POST /api/sessions/{id}/stop` records a daemon-api-origin stop receipt —
-/// the GUI and remote-CLI stop path — and the session view carries it, so
-/// `tm show record --machine` reads the same words as a local `show record`.
+/// `POST /api/sessions/{id}/stop` records a daemon-api-origin stop receipt that the session view carries, so `tm show record --machine` matches a local `show record`.
 #[test]
 fn rest_stop_records_api_origin_receipt() {
     let (_tmp, home) = sandbox("rest-stop-receipt");
@@ -3584,8 +3453,7 @@ sleep 120
     };
     assert!(exited, "session run process did not exit after /stop");
 
-    // finalize archives the live record to scopes/<scope>/sessions/, so look
-    // in both places for the events path.
+    // finalize archives the live record to scopes/<scope>/sessions/, so check both places.
     let record: Value = {
         let live = home.join("sessions").join(format!("{worker_id}.json"));
         if let Ok(body) = fs::read(&live) {
@@ -3686,7 +3554,7 @@ fn interactive_launch_warns_at_agent_floor_and_refuses_below_hard_floor() {
     for free_gib in [21_u64, 1] {
         let (_tmp, home) = sandbox("role-floors");
         fs::write(
-            home.join("engine.yaml"),
+            home.join("config/engine.yaml"),
             "schema: 1\nmachines:\n  defaults:\n    minimum_free_disk_gib: 25\n    admission_by_role:\n      human: {mode: warn, minimum_free_disk_gib: 2}\n      serve: {mode: deny}\n      default: {mode: allow}\n",
         )
         .unwrap();
@@ -3696,9 +3564,9 @@ fn interactive_launch_warns_at_agent_floor_and_refuses_below_hard_floor() {
             &script,
             "#!/bin/sh\nprintf '%s' \"$TM_TOKEN\" > \"$TM_HOME/admission-token\"\nexec sleep 30\n",
         );
-        fs::create_dir_all(home.join("runners")).unwrap();
+        fs::create_dir_all(home.join("config/runners")).unwrap();
         fs::write(
-            home.join("runners/admission.yaml"),
+            home.join("config/runners/admission.yaml"),
             format!(
                 "schema: 1\nadapter: shell\ncommand: [{}]\nmode: terminal\ncapture_provider_raw: false\npresentation:\n  label: Admission\n",
                 script.display()
@@ -3796,7 +3664,7 @@ fn mobile_worktree_spawn_smart_routes_and_applies_agent_only_restrictions() {
         fs::write(account.join("CLAUDE.md"), "# fixture global contract\n").unwrap();
     }
     fs::write(
-        home.join("engine.yaml"),
+        home.join("config/engine.yaml"),
         format!(
             "schema: 1\nprojects:\n  roots:\n    - {}\nrunner_groups:\n  lg: ['model:claude']\n  fable: ['model:claude-fable-5-2']\naccounts:\n  default_strategy: fixed\n  providers:\n    claude:\n      default_account: personal\n      accounts:\n        personal:\n          home: {}\n        work:\n          home: {}\n",
             repo.display(),
@@ -3811,11 +3679,11 @@ fn mobile_worktree_spawn_smart_routes_and_applies_agent_only_restrictions() {
         "runner:\n  group_exclusions:\n    - name: fable-groups\n      model_regex: fable\n      reason: fable runners are excluded from group launches\n",
     )
     .expect("write group policy");
-    fs::create_dir_all(home.join("runners")).unwrap();
+    fs::create_dir_all(home.join("config/runners")).unwrap();
     let claude = home.join("bin/claude");
     write_exec(&claude, "#!/bin/sh\nexec sleep 30\n");
     fs::write(
-        home.join("runners/claude.yaml"),
+        home.join("config/runners/claude.yaml"),
         format!(
             "schema: 1\nadapter: claude\ncommand: [{}]\nmode: terminal\ncapture_provider_raw: false\naccount_provider: claude\noptions:\n  model:\n    type: enum\n    label: Model\n    values: [{{value: claude-opus-5-5, label: Opus}}, {{value: claude-fable-5-2, label: Fable}}]\ndefaults:\n  model: claude-opus-5-5\npresentation:\n  label: Claude\n",
             claude.display(),
@@ -3830,11 +3698,7 @@ fn mobile_worktree_spawn_smart_routes_and_applies_agent_only_restrictions() {
     .expect("write account state");
 
     set_session_permissions(&home, "  - action: session.spawn\n    scope: network\n");
-    fs::write(
-        home.join("config/permissions/worker.yaml"),
-        "schema: 1\ngrants: []\n",
-    )
-    .expect("write worker permission set");
+    write_config(&home, "permissions/worker.yaml", "schema: 1\ngrants: []\n");
     let worker_script = tmp.path().join("actor-worker.sh");
     write_exec(
         &worker_script,

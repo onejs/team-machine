@@ -15,14 +15,7 @@ pub fn foreign_holder<'a>(
         .filter(|_| !record.status.is_terminal())
 }
 
-/// Claim a task for `session_id`: set `claimed_by`/`claimed_at`, add it to the
-/// provenance `sessions`, and move `open` → `in_progress`. Idempotent per
-/// session. Serves explicit claims and spawn's handoff to the session it
-/// launches; it refuses a task another session holds, under the writer lock,
-/// so two sessions claiming at once cannot both win. A dead holder's claim is
-/// released by the liveness sweep, never taken over here. On a lane with a
-/// remote the claim is published before it is reported, so it holds across
-/// machines too.
+/// claims a task for `session_id`: sets `claimed_by`/`claimed_at`, adds it to provenance `sessions` and moves `open` -> `in_progress`; idempotent per session. serves explicit claims and spawn's handoff. refuses a task another session holds, under the writer lock, so simultaneous claims cannot both win; a dead holder's claim is released by the liveness sweep, never taken over here. on a lane with a remote the claim is published before it is reported.
 pub fn claim_unheld(
     dir: &Path,
     task_id: &str,
@@ -185,12 +178,7 @@ pub fn is_held_elsewhere(error: &anyhow::Error) -> bool {
     error.downcast_ref::<TaskHeldElsewhere>().is_some()
 }
 
-/// the remote task ref is the one authority two machines share. the claim is
-/// checked against a fresh fetch and pushed with a lease on the fetched ref;
-/// it reaches the local cache only after the remote accepts it. a lost lease
-/// means another writer landed first, so the loop refetches and checks the
-/// holder again: the first claim to land wins and every later claimant gets
-/// the refusal, never a success that a sync later overturns.
+/// the remote task ref is the one authority two machines share: the claim is checked against a fresh fetch and pushed with a lease on the fetched ref, and reaches the local cache only after the remote accepts. a lost lease means another writer landed first, so the loop refetches and rechecks the holder: the first claim to land wins and later claimants get the refusal.
 pub(super) fn claim_published(
     dir: &Path,
     lane: &GitTaskLane,
@@ -204,9 +192,7 @@ pub(super) fn claim_published(
     let machine = holder_machine(session_id);
     let target = format!("{}{task_id}", lane.task_prefix());
     let tracking = format!("{}{task_id}", lane.tracking_tasks_prefix(remote));
-    // lock-free: the lease serializes claims (here and across machines), so
-    // a concurrent claimant fails the push and refetches the winner instead
-    // of queueing behind a lock held across the network.
+    // lock-free: the lease serializes claims across machines, so a concurrent claimant fails the push and refetches instead of queueing behind a lock held across the network.
     let mut lost = None;
     let mut snapshot = {
         let _fetch = TaskWriteDeadline::fresh(TASK_GIT_NETWORK_TIMEOUT);
@@ -755,11 +741,7 @@ pub(super) fn archive_fence(
     })
 }
 
-/// a new archive commit parented on the commit the push leases gives the
-/// thin pack an edge: git excludes an advertised commit's tree only for the
-/// parent of a pushed commit, so a parentless commit made every archive push
-/// resend all the archive's blobs (63 MB for 23k tasks) and a server that
-/// could not store that pack failed the push with the quarantine pack missing.
+/// a new archive commit parented on the commit the push leases gives the thin pack an edge: git excludes an advertised commit's tree only for the parent of a pushed commit, so a parentless commit made every archive push resend all the archive's blobs (63 MB for 23k tasks) and a server that could not store that pack failed the push.
 pub(super) fn archive_commit(lane: &GitTaskLane, tree: &str, observed: &str) -> Result<String> {
     let parent = archive_parent(lane, None, observed, tree)?;
     let commit = archive_commit_content(tree, parent.as_deref());
@@ -865,28 +847,10 @@ pub(super) fn read_remote_task(
     })
 }
 
-/// A request-bearing update on a lane with a remote, accepted by origin or
-/// not at all. The candidate is built from what origin holds after a fresh
-/// fetch, never from the local cache or ref, and is pushed with a lease on
-/// that exact live ref, so exactly one of any set of racing attempts lands.
-/// The receipt rides in the same blob as the mutation. Nothing reaches the
-/// local cache or ref (and so no background sync) before origin accepts it;
-/// the accepted state then merges with whatever local writes happened
-/// meanwhile, which stay local for the ordinary sync to publish.
-///
-/// A rejected, lost or timed-out push refetches and checks the request
-/// against origin's own state: a receipt with the same fingerprint means the
-/// request already landed (this attempt's or another replica's), a receipt
-/// with a different fingerprint refuses the reused id, and no receipt means
-/// the lease is simply retried on the new state. Origin stays authoritative
-/// even when the reply to a push was lost.
-///
-/// The atomic push also leases the observed archive: a compaction or older
-/// writer that changes it meanwhile fails the push, even if a live ref exists.
-///
-/// Guarantees only hold among writers running this code. A binary without it
-/// publishes request-less or locally staged writes that origin cannot tell
-/// from a different request, and a receipt it pruned cannot be recovered.
+/// an update carrying a request on a lane with a remote, accepted by origin or not at all. the candidate is built from what origin holds after a fresh fetch, never the local cache or ref, and pushed with a lease on that live ref, so exactly one of any set of racing attempts lands. the receipt rides in the same blob as the mutation. nothing reaches the local cache or ref before origin accepts; the accepted state then merges with local writes made meanwhile, which stay local for the ordinary sync.
+/// a rejected, lost or timed-out push refetches and checks the request against origin: the same fingerprint means it already landed, a different fingerprint refuses the reused id, no receipt means retry the lease on the new state. origin stays authoritative even when a push reply was lost.
+/// the atomic push also leases the observed archive, so a compaction or older writer changing it fails the push.
+/// guarantees hold only among writers running this code: a binary without it publishes request-less writes origin cannot tell from a different request, and a receipt it pruned cannot be recovered.
 pub(super) fn request_published(
     dir: &Path,
     lane: &GitTaskLane,
@@ -1109,12 +1073,7 @@ pub(super) fn ownership_lane_records(
     )
 }
 
-/// all non-terminal tasks claimed by or assigned to the session in every
-/// configured project and the global lane, with their writable directories.
-/// launch and final transfer share the strict indexed read so settlement does
-/// not repeat full body scans after the successor is already input-ready.
-/// unknown inputs refuse the transfer. ordinary stops use the bounded census
-/// in [`active_ownership_for_stop`] instead.
+/// all non-terminal tasks claimed by or assigned to the session in every configured project and the global lane, with their writable directories. launch and final transfer share the strict indexed read so settlement does not repeat full body scans; unknown inputs refuse the transfer. ordinary stops use the bounded census in [`active_ownership_for_stop`].
 pub(crate) fn active_ownership_for_session(
     cwd: &Path,
     session_id: &str,
@@ -1207,17 +1166,7 @@ pub(crate) fn active_ownership_for_session(
 }
 
 /// [`active_ownership_for_session`] for an ordinary stop.
-///
-/// The global lane and the session's own project stay a complete read, so a
-/// task there still refuses the stop. Other configured projects are answered
-/// from their task cache files. Their git objects stay unread: `git cat-file
-/// --batch` on an unrelated repository (a checkout on a slow external volume)
-/// timed out for a minute and the stop returned before the session ended.
-/// A cache that cannot be read is named and skipped for the same reason. A
-/// git timeout on the session's own project falls back to that cache and the
-/// stop continues with the tasks it could see. A configured project Git
-/// cannot read at all is skipped the same way, so a stalled checkout cannot
-/// fail the stop (which surfaced as a 502 for federated stops).
+/// the global lane and the session's own project stay a complete read, so a task there still refuses the stop. other configured projects answer from their task cache files and never read git objects (`git cat-file --batch` on an unrelated checkout on a slow volume timed out for a minute before the stop returned). an unreadable cache is named and skipped. a git timeout on the own project falls back to its cache, and a project git cannot read at all is skipped the same way, so a stalled checkout cannot fail the stop (it surfaced as a 502 for federated stops).
 pub(crate) fn active_ownership_for_stop(
     cwd: &Path,
     session_id: &str,
@@ -1227,17 +1176,8 @@ pub(crate) fn active_ownership_for_stop(
             && (record.claimed_by.as_deref() == Some(session_id)
                 || record.assignees.iter().any(|held| held == session_id))
     };
-    // a stop bounds the own-project read; a foreign project answers from
-    // a cache that matches its refs, and the own project's git read is bounded.
     let mut roots = vec![cwd.to_path_buf()];
-    // a stop must not depend on every configured project being readable: one
-    // checkout on a stalled volume (a 2s rev-parse timeout) used to fail the
-    // whole stop with "git rejected configured project", surfacing as a 502
-    // for federated stops while the session kept running. the session's own
-    // project is roots[0] above and stays an authoritative read; other
-    // projects are cache-first and skipped with a note when unreadable.
-    // succession keeps the strict indexed census above: unknown inventory
-    // must hold a transfer rather than proceed silently.
+    // a stop must not depend on every configured project being readable: the own project is roots[0] and an authoritative read, others are cache-first and skipped with a note when unreadable. succession keeps the strict indexed census above: unknown inventory must hold a transfer.
     let configured =
         crate::config_engine::runtime_global_project_roots().context("load configured projects")?;
     for configured_root in configured {
@@ -1351,10 +1291,7 @@ pub(crate) fn active_ownership_for_stop(
     Ok(owned)
 }
 
-/// How long a stop waits on its own project's git read before continuing from
-/// the task cache. a healthy read takes milliseconds; a project on a wedged
-/// volume otherwise held every stop for the full local kill deadline, twice
-/// (the guard runs again after a successor transfer).
+/// how long a stop waits on its own project's git read before continuing from the task cache: a healthy read takes milliseconds, and a project on a wedged volume otherwise held every stop for the full local kill deadline, twice (the guard reruns after a successor transfer).
 pub(super) const STOP_LANE_READ_BUDGET: Duration = Duration::from_secs(5);
 
 /// [`read_owned_lane`] that stops waiting after `budget` and reports a git
@@ -1926,10 +1863,7 @@ pub fn is_full_commit_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Release `task_id`'s claim only when `expected_session` still holds it, under
-/// the task writer lock. Used by the liveness sweep and by spawn startup
-/// cleanup for a session that failed before its first prompt (t-mvsxjecb-1vl40):
-/// a claim that already moved on is left alone.
+/// releases `task_id`'s claim only when `expected_session` still holds it, under the task writer lock; used by the liveness sweep and by spawn startup cleanup for a session that failed before its first prompt. a claim that already moved on is left alone.
 pub(crate) fn release_if_claimed_by(
     dir: &Path,
     task_id: &str,
@@ -2002,18 +1936,8 @@ pub(super) fn claim_should_release(
     }
 }
 
-/// Scan `dir` and auto-release claims the lease no longer covers, writing the
-/// reverted files back. Returns the reconciled record set (post-release),
-/// which the daemon then projects to Zero. `holder` decides holder liveness —
-/// the daemon passes [`holder_liveness`]; tests pass a fake. `self_machine`
-/// is this machine's id, and `machine_revoked` reports fleet revocation —
-/// the daemon snapshots [`crate::cloud_fleet::revoked_machine_ids`] once per
-/// tick; tests pass a fake set.
-///
-/// This is the whole liveness-lease: no TTL, no heartbeat. A claim is valid
-/// exactly while its session is live on its home machine; when the session
-/// dies the home machine's sweep evaporates the claim on the next tick.
-/// Peers never judge a holder they don't know.
+/// scans `dir` and auto-releases claims the lease no longer covers, writing reverted files back; returns the reconciled record set (post-release) which the daemon projects to Zero. `holder` decides liveness (the daemon passes [`holder_liveness`], tests a fake); `self_machine` is this machine's id and `machine_revoked` reports fleet revocation (the daemon snapshots [`crate::cloud_fleet::revoked_machine_ids`] per tick).
+/// this is the whole liveness-lease: no TTL, no heartbeat. a claim is valid exactly while its session is live on its home machine, and the home machine's sweep evaporates it on the next tick; peers never judge a holder they don't know.
 pub fn scan_and_release_dead_claims(
     dir: &Path,
     project: Option<&str>,

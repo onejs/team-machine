@@ -266,10 +266,7 @@ async fn task_cli_update_keeps_claim_and_patch_atomic() {
     assert!(saved.labels.is_empty());
 }
 
-/// A multi-id update against a real bare origin: every id resolves and is
-/// authorized before any write, records come back in request order, and
-/// the daemon publisher pushes the whole batch once (the origin's
-/// pre-receive hook counts pushes).
+/// a multi-id update against a real bare origin: every id is authorized before any write, records return in request order, and the publisher pushes the batch once (the origin's pre-receive hook counts pushes).
 #[tokio::test(flavor = "current_thread")]
 async fn task_batch_update_publishes_each_lane_once() {
     if crate::test_env::run_in_isolated_process() {
@@ -373,7 +370,6 @@ async fn task_batch_update_publishes_each_lane_once() {
         }
     };
     let transfer = |ids: &[String]| json!({"cwd": repo, "ids": ids, "assignees": ["p9new"], "unassign": ["p9old"]});
-    // refusals happen before any write.
     let mut unauthorized = test_actor();
     unauthorized.grants.clear();
     assert!(send(unauthorized, transfer(&ids)).await.is_err());
@@ -467,7 +463,6 @@ async fn task_cli_create_uses_caller_lane_and_returns_body() {
     let mut actor = test_actor();
     actor.kind = crate::authorization::ActorKind::AgentSession;
     actor.id = "s-test-creator".into();
-    // the task gates read the acting session
     let mut creator = session_record();
     creator.id = actor.id.clone();
     creator.cwd = repo.display().to_string();
@@ -516,7 +511,6 @@ async fn task_cli_create_uses_caller_lane_and_returns_body() {
     );
     assert_eq!(saved.labels, vec!["scope".to_string()]);
 
-    // A lost response can be retried without creating or overwriting a task.
     crate::tasks::apply_patch(
         &dir,
         &id,
@@ -559,8 +553,7 @@ async fn task_cli_create_uses_caller_lane_and_returns_body() {
             std::fs::create_dir_all(&cwd).unwrap();
             cwd
         };
-        // macOS filesystems reject non-UTF-8 names; still exercise the
-        // byte-encoded request there, and use a real byte path on Linux.
+        // macOS filesystems reject non-UTF-8 names, so use a real byte path only on Linux.
         #[cfg(not(target_os = "linux"))]
         let cwd = repo.clone();
         let encoded =
@@ -618,8 +611,6 @@ async fn task_cli_create_uses_caller_lane_and_returns_body() {
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 
-    // Global creates and legacy no-cwd global updates still run global hooks
-    // without loading the daemon's launch checkout config.
     std::fs::create_dir_all(home.join("config/hooks.d")).unwrap();
     std::fs::write(
             home.join("config/hooks.d/10-global-guard.yaml"),
@@ -772,9 +763,7 @@ fn durable_federation_delivers_only_verified_and_current_peer_messages() {
             item("derived", Some("ab-peer-live"), ShareKind::Session),
         ]);
 
-        // The owner decides when an artifact retires, so a share whose session
-        // has exited is still servable here. Session-kind rows point at a live
-        // session and unowned rows have nothing to authorize against.
+        // the owner decides when an artifact retires, so a share whose session exited is still servable. session-kind rows point at a live session and unowned rows have nothing to authorize against.
         assert_eq!(accepted.len(), 3);
         assert!(accepted.contains_key("live-owner"));
         assert!(accepted.contains_key("exited-owner"));
@@ -796,7 +785,6 @@ fn durable_federation_delivers_only_verified_and_current_peer_messages() {
             &shares,
             1_000,
         );
-        // a corrupt snapshot must not poison the boot
         let corrupt = crate::paths::peer_shares_path("mc-broken").expect("shares path");
         std::fs::write(&corrupt, b"not json").expect("write corrupt snapshot");
 
@@ -924,8 +912,6 @@ fn persisted_streams_and_attachment_paths_are_safe() {
     }
 
     {
-        // an uploaded id can never escape the device-logs dir: safe chars pass,
-        // everything else (dots, slashes) is stripped, empty falls back to `unknown`.
         assert_eq!(super::sanitize_device_key(Some("ab12CD-_")), "ab12CD-_");
         assert_eq!(
             super::sanitize_device_key(Some("../../etc/passwd")),
@@ -951,21 +937,18 @@ fn persisted_streams_and_attachment_paths_are_safe() {
             ],
         };
         super::write_device_log("dev01", &body).expect("write batch 1");
-        // a second upload appends, never truncates the earlier batch.
         super::write_device_log("dev01", &body).expect("write batch 2");
 
         let path = crate::paths::device_log_path("dev01").expect("device log path");
         let text = std::fs::read_to_string(&path).expect("read device log");
 
         let lines: Vec<&str> = text.lines().collect();
-        // two batches, each a header line + its two events.
         assert_eq!(lines.len(), 6, "both batches appended");
         assert!(
             path.starts_with(home.join("logs/device-logs")),
             "log stays inside the device-logs dir"
         );
 
-        // rotation shifts `.1` (newest) through `.8` (oldest) and drops anything older.
         let total_generations = super::DEVICE_LOG_MAX_BACKUPS + 2;
         for generation in 0..total_generations {
             let mut batch = body.clone();
@@ -1459,9 +1442,7 @@ fn local_and_forwarded_actions_require_current_permissions() {
         assert!(!views[1].controls.terminal);
 
         assert_eq!(views[2].record.id, "worker-sibling");
-        // metadata and the ability to MESSAGE a sibling are the coordination
-        // surface; its content is not. `title` stays hidden because it is
-        // derived from the sibling's prompts.
+        // metadata and the ability to message a sibling are the coordination surface; content is not, and `title` stays hidden because it derives from the sibling's prompts.
         assert!(views[2].record.title.is_none());
         assert!(views[2].record.cwd.is_empty());
         assert!(views[2].controls.send);
@@ -1518,19 +1499,14 @@ fn local_and_forwarded_actions_require_current_permissions() {
     }
 }
 
-/// The push acknowledges a mutation before the daemon applies it, so the
-/// journal row written in that transaction is the only record of it. A
-/// restart mid-apply leaves the row running: a replay-safe send is applied
-/// again (here it fails, and the failure names the exact row), while a
-/// mutation that could repeat its effect is reported as interrupted.
+/// the push acknowledges a mutation before the daemon applies it, so the journal row is the only record. after a restart a replay-safe send is applied again, while a mutation that could repeat its effect is reported as interrupted.
 #[tokio::test(flavor = "current_thread")]
 async fn journaled_mutations_after_a_restart_are_replayed_or_reported() {
     let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
     let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
     let state = test_app_state(machine, true);
     let actor = serde_json::to_string(&test_actor()).unwrap();
-    // an empty body is rejected at the top of `safe_send`, before any
-    // session resolution, so the send fails for a machine-independent reason.
+    // an empty body is rejected at the top of `safe_send`, so the send fails machine-independently.
     let rows = [
         (
             "send",
@@ -1613,13 +1589,7 @@ async fn journaled_mutations_after_a_restart_are_replayed_or_reported() {
     panic!("settled mutations must leave the journal");
 }
 
-/// Every route the daemon registers must be covered by the authorization
-/// inventory, in both directions.
-///
-/// `auth_middleware` falls through to a transport credential with no actor
-/// for any path it cannot resolve and that is not under a product prefix.
-/// That is fail-closed only while the two sets agree; a new top-level route
-/// would otherwise be served with no product authority at all.
+/// every registered route must be in the authorization inventory, both ways: `auth_middleware` falls through to a transport credential for any path outside a product prefix, which is fail-closed only while the two sets agree.
 #[test]
 fn every_registered_route_is_in_the_authorization_inventory() {
     let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
@@ -1647,8 +1617,7 @@ fn every_registered_route_is_in_the_authorization_inventory() {
         unauthorized.is_empty(),
         "registered with no authorization rule: {unauthorized:?}"
     );
-    // a rule naming a file is served by the SPA asset fallback rather than
-    // by a route, so it has nothing to match against here.
+    // a rule naming a file is served by the SPA asset fallback, not a route.
     let served_as_asset = |path: &str| {
         path.rsplit('/')
             .next()
@@ -1702,8 +1671,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             .await
             .expect("first alert");
         assert!(!first.silent && !first.suppressed);
-        // a restarted daemon has no in-memory dedupe window; the inbox row
-        // still knows this content was already delivered.
         state.recent_alerts.lock().await.clear();
         let repeat = super::dispatch_alert(&state, alert("prod smoke failed", "ubuntu"))
             .await
@@ -1814,8 +1781,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             "a refused cold send must not queue mail the idle nudge would submit"
         );
 
-        // a cross-machine send arrives from its relay, verified as a paired
-        // machine, carrying the agent's id as its source.
         let mut relay = test_actor();
         relay.machine_id = Some("mc-relay".to_string());
         let relayed = safe_send(&state, {
@@ -1830,8 +1795,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             "a relayed agent send to a cold session must be refused, got {relayed:?}"
         );
 
-        // the same words again with the override go through: the refusal
-        // released its duplicate claim.
         let forced = safe_send(&state, send("agent ping", true, agent))
             .await
             .expect("forced send");
@@ -1998,8 +1961,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             matches!(notices.try_recv(), Ok(event) if matches!(event.as_ref(), WsEvent::Notice { .. })),
             "the subscribed notice bus must observe the startup hold"
         );
-        // a worker-recorded failure with unconfirmed cleanup keeps the gate:
-        // the sender is told the failure, not that it waits for a start.
         crate::session::mutate_record(session_id, |record| {
             record.startup_failed = true;
             record.exit_reason =
@@ -2072,11 +2033,7 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             "attachment alone must not hold a send when human input is empty"
         );
 
-        // A terminal answers its application's capability probes on the same
-        // stdin the human types into. Claude Code opens every session with
-        // `\x1b]11;?` (background color) and `\x1b[>0q` (XTVERSION), so these
-        // answers arrive seconds after launch. Reading them as an unsubmitted
-        // draft held every agent message to that session for a full minute.
+        // a terminal answers its application's capability probes on the stdin the human types into (Claude Code opens with `\x1b]11;?` and `\x1b[>0q`). reading those answers as an unsubmitted draft held every agent message for a minute.
         const TERMINAL_PROBE_ANSWERS: &[u8] =
             b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07\x1b[?62;4c\x1bP>|iTerm2 3.5.11\x1b\\";
         crate::control::term_input(
@@ -2111,8 +2068,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             "a terminal's answer to a capability probe is not a human draft"
         );
 
-        // this goes through the real control socket and PTY writer, exactly as
-        // ws `term.input` does. it leaves text unsubmitted in the harness.
         crate::control::term_input(&record.socket_path, "VU5TVUJNSVRURUQtRFJBRlQ=".to_string())
             .expect("type unsubmitted terminal draft");
 
@@ -2261,8 +2216,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             });
         })
         .expect("mark provider limit");
-        // agent mail waits for the reset: nothing it says makes the account
-        // usable again, so injecting it only burns the composer line.
         let limit_held = safe_send(
             &state,
             SafeSendRequest {
@@ -2313,12 +2266,7 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
             "a held result must survive in the session event log"
         );
 
-        // ... but a person's send goes through the same wedge. The wedge only
-        // clears on the next successful model call, and nothing but a submitted
-        // prompt produces one, so holding a human send made the hold its own
-        // cause: p40396 sat silent after its limit reset until the same words
-        // were typed into the terminal by hand. A direct send is the probe that
-        // either clears the wedge or re-renders the banner.
+        // a person's send still goes through the wedge: it only clears on the next successful model call, which only a submitted prompt produces, so holding a human send made the hold its own cause.
         let before_direct = captured.lock().expect("captured writer").clone();
         let direct_after_limit = safe_send(
             &state,
@@ -2372,7 +2320,6 @@ async fn launch_reconciliation_fences_retries_and_protects_pending_launches() {
                 .parse()
                 .unwrap(),
         );
-        // the fixture shares its signing key; a changed signature must still fail.
         let proof = headers[CLI_ORIGIN_HEADER].to_str().unwrap().to_string();
         headers.insert(CLI_ORIGIN_HEADER, format!("{proof}forged").parse().unwrap());
         assert!(super::request_actor(&state, &headers).await.is_err());
@@ -2523,9 +2470,6 @@ async fn launch_reconciliation_fences_retries_and_protects_pending_launches() {
         );
     }
 
-    // The cloud route's settling lookup fences absence through the real
-    // handler: an unknown token answers `settled_absent`, and a spawn
-    // arriving later refuses to begin. Mere observation cannot settle.
     {
         let _home = crate::machine::TempStateHome::new();
         let state = coordinator_state();
@@ -2686,7 +2630,6 @@ async fn launch_reconciliation_fences_retries_and_protects_pending_launches() {
             .unwrap();
         assert_eq!(verified.kind, actor.kind);
         assert_eq!(verified.id, actor.id);
-        // defaults are serialized too; supplied options must cross unchanged.
         for (key, value) in body.as_object().unwrap() {
             assert_eq!(&request["payload"][key], value);
         }
@@ -2811,9 +2754,6 @@ async fn direct_phone_actor_has_tier_choice_without_human_model_authority() {
 
 fn test_app_state(machine: Arc<crate::machine::Machine>, coordinator: bool) -> AppState {
     static NEXT_SYNC_STORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    // a test process's stores share one directory named for its pid; the
-    // first store of a run removes those of exited processes, so test runs
-    // leave at most their own behind instead of one directory per test.
     static RUN_SYNC_STORES: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
         let temp = std::env::temp_dir();
         for entry in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
@@ -3423,7 +3363,6 @@ async fn http_middleware_checks_bearers_and_defers_pairing_authentication() {
         };
         peer.persist().expect("persist peer");
 
-        // rotate token: initial becomes previous_token_hash, rotated becomes token_hash
         peer.rotate_token(rotated_token).expect("rotate");
 
         let make_headers = |tok: &str| {
@@ -3456,7 +3395,6 @@ async fn http_middleware_checks_bearers_and_defers_pairing_authentication() {
             headers
         };
 
-        // 1. Current rotated bearer authenticates
         assert_eq!(
             authenticate_paired_machine_headers(&make_headers(rotated_token))
                 .await
@@ -3464,7 +3402,6 @@ async fn http_middleware_checks_bearers_and_defers_pairing_authentication() {
             machine.id()
         );
 
-        // 2. Previous held bearer also authenticates while unconfirmed
         assert_eq!(
             authenticate_paired_machine_headers(&make_headers(initial_token))
                 .await
@@ -3472,7 +3409,6 @@ async fn http_middleware_checks_bearers_and_defers_pairing_authentication() {
             machine.id()
         );
 
-        // 3. Never-issued bearer fails
         assert_eq!(
             authenticate_paired_machine_headers(&make_headers("never-issued-token"))
                 .await
@@ -3481,7 +3417,6 @@ async fn http_middleware_checks_bearers_and_defers_pairing_authentication() {
             axum::http::StatusCode::UNAUTHORIZED
         );
 
-        // 4. Once settled (confirmed with rotated token), previous token is retired and rejected
         let mut reloaded = crate::federation::PeerRecord::load(machine.id())
             .expect("load")
             .expect("exists");
@@ -3505,11 +3440,7 @@ async fn http_middleware_checks_bearers_and_defers_pairing_authentication() {
     }
 }
 
-/// `/zero` serves the same sessions and messages `/api/*` does, so it gets
-/// the same gate. It was exempt from this middleware for as long as the
-/// embedded engine ran a token check of its own, and the two checks could
-/// not agree — this drives the real middleware over the real engine mount
-/// from a peer that is not on this machine.
+/// `/zero` serves the same sessions and messages `/api/*` does, so it gets the same gate; this drives the real middleware over the real engine mount from a non-local peer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_remote_sync_client_needs_the_bearer_and_a_holder_of_it_still_reads() {
     use axum::Router;
@@ -3548,8 +3479,7 @@ async fn a_remote_sync_client_needs_the_bearer_and_a_holder_of_it_still_reads() 
         async move { app.oneshot(request).await.unwrap().status() }
     };
 
-    // a tailnet address: the daemon binds 0.0.0.0, so this peer really can
-    // reach it, and it is the reach that made the exemption matter.
+    // a tailnet address: the daemon binds 0.0.0.0, so this peer can reach it.
     let remote = std::net::SocketAddr::from(([100, 76, 80, 58], 51000));
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], 51000));
 
@@ -3563,7 +3493,6 @@ async fn a_remote_sync_client_needs_the_bearer_and_a_holder_of_it_still_reads() 
         axum::http::StatusCode::UNAUTHORIZED,
         "nor one with the wrong credential"
     );
-    // the other direction: a gate that refuses everyone is not a fix.
     assert_eq!(
         pull(Some("zero-gate-token"), remote).await,
         axum::http::StatusCode::OK,
@@ -3769,7 +3698,6 @@ async fn peer_rows_survive_disconnects_and_require_current_peer_keys() {
                 .contains(&"flap-child".to_string())
         );
 
-        // the stall: no frames, link effectively down, entry still registered.
         peer.close_connection().await;
         assert!(
             !peer.is_online(),
@@ -3863,8 +3791,6 @@ async fn paired_machine_terminal_headers_require_the_pinned_key_and_current_bear
         axum::http::StatusCode::UNAUTHORIZED
     );
 
-    // a person's command on the participant keeps its person origin at the
-    // coordinator; an unsigned or forged origin stays the machine service.
     let state = test_app_state(Arc::new(machine.clone()), true);
     let mut with_origin = headers(&signature);
     let proof = crate::authorization::cli_origin_proof(&machine.keypair, "resume").unwrap();
@@ -3896,8 +3822,6 @@ fn spawn_test_peer() -> Arc<crate::federation::PeerFanout> {
     spawn_test_peer_for("mc-owner")
 }
 
-/// A peer standing in for `machine_id`, so a test that resolves against a
-/// named machine registers it under that name.
 fn spawn_test_peer_for(machine_id: &str) -> Arc<crate::federation::PeerFanout> {
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     Arc::new(crate::federation::PeerFanout::new(
@@ -4389,7 +4313,6 @@ async fn direct_paired_device_enrolls_via_nonce_and_resumes_finished_session() {
     let (_guard, home) = crate::test_env::EnvGuard::temp_state_home();
     let (target, _) = cloud_proof_test_machines();
     let now = crate::session::now_ms();
-    // no expected-phone.json or preconfigured human_device principal.
     for (path, contents) in [
         ("config/hooks.yaml", FINISHED_RESUME_TEST_HOOK.into()),
         (
@@ -4908,7 +4831,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             app.clone().oneshot(ambiguous).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
-        // the other proof domain still cannot authorize a machine operation.
         let mut record = session_record();
         record.id = "d101".into();
         record.machine_id = Some(target.id().into());
@@ -4958,7 +4880,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             content_route.oneshot(outside).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
-        // a cryptographically valid service claim does not override current owner grants.
         let mut service = caller.clone();
         service.kind = crate::authorization::ActorKind::Service;
         service.id = "launch-fixture-service".into();
@@ -5263,7 +5184,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
                 .verify(&other_target, &fingerprint, "d101", now)
                 .is_err()
         );
-        // relationship changes must still be enforced from the owner's durable record.
         record.parent_id = Some("s102".into());
         session::write_record(&record).unwrap();
         let denied = app
@@ -5278,7 +5198,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        // the first proof still has a valid mac; the owner's current relationship denies it.
         assert_eq!(
             decoded
                 .verify(&target, &fingerprint, "d101", now)
@@ -5373,7 +5292,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             )
             .unwrap(),
         );
-        // the sidecar supplies the authenticated command id and signed fields.
         let mut wire = serde_json::to_value(&body).unwrap();
         wire["client_message_id"] = json!("cloud-command-id");
         let mut received: super::ControlBody = serde_json::from_value(wire).unwrap();
@@ -5445,7 +5363,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         };
         spec.privilege_origin = Some(origin.clone());
         let mut body = super::cloud_spawn_body(&spec).unwrap();
-        // falsifier: an unsigned SpawnSpec origin never crosses this boundary.
         assert!(body.cloud_privilege.is_none());
         let unsigned_digest = body.privilege_digest().unwrap();
         body.cloud_privilege = Some(
@@ -5474,7 +5391,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         headers.insert("x-team-machine-cloud-device", source.id.parse().unwrap());
         let actor = super::request_actor(&state, &headers).await.unwrap();
         assert_eq!(actor.kind, crate::authorization::ActorKind::Service);
-        // cross the actual JSON bridge before verification, exactly as the sidecar does.
         let mut received: super::LocalSpawnBody =
             serde_json::from_value(serde_json::to_value(&body).unwrap()).unwrap();
         assert_eq!(
@@ -5556,7 +5472,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         let (_guard, _temp) = crate::test_env::EnvGuard::temp_state_home();
         let state = coordinator_state();
         let local_machine = state.machine_id.to_string();
-        // a large session on peer mc-source, mirrored to the coordinator.
         let source = spawn_test_peer_for("mc-source");
         let mut spawner = mirror_record("r9001", None);
         spawner.model = Some("gpt-6.1-sol".to_string());
@@ -5567,7 +5482,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             .write()
             .await
             .insert(spawner.id.clone(), spawner);
-        // a shell on mc-source that itself borrowed a large origin.
         let mut transit = mirror_record("r9002", None);
         transit.privilege_origin = Some(crate::policy::PrivilegeOrigin {
             session: "origin-lg".to_string(),
@@ -5585,7 +5499,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             .write()
             .await
             .insert(source.machine_id.clone(), source);
-        // an unrelated large session on another peer.
         let other = spawn_test_peer_for("mc-other");
         let mut foreign = mirror_record("q9003", None);
         foreign.model = Some("gpt-6.1-sol".to_string());
@@ -5600,7 +5513,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
             .write()
             .await
             .insert(other.machine_id.clone(), other);
-        // a large local session record.
         let mut local = mirror_record("p9004", None);
         local.machine_id = Some(local_machine.clone());
         local.model = Some("muse-spark-1.3-contributor".to_string());
@@ -5608,7 +5520,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         local.runner = Some("muse".to_string());
         crate::session::write_record(&local).expect("persist local spawner");
 
-        // a verified session actor attests from this daemon's own record.
         let actor = origin_probe_actor(
             crate::authorization::ActorKind::AgentSession,
             "p9004",
@@ -5621,7 +5532,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         assert_eq!(origin.session, "p9004");
         assert_eq!(origin.effort.as_deref(), Some("max"));
 
-        // a paired-machine actor attests its own spawner from its mirror.
         let actor = origin_probe_actor(
             crate::authorization::ActorKind::Service,
             "mc-source",
@@ -5636,7 +5546,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         .unwrap();
         assert_eq!(origin.session, "r9001");
         assert_eq!(origin.model.as_deref(), Some("gpt-6.1-sol"));
-        // a borrowed origin propagates transitively across exec hops.
         let origin = super::resolve_spawn_privilege_origin(
             &state,
             &actor,
@@ -5646,9 +5555,6 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
         .unwrap();
         assert_eq!(origin.session, "origin-lg");
 
-        // controls: another machine's session, an unknown session, no
-        // spawner, an agent selector, a human actor, and a service actor
-        // naming a local session all attest nothing.
         assert!(
             super::resolve_spawn_privilege_origin(
                 &state,
@@ -5764,9 +5670,7 @@ async fn transcript_read_stays_retryable_when_the_caller_loses_its_route() {
 
 #[tokio::test]
 async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() {
-    // A remote command session on a connected peer that completed and exited
-    // (e.g. fast sim-claim release on primary-64) retains its command completion
-    // output and exit status without session-not-found error.
+    // a remote command session that completed and exited retains its completion output and exit status without session-not-found.
     {
         use tower::ServiceExt as _;
 
@@ -5777,7 +5681,6 @@ async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() 
         let owner_machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
         let owner_state = test_app_state(owner_machine, false);
 
-        // Real command record and PTY log persisted on the owner machine
         let session_id = "r78965";
         let mut record = session_record();
         record.id = session_id.into();
@@ -5805,7 +5708,6 @@ async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() 
             outbound,
             control,
         ));
-        // Cleanup removes live projection: peer.sessions does not contain r78965
         register_peer_connection(&state, Arc::clone(&peer)).await;
 
         let actor = test_actor();
@@ -5849,7 +5751,6 @@ async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() 
         assert_eq!(target, session_id);
         assert_eq!(kind, crate::federation::DataRequestKind::Transcript);
 
-        // Compute actual completion response from owner disk state via production helper
         let compute_state = owner_state.clone();
         let compute_target = target.clone();
         let compute_actor = actor.clone();
@@ -5908,7 +5809,6 @@ async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() 
         assert_eq!(raw.exit_code, Some(42));
         assert!(!raw.live);
 
-        // Negative control: an unknown session with unmapped prefix fails resolution with 404
         let not_found = app
             .oneshot(
                 axum::http::Request::builder()
@@ -5994,9 +5894,6 @@ async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() 
             }) if stream_id == "term:phone-1"
         ));
 
-        // The carrier dropped after the write but before the client observed
-        // its acknowledgement. Replaying sequence 1 must acknowledge without
-        // writing the different retry body.
         term_input_client(
             &state,
             session_id,
@@ -6109,8 +6006,6 @@ async fn standing_send_waits_for_live_successor_and_keeps_explicit_history_offli
             .unwrap(),
         crate::delivery::SendDelivery::Offline { .. }
     ));
-    // retrying the same identity and reconciling without a live session
-    // leave exactly one durable message addressed to the definition.
     super::safe_send(&state, send("persistent")).await.unwrap();
     let (waiting, result) = super::deliver_standing_sends(&state).await;
     result.unwrap();
@@ -6141,8 +6036,6 @@ async fn standing_send_waits_for_live_successor_and_keeps_explicit_history_offli
     let _listener = std::os::unix::net::UnixListener::bind(&live.socket_path).unwrap();
     let _startup = crate::session::StartupPromptGuard::configure(&live.id, true).unwrap();
     crate::session::write_record(&live).unwrap();
-    // a malformed row ahead of the valid one is reported but neither
-    // replays nor blocks it, and it stays durable.
     crate::mailbox::deliver(
         super::STANDING_SEND_SCOPE,
         "tester",
@@ -6590,8 +6483,6 @@ async fn stop_unknown_target_never_reports_a_confirmed_stop() {
         StatusCode::BAD_GATEWAY,
         "a missing mirror is not a stop receipt"
     );
-    // the participant must check its own launch record, even when a
-    // coordinator has no mirror available to authorize from.
     crate::session::write_record(&known).unwrap();
     let participant = test_app_state(machine, false);
     let limits = super::FederatedReadLimits {
@@ -6802,7 +6693,6 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
             );
         }
 
-        // Rename via SessionStart
         let mut renamed_session = initial_session.clone();
         renamed_session.slug = Some("renamed-slug".to_string());
         renamed_session.title = Some("renamed-title".to_string());
@@ -6832,7 +6722,6 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
             assert_eq!(mirrored.get("p-101").map(|s| s.slug_pinned), Some(true));
         }
 
-        // a parent refresh must preserve coordinator-applied retirement.
         {
             let mut mirrored = peer.sessions.write().await;
             let retired = mirrored.get_mut("p-101").unwrap();
@@ -6993,7 +6882,6 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
                 },
             )
             .await;
-            // closing the last sender is the completion condition for absence.
             drop(control_tx);
             let ack = control_rx.recv().await;
             if should_ack {
@@ -7020,8 +6908,6 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
         use crate::delivery::SendDelivery;
 
         let (_env, home) = crate::test_env::EnvGuard::temp_state_home();
-        // a rule that throttles whenever a throttle is set, so this exercises
-        // how the daemon carries out the decision rather than the shipped rule
         std::fs::create_dir_all(home.join("config/rules")).unwrap();
         std::fs::write(
             home.join("config/rules/mail-delivery.ts"),
@@ -7075,14 +6961,16 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
                         assert!(text.contains("Another landing finished"));
                     } else {
                         assert!(
-                            text.starts_with("An urgent question")
+                            text.starts_with("Check the patch")
+                                || text.starts_with("An urgent question")
                                 || text.starts_with("A large sender question")
                                 || text.starts_with("A scheduled wake")
                                 || text == "A human question",
                             "{text}"
                         );
                     }
-                    if text.starts_with("An urgent question")
+                    if text.starts_with("Check the patch")
+                        || text.starts_with("An urgent question")
                         || text.starts_with("A large sender question")
                         || text.starts_with("A scheduled wake")
                     {
@@ -7137,21 +7025,25 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
         )
         .await
         .unwrap();
-        let SendDelivery::Throttled { deliver_at_ms, .. } = parent else {
-            panic!("parent woke the chat: {parent:?}");
+        // leading-edge debounce: the first automated send after a quiet
+        // window lands immediately, and subsequent automated sends (service
+        // wakes and unverified shell sends) coalesce into one window.
+        assert_eq!(parent, SendDelivery::Delivered);
+        let SendDelivery::Throttled {
+            deliver_at_ms,
+            window_size: 1,
+            ..
+        } = service
+        else {
+            panic!("service wake did not open the leading-edge window: {service:?}");
         };
         assert!(matches!(
-            service,
+            landing,
             SendDelivery::Throttled { deliver_at_ms: at, window_size: 2, .. }
             if at == deliver_at_ms
         ));
-        assert!(matches!(
-            landing,
-            SendDelivery::Throttled { deliver_at_ms: at, window_size: 3, .. }
-            if at == deliver_at_ms
-        ));
         let unread = crate::mailbox::read_unread(&record.scope, id).unwrap();
-        assert_eq!(unread.len(), 3);
+        assert_eq!(unread.len(), 2);
         assert!(
             unread
                 .iter()
@@ -7308,9 +7200,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
     .expect("write writer receipt");
 
     let instance = "offline-queue-sidecar";
-    // the fixture edge holds every enqueued command durably, dedupes
-    // retries by command id like the real edge, and applies the hold
-    // once the owner returns.
     let liveness = Arc::new(std::sync::Mutex::new("expired".to_string()));
     let held = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let owner_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7437,8 +7326,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
         }
     };
 
-    // expired lease, owner away: the send is accepted and queued, with
-    // the lease evidence and the durable command handle in the ack.
     let first = send(
         "the flag answer",
         Some("local:offline-queue:1"),
@@ -7469,8 +7356,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
     assert_eq!(held_now[0]["command_id"], "local:offline-queue:1");
     assert_eq!(held_now[0]["payload"]["text"], "the flag answer");
 
-    // the owner returns: the same retry applies once through the same
-    // command, and the sender finally reads delivered.
     owner_back.store(true, std::sync::atomic::Ordering::SeqCst);
     let second = send(
         "the flag answer",
@@ -7486,7 +7371,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
         "the retry reuses the durable handle; the edge still holds one command"
     );
 
-    // an owner-reported dead session is still refused before any enqueue.
     *liveness.lock().expect("liveness") = "dead".to_string();
     owner_back.store(false, std::sync::atomic::Ordering::SeqCst);
     let dead = send("late words", Some("local:offline-queue:2"), test_actor())
@@ -7503,7 +7387,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
         "a dead owner is refused before any enqueue"
     );
 
-    // an unknown session still refuses without touching the queue.
     let unknown = super::safe_send(
         &state,
         super::SafeSendRequest {
@@ -7535,7 +7418,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
         "an unknown session never reaches the queue"
     );
 
-    // authorization still gates before any of the above.
     let mut denied = test_actor();
     denied.grants.clear();
     let forbidden = send("the flag answer", Some("local:offline-queue:4"), denied).await;
@@ -7550,12 +7432,7 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
     writer.kill().await.unwrap();
 }
 
-// A stalled federation link must not rewrite the peer's Zero rows: the
-// coordinator mirrors last-known state until the peer reconnects, so the
-// phone keeps the lane tree instead of watching it flatten every flap.
-/// Points `TM_HOME` (state dir) **and** `HOME` at a throwaway
-/// directory, restoring both on drop. Exact configured project paths may
-/// use `~`, so a hermetic inventory test owns both variables.
+// points `TM_HOME` and `HOME` at a throwaway directory, restoring both on drop; exact configured project paths may use `~`, so a hermetic inventory test owns both.
 struct IsolatedHome {
     _env: crate::test_env::EnvGuard,
     _dir: tempfile::TempDir,
@@ -7579,12 +7456,7 @@ impl IsolatedHome {
     }
 }
 
-/// `@rocicorp/zero`'s WS upgrade ships its auth as
-/// `Sec-WebSocket-Protocol: urlencoded(base64(JSON({initConnectionMessage, authToken})))`.
-/// auth_middleware must decode that — otherwise mobile + desktop +
-/// remote tunnels can't authenticate (Zero forbids `?token=` and
-/// multi-segment server paths, and the JS WebSocket API forbids
-/// custom headers). Regression-guard the decoder.
+/// `@rocicorp/zero`'s WS upgrade ships its auth as `Sec-WebSocket-Protocol: urlencoded(base64(JSON({initConnectionMessage, authToken})))`; auth_middleware must decode it because Zero forbids `?token=` and the JS WebSocket API forbids custom headers.
 #[test]
 fn token_from_sync_subprotocol_decodes_zero_and_orez_bearers() {
     use axum::http::{HeaderMap, HeaderValue};
@@ -7622,7 +7494,6 @@ fn token_from_sync_subprotocol_decodes_zero_and_orez_bearers() {
         Some(wake_bearer.to_string())
     );
 
-    // empty and malformed headers do not hand auth_middleware Some("").
     let empty = HeaderMap::new();
     assert_eq!(token_from_sync_subprotocol(&empty), None);
     let mut malformed = HeaderMap::new();
@@ -7635,12 +7506,7 @@ fn token_from_sync_subprotocol_decodes_zero_and_orez_bearers() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn persisted_content_and_attachments_keep_owner_and_redaction() {
-    // Session-content responses are redacted by THIS daemon before they leave
-    // it, and the export carries this daemon's content type for the format it
-    // parsed. Both were gaps: transcript detail returned its body with no
-    // `redact_response` pass (so only the item payloads were covered, not the
-    // envelope around them), the export had no second pass at all, and the
-    // remote export lanes echoed the owner's `Content-Type` header verbatim.
+    // session-content responses are redacted by this daemon, and the export carries its own content type; the envelope around items and the remote export lanes were once left unredacted.
     {
         use axum::body::Body;
         use tower::ServiceExt as _;
@@ -7667,8 +7533,6 @@ async fn persisted_content_and_attachments_keep_owner_and_redaction() {
             format!(
                 concat!(
                     "{{\"kind\":\"send\",\"ts_ms\":1,\"text\":\"hello\",\"enter\":true,\"message_id\":null}}\n",
-                    // the secret rides the item envelope, which `event_item`
-                    // never redacted: it only ever walked the payload.
                     "{{\"kind\":\"activity\",\"ts_ms\":2,\"source\":\"native {secret}\",\"confidence\":\"high\",",
                     "\"type\":\"assistant_message\",\"text\":\"done\"}}\n"
                 ),
@@ -7796,7 +7660,6 @@ async fn persisted_content_and_attachments_keep_owner_and_redaction() {
             control: &mut tokio::sync::mpsc::Receiver<crate::federation::FedServerMsg>,
             expected_actor: &str,
         ) -> bool {
-            // machine requests travel the control lane, not outbound.
             let (actor, request_id, action) =
                 match control.recv().await.expect("federated attachment request") {
                     crate::federation::FedServerMsg::MachineRequest {
@@ -7911,8 +7774,6 @@ async fn persisted_content_and_attachments_keep_owner_and_redaction() {
         assert_eq!(forwarded_other_session.status(), StatusCode::FORBIDDEN);
 
         let (outbound_tx, _outbound_rx) = tokio::sync::mpsc::channel(2);
-        // PeerFanout::new drops the control receiver; machine requests need
-        // an owned control lane to answer from.
         let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(2);
         let peer = Arc::new(crate::federation::PeerFanout::with_lanes(
             "mc-peer".to_string(),
@@ -7964,7 +7825,6 @@ async fn persisted_content_and_attachments_keep_owner_and_redaction() {
             "grants:\n  - action: session.content.read\n    scope:\n      kind: session\n      resource: different-session\n",
         )
         .expect("narrow phone permissions away from attachment owner");
-        // a write inside the refresh debounce is read on the next refresh
         crate::config_engine::refresh_runtime_global_snapshot().expect("narrowed permissions load");
         let unrelated_read = remote_request(owner_actor.clone());
         let unrelated_answer = answer_one_machine_request(&peer, &mut control_rx, "phone");
@@ -7997,9 +7857,7 @@ async fn persisted_content_and_attachments_keep_owner_and_redaction() {
             .expect("mismatched metadata response");
         assert_eq!(mismatched.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-        // Dropping an integrity field is the same tamper as changing it. The
-        // schema-2 write path always emits mime type, size, and checksum, so a
-        // read that finds one absent must refuse rather than skip that check.
+        // dropping an integrity field is the same tamper as changing it: a read that finds one absent must refuse rather than skip the check.
         let mut stripped_metadata: AttachmentMetadata =
             serde_json::from_slice(&original_metadata).expect("decode owner metadata");
         assert_eq!(stripped_metadata.schema, 2);
@@ -8042,8 +7900,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
             &record, now, backstop, &children
         ));
 
-        // consent is its own gate: the opted-in agent consents, a persistent
-        // role and a bare worker do not.
         assert!(super::finish_backstop_consented(&record));
         let mut persistent = record.clone();
         config.bind(&mut persistent, "persistent");
@@ -8052,27 +7908,23 @@ fn retirement_backstop_preserves_unfinished_user_state() {
         inline.agent = None;
         assert!(!super::finish_backstop_consented(&inline));
 
-        // a worker whose last turn errored is parked at its prompt too.
         let mut errored = record.clone();
         errored.state = State::Errored;
         assert!(is_finish_backstop_candidate(
             &errored, now, backstop, &children
         ));
 
-        // a top-level session a human started is never auto-finished.
         let mut top = record.clone();
         top.parent_id = None;
         assert!(!is_finish_backstop_candidate(
             &top, now, backstop, &children
         ));
 
-        // a parent keeps running while its children do.
         let parents = HashSet::from([record.id.clone()]);
         assert!(!is_finish_backstop_candidate(
             &record, now, backstop, &parents
         ));
 
-        // working, questioned, fresh, and already-finished sessions wait.
         let mut running = record.clone();
         running.state = State::Running;
         assert!(!is_finish_backstop_candidate(
@@ -8099,8 +7951,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
         let config = ReapConfig::new();
         let now = 10_000_000;
         let reap_after = 60_000;
-        // an INTERACTIVE agent (closed-lid orphan) whose recorded agent pid is
-        // defunct is reaped even though the idle-headless rule never matched it.
         let mut orphan = session_record();
         config.bind(&mut orphan, "reap");
         orphan.headless = false;
@@ -8111,8 +7961,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
             Some(ReapReason::DefunctAgent)
         );
 
-        // the same orphan within the grace window is NOT reaped yet (lets a
-        // just-exited session finalize itself first).
         assert_eq!(
             daemon_reap_reason(
                 &orphan,
@@ -8124,13 +7972,11 @@ fn retirement_backstop_preserves_unfinished_user_state() {
             None
         );
 
-        // a defunct agent reaps even with idle reaping disabled (reap_after == 0)
         assert_eq!(
             daemon_reap_reason(&orphan, now, 0, AgentPidState::Defunct, None),
             Some(ReapReason::DefunctAgent)
         );
 
-        // an agent whose definition disables auto reap remains untouched.
         let mut persistent = orphan.clone();
         config.bind(&mut persistent, "persistent");
         assert_eq!(
@@ -8140,7 +7986,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
     }
 
     {
-        // a real git repo with a committed file
         let dir =
             std::env::temp_dir().join(format!("team-machine-preserve-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8161,8 +8006,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
         git(&["add", "tracked.txt"]);
         assert!(git(&["commit", "-qm", "base"]).status.success());
 
-        // now: a tracked modification + a brand-new untracked file (the kind of
-        // WIP an abandoned session leaves behind)
         std::fs::write(dir.join("tracked.txt"), "WORK IN PROGRESS\n").unwrap();
         std::fs::write(dir.join("untracked.txt"), "new file\n").unwrap();
 
@@ -8177,7 +8020,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
         };
         assert_eq!(refname, "refs/recovery/ab-preserve-test");
 
-        // the snapshot ref captured BOTH the tracked mod and the untracked file
         let tracked_in_ref = git(&[
             "cat-file",
             "-p",
@@ -8196,8 +8038,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
         .stdout;
         assert_eq!(String::from_utf8_lossy(&untracked_in_ref), "new file\n");
 
-        // and it did NOT touch the working tree or the real index: the tracked
-        // change is still unstaged and the untracked file is still untracked.
         let status = String::from_utf8_lossy(&git(&["status", "--porcelain"]).stdout).into_owned();
         assert!(
             status.contains(" M tracked.txt"),
@@ -8207,7 +8047,6 @@ fn retirement_backstop_preserves_unfinished_user_state() {
             status.contains("?? untracked.txt"),
             "untracked still untracked: {status:?}"
         );
-        // real index is empty (nothing staged)
         assert!(
             git(&["diff", "--cached", "--quiet"]).status.success(),
             "real index must be untouched"
@@ -8221,11 +8060,7 @@ fn retirement_backstop_preserves_unfinished_user_state() {
 async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_goes_unacknowledged()
 {
     {
-        // the queue ate the first spawn command (expiry before the target's
-        // intake saw it, a lost wait): the caller resends once under the same
-        // launch token instead of concluding the outcome is unknown. the
-        // target's begin() refuses a second launch on one token, so the
-        // resend reconciles instead of duplicating. t-mvbng8r2-1h8z0.
+        // the queue ate the first spawn command: the caller resends once under the same launch token, and the target's begin() refuses a second launch on one token, so the resend reconciles instead of duplicating.
         let (_env, home) = crate::test_env::EnvGuard::isolated_home();
         let (source, target) = cloud_proof_test_machines();
         let mut actor = test_actor();
@@ -8293,8 +8128,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
                             let command_id = request["command_id"].as_str().unwrap().to_string();
                             let mut seen = seen_waits.lock().unwrap();
                             seen.push(command_id.clone());
-                            // the first command is never acknowledged: the
-                            // queue ate it. the resend applies.
                             if seen.len() == 1 {
                                 axum::Json(json!({
                                     "version": 1, "instance_id": instance,
@@ -8380,8 +8213,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
     }
 
     {
-        // isolated home: the engine marks one peer writer-off (id-keyed, so
-        // no peer record is needed); no writer config, no sidecar at all.
         let (_env, home) = crate::test_env::EnvGuard::isolated_home();
         std::fs::write(
             home.join("config/fleet.json"),
@@ -8390,9 +8221,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
         .unwrap();
         let machine = Arc::new(crate::machine::Machine::load_or_init().unwrap());
         let state = test_app_state(machine, false);
-        // a writer-off target publishes nothing, so the command could never
-        // be acknowledged: refused by policy before local registration or
-        // any sidecar contact (neither exists in this home).
         let refused = super::cloud_command(
             &state,
             "mc-writer-off".to_string(),
@@ -8409,8 +8237,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
             "the refusal names the writer policy: {}",
             refused.message
         );
-        // a writer-on target passes policy and reaches local registration,
-        // which fails here only because this home configures no writer.
         let local = super::cloud_command(
             &state,
             "mc-writer-on".to_string(),
@@ -8422,8 +8248,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
         .await
         .expect_err("this isolated home has no writer to enqueue through");
         assert_eq!(local.code, crate::fleet::FleetErrorCode::CloudUnconfigured);
-        // runtime presentation retains last-good config, but enqueue must
-        // reject the malformed candidate without clearing that warm snapshot.
         std::fs::write(home.join("config/fleet.json"), "{\"machines\": [").unwrap();
         assert_eq!(
             crate::config_engine::runtime_global_engine()
@@ -8472,8 +8296,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
             "{}",
             warm_corrected.message
         );
-        // unreadable policy cannot authorize a target. discard the fixture's
-        // prior snapshot so this exercises the cold-read failure boundary.
         std::fs::write(home.join("config/fleet.json"), "{\"machines\": [").unwrap();
         crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
         let unreadable = super::cloud_command(
@@ -8495,7 +8317,6 @@ async fn cloud_spawn_resends_once_under_the_same_token_when_the_first_command_go
             unreadable.data.as_ref().unwrap()["machine_id"],
             "mc-writer-off"
         );
-        // a corrected policy is accepted again after a fresh snapshot load.
         std::fs::write(home.join("config/fleet.json"), "{}").unwrap();
         crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
         let recovered = super::cloud_command(
@@ -8585,10 +8406,7 @@ async fn local_sessions_bypass_cloud_and_cannot_be_shadowed() {
     own_namespace.id = "p000".to_string();
     assert!(mirror_remote_session(&state, &peer, own_namespace).await);
 
-    // A compact id names its owner's namespace. A non-live local copy of
-    // one — a corpse, an archive, a previous incarnation — must yield to
-    // that machine, or the coordinator's stale copy shadows a session
-    // running on the peer (t-mujkfk46-1eq80).
+    // a compact id names its owner's namespace: a non-live local copy of one must yield to that machine, or the coordinator's stale copy shadows a session running on the peer.
     let mut namespaced = session_record();
     namespaced.id = "p111".to_string();
     let namespaced_path = crate::paths::record_path("p111").expect("live record path");
@@ -8599,8 +8417,6 @@ async fn local_sessions_bypass_cloud_and_cannot_be_shadowed() {
 }
 
 const TEST_COLD_DELIVERY_IDLE_MS: u64 = 3_600_000;
-
-// --- terminal history pager / offset model / repaint detector ----------
 
 fn term_with_log(bytes: &[u8]) -> (TermState, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -8617,13 +8433,11 @@ fn term_history_pages_older_by_until_offset_and_reconstructs() {
     let log = b"aaaa\nbbbb\ncccc\ndddd\n";
     let (term, _dir) = term_with_log(log);
 
-    // page from the head backward, prepending each page, until at_log_start.
     let mut until = term.head_offset();
     let mut assembled: Vec<u8> = Vec::new();
     let mut prev_start = until;
     for _ in 0..10 {
         let (s, e, bytes, at_start) = term.history_page(until, 7).expect("page");
-        // pages are contiguous: each ends exactly where the previous began.
         assert_eq!(e, prev_start, "page end must abut the previous page start");
         let mut head = bytes.clone();
         head.extend_from_slice(&assembled);
@@ -8638,17 +8452,12 @@ fn term_history_pages_older_by_until_offset_and_reconstructs() {
     assert_eq!(assembled, log, "reverse paging reconstructs the full log");
 }
 
-/// The contract that makes the coordinator's retry safe: redelivering a
-/// command must not inject a second time. This is the bug that had agents
-/// receiving the same message two and three times while the sender was told
-/// the send had failed.
+/// redelivering a command must not inject a second time, so the coordinator's retry is safe.
 #[tokio::test]
 async fn redelivered_command_applies_once_and_replays_the_first_result() {
     let cache = Arc::new(tokio::sync::Mutex::new(AppliedCommands::default()));
     let applications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    // three deliveries of one logical command — the original plus the two
-    // retries a flapping link would provoke.
     let mut results = Vec::new();
     for _ in 0..3 {
         let (slot, _) = cache.lock().await.slot("cmd-abc");
@@ -8683,7 +8492,6 @@ async fn redelivered_command_applies_once_and_replays_the_first_result() {
         );
     }
 
-    // a different command is unrelated and must still run.
     let (slot, is_first) = cache.lock().await.slot("cmd-xyz");
     assert!(
         is_first,
@@ -8737,8 +8545,6 @@ fn spawn_retry_reuses_one_operation_and_rejects_payload_changes() {
     assert!(conflict.is::<launch_attempt::RequestPayloadConflict>());
     assert!(bind(&key, "tree-2:payload-a").is_err());
 
-    // restart between wrapper announcement and executor acknowledgement.
-    // this inert boundary publishes only a disposable record, no process.
     std::mem::forget(pending);
     let receipts = crate::paths::state_dir().unwrap().join("launch-attempts");
     let receipt = receipts.join(format!("{}.json", first.token));
@@ -8771,7 +8577,6 @@ fn spawn_retry_reuses_one_operation_and_rejects_payload_changes() {
     assert_eq!(lookup(&restarted.token).unwrap(), record.id);
     assert!(bind(&key, "tree-1:payload-b").is_err());
 
-    // receipt retention cannot reauthorize an old logical request.
     let fresh_receipt = receipts.join("lt-fresh-control.json");
     let expired_receipt = receipts.join("lt-expired-control.json");
     let pinned_lock = receipt.with_extension("lock");
@@ -8807,8 +8612,6 @@ fn spawn_retry_reuses_one_operation_and_rejects_payload_changes() {
     assert!(!bind(&key, "tree-1:payload-a").unwrap().2);
     assert_eq!(lookup(&first.token).unwrap(), record.id);
 
-    // same request text from another authenticated principal has its own
-    // identity and cannot read this principal's result.
     let mut other = actor.clone();
     other.id = "other-phone".to_string();
     let other_key = super::worktree_spawn_request_key(&other, "request-1").unwrap();
@@ -8823,7 +8626,6 @@ fn spawn_retry_reuses_one_operation_and_rejects_payload_changes() {
         key
     );
 
-    // simultaneous arrivals cross the same durable boundary once.
     let barrier = Arc::new(std::sync::Barrier::new(8));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let threads: Vec<_> = (0..8)
@@ -8850,8 +8652,6 @@ fn spawn_retry_reuses_one_operation_and_rejects_payload_changes() {
     assert!(tokens.iter().all(|token| token == &tokens[0]));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // settled refusal, unreadable state, and missing receipt all keep the
-    // logical request fenced. none crosses the launch boundary again.
     let (rejected, pending, _) = bind("rejected", "payload").unwrap();
     pending
         .unwrap()
@@ -8875,7 +8675,6 @@ fn spawn_retry_reuses_one_operation_and_rejects_payload_changes() {
     std::fs::write(unknown_receipt.with_extension("request"), b"{").unwrap();
     assert!(bind("unknown", "payload").is_err());
 
-    // a route change after acceptance reconciles the original owner.
     let (remote, pending, first) =
         launch_attempt::bind_request("remote", "payload", "peer-a", "local").unwrap();
     assert!(first);
@@ -8931,11 +8730,7 @@ fn direct_machine(machine_id: &str, label: &str, role: &'static str) -> MachineI
     }
 }
 
-/// A stopped cloud writer degrades every projected machine to `Missing`. A
-/// coordinator holding live federation connections must still report those
-/// peers online: rendering "the projection has no row" as "the machine is
-/// down" reported a fully connected fleet as dead and made
-/// `tm machine network update` refuse with "no online peers connected".
+/// a stopped cloud writer degrades every projected machine to `Missing`; a coordinator with live federation connections must still report those peers online.
 #[test]
 fn a_degraded_projection_never_marks_a_live_peer_offline() {
     let merged = merge_projected_machines(
@@ -8957,23 +8752,16 @@ fn a_degraded_projection_never_marks_a_live_peer_offline() {
             .find(|machine| machine.machine_id == id)
             .unwrap_or_else(|| panic!("{id} missing from the merged fleet view"))
     };
-    // connected to this coordinator: its own socket is the authority.
     assert!(by_id("mc-connected").online);
     assert_eq!(by_id("mc-connected").last_seen_ms, 1_700_000_000_000);
     assert_eq!(by_id("mc-connected").label, "air");
     assert!(by_id("mc-self").online);
-    // negative control — the same call, same degraded projection, for a
-    // machine this daemon has NO connection to. If this also read online,
-    // the assertions above would prove nothing.
     assert!(!by_id("mc-elsewhere").online);
     assert_eq!(by_id("mc-elsewhere").last_seen_ms, 0);
-    // the projection's own health is still reported, never overwritten.
     assert!(merged.iter().all(
             |machine| machine.projection_state == Some(crate::fleet::ProjectionState::Missing)
         ));
 }
-
-// ── range header parsing ──────────────────────────────────────────────
 
 #[test]
 fn parse_range_header_contract() {

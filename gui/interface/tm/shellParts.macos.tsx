@@ -13,11 +13,8 @@ const sectionText = style(textSize[2], {
 
 const groupColumn = style(column, {
   borderRadius: 12,
-  borderWidth: 0.5,
-  borderColor: systemColor.separator,
   backgroundColor: 'light-dark(rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.06))',
   overflow: 'hidden',
-  borderStyle: 'solid',
 })
 
 const disabledSwitchWrap = style(column, { pointerEvents: 'none', opacity: 0.45 })
@@ -112,18 +109,21 @@ export function ActionButton({
   primary,
   disabled = false,
   onPress,
+  testID,
   systemImage,
 }: {
   label: string
   primary?: boolean
   disabled?: boolean
   onPress: () => void
+  testID?: string
   systemImage?: string
   children?: ReactNode
 }) {
   return (
     <macOS.Button
       title={label}
+      testID={testID}
       systemImage={systemImage}
       prominent={primary}
       disabled={disabled}

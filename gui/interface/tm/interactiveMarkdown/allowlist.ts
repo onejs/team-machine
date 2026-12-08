@@ -2,6 +2,7 @@ import { registerLoaderClient } from 'one'
 import { Image, ImageGallery, Machine, Session, Task } from './items'
 import { Grid, List, MultiSelect, MultiSelectGrid, Option, SingleChoice, YesNo } from './pickers'
 import { Bar, Chart, Diff, Edge, Flow, Metric, MetricGrid, Node, Series } from './visuals'
+import { EditorialShapes } from './EditorialShapes'
 import type { ShareMarkdownComponentName } from './types'
 import type { ComponentType } from 'react'
 
@@ -29,6 +30,7 @@ export const SHARE_MARKDOWN_COMPONENTS: Readonly<
   MetricGrid,
   Metric,
   Diff,
+  EditorialShapes,
 })
 
 let registered = false

@@ -402,12 +402,7 @@ fn remember_task_slot_error(
 
 pub(crate) const TASK_SLOT_ADMISSION: &str = "task slot admission refused: ";
 
-/// Re-run the cloud-writer boot ensure about once a minute. A dead writer
-/// supervisor otherwise stays dead until the next daemon restart or a human
-/// notices, leaving this machine's fleet projection silently stale for
-/// hours. Healthy is a no-op, and a crash-budget failure marker still
-/// refuses (the human gate after an escalated give-up is preserved). Logs
-/// only transitions: a start, or a new failure shape.
+/// reconciles cloud-writer supervisor every 60s while respecting escalated failure markers
 pub(super) async fn cloud_writer_watchdog_loop() {
     const WATCHDOG_INTERVAL: Duration = Duration::from_secs(60);
     let mut interval = time::interval(WATCHDOG_INTERVAL);
@@ -459,9 +454,7 @@ async fn local_task_projects(state: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every task directory the daemon reads: each configured local project's
-/// existing hidden cache plus the global lane (`~/.team-machine/tasks/`). Request
-/// paths never reconcile task refs.
+/// local configured projects' task caches plus the global lane; never reconciles refs
 async fn task_dirs(state: &AppState) -> Vec<(std::path::PathBuf, Option<String>)> {
     let projects = local_task_projects(state).await;
     tokio::task::spawn_blocking(move || {
@@ -490,12 +483,7 @@ struct TaskMirrorDirs {
     claim_only: Vec<PathBuf>,
 }
 
-/// Reconcile fetched task refs for configured local projects before the
-/// periodic Zero mirror reads their caches. This is the single background Git
-/// path and runs every 30 seconds, never on an API request.
-/// `None` when the enumeration itself failed, which is deliberately distinct from
-/// `Some(vec![])`. The caller prunes against this set, so collapsing a failure
-/// into "no dirs" would delete every task row on a join error.
+/// reconciles task refs every 30s; returns None on enumeration failure so callers skip pruning
 async fn reconciled_task_dirs(state: &AppState) -> Option<TaskMirrorDirs> {
     let projects = local_task_projects(state).await;
     tokio::task::spawn_blocking(move || {
@@ -524,31 +512,18 @@ async fn reconciled_task_dirs(state: &AppState) -> Option<TaskMirrorDirs> {
     .ok()
 }
 
-/// Reconcile the task cache into the Zero `task` table. Scans each task dir
-/// off the runtime because file IO and control-socket liveness checks block,
-/// releases dead-session claims in place, upserts the reconciled set,
-/// and prunes rows whose files are gone.
+/// reconciles task caches into Zero, releasing dead-session claims and pruning vanished tasks
 async fn mirror_tasks_to_sync(
     state: &AppState,
     slots: &watch::Sender<Vec<crate::task_slots::Snapshot>>,
 ) {
-    // the tick fetches task refs from every project remote; a quiet measurement waits for the next one.
+    // skip git fetch during quiet windows; slots still refresh
     if crate::windows::quiet_active() {
         slots.send_modify(|_| {});
         return;
     }
     let self_machine = state.machine.id().to_string();
-    // `write_tasks_prune` deletes every row not in `keep`, so an empty `keep`
-    // wipes the table. That is correct ONLY when the scan actually saw
-    // everything: a machine with genuinely zero tasks should prune its stale
-    // rows. It is catastrophic when the scan merely failed, and both failure
-    // paths below used to collapse into the same empty set.
-    //
-    // So do not infer authority from emptiness the way `projection::prune_plan`
-    // has to — its callers cannot tell the two apart, and it pays for that by
-    // never pruning on empty. Here we can tell, so prune on a COMPLETE scan
-    // whatever it found, and skip entirely when any part of it failed. The next
-    // tick reconciles; tasks stay durable in `refs/team-machine/tasks` meanwhile.
+    // prune only when every inventory scan succeeded so scan failures cannot wipe the table
     let Some(TaskMirrorDirs {
         inventory,
         claim_only,
@@ -565,18 +540,13 @@ async fn mirror_tasks_to_sync(
     let mut keep: Vec<String> = Vec::new();
     let mut cloud_keep: Vec<String> = Vec::new();
     let mut scan_complete = true;
-    // one verified fleet read per tick feeds every dir's lease sweep below.
     let revoked: std::collections::HashSet<String> =
         tokio::task::spawn_blocking(crate::cloud_fleet::revoked_machine_ids)
             .await
             .unwrap_or_default()
             .into_iter()
             .collect();
-    // one id can sit in several lanes (a stale clone's cache next to the live
-    // one). Projecting each copy in turn flips the row between them every tick,
-    // waking every client, so the newest copy is the only one projected.
-    // cloud rows follow the owning lane's copy even when a foreign copy is the
-    // newest one, so authority is tracked per id across every scanned copy.
+    // project only the newest copy per id across lanes; cloud authority stays with the owning lane
     let mut owns_cloud_row: HashSet<String> = HashSet::new();
     let mut scans = Vec::new();
     for (dir, project, in_inventory) in inventory
@@ -600,8 +570,7 @@ async fn mirror_tasks_to_sync(
         let records = match scanned {
             Ok(records) => records,
             Err(error) => {
-                // this dir's tasks are missing from `keep`; pruning now would
-                // delete exactly the rows we failed to see.
+                // skip prune when a scan failed so missing rows are not deleted
                 tracing::warn!("task mirror: a task dir scan failed ({error}); skipping prune");
                 scan_complete &= !in_inventory;
                 continue;
@@ -669,7 +638,7 @@ async fn mirror_tasks_to_sync(
         .task_counts
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(counts);
-    // keep closed ancestors while an open task still needs their titles.
+    // keep closed ancestors while open children need their titles
     if let Some(cutoff) = closed_cutoff_ms {
         newest.retain(|id, record| {
             !record.status.is_terminal() || record.updated_at >= cutoff || ancestors.contains(id)
@@ -690,8 +659,7 @@ async fn mirror_tasks_to_sync(
                 active_ancestor: ancestors.contains(record.id.as_str()),
                 hot: hot.contains(record.id.as_str()),
             };
-            // an unchanged task file comes back as the parse cache's same record,
-            // so pointer identity skips serializing tens of thousands of tasks a tick.
+            // parse cache preserves Arc pointer equality for unchanged task files
             if projected.get(&record.id).is_some_and(|held| {
                 Arc::ptr_eq(&held.record, record)
                     && held.authoritative == authoritative
@@ -757,7 +725,6 @@ async fn mirror_tasks_to_sync(
         }
     }
     if scan_complete {
-        // membership must stay linear across the scan, not scan every task per fingerprint.
         let retained: HashSet<_> = keep.iter().collect();
         state
             .task_projection_fingerprints
@@ -770,8 +737,6 @@ async fn mirror_tasks_to_sync(
             .await;
     }
 }
-
-// --- tasks (plans/tasks-feature.md) ----------------------------------------
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct TaskCreateBody {
@@ -815,8 +780,7 @@ pub(super) struct TaskCreateBody {
     /// project inventory).
     #[serde(default)]
     pub(super) project: Option<String>,
-    /// Opt into a publication receipt: the response becomes
-    /// `{task, publication}`. Absent, the response keeps its record shape.
+    /// Opt into a publication receipt (`{task, publication}`) instead of a bare record.
     #[serde(default)]
     pub(super) receipt: bool,
 }
@@ -876,17 +840,12 @@ pub(super) struct TaskUpdateBody {
     /// Release any current claim (in_progress → open).
     #[serde(default)]
     pub(super) release: bool,
-    /// Opt into a publication receipt: the response becomes
-    /// `{task, publication}` (`{tasks, publications}` for a batch). Absent,
-    /// the response keeps its record shape, so old clients are unaffected.
+    /// Opt into a publication receipt (`{task, publication}` or `{tasks, publications}`).
     #[serde(default)]
     pub(super) receipt: bool,
 }
 
-/// `POST /api/task-updates`: one ordinary update applied to many tasks. It
-/// takes the same fields as the CLI update except `request_id` and a claim of
-/// more than one task, which are refused: each claim needs its own remote
-/// lease receipt and a retry id cannot be shared across tasks.
+/// Apply one ordinary update across multiple tasks under one deadline and batch publish.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct TaskBatchUpdateBody {
     /// Task ids or unambiguous prefixes, resolved from the caller's `cwd`.
@@ -903,11 +862,7 @@ pub(super) struct TaskLinkBody {
     /// Full commit sha to attach as provenance; abbreviations are rejected.
     #[serde(default)]
     pub(super) commit: Option<String>,
-    /// Caller working directory. Its presence opts into CLI link semantics:
-    /// the caller's project lane selects the task, `sessions`, `commits` and
-    /// `unlink_commits` apply in one request, and the response carries the
-    /// markdown body. A daemon without this field rejects such a request
-    /// because it sees neither `session` nor `commit`.
+    /// Working directory; selects CLI link semantics when present.
     #[serde(default)]
     pub(super) cwd: Option<String>,
     /// URL-safe base64 of the caller's Unix working-directory bytes.
@@ -922,18 +877,12 @@ pub(super) struct TaskLinkBody {
     /// Hexadecimal commit shas to remove and tombstone, applied last (requires `cwd`).
     #[serde(default)]
     pub(super) unlink_commits: Vec<String>,
-    /// Opt into a publication receipt: the response becomes
-    /// `{task, publication}`. Absent, the response keeps its record shape.
+    /// Opt into a publication receipt (`{task, publication}`) instead of a bare record.
     #[serde(default)]
     pub(super) receipt: bool,
 }
 
-/// Publication state of one written task, from a local ref snapshot taken
-/// after the write. `queued` means not known to match the remote-tracking
-/// ref (the lane sync still owns it); `matches_tracking` means the cached
-/// record matches the tracking ref last fetched, not that the remote
-/// acknowledged this write; `local_only` means the lane has no remote.
-/// Only `POST /api/tasks/{id}/publish` establishes remote acceptance.
+/// Local publication state of a task write (`POST /api/tasks/{id}/publish` establishes remote acceptance).
 #[derive(Serialize, utoipa::ToSchema)]
 struct TaskPublicationReceipt {
     id: String,
@@ -1083,8 +1032,7 @@ pub(super) struct TaskGetResponse {
     missing_notes: Option<crate::tasks::MissingTaskNotes>,
 }
 
-/// Resolve the directory a new task should be written to (and its project id)
-/// from an optional cwd / project id. Falls back to the global lane.
+/// resolve task dir and project id from cwd/project, falling back to global
 async fn resolve_create_dir(
     state: &AppState,
     cwd: Option<&str>,
@@ -1135,7 +1083,6 @@ async fn resolve_create_dir(
     Ok((dir, None))
 }
 
-/// Find the task dir + project id that currently holds `task_id`.
 pub(super) async fn locate_task(
     state: &AppState,
     task_id: &str,
@@ -1151,8 +1098,7 @@ pub(super) async fn locate_task(
     None
 }
 
-/// Read the same merged task that `tm task show` reads, without scanning all
-/// task records. The caller's cwd keeps project and global lane precedence.
+/// Read a single merged task using project-then-global lane precedence.
 #[utoipa::path(get, path = "/api/tasks/{id}", tag = "tasks",
     params(("id" = String, Path, description = "task id"),
            ("cwd" = Option<String>, Query, description = "caller working directory"),
@@ -1200,7 +1146,7 @@ pub(super) async fn task_get_handler(
             .filter(|t| t.blockers().contains(&record.id))
             .collect();
         let (notes, missing_notes) = if query.notes {
-            // unflushed notes live only in the local record, never the cloud row.
+            // unflushed notes exist only in the local record
             let local = crate::tasks::load_local_record_for_read(&dir, &record.id)
                 .unwrap_or_else(|_| record.clone());
             let log = crate::tasks::task_notes(&dir, &local)?;
@@ -1229,9 +1175,7 @@ pub(super) async fn task_get_handler(
     Ok(axum::Json(response))
 }
 
-/// Find a task the way the CLI does: the caller's project lane wins, then the
-/// global lane. Returns the lane directory, the resolved id and the project id
-/// the lane belongs to, which authorizes the write.
+/// locates a task by caller cwd (project lane then global) and returns its dir, id, and project_id
 async fn locate_task_for_caller(
     state: &AppState,
     cwd: std::path::PathBuf,
@@ -1294,9 +1238,7 @@ fn owner_waiting(record: &crate::tasks::TaskRecord) -> bool {
     })
 }
 
-/// the active tasks a device shows before any task list is opened: work in
-/// motion, each slot lane with the two levels of series and pieces its slot
-/// counts read, and every ancestor of those so each sits in its tree.
+/// active tasks shown before any list is opened (in-motion work, two-level slot children, and ancestors)
 fn launch_tasks<'a>(
     newest: &HashMap<&'a str, &'a Arc<crate::tasks::TaskRecord>>,
 ) -> HashSet<&'a str> {
@@ -1348,9 +1290,7 @@ pub(super) async fn persist_task_project(
     record
 }
 
-/// a task row written by a request rather than the task mirror. the mirror's
-/// fingerprint for that id no longer describes the row, so it is dropped and
-/// the next mirror tick writes the file's version again.
+/// invalidates mirror fingerprint after an out-of-band request write
 async fn write_task_row_outside_mirror(state: &AppState, record: &crate::tasks::TaskRecord) {
     let flags = state
         .task_projection_fingerprints
@@ -1413,13 +1353,7 @@ pub(super) struct TasksListQuery {
     pub(super) other_project_count: bool,
 }
 
-/// `GET /api/tasks` — the reconciled File-backend task set (Zero is the primary
-/// read lane; this exists for CLI/debug parity). Filters narrow the body so
-/// lookups by id, exact title, label or openness stay bounded as the backlog
-/// grows; every filter given must match. A request with `cwd` returns an object
-/// containing `tasks`, `directories`, `partial`, `errors` and `freshness`.
-/// Partial results are suitable for text output only: JSON clients must fail
-/// instead of presenting `tasks` as a complete listing when `partial` is true.
+/// List reconciled file-backend tasks with optional CLI lane filters.
 #[utoipa::path(get, path = "/api/tasks", tag = "tasks", params(TasksListQuery),
     responses((status = 200, body = Vec<crate::tasks::TaskRecord>)))]
 pub(super) async fn tasks_list_handler(
@@ -1611,10 +1545,7 @@ pub(super) async fn task_create_handler(
         }
         None => None,
     };
-    // A caller working directory opts into CLI creation semantics: the task
-    // lands in that checkout's lane the way `tm task create` writes it, with
-    // the markdown body in the response. Requests without one keep the legacy
-    // configured-project/global resolution and record serialization.
+    // cwd opts into CLI lane resolution and markdown response body
     let cli_semantics = body.global
         || body.cwd_bytes.is_some()
         || body
@@ -1951,8 +1882,6 @@ pub(super) fn task_hook_cwd(dir: &std::path::Path) -> anyhow::Result<Option<std:
     Ok(None)
 }
 
-/// Moves the patch fields out of an update request. The legacy path ignores
-/// the CLI-only fields (append, unassign, label removal).
 fn task_update_patch(
     body: &mut TaskUpdateBody,
     status: Option<crate::tasks::TaskStatus>,
@@ -1996,8 +1925,6 @@ fn task_update_patch(
     }
 }
 
-/// The CLI's three update shapes: a claim takes its remote lease receipt
-/// before saving, a release reverts the claim, anything else saves.
 fn apply_cli_update(
     dir: &std::path::Path,
     id: &str,
@@ -2014,13 +1941,7 @@ fn apply_cli_update(
     }
 }
 
-/// `POST /api/task-updates` — `tm task update` with several ids: one caller
-/// lane lookup resolves every id before any write, each task is authorized
-/// separately, and the same patch is applied in request order under one
-/// write deadline. Writes stay local-first: each lane publishes once, after
-/// the last write, rather than once per task. A task that fails stops the
-/// batch with the CLI's error; tasks before it stay written and publish.
-/// The response lists the updated records in request order.
+/// Apply one update patch across several task ids under one write deadline.
 #[utoipa::path(post, path = "/api/task-updates", tag = "tasks",
     request_body = TaskBatchUpdateBody,
     responses((status = 200, body = Vec<crate::tasks::TaskRecord>), (status = 400, description = "unknown task or refused update")))]
@@ -2217,8 +2138,7 @@ pub(super) async fn task_link_handler(
             if let Some(commit) = body.commit.as_deref().filter(|c| !c.trim().is_empty()) {
                 crate::tasks::link_commit(&dir, &id, commit)?;
             }
-            // commits before sessions, matching the CLI, so a bad session id
-            // never loses a commit link.
+            // commits before sessions so a bad session id does not drop a commit link
             for commit in &body.commits {
                 crate::tasks::link_commit(&dir, &id, commit)?;
             }
@@ -2249,11 +2169,7 @@ pub(super) async fn task_link_handler(
     ))
 }
 
-/// `POST /api/tasks/{id}/publish` — `tm task publish`: push the task's refs and
-/// answer only once the origin has taken them. The caller's `cwd` resolves the
-/// task like the CLI (project lane first, then global, abbreviated ids
-/// expanded). A failed publication is an error whose local write stays queued
-/// for the detached sync.
+/// Push a task's refs and wait for origin acknowledgement.
 #[utoipa::path(post, path = "/api/tasks/{id}/publish", tag = "tasks",
     params(("id" = String, Path, description = "task id or unambiguous prefix")),
     request_body = TaskPublishBody,
@@ -2272,7 +2188,6 @@ pub(super) async fn task_publish_handler(
         &crate::authorization::Resource::task(&id, project, Some(state.machine_id.to_string())),
     )?;
     let response = tokio::task::spawn_blocking(move || -> anyhow::Result<TaskPublishResponse> {
-        // the CLI bounds the whole command with this budget.
         let _deadline = crate::tasks::task_write_deadline();
         let remote = crate::tasks::publish(&dir, &id)?;
         Ok(TaskPublishResponse {
@@ -2287,8 +2202,7 @@ pub(super) async fn task_publish_handler(
     Ok(axum::Json(response))
 }
 
-/// `POST /api/task-lane-sync` — a CLI process that saved a task asks the
-/// daemon to queue the lane sync that publishes it. Returns once queued.
+/// Queue a lane sync to publish saved task changes.
 #[utoipa::path(post, path = "/api/task-lane-sync", tag = "tasks",
     request_body = crate::tasks::LaneSyncRequest,
     responses((status = 200, description = "sync queued"), (status = 400, description = "not a task lane cache")))]
@@ -2312,7 +2226,6 @@ pub(super) async fn task_lane_sync_handler(
 const TASK_STORE_DEADLINE_MS: u64 = 15_000;
 const LOCAL_TASK_STORE_TIMEOUT: Duration = Duration::from_millis(TASK_STORE_DEADLINE_MS);
 
-/// `POST /api/task-store/*`: the CLI's route to the selected task authority.
 pub(super) async fn task_store_get_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -2341,8 +2254,7 @@ pub(super) async fn task_store_list_handler(
     Ok(axum::Json(client.task_list(&body, deadline).await?))
 }
 
-/// one compact projection of the absolute paths open tasks declare, so a
-/// maintenance pass never pages the fleet's task text.
+/// compact projection of absolute custody paths declared by open tasks
 pub(super) async fn task_store_custody_paths_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,

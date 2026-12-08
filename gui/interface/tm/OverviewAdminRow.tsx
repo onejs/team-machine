@@ -3,7 +3,7 @@ import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
 import { AgentPauseButton, useAgentPauseControl } from './agentPause'
 import { ParkedResumeButton } from './parkedResume'
 import { createContext, memo, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
-import { HapticTap, One, style, systemColor } from 'one'
+import { One, style, systemColor } from 'one'
 import { Skinned } from 'one/skin'
 import * as UI from 'one/ui'
 import { Gestures, useGesture } from 'one/gestures'
@@ -52,6 +52,7 @@ import { ATTENTION_REASON } from './needsAttention'
 import { requestComposerFocus } from './composerFocus'
 import { RetroTimelineCells, retroTimelineRowFrame } from './RetroTimelineCells'
 import { RETRO_BAR } from '~/interface/skins/skinTokens'
+import { ink } from '~/interface/ink'
 
 // a session row has one structure everywhere. the touch condition (one.config.ts)
 // gives touch screens the phone's roomy row, its info chip on the title line with
@@ -181,11 +182,25 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
             data-session-id={IS_WEB ? card.sessionId : undefined}
             // appkit selects a mac table row itself, so the row inside its cell is a group, not a second button
             role={IS_MACOS && listHandlesSelection ? 'group' : 'button'}
+            tabIndex={listHandlesSelection ? undefined : selected ? 0 : -1}
             aria-label={rowAriaLabel}
             aria-description={onStartVoice ? SWIPE_VOICE_HINT : undefined}
             aria-selected={!!selected}
             aria-expanded={disclosure ? !childrenCollapsed : undefined}
             onClick={listHandlesSelection ? undefined : handleRowPress}
+            onKeyDown={listHandlesSelection ? undefined : (event) => {
+              if (event.target !== event.currentTarget) return
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                ;(onOpenSession ?? onSelectSession)?.(card.sessionId)
+              } else if (disclosure && event.key === 'ArrowRight' && childrenCollapsed) {
+                event.preventDefault()
+                disclosure(card.sessionId)
+              } else if (disclosure && event.key === 'ArrowLeft' && !childrenCollapsed) {
+                event.preventDefault()
+                disclosure(card.sessionId)
+              }
+            }}
             onDoubleClick={IS_MACOS && listHandlesSelection ? () => onDoubleTapSession?.(card.sessionId) : undefined}
             onPointerDown={handleRowPressIn}
             onPointerUp={handleRowPressOut}
@@ -292,7 +307,7 @@ const SELECT_CHECK_WIDTH = 38
 
 // select mode slides every row over to bare a check at its leading edge, like
 // the system lists: the check toggles the row, the row's own tap acts on the selection.
-// HapticTap stays mounted across selection entry/exit so toggling select mode never
+// the trigger stays mounted across selection entry/exit so toggling select mode never
 // remounts row subtrees, while keeping the checkbox hook and transition off idle scroll.
 function OverviewRowTrigger({
   sessionId,
@@ -309,13 +324,13 @@ function OverviewRowTrigger({
   const [everSelected, setEverSelected] = useState(selecting)
   if (selecting && !everSelected) setEverSelected(true)
   return (
-    <HapticTap
+    <div
       {...(selecting ? selectColumnOpen : everSelected ? selectColumn : undefined)}
       style={rowTriggerStyle}
     >
       {children}
       {selecting ? <SelectCheckBadge sessionId={sessionId} /> : null}
-    </HapticTap>
+    </div>
   )
 }
 
@@ -456,11 +471,25 @@ export const OverviewChildRow = memo(function OverviewChildRow({
         data-testid={`overview-row:${card.sessionId}`}
         data-session-id={IS_WEB ? card.sessionId : undefined}
         role="button"
+        tabIndex={listHandlesSelection ? undefined : selected ? 0 : -1}
         aria-label={childAriaLabel}
         aria-description={onStartVoice ? SWIPE_VOICE_HINT : undefined}
         aria-selected={!!selected}
         aria-expanded={disclosure ? !childrenCollapsed : undefined}
         onClick={listHandlesSelection ? undefined : handleRowPress}
+        onKeyDown={listHandlesSelection ? undefined : (event) => {
+          if (event.target !== event.currentTarget) return
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            ;(onOpenSession ?? onSelectSession)?.(card.sessionId)
+          } else if (disclosure && event.key === 'ArrowRight' && childrenCollapsed) {
+            event.preventDefault()
+            disclosure(card.sessionId)
+          } else if (disclosure && event.key === 'ArrowLeft' && !childrenCollapsed) {
+            event.preventDefault()
+            disclosure(card.sessionId)
+          }
+        }}
         onDoubleClick={IS_MACOS && listHandlesSelection ? () => onDoubleTapSession?.(card.sessionId) : undefined}
         onPointerDown={handleRowPressIn}
         onPointerUp={handleRowPressOut}
@@ -637,7 +666,8 @@ function SessionRowCells({
     <>
       <div {...rowTitleCell}>
         {title}
-        {POINTER_ROWS && card.session.awaiting_answer && card.session.pending_question?.approval && !card.session.exited_at_ms && (
+        {/* a Needs attention row says Needs approval on its status line instead */}
+        {POINTER_ROWS && !attention && card.session.awaiting_answer && card.session.pending_question?.approval && !card.session.exited_at_ms && (
           <span {...approvalStatus}>Approval</span>
         )}
         {!POINTER_ROWS && card.tasks.length ? <TaskCount tasks={card.tasks} /> : null}
@@ -652,8 +682,9 @@ function SessionRowCells({
         <div {...summaryCell}>
           <div {...summaryText}>
             <SessionStatusLine
-              branch={card.treeLabel}
-              activity={NATIVE_TOUCH ? undefined : card.headline}
+              // the reason a row needs attention stands alone on its status line
+              branch={attention && POINTER_ROWS ? undefined : card.treeLabel}
+              activity={NATIVE_TOUCH || attention ? undefined : card.headline}
               role={attention ? ATTENTION_REASON[attention] : undefined}
               jobs={POINTER_ROWS ? undefined : jobs}
               age={NATIVE_TOUCH ? undefined : <SessionRowMeta card={card} compactSidebar scheme={scheme} />}
@@ -859,8 +890,8 @@ const disclosureGlyph = style(column, {
 const centeredDisclosureTarget = style(disclosureTarget, { top: 0, bottom: 0, height: 'auto', justifyContent: 'center' })
 const centeredDisclosureGlyph = style(disclosureGlyph, { marginTop: 0 })
 const rowLabelColor = IS_MACOS ? systemColor.label : 'var(--color11)'
-const rowDetailColor = IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)'
-const rowQuietColor = IS_MACOS ? systemColor.tertiaryLabel : 'var(--color9)'
+const rowDetailColor = ink.secondary
+const rowQuietColor = ink.tertiary
 const rowText = IS_MACOS ? style(textSize.true, { fontFamily: 'system-ui' }) : textSize.true
 const smallRowText = IS_MACOS ? style(textSize[2], { fontFamily: 'system-ui' }) : textSize[2]
 // a source list's small print is the mono label; a touch row's is quiet row text

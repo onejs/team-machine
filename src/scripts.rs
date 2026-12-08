@@ -1,7 +1,6 @@
-//! The shipped `team-machine` package (its define* API, the provider adapters
-//! and the default tree) and the invocation of TypeScript modules. Every module
-//! runs through the shared Bun workflow runner (`commands/workflow.rs`) with
-//! typed JSON in and out.
+//! The shipped `team-machine` package (define* API, provider adapters, default tree) and the
+//! invocation of TypeScript modules through the shared Bun workflow runner (`commands/workflow.rs`),
+//! with typed JSON in and out.
 
 pub(crate) mod standing;
 
@@ -100,12 +99,8 @@ fn validate_harness_name(name: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Resolve a per-harness script strictly across trusted scopes:
-/// 1. `<global_config_dir>/scripts/harness/<name>.ts`
-/// 2. shipped default `config/scripts/harness/<name>.ts`
-///
-/// Never consults a project checkout.
-/// The provider adapter for a harness, shipped in the package's `providers/`.
+/// resolve a per-harness script across trusted scopes: `<global_config_dir>/scripts/harness/<name>.ts`,
+/// then the shipped default `config/scripts/harness/<name>.ts`. never consults a project checkout.
 pub(crate) fn resolve_harness(name: &str) -> Result<Option<ResolvedScript>> {
     let name = validate_harness_name(name)?;
     let rel = format!("node_modules/team-machine/providers/{name}.ts");
@@ -236,7 +231,6 @@ pub(crate) struct HarnessSignedInResult {
     pub keychain_checked: bool,
 }
 
-/// One account's measured usage from `harness/<name>.ts` `usage`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct HarnessUsageResult {
@@ -570,8 +564,7 @@ pub(crate) fn harness_credentials(
     Ok(Some(parsed))
 }
 
-/// Batch-warm `signedIn` cache entries for multiple homes in ONE Bun process so
-/// multi-candidate routing and pool identity deduplication never spawn per item.
+/// batch-warm `signedIn` cache entries for many homes in one Bun process.
 pub(crate) fn harness_signed_in_batch(
     name: &str,
     homes: &[&Path],
@@ -749,8 +742,6 @@ pub(crate) fn harness_signed_in(
 /// the longest budget any probe used in Rust.
 const HARNESS_USAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Measure one account's usage through its harness script. `None` when the
-/// provider has no account harness.
 pub(crate) fn harness_usage(
     name: &str,
     account: &str,
@@ -1003,12 +994,10 @@ pub(crate) fn run_module_json<O: DeserializeOwned>(
         .with_context(|| format!("decode output from {}", module.display()))
 }
 
-/// The shipped package, `node_modules/team-machine` in the materialized cache.
 pub(crate) fn package_dir() -> Result<PathBuf> {
     Ok(materialize()?.join("node_modules").join("team-machine"))
 }
 
-/// The shipped default tree (the repo's `config/`).
 pub(crate) fn defaults_dir() -> Result<PathBuf> {
     Ok(package_dir()?.join("defaults"))
 }
@@ -1110,7 +1099,6 @@ fn restrict_dir_mode(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The shipped package and default tree on disk, written once per binary.
 fn materialize() -> Result<PathBuf> {
     let target = default_tree_cache_root()?;
     if cached_defaults_verified(&target) {
@@ -1189,7 +1177,6 @@ mod tests {
     fn harness_scripts_ship_defaults_and_tree_rules_replace_defaults() {
         let (_guard, home) = crate::test_env::EnvGuard::isolated_home();
 
-        // 1. Default agy harness script: signedIn, caching, invalidation.
         let agy_home = home.join("profiles/work/.gemini/antigravity-cli");
         fs::create_dir_all(agy_home.join("cache")).unwrap();
         let before = harness_invocations_count();
@@ -1205,14 +1192,12 @@ mod tests {
         );
         assert_eq!(harness_invocations_count(), before + 1);
 
-        // Repeat lookup on unchanged home must hit cache (0 extra Bun spawns).
         let cached = harness_signed_in("agy", Some(&agy_home), None, false, None)
             .unwrap()
             .unwrap();
         assert_eq!(cached.signed_in, Some(false));
         assert_eq!(harness_invocations_count(), before + 1);
 
-        // Writing onboarding + token invalidates cache immediately.
         fs::write(
             agy_home.join("cache/onboarding.json"),
             r#"{"onboardingComplete":true}"#,
@@ -1229,7 +1214,6 @@ mod tests {
         assert_eq!(after_write.signed_in, Some(true));
         assert_eq!(harness_invocations_count(), before + 2);
 
-        // prepareHome(readonly=true) computes profile HOME without creating symlinks.
         let prepared = harness_prepare_home(
             "agy",
             Some(&agy_home),
@@ -1246,8 +1230,6 @@ mod tests {
         assert_eq!(prepared.signed_in, Some(true));
         assert_eq!(prepared.blocker, None);
 
-        // 2. Default claude harness script: workspace trust (including linked worktree),
-        // headless gates, oauth token env, setup-token login refusal, unparseable JSON refused.
         let claude_home = home.join("claude-instance");
         fs::create_dir_all(&claude_home).unwrap();
         fs::write(
@@ -1295,7 +1277,6 @@ mod tests {
             serde_json::from_slice(&fs::read(claude_home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
 
-        // Setup-token profile refuses interactive login.
         let login_err = harness_login(
             "claude",
             "work",
@@ -1305,8 +1286,6 @@ mod tests {
         .unwrap_err();
         assert!(login_err.to_string().contains("setup token"));
 
-        // Unparseable .claude.json is refused and left byte-identical, without
-        // leaking secret bytes into errors.
         fs::write(claude_home.join(".claude.json"), b"SECRET_PROBE_VALUE").unwrap();
         let err = harness_prepare_home(
             "claude",
@@ -1322,7 +1301,6 @@ mod tests {
             b"SECRET_PROBE_VALUE"
         );
 
-        // Malformed credential validation must not echo secret bytes.
         use base64::Engine as _;
         let secret_b64 = base64::engine::general_purpose::STANDARD.encode(b"SECRET_PROBE_VALUE");
         for (harness_name, file_name) in [
@@ -1351,7 +1329,6 @@ mod tests {
             );
         }
 
-        // Symlinked .oauth-token must not be followed by prepareHome.
         #[cfg(unix)]
         {
             let sym_home = home.join("claude-symlink-home");
@@ -1375,7 +1352,6 @@ mod tests {
             assert!(!sym_prep.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
         }
 
-        // Batch signedIn warms multiple distinct homes in ONE Bun invocation.
         let batch_homes: Vec<PathBuf> = (0..3)
             .map(|i| {
                 let dir = home.join(format!("batch-agy-{i}/.gemini/antigravity-cli"));
@@ -1405,9 +1381,7 @@ mod tests {
         }
         assert_eq!(harness_invocations_count(), before_batch + 1);
 
-        // Agy, Codex, Grok, Muse, and OpenCode are all wired through providers/<name>.ts.
-        // An account-less describe (e.g. bundle validation) must not poison a subsequent
-        // named-account describe with profile_home: None.
+        // an account-less describe must not poison a later named-account describe with profile_home: None.
         for name in ["agy", "codex", "grok", "muse", "opencode"] {
             assert!(
                 has_account_harness(name),
@@ -1448,7 +1422,6 @@ mod tests {
             );
         }
 
-        // a rule file in the user's tree replaces the shipped default.
         #[derive(serde::Deserialize)]
         struct MailVerdict {
             action: String,

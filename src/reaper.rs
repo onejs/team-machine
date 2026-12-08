@@ -1,28 +1,9 @@
-//! one mechanism for reaping detached, fire-and-forget child processes.
-//!
-//! several long-lived helpers are spawned with `setsid()` so they survive the
-//! caller's terminal/session teardown: daemon-launched `tm _session` workers,
-//! the always-on coordinator, the cloudflare tunnel supervisor, and artifact
-//! final-sync. `setsid()` gives the
-//! child a fresh session but does not move it — the spawner stays its
-//! parent. so when such a child exits, the kernel keeps it as a `<defunct>`
-//! zombie until someone calls `wait()` on it. inside a process that never
-//! exits (`tm serve`) those zombies accumulate indefinitely; on the
-//! owner's Mac mini weeks of them exhausted the process table until `fork()`
-//! returned EAGAIN machine-wide (no new terminals, ssh dead) and only killing
-//! the daemon recovered it.
-//!
-//! hand every detached child to [`reap_detached`] immediately after spawn. it
-//! parks one background thread on `wait()` so the kernel releases the zombie
-//! the instant the child exits — whether that's milliseconds later (final-sync)
-//! or days later (a supervisor). this is the single reaping path for
-//! fire-and-forget children.
+//! reaps detached, fire-and-forget children. `setsid()` helpers (daemon `tm _session` workers, coordinator, tunnel supervisor, artifact final-sync) stay children of the spawner, so in a process that never exits (`tm serve`) each exited child lingers as a zombie until someone calls `wait()`. unreaped zombies once exhausted the process table until `fork()` failed machine-wide.
+//! hand every detached child to [`reap_detached`] right after spawn: one background thread waits on it.
 
 use std::process::Child;
 use std::thread::{self, JoinHandle};
 
-/// reap a detached child in the background. returns the join handle for the few
-/// callers that want to observe teardown; most spawn-and-forget and drop it.
 pub fn reap_detached(child: Child) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut child = child;
@@ -38,7 +19,6 @@ pub(crate) fn reap_inherited_children() -> anyhow::Result<()> {
         .filter(|child| child.ppid == daemon_pid)
     {
         let pid = child.pid as libc::pid_t;
-        // confirm custody before the daemon starts creating new children.
         if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } != 0 {
             continue;
         }
@@ -64,18 +44,12 @@ mod tests {
 
     #[test]
     fn detached_reaping_collects_exited_children() {
-        // spawn a short-lived child through the reaper and prove no zombie is left
-        // behind: after the child exits, waiting on its pid must fail with ECHILD
-        // (the reaper already reaped it) rather than report a zombie we could still
-        // collect ourselves.
         {
             let child = Command::new("true").spawn().expect("spawn `true`");
             let pid = child.id() as i32;
             let handle = reap_detached(child);
             handle.join().expect("reaper thread joined");
 
-            // the reaper owns the only wait rights; a second waitpid must see the
-            // pid already gone (ECHILD), i.e. no lingering zombie in our table.
             let mut status = 0;
             let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             assert_eq!(rc, -1, "child should already be reaped, not still waitable");
@@ -83,8 +57,6 @@ mod tests {
             assert_eq!(errno, Some(libc::ECHILD), "expected ECHILD after reaping");
         }
 
-        // a detached child stays live until released, then the background waiter
-        // collects it within the budget and leaves no waitable zombie.
         (|| {
             use std::io::{BufRead, BufReader, Write};
             use std::os::unix::process::CommandExt;
@@ -126,7 +98,6 @@ mod tests {
                 .expect("detached child collected within budget")
                 .expect("reaper thread joined");
 
-            // exit may briefly precede wait; completion is the collection boundary.
             let mut status = 0;
             let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             assert_eq!(rc, -1, "detached child should already be reaped");

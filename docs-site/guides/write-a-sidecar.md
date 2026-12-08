@@ -1,6 +1,6 @@
 ---
 title: Write a sidecar
-description: Run a TypeScript script alongside every session to title, summarize or watch it
+description: Run a TypeScript script alongside every session to title, summarise or watch it.
 order: 55
 ---
 

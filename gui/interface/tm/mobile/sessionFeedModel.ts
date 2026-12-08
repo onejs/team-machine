@@ -529,13 +529,17 @@ function userMessageRow(item: ActivityItem, text: string): UserRow {
   return row
 }
 
+const INBOX_ANSWER_RE = /^The user answered your question "([\s\S]*?)" \((i-[\w-]+)\): /
+const LEGACY_INBOX_ANSWER_RE = /^inbox answer (i-[\w-]+) (?=\()/
+
 function inboxAnswer(id: string, text: string): { text: string; question?: string } | undefined {
-  const prefix = /^inbox answer (i-[\w-]+) (?=\()/.exec(text)
-  if (
-    !prefix ||
-    (id !== `inbox-answer:${prefix[1]}` && !/^i-\d+(?:-\d+){0,2}$/.test(prefix[1]))
-  ) return undefined
-  const content = text.slice(prefix[0].length)
+  const current = INBOX_ANSWER_RE.exec(text)
+  const itemId = current?.[2] ?? LEGACY_INBOX_ANSWER_RE.exec(text)?.[1]
+  if (!itemId || (id !== `inbox-answer:${itemId}` && !/^i-\d+(?:-\d+){0,2}$/.test(itemId))) {
+    return undefined
+  }
+  if (current) return { text: text.slice(current[0].length), question: current[1] }
+  const content = text.slice(`inbox answer ${itemId} `.length)
   let depth = 0
   for (let index = 0; index < content.length; index++) {
     if (content[index] === '(') depth++
@@ -2280,28 +2284,15 @@ export function nextFeedEntry({
     (liveSlotTsMs ?? 0) > entry.after || pendingRows.some((row) => row.tsMs > entry.after)
   )))) {
     // a batch carrying any row written before the open is the catch-up landing,
-    // even when a row written since rides in with it. a reply streaming or a
-    // send made since the open is live at once.
-    const live = entry.live || (liveSlotTsMs ?? 0) > entry.after ||
-      pendingRows.some((row) => row.tsMs > entry.after) ||
-      (newest > entry.newest && !timelineRows.some((row) => row.tsMs > entry.newest && row.tsMs <= entry.after))
+    // even when a live stream or a row written since arrived first or rides in with it.
+    const hasCatchup = newest > entry.newest &&
+      timelineRows.some((row) => row.tsMs > entry.newest && row.tsMs <= entry.after)
+    const live = hasCatchup
+      ? false
+      : entry.live || (liveSlotTsMs ?? 0) > entry.after ||
+        pendingRows.some((row) => row.tsMs > entry.after) ||
+        newest > entry.newest
     return { ...entry, newest: Math.max(newest, entry.newest), live }
   }
   return entry
-}
-
-// desktop renders incoming agent messages directly as markdown rather than
-// flashing a plain-text preview before ResizeObserver measures line count.
-export function shouldShowUserMessagePreview({
-  expanded,
-  collapsible,
-  needsMeasurement,
-  desktop,
-}: {
-  expanded: boolean
-  collapsible: boolean
-  needsMeasurement: boolean
-  desktop: boolean
-}): boolean {
-  return !expanded && (collapsible || (!desktop && needsMeasurement))
 }

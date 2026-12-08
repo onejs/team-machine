@@ -1,16 +1,4 @@
-//! Fleet loop schedule and leases held by the federation coordinator.
-//!
-//! The cloud edge holds these rows while the fleet cloud is on. With the cloud
-//! off (`machines.defaults.cloud_writer: false`) no machine reaches the edge,
-//! so the coordinator daemon holds them in `state/fleet-loops/fleet-loop-leases.json`
-//! and applies the same five transitions the edge mutators apply
-//! (`gui/server/src/cloud/edge-mutators.ts`): register, claim, heartbeat,
-//! started and finish. Participants reach it through their local daemon, which
-//! forwards over the paired-machine credential, so the loop runner keeps one
-//! implementation of eligibility, probes, retries and alerts.
-//!
-//! Every transition runs under one process-wide lock, which is what makes a
-//! claim atomic: two machines asking for the same due run see one winner.
+//! coordinator-held fleet loop leases when cloud_writer is off, mirroring the edge transitions under one process lock.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,9 +10,7 @@ use serde_json::Value as Json;
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
-/// one loop row, field for field the cloud `fleet_loop` table, so the runner
-/// reads it unchanged. `definition` and `last_error` stay sealed with the
-/// network content key; the coordinator never opens them.
+// matches the cloud fleet_loop schema; definition and last_error stay sealed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FleetLoopRow {
     pub loop_id: String,
@@ -159,8 +145,6 @@ impl Transition {
     }
 }
 
-/// what the coordinator knows about the fleet when a claim arrives: whether a
-/// machine is reachable, and whether a recovery session still runs there.
 pub(crate) trait FleetLiveness {
     fn machine_online(&self, machine_id: &str) -> bool;
     fn session_live(&self, session_id: &str, machine_id: &str) -> bool;
@@ -186,14 +170,11 @@ fn load(path: &PathBuf) -> Result<Store> {
 }
 
 pub(crate) fn list() -> Result<Vec<FleetLoopRow>> {
-    // writes replace the file by rename, so a read sees one whole store and
-    // never waits behind a transition's write.
+    // writes rename atomically so reads never wait behind a transition.
     Ok(load(&store_path()?)?.loops.into_values().collect())
 }
 
-/// apply one transition for `machine_id`. `Ok(())` matches an edge mutator
-/// that returned, including a claim that found nothing to take; `Err` matches
-/// one that threw (a stale lease, an offline claimant).
+/// apply one transition; no-op claims return Ok(()), stale or offline claimants err.
 pub(crate) fn apply(
     machine_id: &str,
     transition: Transition,
@@ -217,7 +198,6 @@ pub(crate) fn apply(
     Ok(())
 }
 
-/// returns whether a row changed.
 fn apply_to(
     loops: &mut BTreeMap<String, FleetLoopRow>,
     machine_id: &str,
@@ -427,7 +407,6 @@ mod tests {
             1_000,
         )
         .unwrap();
-        // a second machine registering the same revision changes nothing.
         assert!(
             !apply_to(
                 &mut loops,
@@ -473,7 +452,6 @@ mod tests {
             3_000,
         )
         .unwrap();
-        // the lease lapses, but a live recovery session on an online machine keeps its run.
         assert!(!apply_to(&mut loops, "b", claim("tb"), &fleet, 200_000).unwrap());
 
         let mut failed = run("ta", 1);
@@ -491,7 +469,6 @@ mod tests {
         assert_eq!(row.last_task_id.as_deref(), Some("t-1"));
         assert!(row.lease_owner_machine_id.is_none());
 
-        // a claimant without a live route is refused once the run is due.
         let offline = Fleet {
             online: &["a"],
             live_sessions: &[],

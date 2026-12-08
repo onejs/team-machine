@@ -111,7 +111,7 @@ import { ClosedSessionTail } from '../ClosedSessionTail'
 import { SessionFeed } from '../SessionFeed'
 import { FocusedChatTerminal } from './FocusedChatTerminal.native'
 import { setMainSurfacePref, useMainSurfacePref } from '~/features/session/mainSurfacePref'
-import { markSessionViewed, useSessionViewCursors } from '../sessionViewCursor'
+import { markSessionViewed, readSessionViewCursors, useSessionViewCursorsHydrated } from '../sessionViewCursor'
 import { nowMs } from '~/features/tm/now'
 import { settleAttention } from '../../useNeedsAttention'
 import { useBoardCards } from '../useBoardCards'
@@ -1203,27 +1203,25 @@ const NextChat = memo(function NextChat({
   })
   // the split composer's corner controls and more menu.
   const cornerControls = useMemo(
-    () => (
+    () => canOpenTerminal ? (
       <div {...cornerControlsRow}>
-        {canOpenTerminal ? (
-          <div
-            {...(terminalShown ? composerCornerButtonOn : composerCornerButton)}
-            data-testid="next-chat-terminal"
-            onClick={openTerminal}
-            role="button"
-            aria-label={terminalShown ? 'Show chat' : 'Show terminal'}
-            style={retro ? {
-              width: RETRO_CONTROL_SIZE,
-              height: RETRO_CONTROL_SIZE,
-              backgroundColor: terminalShown ? '#344658' : 'transparent',
-              borderRadius: 4,
-            } : undefined}
-          >
-            <Terminal size={18} color={retro ? RETRO_BAR_TEXT : terminalShown ? 'color1' : 'color12'} />
-          </div>
-        ) : null}
+        <div
+          {...(terminalShown ? composerCornerButtonOn : composerCornerButton)}
+          data-testid="next-chat-terminal"
+          onClick={openTerminal}
+          role="button"
+          aria-label={terminalShown ? 'Show chat' : 'Show terminal'}
+          style={retro ? {
+            width: RETRO_CONTROL_SIZE,
+            height: RETRO_CONTROL_SIZE,
+            backgroundColor: terminalShown ? '#344658' : 'transparent',
+            borderRadius: 4,
+          } : undefined}
+        >
+          <Terminal size={18} color={retro ? RETRO_BAR_TEXT : terminalShown ? 'color1' : 'color12'} />
+        </div>
       </div>
-    ),
+    ) : null,
     [canOpenTerminal, openTerminal, retro, terminalShown],
   )
   const moreMenu = useMemo(
@@ -1663,7 +1661,13 @@ export function useNextBoardCards(active = true): OverviewCard[] {
   const overviewRows = useTeamMachineBoardRowData()
   const tasks = useTaskAssignments()
   const sortMode = useOverviewSort()
-  const viewCursors = useSessionViewCursors()
+  const cursorsHydrated = useSessionViewCursorsHydrated()
+  const viewedAtBySession = useMemo(
+    () => readSessionViewCursors(),
+    // per-row unread state subscribes in OverviewGrid's BoardRow so markSessionViewed never rebuilds the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cursorsHydrated, sessions.liveRows],
+  )
   const presentations = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
   const built = useMemo(
     () =>
@@ -1675,7 +1679,7 @@ export function useNextBoardCards(active = true): OverviewCard[] {
         overviewRows.machineRows,
         sortMode,
         tasks.rows,
-        viewCursors.cursors,
+        viewedAtBySession,
         'live',
         presentations,
       )
@@ -1689,7 +1693,7 @@ export function useNextBoardCards(active = true): OverviewCard[] {
       sessions.liveRows,
       sortMode,
       tasks.rows,
-      viewCursors.cursors,
+      viewedAtBySession,
     ],
   )
   return useBoardCards(built)

@@ -125,7 +125,7 @@ const appSkipped = [
 
 const frameworkSkipped = [
   /^(docs|plans|specs|promo|demos|examples|templates|workers|artifacts|conformance-corpus|skills|app-sootsim|integrations|actions|test|tests|\.github|\.agents|\.team-machine|\.vscode|\.xcodebuildmcp)\//,
-  /^(app\/api|src\/server|scripts\/ops)\//,
+  /^(app\/api|src\/server|scripts\/(?:ops|check|debug|bench|ci|testing))\//,
   // workspace packages nothing in the iOS build names or imports.
   /^packages\/(better-auth-d1|contrast-box-adapter|contrast-runner|contrastbot|icreds|peach-library-conformance|peachsim-mobile|rn-conformance|rn-library-conformance|shell|tool-runtime)\//,
   /^packages\/[^/]+\/(docs|plans|test)\//,

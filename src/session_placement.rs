@@ -40,8 +40,7 @@ enum References {
     Ordered(Vec<String>),
 }
 
-/// The live session a reference (id, slug or agent name) names anywhere in
-/// the fleet, as its session view.
+/// The live session a reference (id, slug or agent name) names anywhere in the fleet.
 pub(crate) fn live_session(client: &DaemonClient, reference: &str) -> Result<Option<Value>> {
     Ok(client
         .get_json_if_found::<Value>(&session_path(reference, ""))?

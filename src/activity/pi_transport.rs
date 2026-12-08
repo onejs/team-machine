@@ -1,28 +1,21 @@
-//! pi policy guard (roles.md §4) — the pi half of the unified hook engine.
-//!
-//! assistant message completion supplies usage; tool calls share the policy hook.
+//! pi policy guard (roles.md §4), the pi half of the unified hook engine.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// The dropped guard extension, cleaned up when the session ends.
 pub struct PiGuard {
     extension_path: PathBuf,
-    /// Directories we created (and should remove if still empty on exit), so
-    /// Team Machine leaves no trace in a repo that had no `.pi/` before.
+    /// leaves no `.pi/` in a repo that had none.
     created_dirs: Vec<PathBuf>,
 }
 
 impl PiGuard {
-    /// Install the guard extension under `<cwd>/.pi/extensions/`. `cwd` must
-    /// be pi's working directory (where it auto-discovers project-local
-    /// extensions).
+    /// `cwd` must be pi's working directory, where it discovers project-local extensions.
     pub fn install(cwd: &Path) -> Result<Self> {
         let pi_dir = cwd.join(".pi");
         let ext_dir = pi_dir.join("extensions");
 
-        // track which dirs we create so cleanup can remove only those.
         let mut created_dirs = Vec::new();
         if !pi_dir.exists() {
             created_dirs.push(pi_dir.clone());
@@ -44,16 +37,13 @@ impl PiGuard {
 
     pub fn shutdown(self) {
         let _ = std::fs::remove_file(&self.extension_path);
-        // remove dirs we created, deepest first; remove_dir only succeeds on
-        // an empty dir, so a `.pi/` holding the user's own files is left be.
+        // deepest first; remove_dir only succeeds on an empty dir, so a `.pi/` with the user's files stays.
         for dir in self.created_dirs.iter().rev() {
             let _ = std::fs::remove_dir(dir);
         }
     }
 }
 
-/// The guard extension source, with the Team Machine binary path baked in (the
-/// same binary that launched this session shells back out for the verdict).
 fn guard_source() -> Result<String> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::paths::BINARY_NAME));
     let exe_json = serde_json::to_string(&exe.to_string_lossy())
@@ -111,7 +101,6 @@ mod tests {
             let guard = PiGuard::install(dir.path()).expect("install");
             let ext = dir.path().join(".pi/extensions/team-machine-guard.js");
             assert!(ext.is_file(), "guard extension not written");
-            // the generated extension must be valid JS.
             if let Ok(out) = std::process::Command::new("node")
                 .arg("--check")
                 .arg(&ext)
@@ -126,18 +115,15 @@ mod tests {
 
             guard.shutdown();
             assert!(!ext.exists(), "guard not removed on shutdown");
-            // the .pi tree we created is gone (it had nothing else).
             assert!(!dir.path().join(".pi").exists(), ".pi not cleaned up");
         }
 
         {
             let dir = tempfile::tempdir().unwrap();
-            // user already has a .pi with their own content.
             std::fs::create_dir_all(dir.path().join(".pi/extensions")).unwrap();
             std::fs::write(dir.path().join(".pi/settings.json"), "{}").unwrap();
             let guard = PiGuard::install(dir.path()).expect("install");
             guard.shutdown();
-            // our guard is gone, but the user's .pi survives.
             assert!(
                 !dir.path()
                     .join(".pi/extensions/team-machine-guard.js")

@@ -33,10 +33,7 @@ struct TranscriptWriter {
     max_bytes: u64,
 }
 
-/// A logical PTY byte slice. Logical offsets never reset when physical files
-/// rotate. `truncated` is loud evidence that the caller requested bytes older
-/// than `retained_start`; callers must reset or mark the boundary rather than
-/// presenting `bytes` as complete history.
+/// logical offsets never reset when physical files rotate. `truncated` means the caller asked for bytes older than `retained_start`: reset or mark the boundary, never present `bytes` as complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalRange {
     pub retained_start: u64,
@@ -47,15 +44,9 @@ pub struct LogicalRange {
     pub truncated: bool,
 }
 
-// tail and follow readers page the retained transcript in these chunks.
-// bounded reads avoid rescanning a growing transcript for every output chunk.
 pub(crate) const COMMAND_OUTPUT_MAX_BYTES: u64 = 64 * 1024;
 
-// one waited-command page. the exec waiter polls these back to back, so the
-// page size is its drain speed: 64kb pages move ~1mb/s over federation while
-// a pty producer runs several mb/s, and the 64mb rotation window then laps
-// the waiter within seconds on bulk output. megabyte pages drain an order of
-// magnitude faster with the same bounded per-read memory.
+// one waited-command page. the exec waiter drains by polling these, and 64kb pages (~1mb/s over federation) lose to a pty producing several mb/s: the 64mb rotation window laps the waiter. megabyte pages drain faster at the same per-read memory.
 pub(crate) const COMMAND_DRAIN_PAGE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -70,20 +61,13 @@ pub(crate) struct CommandOutput {
     pub retained_start_offset: u64,
     pub history_truncated: bool,
     pub text: String,
-    /// The same page as lossless bytes. `text` is a lossy UTF-8 lens; pages
-    /// with malformed bytes must print from here instead of re-encoding the
-    /// replacement characters. Defaulted so old daemons (which omit it)
-    /// still deserialize; consumers fall back to `text` when it is empty.
+    /// lossless bytes: `text` is a lossy UTF-8 lens, so pages with malformed bytes print from here. defaulted for old daemons; consumers fall back to `text` when empty.
     #[serde(default)]
     pub bytes_b64: String,
-    /// The session captured its pty output verbatim (no ONLCR translation),
-    /// so these bytes print as-is instead of undoing newline translation.
-    /// Absent (false) on old daemons, whose captures are always cooked.
+    /// verbatim pty output (no ONLCR translation): print as-is. absent (false) on old daemons, whose captures are cooked.
     #[serde(default)]
     pub pty_raw_output: bool,
-    /// a spawn-delivery worker has yet to record the startup outcome; an
-    /// exit seen now can still gain the reason and code of an undelivered
-    /// prompt, so readers wait for it. old daemons omit it.
+    /// a spawn-delivery worker has yet to record the startup outcome, so an exit seen now can still gain the reason and code of an undelivered prompt. old daemons omit it.
     #[serde(default)]
     pub delivery_pending: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -157,9 +141,7 @@ pub(crate) fn command_output_since(
     if split {
         fs::metadata(&output_path).context("command stdout capture missing")?;
     }
-    // a poll must not probe the control socket. a busy socket answers live
-    // after the probe timeout, which is the same answer as the record state,
-    // and the probe used to occupy a federated read slot while it waited.
+    // a poll must not probe the control socket: a busy one answers after the probe timeout, the same answer as the record state, while holding a federated read slot.
     let live = !matches!(record.state, crate::state::State::Exited);
     let layout = layout(&output_path)?;
     let (retained_start, head) = layout.bounds();
@@ -169,8 +151,6 @@ pub(crate) fn command_output_since(
         since,
         start.saturating_add(COMMAND_DRAIN_PAGE_BYTES),
     )?;
-    // keep an incomplete codepoint for the next read, including page boundaries
-    // after exit. malformed bytes at the final head retain the usual text lens.
     let length = if !split && (range.end < head || record.state != crate::state::State::Exited) {
         complete_utf8_prefix(&range.bytes)
     } else {
@@ -231,14 +211,10 @@ impl Transcript {
                 max_bytes,
             })),
         };
-        // An old unbounded file is capped on adoption, before its next chunk.
         transcript.rotate_if_needed();
         Ok(transcript)
     }
 
-    /// Append one PTY chunk and return the logical head after any rotation.
-    /// The wrapper terminal records this alongside the state produced from the
-    /// same chunk, giving reattaching clients an exact state-to-log seam.
     pub fn write(&self, bytes: &[u8]) -> Option<u64> {
         let mut writer = self.writer.lock().expect("transcript poisoned");
         if let Err(err) = writer.file.write_all(bytes) {
@@ -349,10 +325,7 @@ fn recover_manifest(path: &Path) -> Result<RotationManifest> {
     let current_len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
     if current_len == 0 {
         if let Some(pending) = manifest.pending {
-            // The current file was already replaced, so the segment is the
-            // committed retained generation even if a crash interrupted the
-            // final manifest rename. Trust its actual length and keep logical
-            // offsets monotonic; never reinterpret it as byte zero.
+            // the current file was already replaced, so the segment is the committed generation even if a crash interrupted the final manifest rename: trust its length and keep logical offsets monotonic.
             manifest.current_start = pending.current_start;
             manifest.retained_start = pending.current_start.saturating_sub(segment_len);
         }
@@ -361,10 +334,7 @@ fn recover_manifest(path: &Path) -> Result<RotationManifest> {
             .current_start
             .saturating_sub(manifest.retained_start);
         if segment_len != expected_old_len {
-            // The segment rename won but the current-file replacement did not.
-            // The still-open current file remains authoritative. Discard the
-            // mismatched segment and loudly advance the retained boundary to
-            // the start of that file instead of serving ambiguous history.
+            // the segment rename won but the current-file replacement did not: the open current file stays authoritative; discard the mismatched segment and advance the retained boundary instead of serving ambiguous history.
             let segment_path = suffixed(path, ".1");
             let _ = fs::remove_file(&segment_path);
             tracing::warn!(
@@ -391,7 +361,6 @@ pub fn logical_bounds(path: &Path) -> Result<(u64, u64)> {
     Ok(layout(path)?.bounds())
 }
 
-/// the first logical offset still on disk, stamped by its manifest and segment.
 pub(crate) fn retained_start(path: &Path) -> Result<u64> {
     static MEMO: crate::session::StampedMemo<[Option<crate::session::FileVersion>; 2], u64> =
         crate::session::StampedMemo::new();
@@ -402,10 +371,7 @@ pub(crate) fn retained_start(path: &Path) -> Result<u64> {
     MEMO.get_or_read(path, stamp, || Ok(logical_bounds(path)?.0))
 }
 
-/// move a bounded terminal replay off a partial leading record. an ESC byte
-/// starts a fresh VT sequence from the parser's ground state; a newline starts
-/// the next text record. if neither exists, plain text only needs its leading
-/// UTF-8 continuation bytes removed.
+/// moves a bounded terminal replay off a partial leading record: an ESC starts a fresh VT sequence, a newline the next text record; otherwise strip leading UTF-8 continuation bytes.
 pub(crate) fn align_terminal_replay_start(bytes: &[u8], raw_start: u64, log_start: u64) -> u64 {
     if raw_start <= log_start {
         return raw_start;
@@ -439,7 +405,6 @@ pub(crate) struct TailProvenance {
     pub byte_limited: bool,
 }
 
-// skip only continuation bytes cut by this suffix's byte boundary.
 pub(crate) fn read_suffix(path: &Path, budget: u64) -> Result<LogicalRange> {
     let layout = layout(path)?;
     let (retained, head) = layout.bounds();
@@ -457,7 +422,6 @@ pub(crate) fn read_suffix(path: &Path, budget: u64) -> Result<LogicalRange> {
     Ok(range)
 }
 
-// an unfinished utf-8 suffix is at most three bytes, even after malformed input.
 pub(crate) fn complete_utf8_prefix(bytes: &[u8]) -> usize {
     for start in bytes.len().saturating_sub(3)..bytes.len() {
         if let Err(error) = std::str::from_utf8(&bytes[start..])
@@ -470,9 +434,7 @@ pub(crate) fn complete_utf8_prefix(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-/// Total on-disk footprint of a logical PTY transcript (current segment,
-/// retained segment, and generation manifest). Ended-session retention uses
-/// this so rotation cannot hide half the bytes from the disk budget.
+/// current segment, retained segment and manifest, so rotation cannot hide half the bytes from the disk budget.
 pub fn storage_size(path: &Path) -> u64 {
     storage_size_with_current(path, fs::metadata(path).map_or(0, |meta| meta.len()), None)
 }
@@ -494,9 +456,7 @@ pub(crate) fn storage_size_with_current(
         .fold(current_bytes, u64::saturating_add)
 }
 
-/// Remove every stable physical file belonging to an ended logical PTY log.
-/// Live writers never call this; ownership remains with the existing ended-log
-/// reaper. Returns the reclaimed byte count.
+/// live writers never call this; the ended-log reaper owns it.
 pub fn remove_storage(path: &Path) -> Result<u64> {
     let reclaimed = storage_size(path);
     for file in storage_paths(path) {
@@ -523,12 +483,7 @@ fn storage_paths(path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// a shell's overview summary is its latest output line, never its full log.
-/// every write and every rotation moves the current file's length or mtime,
-/// so an unmoved file still has the last preview. session lists enrich every
-/// listed shell, most of them exited, and each preview read two manifests.
-/// `settled` is a log no writer holds any more; its cached preview is
-/// returned without the stat, which a census paid once per shell session.
+/// a shell's overview summary is its latest output line. every write and rotation moves the file's length or mtime, so an unmoved file still has the last preview. `settled` (no writer holds the log) returns the cached preview without the stat.
 pub(crate) fn shell_output_preview(path: &Path, settled: bool) -> Result<Option<String>> {
     type Previews = Mutex<std::collections::HashMap<PathBuf, ((u64, u128), Option<String>)>>;
     static PREVIEWS: std::sync::LazyLock<Previews> = std::sync::LazyLock::new(Default::default);
@@ -582,18 +537,11 @@ pub fn read_logical_range(
 }
 
 impl LogLayout {
-    /// `(retained_start, head)` — the same pair [`logical_bounds`] returns.
     pub fn bounds(&self) -> (u64, u64) {
         (self.retained_start, self.head)
     }
 
-    /// Read `requested_start..requested_end` against this resolution.
-    ///
-    /// The cursor is a logical offset. A rotation can replace both files
-    /// after this layout was resolved and before they are opened; same-length
-    /// replacements would otherwise be read at the old physical offsets.
-    /// When the opened files are no longer this generation, the read maps the
-    /// same logical cursor onto the generation now on disk.
+    /// the cursor is a logical offset: a rotation after the layout was resolved can replace both files, so same-length replacements would be read at old physical offsets. if the opened files are not this generation, the same logical cursor maps onto the one now on disk.
     pub fn read_range(
         &self,
         path: &Path,
@@ -615,9 +563,7 @@ impl LogLayout {
         bail!("{PTY_ROTATION_RETRY_MESSAGE}")
     }
 
-    /// Read from files opened for this generation. `None` means a rotation
-    /// moved the logical offsets between resolution and the open, so the
-    /// caller re-resolves the cursor instead of returning those bytes.
+    /// `None` means a rotation moved the logical offsets between resolution and open: re-resolve instead of returning those bytes.
     fn read_if_generation_holds(
         &self,
         path: &Path,
@@ -680,22 +626,11 @@ impl LogLayout {
     }
 }
 
-/// Resolve the log's layout once so a caller can both size and read it.
 pub fn layout(path: &Path) -> Result<LogLayout> {
     stable_layout(path)
 }
 
-/// A resolved PTY log layout, reusable for both bounds and a range read.
-///
-/// Resolving one costs two manifest reads (each an open/read/parse of
-/// `*.rotation.json`), two stats, and the rotation-generation check in
-/// [`stable_layout`]. Callers that need the bounds *and* then read a range — the
-/// pty tailer on every iteration that saw growth, the Codex model probe on every
-/// unresolved session — used to resolve the layout twice, so one poll paid that
-/// whole sequence twice for the same answer. Resolving once also drops a tear
-/// that had nothing to do with intent: the bounds and the bytes now come from a
-/// single generation instead of two, which is what the rotation bookkeeping here
-/// assumes anyway.
+/// a resolved log layout, reusable for bounds and a range read: resolving costs two manifest reads, two stats and the [`stable_layout`] check, and bounds and bytes now come from one generation.
 #[derive(Debug, Clone)]
 pub struct LogLayout {
     retained_start: u64,
@@ -704,30 +639,21 @@ pub struct LogLayout {
     segment_path: PathBuf,
 }
 
-/// the logical read a rotation interrupted: the writer copies up to half the
-/// pty cap between its manifest writes, so the same read retries once the
-/// manifest settles. matched by the coordinator (`peer_data_request`) and the
-/// waiter (`is_retryable_transcript_read_error`); keep the text stable.
+/// the logical read a rotation interrupted: the writer copies up to half the pty cap between manifest writes, so retry once it settles. matched by `peer_data_request` and `is_retryable_transcript_read_error`; keep the text stable.
 pub(crate) const PTY_ROTATION_RETRY_MESSAGE: &str =
     "PTY rotation is in progress; retry the logical range read";
 
-/// how long a logical read waits out a rotation in progress: the copy between
-/// the writer's manifest writes takes tens of milliseconds under load, far
-/// past the old ~10ms window, so large-output reads failed mid-rotation.
+/// how long a read waits out a rotation: the copy between manifest writes takes tens of milliseconds under load.
 const STABLE_LAYOUT_ATTEMPTS: u32 = 100;
 const STABLE_LAYOUT_RETRY_WAIT: Duration = Duration::from_millis(5);
-/// how many times a read re-resolves its logical cursor when a rotation
-/// lands between the layout and the open. each pass waits out an in-progress
-/// rotation through [`stable_layout`].
+/// how many times a read re-resolves its cursor when a rotation lands between layout and open.
 const READ_GENERATION_ATTEMPTS: u32 = 3;
 
 fn stable_layout(path: &Path) -> Result<LogLayout> {
     stable_layout_waiting(path, || std::thread::sleep(STABLE_LAYOUT_RETRY_WAIT))
 }
 
-/// `wait` runs between attempts; tests settle the manifest from it so the
-/// rotation ends exactly when the reader has seen it, not on a timer a loaded
-/// runner can starve.
+/// `wait` runs between attempts; tests settle the manifest from it so the rotation ends when the reader has seen it, not on a timer a loaded runner can starve.
 fn stable_layout_waiting(path: &Path, mut wait: impl FnMut()) -> Result<LogLayout> {
     for _ in 0..STABLE_LAYOUT_ATTEMPTS {
         let before = read_manifest(path)?.unwrap_or_default();
@@ -868,11 +794,7 @@ mod tests {
             assert_eq!(complete_utf8_prefix(b"\xffa"), 2);
         }
 
-        // a rotation that lands between layout resolution and the physical open
-        // used to assign the replacement files' bytes to the old offsets: four
-        // bytes dropped, four repeated, and the next cursor read repeated them
-        // again. the cursor is a logical offset, so the read maps it onto the
-        // generation now on disk.
+        // a rotation between layout resolution and the physical open must not assign the replacement files' bytes to the old offsets: the cursor is logical, so the read maps it onto the generation on disk.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("session.pty.log");
@@ -933,7 +855,6 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("session.pty.log");
             std::fs::write(&path, b"abcdefgh").unwrap();
-            // rotation in progress: an odd generation.
             write_manifest(
                 &path,
                 &RotationManifest {
@@ -947,8 +868,6 @@ mod tests {
                 },
             )
             .unwrap();
-            // the writer settles the manifest on the reader's first wait, so the
-            // read must have seen the rotation in progress and waited it out.
             let mut waits = 0;
             let layout = stable_layout_waiting(&path, || {
                 waits += 1;

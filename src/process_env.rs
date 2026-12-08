@@ -40,15 +40,11 @@ pub(crate) fn open_editor(path: &Path) -> anyhow::Result<()> {
 
 pub const PROCESS_LIFETIME_ENV: &str = "TM_PROCESS_LIFETIME";
 pub const PROCESS_LIFETIME_INDEPENDENT: &str = "independent";
-/// asks only the process it is passed to for a session of its own. the
-/// entrypoint consumes it so that descendants, which still inherit the
-/// lifetime marker, stay in their parent's session and process group.
+/// asks only the process it is passed to for a session of its own; the entrypoint consumes it so descendants, which still inherit the lifetime marker, stay in their parent's session and process group.
 pub const PROCESS_DETACH_ENV: &str = "TM_PROCESS_DETACH";
 pub const PROCESS_MACHINE_ENV: &str = "TM_MACHINE_ID";
 
-/// Claude process identity belongs to the Claude process that created it. A
-/// Team Machine session is a new process tree, so carrying these values into
-/// its PTY makes a later Claude launch look nested and disables transcripts.
+/// Claude process identity belongs to the process that created it: carrying these into a new session's PTY makes a later Claude launch look nested and disables transcripts.
 pub(crate) const CLAUDE_PARENT_IDENTITY_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -68,21 +64,12 @@ pub(crate) fn scrub_claude_parent_identity(command: &mut portable_pty::CommandBu
     }
 }
 
-/// roster hiding belongs to the wrapper's own record (a `tm exec` shell, a
-/// deploy canary), never to the command it wraps: an ordinary `tm run` inside
-/// that shell must stay visible. call after every child env overlay so none
-/// can restore the inherited flag; the wrapper keeps its own.
+/// roster hiding belongs to the wrapper's own record, never to the command it wraps. call after every child env overlay so none can restore the inherited flag.
 pub(crate) fn scrub_wrapper_roster_hidden(command: &mut portable_pty::CommandBuilder) {
     command.env_remove(crate::session::ROSTER_HIDDEN_ENV);
 }
 
-/// mise's per-cwd shim directory. A non-interactive child (a `tm wait`
-/// watcher, a raw-command session, an agent's tool shell) never runs the
-/// interactive `mise activate` hook, so without these shims first on PATH a
-/// repo's pinned toolchain (node, bun) resolves to whatever else is on PATH.
-/// Agents get the shims too, with their own binary resolved beforehand (see
-/// `resolve_harness_argv0`): `codex` has a shim as well, and a bare argv[0]
-/// would start running it instead of the provider binary.
+/// mise's per-cwd shim directory. non-interactive children never run the `mise activate` hook, so without these shims first on PATH a repo's pinned toolchain (node, bun) resolves to something else. agents get them too, with their own binary resolved beforehand (see `resolve_harness_argv0`), since `codex` also has a shim.
 pub(crate) fn mise_shims_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -104,11 +91,8 @@ pub(crate) fn prepend_mise_shims(base: Option<std::ffi::OsString>) -> Option<std
         .or(base)
 }
 
-/// mise reads this child-only list without changing its global trust store.
 pub(crate) const MISE_TRUSTED_CONFIG_PATHS_ENV: &str = "MISE_TRUSTED_CONFIG_PATHS";
 
-/// the child's mise trust list: the ambient list plus `dir`, so a
-/// worktree outside the trusted config paths still runs its shims.
 pub(crate) fn mise_trusted_config_paths(dir: &Path) -> std::ffi::OsString {
     let mut paths: Vec<PathBuf> = std::env::var_os(MISE_TRUSTED_CONFIG_PATHS_ENV)
         .map(|value| std::env::split_paths(&value).collect())
@@ -120,7 +104,6 @@ pub(crate) fn mise_trusted_config_paths(dir: &Path) -> std::ffi::OsString {
     std::env::join_paths(paths).unwrap_or_else(|_| dir.as_os_str().to_owned())
 }
 
-/// session tools and the harness app-server inherit the same toolchain trust.
 pub(crate) fn session_tool_env(
     cwd: &Path,
     base_path: Option<&OsStr>,
@@ -136,13 +119,7 @@ pub(crate) fn session_tool_env(
     ])
 }
 
-/// Resolve a bare agent-harness argv[0] against the base PATH, before the
-/// shims go first for its children, skipping the shims dir itself: a base that
-/// already carries it (a respawn from a session shell) would otherwise name the
-/// `claude` shim, which fails under a cwd whose pinned node lacks the npm
-/// install. What comes back is the binary the old PATH named; anything already pathed (contains `/`), or unresolvable on the
-/// base (a mise-only install), comes back unchanged, so the later exec still
-/// falls back to PATH lookup instead of failing here.
+/// resolve a bare agent-harness argv[0] against the base PATH before the shims go first, skipping the shims dir itself: a base that already carries it would name the `claude` shim, which fails under a cwd whose pinned node lacks the npm install. a pathed or unresolvable argv[0] comes back unchanged, so exec still falls back to PATH lookup.
 pub(crate) fn resolve_harness_argv0(
     argv0: &OsStr,
     base_path: Option<&OsStr>,
@@ -159,11 +136,7 @@ pub(crate) fn resolve_harness_argv0(
         .unwrap_or_else(|| argv0.to_owned())
 }
 
-/// First executable `name` on `path`, skipping `skip` (the mise shims dir when
-/// resolving the harness binary itself out of an already-shimmed PATH).
-/// Relative entries join against `child_cwd` (the directory the child will
-/// run in), never the wrapper's cwd, and come back absolute; absolute entries
-/// behave exactly as before. No global chdir.
+/// first executable `name` on `path`, skipping `skip`. relative entries join against `child_cwd`, never the wrapper's cwd, and come back absolute.
 pub(crate) fn find_on_path(
     name: &OsStr,
     path: &OsStr,
@@ -184,26 +157,9 @@ pub(crate) fn find_on_path(
         .find(|candidate| is_executable_file(candidate))
 }
 
-/// How long the wait supervisor waits for one `node -p process.execPath`
-/// probe before keeping the shim-only PATH it always built.
 const DIRECT_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Insert the directory of the real `node` for `cwd` ahead of `shims_dir`
-/// in `paths`, when the shims change what `node` resolves to.
-///
-/// A `tm wait` watcher inherits this PATH, and so does every child it spawns.
-/// mise's `node` shim resolves the cwd's pinned toolchain on every exec, but
-/// any child that swaps HOME makes affected mise
-/// versions re-exec the shim instead of the runtime, hanging the job.
-/// Resolving node once here, under the real HOME, names the runtime directory
-/// directly, so the watcher and its children never touch the shim.
-///
-/// Only `node` (and the siblings installed beside it) moves: when the shims
-/// change nothing about `node` — unresolvable, or the same file as without
-/// them — the paths come back unchanged, and every other tool keeps resolving
-/// through the shims per cwd. Any probe failure (timeout, bad output, missing
-/// runtime) also keeps the previous PATH: no fallback chain, just the old
-/// behavior.
+/// insert the directory of the real `node` for `cwd` ahead of `shims_dir`, when the shims change what `node` resolves to. a `tm wait` watcher and its children inherit this PATH; mise's `node` shim re-execs itself instead of the runtime when a child swaps HOME, hanging the job, so node is resolved once here under the real HOME. only `node` and its siblings move; if the shims change nothing, or any probe fails, the paths come back unchanged.
 pub(crate) fn watcher_paths_with_direct_node(
     cwd: &Path,
     shims_dir: &Path,
@@ -237,9 +193,6 @@ fn watcher_paths_with_direct_node_timeout(
     paths
 }
 
-/// Run `node -p process.execPath` under `path` in `cwd`: through the mise
-/// shim when it names node, the shim resolves the pinned runtime once under
-/// the current (real) HOME and node prints its own executable.
 fn probe_node_exec_path(cwd: &Path, path: &OsStr, timeout: Duration) -> Option<PathBuf> {
     let mut child = std::process::Command::new("node")
         .arg("-p")
@@ -280,18 +233,10 @@ fn probe_node_exec_path(cwd: &Path, path: &OsStr, timeout: Duration) -> Option<P
     (candidate.is_absolute() && candidate.is_file()).then_some(candidate)
 }
 
-/// the answer is one path line, so anything past this is a misbehaving shim,
-/// not a runtime.
 #[cfg(unix)]
 const DIRECT_NODE_PROBE_OUTPUT_CAP: usize = 64 * 1024;
 
-/// read the probe's stdout up to EOF, but never past `deadline`: the shim may
-/// exit while a descendant it spawned keeps the pipe open (review r86214), in
-/// which case EOF never arrives and a blocking collect would outlive the
-/// probe's whole budget. expiry, errors, and over-cap output all read as probe
-/// failure, like every other misbehaving probe. no reader thread (nothing to
-/// leak past the deadline) and no descendant signal: the holder is not ours
-/// to kill, we just stop listening.
+/// read the probe's stdout up to EOF but never past `deadline`: the shim may exit while a descendant keeps the pipe open, so a blocking collect would outlive the probe's budget. expiry, errors and over-cap output read as probe failure. no reader thread, and no signal to the holder, which is not ours to kill.
 #[cfg(unix)]
 fn collect_probe_stdout(child: &mut std::process::Child, deadline: Instant) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -326,8 +271,6 @@ fn collect_probe_stdout(child: &mut std::process::Child, deadline: Instant) -> O
     }
 }
 
-/// wait until `fd` is readable or `deadline` passes. true only when a read
-/// may now succeed; a timeout, hangup, or error reads as failure.
 #[cfg(unix)]
 fn poll_pipe_readable(fd: std::os::unix::io::RawFd, deadline: Instant) -> bool {
     loop {
@@ -355,9 +298,6 @@ fn poll_pipe_readable(fd: std::os::unix::io::RawFd, deadline: Instant) -> bool {
     }
 }
 
-/// non-unix targets have no poll above, so keep the previous blocking
-/// collect. the daemon runs on macOS and Linux, where collection is
-/// deadline-bounded.
 #[cfg(not(unix))]
 fn collect_probe_stdout(child: &mut std::process::Child, _deadline: Instant) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -367,8 +307,6 @@ fn collect_probe_stdout(child: &mut std::process::Child, _deadline: Instant) -> 
     Some(collected)
 }
 
-/// Whether `node` resolves to `resolved` without the shims: then inserting
-/// the runtime directory would only reorder other tools' winners.
 fn node_without_shims_matches(paths: &[PathBuf], shims_dir: &Path, resolved: &Path) -> bool {
     let bare = paths
         .iter()
@@ -401,7 +339,6 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-/// parent pid of a live process, `None` when it cannot be read.
 pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
     crate::session::pid_parent(pid)
 }
@@ -410,9 +347,7 @@ pub fn mark_independent(command: &mut std::process::Command) {
     command.env(PROCESS_LIFETIME_ENV, PROCESS_LIFETIME_INDEPENDENT);
 }
 
-/// independent, and a session of its own made by the `tm` binary it starts.
-/// a caller that already makes the session in `pre_exec` uses
-/// `mark_independent`, since the lifetime marker also reaches its descendants.
+/// a session of its own made by the `tm` binary it starts. a caller that makes the session in `pre_exec` uses `mark_independent`, since the lifetime marker also reaches descendants.
 pub fn mark_detached(command: &mut std::process::Command) {
     mark_independent(command);
     command.env(PROCESS_DETACH_ENV, "1");
@@ -477,11 +412,7 @@ pub(crate) fn isolate_descriptors(command: &mut std::process::Command) -> anyhow
     Ok(())
 }
 
-/// pids of admitted independent windows. they took ownership from the session
-/// that launched them and end themselves at their own deadline, so that
-/// session's teardown and liveness checks leave them alone even though their
-/// environment still names it. read lazily: only a pid already owned by the
-/// session needs the census. an unreadable registry proves no transfer.
+/// pids of admitted independent windows: they took ownership from the launching session and end themselves, so its teardown and liveness checks leave them alone though their environment still names it. read lazily; an unreadable registry proves no transfer.
 struct TransferredWindows(Option<std::collections::HashSet<u32>>);
 
 impl TransferredWindows {
@@ -536,10 +467,7 @@ pub fn process_is_owned_by_session(pid: u32, session_id: &str) -> bool {
     process_is_owned_by_session_on_machine(pid, session_id, machine_id.as_deref())
 }
 
-/// one environment value of a live process, for resource attribution (which
-/// session owns this browser, which simulator a `launchd_sim` booted). `None`
-/// covers dead pids, unreadable environments, and missing keys alike — all
-/// three mean "unattributed", never an error, so callers can scan the table.
+/// one environment value of a live process, for resource attribution. dead pids, unreadable environments and missing keys all mean "unattributed", never an error.
 pub(crate) fn process_env_value(pid: u32, key: &[u8]) -> Option<String> {
     let environment = process_environment(pid).ok()?;
     environment_value(&environment, key)
@@ -547,16 +475,11 @@ pub(crate) fn process_env_value(pid: u32, key: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// the session a process claims via `TM_SESSION`, without the machine and
-/// lifetime checks of [`process_is_owned_by_session`]. attribution input for
-/// resource cleanup, where a stale marker only ever protects (skip) rather
-/// than authorizes a kill — every kill revalidates through the strict path.
+/// the session a process claims via `TM_SESSION`, without the machine and lifetime checks of [`process_is_owned_by_session`]: a stale marker only protects, never authorizes a kill, since every kill revalidates through the strict path.
 pub(crate) fn process_claimed_session(pid: u32) -> Option<String> {
     process_env_value(pid, b"TM_SESSION")
 }
 
-/// the ownership markers of one process, read with a single kernel snapshot
-/// for the daemon's process-hygiene scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProcessMarkers {
     pub session: Option<String>,
@@ -564,13 +487,10 @@ pub(crate) struct ProcessMarkers {
     pub independent: bool,
     pub user_owned: bool,
     pub test_app: bool,
-    /// resolves this daemon's state directory (see [`state_dir_matches`]).
     pub same_state_dir: bool,
-    /// first field of `SSH_CLIENT`: the peer that launched this over ssh.
     pub ssh_client: Option<String>,
 }
 
-/// `None` when the kernel returned neither an environment nor a test-app owner.
 pub(crate) fn process_markers(pid: u32) -> Option<ProcessMarkers> {
     #[cfg(target_os = "macos")]
     let command = process_command_line(pid).ok()?;
@@ -644,10 +564,6 @@ fn test_app_owner(executable: &[u8], arguments: &[Vec<u8>]) -> Option<[String; 3
     (!session.is_empty() && !machine.is_empty() && Path::new(home).is_absolute()).then_some(owner)
 }
 
-/// the session these markers prove ownership for on `this_machine`: the same
-/// rule as [`process_is_owned_by_session`] (compact ids need the machine
-/// marker, legacy ids carry their own identity, another state directory or an
-/// independent lifetime never owns).
 pub(crate) fn markers_owner<'a>(
     markers: &'a ProcessMarkers,
     this_machine: Option<&str>,
@@ -662,21 +578,7 @@ pub(crate) fn markers_owner<'a>(
     (this_machine.is_some() && markers.machine.as_deref() == this_machine).then_some(session)
 }
 
-/// A session's recorded PTY leader is still that process, so signalling the
-/// recorded pid is safe.
-///
-/// Two independent proofs, because the kernel can refuse the first. XNU
-/// withholds the environment of a code-signing-restricted target from every
-/// unentitled caller: on macOS 15 an Apple platform binary such as `/bin/sleep`
-/// reports zero environment entries, while macOS 26 still returns them. A
-/// session whose PTY child is one of those could never prove ownership by
-/// environment, so `stop` refused to signal a pid that genuinely was its own
-/// and the worker leaked until idle-reap.
-///
-/// `proven_wrapper` is the surviving proof. `tm _session` forked this process
-/// and recorded its own pid on the session, argv and the parent link stay
-/// readable for restricted targets too, and a recycled pid cannot become the
-/// child of the live wrapper that recorded it.
+/// a session's recorded PTY leader is still that process, so signalling the recorded pid is safe. two independent proofs, because XNU withholds the environment of a code-signing-restricted target (an Apple platform binary such as `/bin/sleep` on macOS 15) from unentitled callers. `proven_wrapper` is the surviving proof: `tm _session` forked this process and recorded its pid, argv and the parent link stay readable, and a recycled pid cannot become the child of the live wrapper that recorded it.
 pub fn process_is_session_leader(pid: u32, session_id: &str, proven_wrapper: Option<u32>) -> bool {
     process_is_owned_by_session(pid, session_id)
         || proven_wrapper.is_some_and(|wrapper| {
@@ -685,8 +587,6 @@ pub fn process_is_session_leader(pid: u32, session_id: &str, proven_wrapper: Opt
         })
 }
 
-/// the session controller named by a record, proven through its process identity.
-/// nothing may be signalled on behalf of an unproven controller.
 pub fn proven_session_wrapper(record: &crate::session::SessionRecord) -> Option<u32> {
     record
         .wrapper_pid
@@ -697,14 +597,11 @@ pub fn proven_session_wrapper(record: &crate::session::SessionRecord) -> Option<
         })
 }
 
-/// records written before `wrapper_pid` existed encoded it in the session id.
 fn legacy_wrapper_pid_from_session_id(session_id: &str) -> Option<u32> {
     session_id.rsplit_once('-')?.1.parse().ok()
 }
 
-/// reads the process's own argv instead of asking `ps` to render it, because a
-/// session's process tree is not always allowed to execute `ps`, and `stop`
-/// runs inside exactly those trees.
+/// reads the process's own argv instead of asking `ps`, which a session's process tree may not be allowed to execute, and `stop` runs inside those trees.
 pub fn process_is_session_wrapper(pid: u32) -> bool {
     process_arguments(pid).is_ok_and(|arguments| arguments_are_session_wrapper(&arguments))
 }
@@ -722,9 +619,7 @@ fn arguments_are_session_wrapper(arguments: &[Vec<u8>]) -> bool {
         && arguments[1] == b"_session"
 }
 
-/// a wrapper starts, then writes its session record, so the original wrapper's
-/// kernel start time sits just before the session's. A recycled pid started
-/// later (or far earlier) fails this.
+/// a wrapper starts, then writes its session record, so its kernel start time sits just before the session's; a recycled pid fails this.
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const MAX_WRAPPER_STARTUP_MS: u64 = 30_000;
 
@@ -811,10 +706,7 @@ fn process_is_owned_by_session_on_machine(
         )
 }
 
-/// returns a process's argv as reported by the kernel.
-///
-/// macOS may withhold a foreign process's environment while still returning
-/// argv, so process identity that must remain observable belongs in argv.
+/// a process's argv as reported by the kernel. macOS may withhold a foreign process's environment while still returning argv, so identity that must stay observable belongs in argv.
 #[cfg(target_os = "macos")]
 pub(crate) fn process_arguments(pid: u32) -> io::Result<Vec<Vec<u8>>> {
     Ok(process_command_line(pid)?.arguments)
@@ -833,9 +725,6 @@ pub(crate) fn process_arguments(_pid: u32) -> io::Result<Vec<Vec<u8>>> {
     ))
 }
 
-/// compact ids are only unique together with their machine assignment. Legacy
-/// ids remain globally self-identifying, so old live processes without the new
-/// marker keep working during migration.
 fn expected_machine_id(session_id: &str) -> Option<Option<String>> {
     if crate::session_id::parse(session_id).is_some() {
         crate::machine::this_machine_id().map(Some)
@@ -858,13 +747,7 @@ fn environment_is_owned_by_session(
             != Some(PROCESS_LIFETIME_INDEPENDENT.as_bytes())
 }
 
-/// A process belongs to this Team Machine only when it resolves the same state
-/// directory. Fixed ids such as `coordinator` carry no machine marker, so
-/// without this an isolated daemon under a temp `TM_HOME` stopping its own
-/// `coordinator` also signalled the real one. A process without `TM_HOME`
-/// uses the login user's default, never its own `HOME`: agy sessions replace
-/// `HOME` with an account home. A state directory that cannot be resolved
-/// proves nothing, so it never matches: this gates signals.
+/// a process belongs to this Team Machine only when it resolves the same state directory: fixed ids such as `coordinator` carry no machine marker, so an isolated daemon under a temp `TM_HOME` would signal the real one. a process without `TM_HOME` uses the login user's default, never its own `HOME` (agy replaces it). an unresolvable state directory never matches: this gates signals.
 fn state_dir_matches(theirs_env: Option<&[u8]>, ours: Option<&std::path::Path>) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Some(ours) = ours else {
@@ -940,18 +823,12 @@ const PROC_ALL_PIDS: u32 = 1;
 #[cfg(target_os = "macos")]
 const PROC_UID_ONLY: u32 = 4;
 
-/// every pid, live or zombie, whose effective uid is ours: the credential a
-/// process acts with, and the one the kernel checks before handing out its
-/// arguments. the kernel filters the list itself, so a process acting as
-/// another user (root's sshd, or a sudo our user started) never needs a
-/// per-process read, which it would refuse.
+/// every pid, live or zombie, whose effective uid is ours. the kernel filters the list, so processes acting as another user never need a per-process read, which it would refuse.
 #[cfg(target_os = "macos")]
 pub(crate) fn same_user_pids() -> io::Result<Vec<u32>> {
     list_pids(PROC_UID_ONLY, unsafe { libc::geteuid() })
 }
 
-/// `proc_listpids` returns bytes. a full buffer may have been cut short, so it
-/// grows until the kernel leaves room, which proves the list complete.
 #[cfg(target_os = "macos")]
 fn list_pids(kind: u32, info: u32) -> io::Result<Vec<u32>> {
     let size = std::mem::size_of::<i32>();
@@ -1006,20 +883,11 @@ struct CommandLine {
 
 #[cfg(target_os = "macos")]
 fn process_command_line(pid: u32) -> io::Result<CommandLine> {
-    // XNU omits environment variables for code-signing-restricted targets
-    // unless the caller has a private entitlement. Session ownership is only
-    // established when the marker is actually present in the returned data.
+    // XNU omits environment variables for code-signing-restricted targets unless the caller has a private entitlement; ownership is only established when the marker is present in the returned data.
     let raw_pid = pid;
     let pid = i32::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid exceeds pid_t"))?;
-    // KERN_PROCARGS2 is a size-then-fetch pair, and the region it measures is
-    // rewritten while the target execs. A fetch that lands in that window
-    // returns EIO against a perfectly healthy process — reproduced under load,
-    // roughly one run in three. Retry rather than report the process
-    // unreadable, because callers treat "unreadable" as a real answer.
-    // Back-to-back retries are useless here: they all land inside the same
-    // exec window, which is microseconds wide but wider than four syscalls.
-    // Backing off spans it.
+    // KERN_PROCARGS2 is a size-then-fetch pair whose region is rewritten while the target execs, so a fetch in that window returns EIO for a healthy process. retry with backoff to span the microsecond-wide window, because callers treat "unreadable" as a real answer.
     for attempt in 0..5 {
         match read_procargs2(pid) {
             Ok(buffer) => return parse_macos_procargs(&buffer),
@@ -1066,7 +934,6 @@ fn read_procargs2(pid: i32) -> io::Result<Vec<u8>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    // Slack for growth between the two calls, which is the race itself.
     size = size.saturating_add(4096);
     let mut buffer = vec![0u8; size];
     let rc = unsafe {
@@ -1107,7 +974,6 @@ fn parse_macos_procargs(buffer: &[u8]) -> io::Result<CommandLine> {
         let start = offset;
         skip_c_string(buffer, &mut offset)?;
         arguments.push(buffer[start..offset - 1].to_vec());
-        // empty arguments still count toward argc.
     }
 
     let mut environment = Vec::new();
@@ -1188,7 +1054,6 @@ pub(crate) fn same_user_pids() -> io::Result<Vec<u32>> {
 pub(crate) fn read_linux_proc_text(pid: u32, file: &str, buffer: &mut String) -> io::Result<()> {
     use std::io::Read;
 
-    // procfs reports a zero size; keep capacity across reads in a census.
     buffer.clear();
     let mut handle = std::fs::File::open(format!("/proc/{pid}/{file}"))?;
     // a pid reaped after open fails the read with ESRCH, which std leaves uncategorized;

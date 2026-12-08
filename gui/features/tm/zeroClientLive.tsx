@@ -53,7 +53,11 @@ import { registerZqlBuilder } from './data/queryBuilder'
 import { initZqlBuilder } from './data/queryBuilderInit'
 import { recordDiagnosticEvent, setZeroDiagnostics } from './diagnostics'
 import { frozenDemo } from './frozenDemo'
-import { launchSplashSignal } from './macLaunchState'
+import { launchSplashSignal, onMacSplashHidden, readLastMacChatId, setStartupDefaultChatId } from './macLaunchState'
+import { messageWindowQueryLimit } from '../session/selectedMessageWindowModel'
+import { isTerminalOnly } from './sessionView'
+import type { SessionRow } from './zeroSchema'
+import { MESSAGE_PAGE } from './storeConfig'
 import { nowMs } from './now'
 import { IS_MACOS } from './platform'
 import { DEMO_FIXTURE } from './storeConfig'
@@ -459,7 +463,37 @@ export function readStartupRuntime() {
     : null
 }
 
-export async function prepareIOSZero() {
+async function seedMacChatMessages(
+  instance: ZeroInstance,
+  runtime: LiveZeroRuntime,
+  stops: (() => void)[],
+  sessionId: string,
+  awaitCache: boolean,
+) {
+  const params = { session_id: sessionId, limit: messageWindowQueryLimit(MESSAGE_PAGE) }
+  const entry = runtime.getView(messagesBySession, params)
+  if (!entry) return
+  stops.push(entry.view.subscribe(() => {}, entry.ttl))
+  if (!awaitCache) return
+  const rows = await instance.run(getQuery(messagesBySession, params), { type: 'unknown' })
+  entry.view.seedCachedRows(rows)
+}
+
+function pickInitialRosterChatId(runtime: LiveZeroRuntime): string | undefined {
+  const live = runtime.getView(mobileSessionRoster)?.view.getSnapshot()[0] as
+    | readonly { metadata?: SessionRow }[]
+    | undefined
+  const firstLive =
+    live?.find((r) => r.metadata && !isTerminalOnly(r.metadata))?.metadata?.id ??
+    live?.[0]?.metadata?.id
+  if (firstLive) return firstLive
+  const recent = runtime.getView(mobileRecentExitedSessionRoster)?.view.getSnapshot()[0] as
+    | readonly { metadata?: SessionRow }[]
+    | undefined
+  return recent?.[0]?.metadata?.id
+}
+
+async function prepareNativeStartupZero(waitForLiveRoster: boolean) {
   await hydrateTeamMachineConfig()
   if (
     !nativeZeroEnabled ||
@@ -471,14 +505,63 @@ export async function prepareIOSZero() {
   const target = deriveZeroTarget()
   const { server, auth, daemonStorageKey: storageKey } = target
   if (!/^https?:\/\//.test(server)) return
-  const lease = acquireNativeZero({ server, auth, storageKey, generation: getSharedReMintGeneration() })
+  const lease = acquireNativeZero({
+    server,
+    auth,
+    storageKey,
+    generation: getSharedReMintGeneration(),
+    deferSync: waitForLiveRoster,
+  })
   const stops: (() => void)[] = []
   const read = lease.entry.promise.then(async (native) => {
-    if (startupRoster !== startup) return undefined
+    if (startupRoster !== startup) {
+      native.enableSync()
+      return undefined
+    }
     const instance = native as unknown as ZeroInstance
     startup.instance = instance
     const runtime = createLiveRuntime(instance as unknown as ZeroMaterializer)
-    await readCachedRoster(instance, runtime, stops, [mobileSessionRoster, mobileRecentExitedSessionRoster])
+    if (waitForLiveRoster) {
+      const signal = launchSplashSignal()
+      const savedChatId = readLastMacChatId()
+      // read local SQLite cache first with sync deferred so a warm launch never
+      // stalls initial React mount behind a network pull.
+      const chatSeed = savedChatId
+        ? seedMacChatMessages(instance, runtime, stops, savedChatId, true).catch(() => {})
+        : undefined
+      let hasCachedRoster = false
+      await readCachedRoster(
+        instance,
+        runtime,
+        stops,
+        [mobileSessionRoster, mobileRecentExitedSessionRoster],
+        () => { hasCachedRoster = true },
+      )
+      if (hasCachedRoster) {
+        if (chatSeed) await chatSeed
+        // resume live network sync right after the first window frame hides the splash.
+        onMacSplashHidden(() => {
+          requestAnimationFrame(() => native.enableSync())
+        })
+      } else {
+        // cold start (empty SQLite): start network sync immediately and wait for roster rows.
+        native.enableSync()
+        if (signal && !signal.aborted) {
+          await waitForMacRoster(instance, runtime, stops, signal)
+        }
+        if (chatSeed) {
+          await chatSeed
+        } else {
+          const initialId = pickInitialRosterChatId(runtime)
+          if (initialId) {
+            setStartupDefaultChatId(initialId)
+            void seedMacChatMessages(instance, runtime, stops, initialId, false)
+          }
+        }
+      }
+    } else {
+      await readCachedRoster(instance, runtime, stops, [mobileSessionRoster, mobileRecentExitedSessionRoster])
+    }
     return { instance, runtime }
   })
   const release = () => {
@@ -504,6 +587,14 @@ export async function prepareIOSZero() {
     release()
     throw error
   }
+}
+
+export function prepareIOSZero() {
+  return prepareNativeStartupZero(false)
+}
+
+export function prepareMacZero() {
+  return prepareNativeStartupZero(true)
 }
 
 function deriveZeroTarget(): ZeroTarget {
@@ -580,7 +671,7 @@ function ZeroRuntimeBridge({
       const runtime = early?.instance === instance
         ? early.runtime
         : createLiveRuntime(instance as unknown as ZeroMaterializer)
-      const launchSignal = IS_MACOS && !initialized.current ? launchSplashSignal() : undefined
+      const launchSignal = IS_MACOS && !initialized.current && early?.instance !== instance ? launchSplashSignal() : undefined
       if (launchSignal) {
         await waitForMacRoster(instance, runtime, stops, AbortSignal.any([controller.signal, launchSignal]))
           .catch((error) => recordDiagnosticEvent('zero.runtime.error', { error }))

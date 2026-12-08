@@ -28,14 +28,12 @@ pub struct StalledVolume {
     pub first_seen_ms: u64,
 }
 
-/// Resolve an existing destination to the same identity used in volume rows.
-/// A missing or unreadable path is unknown, never its nearest existing parent.
+/// a missing or unreadable path is unknown, never its nearest existing parent.
 pub fn filesystem_id_at(path: &Path) -> Option<String> {
     filesystem_identity(path)
 }
 
-/// require configured mount roots only when this destination uses them.
-/// an empty directory exposed by an unmount cannot stand in for that mount.
+/// an empty directory exposed by an unmount cannot stand in for the mount.
 pub fn ensure_destination_mounts(
     destination: &Path,
     required: &[std::path::PathBuf],
@@ -79,15 +77,11 @@ pub fn ensure_destination_mounts(
     Ok(())
 }
 
-/// free bytes on the volume holding `path`.
 pub fn free_bytes_at(path: &Path) -> Option<u64> {
     capacity_at(path).map(|(_, free)| free)
 }
 
-/// free bytes on the volume holding `path`, and that volume's mount path.
-/// the mount is the kernel's `f_mntonname` (macOS) or the longest matching
-/// local mount (linux), so a refusal names the filesystem that supplied the
-/// reading rather than a configured path that may sit on another volume.
+/// the mount is the kernel's `f_mntonname` (macOS) or the longest matching local mount (linux), so a refusal names the filesystem that supplied the reading.
 pub fn free_space_at(path: &Path) -> Option<(u64, std::path::PathBuf)> {
     let free = free_bytes_at(path)?;
     Some((
@@ -96,13 +90,10 @@ pub fn free_space_at(path: &Path) -> Option<(u64, std::path::PathBuf)> {
     ))
 }
 
-/// mount path of the filesystem `path` lives on.
 pub fn volume_mount_at(path: &Path) -> Option<std::path::PathBuf> {
     volume_mount(path)
 }
 
-/// Unknown if enumeration or any selected filesystem cannot be sampled.
-/// No previous sample is retained when a mount disappears.
 pub fn current_storage_volumes() -> Option<Vec<StorageVolume>> {
     let mut volumes = BTreeMap::<String, StorageVolume>::new();
     for (mount_path, filesystem_id) in mounted_filesystems()? {
@@ -111,8 +102,7 @@ pub fn current_storage_volumes() -> Option<Vec<StorageVolume>> {
             return None;
         }
         let (total_bytes, free_bytes) = capacity_at(path)?;
-        // unmounting exposes the underlying directory; never label that capacity
-        // as belonging to the device from the earlier mount snapshot.
+        // unmounting exposes the underlying directory; never label its capacity as the earlier mount's device.
         if filesystem_identity(path)? != filesystem_id {
             return None;
         }
@@ -125,7 +115,6 @@ pub fn current_storage_volumes() -> Option<Vec<StorageVolume>> {
         volumes
             .entry(filesystem_id)
             .and_modify(|existing| {
-                // keep the shortest mount alias, with deterministic tie breaking.
                 if (volume.mount_path.len(), &volume.mount_path)
                     < (existing.mount_path.len(), &existing.mount_path)
                 {

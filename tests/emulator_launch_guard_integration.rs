@@ -101,8 +101,6 @@ impl Fixture {
         command
     }
 
-    /// run `emulator <args>` through the PATH shim; returns the exit status
-    /// and whether the launch reached the fake emulator.
     fn launch(&self, session: Option<&str>, args: &[&str]) -> (bool, Option<String>) {
         let _ = fs::remove_file(&self.tripwire);
         let output = self
@@ -124,7 +122,6 @@ impl Fixture {
         (output.status.success(), reached)
     }
 
-    /// the pre-tool verdict for one typed shell command.
     fn hook(&self, session: Option<&str>, typed: &str) -> String {
         let mut child = self
             .command(self.root.join("bin/tm").to_str().unwrap(), session)
@@ -156,14 +153,12 @@ fn an_agent_launches_only_the_emulator_serial_it_claimed() {
     );
     let launch = ["-avd", "pixel", "-port", "5560", "-no-window"];
 
-    // unclaimed: refused before any process starts.
     assert_eq!(fx.launch(Some("p1"), &launch), (false, None));
     assert_eq!(
         fx.launch(Some("p1"), &["@pixel", "-port", "5560"]),
         (false, None)
     );
 
-    // another live owner's serial stays theirs.
     fx.claim("emulator-5560", "p2");
     assert_eq!(fx.launch(Some("p1"), &launch), (false, None));
     let (ok, reached) = fx.launch(Some("p2"), &launch);
@@ -185,7 +180,6 @@ fn an_agent_launches_only_the_emulator_serial_it_claimed() {
     // a headless `tm exec` shell launches on its parent's claim.
     assert!(fx.launch(Some("s1"), &["-avd", "pixel", "-port", "5562"]).0);
 
-    // read-only tooling and a person's own shell pass unchanged.
     assert_eq!(
         fx.launch(Some("p1"), &["-list-avds"]),
         (true, Some("-list-avds\n".into()))
@@ -196,7 +190,6 @@ fn an_agent_launches_only_the_emulator_serial_it_claimed() {
             .is_some()
     );
 
-    // the hook gives an absolute-path launch the same verdict.
     let sdk = fx.root.join("sdk/emulator/emulator");
     let typed = |port: u16| format!("{} -avd pixel -port {port} -no-window &", sdk.display());
     assert_eq!(fx.hook(Some("p1"), &typed(5570)), "block");

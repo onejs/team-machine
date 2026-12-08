@@ -1,10 +1,10 @@
 ---
 title: Two subscriptions at once
-description: Pool multiple Claude, Codex or Gemini accounts across your fleet with automatic 5-hour, weekly and seat-based load spreading.
+description: Use several Claude, Codex or Gemini accounts across your fleet. Launches are spread automatically by 5-hour quota, weekly quota and seats.
 order: 1
 ---
 
-With several agents running in parallel, one subscription hits its 5-hour or weekly limit long before you run out of work. Team Machine keeps each account in its own config directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`), so you can run several logins for the same provider on one machine or across a fleet.
+With several agents running in parallel, one subscription hits its 5-hour or weekly limit long before you run out of work. Team Machine isolates each account in its own credential directory, so you can run several logins for the same provider on one machine or across a fleet.
 
 This guide adds a second Claude account named `work`. Codex and Gemini (`agy`) work the same way.
 
@@ -24,7 +24,7 @@ tm account status --refresh
 
 ## Spread launches across accounts
 
-Without `--account`, automatic launches (task slots, workflows, sub-agents and scheduled jobs) score every signed-in, unpaused account for the provider by 5-hour quota, weekly headroom and active seats. Eight workers launched at once spread across your healthy subscriptions instead of rate-limiting one login.
+Without `--account`, automatic launches (task slots, scripts, sub-agents and scheduled jobs) score every signed-in, unpaused account for the provider by 5-hour quota, weekly headroom and active seats. Eight workers launched at once spread across your healthy subscriptions instead of rate-limiting one login.
 
 You can also name an account or a pool:
 

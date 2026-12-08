@@ -25,7 +25,8 @@ const modelKey = (provider: string, model: string) => `${provider}/${model}`
 const macRow = style(row, { minHeight: 38, paddingInline: 12, paddingBlock: 6, alignItems: 'center' })
 
 // the new chat's model row: the composer's model picker, offering every
-// provider's models at once. on the Mac it is the composer's native pop-ups.
+// provider's models at once. the chip is the composer's own model chip; the Mac's
+// form row uses native pop-ups.
 export function LaunchWhoPicker({
   providers,
   provider,
@@ -71,24 +72,25 @@ export function LaunchWhoPicker({
     ?? (model ? modelFullLabel(model) : providerLabel)
   const effortName = effortDisplayLabel(effort)
 
-  if (IS_MACOS) {
-    const popUps = (
-      <ComposerRecipePopUps
-        models={groups.flatMap((group) => group.options)}
-        efforts={efforts}
-        speeds={speeds}
-        model={selected}
-        effort={effort}
-        speed={speed}
-        modelName={modelName}
-        effortName={effortName}
-        disabled={false}
-        onModel={pickModel}
-        onEffort={(id) => onEffort(id || undefined)}
-        onSpeed={onSpeed}
-      />
+  if (IS_MACOS && !chip) {
+    return (
+      <div {...macRow}>
+        <ComposerRecipePopUps
+          models={groups.flatMap((group) => group.options)}
+          efforts={efforts}
+          speeds={speeds}
+          model={selected}
+          effort={effort}
+          speed={speed}
+          modelName={modelName}
+          effortName={effortName}
+          disabled={false}
+          onModel={pickModel}
+          onEffort={(id) => onEffort(id || undefined)}
+          onSpeed={onSpeed}
+        />
+      </div>
     )
-    return chip ? popUps : <div {...macRow}>{popUps}</div>
   }
 
   const menu = (trigger: ReactNode, triggerClassName: string, side?: 'top') => (
@@ -110,7 +112,7 @@ export function LaunchWhoPicker({
   )
   if (chip) {
     return menu(
-      <ModelChipLabel harness={provider} model={modelName} effort={effortName} speed={speed} hasChoice />,
+      <ModelChipLabel harness={provider} model={modelName} effort={effortName} speed={speed} hasChoice plain />,
       'tm-menu-trigger',
       'top',
     )

@@ -82,7 +82,7 @@ if (!wait.timed_out) {
 
 The delivery receipt says whether the message was delivered, queued or refused. `sessions.answer` accepts answer text, an exact option label or a zero-based option index. `inbox.answer` answers a question in the inbox.
 
-`share.url` posts an HTTP(S) link from a session on the daemon, and `share.list` returns its share catalog. `tasks.show` with a daemon-side `cwd` returns a task's body and blockers.
+`share.url` posts an HTTP(S) link from a session on the daemon, and `share.list` returns its share catalogue. `tasks.show` with a daemon-side `cwd` returns a task's body and blockers.
 
 Each method takes an optional `AbortSignal` as its last argument. HTTP failures throw `TeamMachineError` with the status and response body.
 

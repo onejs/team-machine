@@ -1,5 +1,6 @@
 import { MacFirstRun } from '../MacFirstRun'
-import { routerStore, Split, Stack, Tabs, style, useCommand, useGlobalSearchParams, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useSplit, useTabs } from 'one'
+import { routerStore, Split, Stack, Tabs, style, useCommand, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useSplit } from 'one'
+import { useCurrent } from 'one/values'
 import { Skinned } from 'one/skin'
 import { Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, type ComponentProps, type ReactNode } from 'react'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
@@ -18,18 +19,26 @@ import { DesktopLaunchSheet } from '../DesktopLaunchSheet'
 import { WorkspaceCommandPalette } from '../commandPalette/CommandPalette'
 import { useOwnerStatusSheet } from '../OwnerStatusAction'
 import { useSavedPopover } from '../SavedAction'
-import { useWorkspaceWide } from '../useWorkspaceWindow'
+import { useWorkspaceWide, useWorkspaceWindow } from '../useWorkspaceWindow'
 import { feedNeedsYou } from '../feedPip'
-import { WORKSPACE_BACKGROUND } from './appearance'
+import { SIDEBAR_HEADER_BACKGROUND, WORKSPACE_BACKGROUND } from './appearance'
 import { NEW_CHAT_HREF, chatHref, chatIdFromPath } from './chats/chatUrl'
 import { CodeStoreProvider } from './codeStore'
 import { FeedFocusProvider } from './feedState'
+import {
+  activeDashboardRouteId,
+  activeTaskRouteId,
+  activeWorkspaceTab,
+  getLastHrefForTab,
+  sectionForPathname,
+  useIsTabActive,
+} from './workspaceSignals'
 import { WorkspaceInsets, useWorkspaceInsets } from './insets'
 import { SectionStrip, WebTabBar } from './SectionNavigation'
 import { SidebarBand } from './SidebarBand'
 import { WorkspaceContent, WorkspaceGround } from './WorkspaceSurface'
 import { SidebarControls } from './SidebarControls'
-import { navigateWorkspaceSection, workspaceCommandId, workspaceSections, workspaceTabRoutes, type SectionProps, type ShellTab, type WorkspaceSection } from './sections'
+import { navigateWorkspaceSection, useSettleWorkspaceSection, workspaceCommandId, workspaceSections, workspaceTabRoutes, type SectionProps, type ShellTab, type WorkspaceSection } from './sections'
 import { resolveDesktopSidebarWidth, useWebSidebarWidth, useWorkspaceSidebar } from './sidebarState'
 import { useTeamMachineRosterSession } from '~/features/tm/store'
 import { useDesktopChatCommands } from '../useDesktopChatCommands'
@@ -37,13 +46,24 @@ import { ShellOverviewProvider } from '../useShellOverviewCards'
 import { symbolOf } from '~/interface/icons'
 
 const sectionPane = style(column, fill, tabBarClearance, { minWidth: 0, minHeight: 0, overflow: 'hidden', position: 'relative' })
-const sidebarChrome = style(column, wideOnly, { flexShrink: 0 })
+const sidebarChrome = style(column, wideOnly, {
+  position: 'absolute',
+  top: 0,
+  left: 0,
+  right: 0,
+  zIndex: 6,
+  flexShrink: 0,
+  backgroundColor: SIDEBAR_HEADER_BACKGROUND,
+  backdropFilter: 'blur(16px)',
+})
 const dockedSidebarControls = style(row, {
   height: 44, paddingInline: 16, alignItems: 'center', flexShrink: 0,
 })
 // One's AppKit split holds the compact 32pt section picker right under the titlebar
 // with soft scroll edge effects; a sidebar's first row starts just below it and scrolls beneath it
 const MAC_SIDEBAR_PICKER_CLEARANCE = 36
+// web sidebar chrome: 44px SidebarBand + 44px SectionStrip (34px track + 10px bottom pad)
+const WEB_SIDEBAR_CHROME_HEIGHT = 88
 const SectionContext = createContext<WorkspaceSection | null>(null)
 type WorkspaceShellValue = {
   newChat: () => void
@@ -101,21 +121,11 @@ function sectionTabIcon(icon: object) {
 
 export function useWorkspaceSectionLink() {
   const router = useRouter()
-  const tabs = useTabs()
-  return (tab: ShellTab) => {
-    const section = workspaceTabRoutes[tab]
-    if (tabs.focused.name === section.name) return
-    const target = tabs.screens.find((screen) => screen.name === section.name)?.href ?? section.href
+  return useCallback((tab: ShellTab) => {
+    if (activeWorkspaceTab.get() === tab) return
+    const target = getLastHrefForTab(tab) ?? workspaceTabRoutes[tab].href
     void navigateWorkspaceSection(tab, router.push, target)
-  }
-}
-
-function sectionForPathname(pathname: string): ShellTab {
-  if (pathname === '/feed' || pathname.startsWith('/feed/')) return 'feed'
-  if (pathname === '/dashboard' || pathname.startsWith('/machine/') || pathname.startsWith('/account/')) return 'dashboard'
-  if (pathname === '/tasks' || pathname.startsWith('/tasks/') || pathname.startsWith('/task/')) return 'tasks'
-  if (pathname === '/code' || pathname.startsWith('/code/') || pathname.startsWith('/commit/')) return 'code'
-  return 'chats'
+  }, [router])
 }
 
 function SectionCommand({ id, onSelect }: { id: ShellTab; onSelect(tab: ShellTab): void }) {
@@ -215,28 +225,23 @@ function DesktopRouteProvider({
   const router = useRouter()
   const id = chatIdFromPath(pathname)
   const activeTab = sectionForPathname(pathname)
-  const lastHrefByTab = useRef<Partial<Record<ShellTab, string>>>({})
   useEffect(() => {
     closePopovers()
   }, [closePopovers, pathname])
-  useEffect(() => {
-    const href = routerStore.routeInfo?.unstable_globalHref ?? pathname
-    if (href && (activeTab !== 'chats' || pathname !== '/')) {
-      lastHrefByTab.current[activeTab] = href
-    }
-  }, [activeTab, pathname])
   const selectSection = useCallback((tab: ShellTab) => {
-    if (sectionForPathname(routerStore.routeInfo?.pathname ?? pathname) === tab) return
-    const target = lastHrefByTab.current[tab] ?? workspaceTabRoutes[tab].href
+    if (activeWorkspaceTab.get() === tab) return
+    const target = getLastHrefForTab(tab) ?? workspaceTabRoutes[tab].href
     void navigateWorkspaceSection(tab, router.navigate, target)
-  }, [pathname, router])
+  }, [router])
+  const openWindow = useWorkspaceWindow()
+  useCommand('settings.open', () => openWindow({ kind: 'settings' }), { enabled: IS_NON_MAC_DESKTOP })
   const rosterSession = useTeamMachineRosterSession(id || undefined)
   const { session } = useSession(id && !rosterSession ? id : undefined)
   const chatHistory = useDesktopChatCommands(id, rosterSession ?? session, (nextId) => {
     const href = chatHref(nextId)
     if (id) void router.replace(href, { scroll: false })
     else void router.navigate(href, { scroll: false })
-  })
+  }, activeTab === 'chats')
   return (
     <WorkspaceChatHistory.Provider value={chatHistory}>
       {workspaceSections.map(({ id: sectionId }) => (
@@ -315,12 +320,22 @@ export function WorkspaceSidebarColumn({ tab, chrome = true, children }: {
   const insets = useWorkspaceInsets()
   const selectSection = useWorkspaceSectionLink()
   const shell = useWorkspaceShellState()
-  const tabs = useTabs()
-  const tabActive = tabs.focused.name === workspaceTabRoutes[tab].name
+  const tabActive = useIsTabActive(tab)
   const mac = IS_MACOS && chrome
+  const webOverlay = !IS_MACOS && chrome && insets.wide
+  const scheme = useShadowScheme()
+  const skinned = useAppSkinGround(scheme) !== null
   const columnInsets = useMemo(
-    () => (mac ? { ...insets, top: insets.top + MAC_SIDEBAR_PICKER_CLEARANCE } : insets),
-    [insets, mac],
+    () => ({
+      ...insets,
+      active: tabActive,
+      top: mac
+        ? insets.top + MAC_SIDEBAR_PICKER_CLEARANCE
+        : webOverlay
+          ? insets.top + WEB_SIDEBAR_CHROME_HEIGHT
+          : insets.top,
+    }),
+    [insets, mac, tabActive, webOverlay],
   )
   return (
     <>
@@ -337,8 +352,9 @@ export function WorkspaceSidebarColumn({ tab, chrome = true, children }: {
         </>
       )}
       {chrome && !IS_MACOS && (
-        // a compact window swaps the band and strip for the tab bar
-        <div {...sidebarChrome}>
+        // a compact window swaps the band and strip for the tab bar; on wide web the
+        // chrome floats over the full-height scroller so sidebar items scroll softly beneath it
+        <div {...sidebarChrome} style={skinned ? { backgroundColor: 'transparent' } : undefined}>
           <SidebarBand search={tab === 'chats'} />
           <SectionStrip tab={tab} onSelect={selectSection} />
         </div>
@@ -365,6 +381,7 @@ export function WorkspaceRouteLayout({ section }: { section: WorkspaceSection })
   const label = workspaceSections.find(({ id }) => id === tab)!.label
   const reducedMotion = useReducedMotion()
   const active = useIsFocused()
+  useSettleWorkspaceSection(tab)
   const wide = useWorkspaceWide(768)
   const width = useWebSidebarWidth()
   const shell = useWorkspaceShellState()
@@ -473,27 +490,25 @@ const MOBILE_COMMIT_ANIMATION = { animation: 'simple_push', animationDuration: 3
 
 function useWorkspaceRouteSelection(tab: ShellTab): SectionProps['selection'] {
   const router = useRouter()
-  const pathname = usePathname()
-  const { id, taskId } = useGlobalSearchParams<{ id?: string; taskId?: string }>()
-  if (tab === 'tasks') {
-    return {
-      id: pathname.startsWith('/task/') ? id : pathname.startsWith('/tasks/') ? taskId : undefined,
-      select: (id) => void router.push({ pathname: '/task/[id]', params: { id } }, { scroll: false }),
+  const selectionId = useCurrent(tab === 'tasks' ? activeTaskRouteId : activeDashboardRouteId)
+  const select = useCallback((target: string) => {
+    if (tab === 'tasks') {
+      void router.push({ pathname: '/task/[id]', params: { id: target } }, { scroll: false })
+      return
     }
-  }
-  if (tab === 'dashboard') {
-    return {
-      id: id && (/^\/(machine|account)\//.exec(pathname)?.[1] ?? '') + ':' + id,
-      select: (scope) => {
-        if (scope === 'overview') void router.push('/dashboard', { scroll: false })
-        else if (scope.startsWith('machine:')) {
-          void router.push({ pathname: '/machine/[id]', params: { id: scope.slice('machine:'.length) } }, { scroll: false })
-        } else if (scope.startsWith('account:')) {
-          void router.push({ pathname: '/account/[id]', params: { id: scope.slice('account:'.length) } }, { scroll: false })
-        }
-      },
+    if (tab === 'dashboard') {
+      if (target === 'overview') void router.push('/dashboard', { scroll: false })
+      else if (target.startsWith('machine:')) {
+        void router.push({ pathname: '/machine/[id]', params: { id: target.slice('machine:'.length) } }, { scroll: false })
+      } else if (target.startsWith('account:')) {
+        void router.push({ pathname: '/account/[id]', params: { id: target.slice('account:'.length) } }, { scroll: false })
+      }
     }
-  }
+  }, [router, tab])
+  return useMemo(
+    () => (tab === 'tasks' || tab === 'dashboard' ? { id: selectionId, select } : undefined),
+    [select, selectionId, tab],
+  )
 }
 
 function RoutedSectionView({
@@ -526,13 +541,15 @@ function SelectedSectionView({
 
 export function WorkspaceSidebarRoute() {
   const section = useContext(SectionContext)!
-  const { collapsed, toggleSidebar } = useSplit()
+  const active = useIsTabActive(section.id)
+  const wide = useWorkspaceWide(768)
+  const shell = useWorkspaceShellState()
   const router = useRouter()
   const top = useSafeAreaInsets().top
   const { Sidebar } = section
   const openSession = useCallback((id: string) => void router.push(chatHref(id), { scroll: false }), [router])
-  useCommand('workspace.sidebar', toggleSidebar, { enabled: !collapsed })
-  const insets = useMemo(() => ({ top: IS_MACOS ? top : 0, wide: true, nativeSplit: IS_MACOS }), [top])
+  useCommand('workspace.sidebar', () => shell?.sidebar.toggle(), { enabled: active && wide })
+  const insets = useMemo(() => ({ top: IS_MACOS ? top : 0, wide: true, nativeSplit: IS_MACOS, active }), [active, top])
   return (
     <WorkspaceInsets.Provider value={insets}>
       <WorkspaceGround id="workspace-sidebar" clearTabBar>
@@ -546,6 +563,7 @@ export function WorkspaceSidebarRoute() {
 
 export function WorkspaceOverviewRoute() {
   const section = useContext(SectionContext)!
+  const active = useIsFocused()
   const { collapsed, columnVisibility, toggleSidebar } = useSplit()
   const top = useSafeAreaInsets().top
   const router = useRouter()
@@ -555,8 +573,8 @@ export function WorkspaceOverviewRoute() {
   const Detail = (collapsed && section.Narrow) || section.Detail
   const openSession = useCallback((id: string) => void router.push(chatHref(id), { scroll: false }), [router])
   const insets = useMemo(
-    () => ({ top: IS_MACOS ? top : 0, wide, nativeSplit: IS_MACOS && wide }),
-    [top, wide],
+    () => ({ top: IS_MACOS ? top : 0, wide, nativeSplit: IS_MACOS && wide, active }),
+    [active, top, wide],
   )
   return (
     <WorkspaceInsets.Provider value={insets}>

@@ -1,17 +1,7 @@
-//! macOS charges a privacy (TCC) check to the caller's *responsible* process,
-//! which a child inherits from its spawner. Once that process exits, macOS
-//! charges the child to itself. Sessions used to inherit the daemon, so every
-//! daemon roll moved each live session off the granted `.deploy/tm` identity
-//! onto its harness binary (`claude`, `codex`), a path that changes with every
-//! harness update: grants showed as approved in System Settings yet no longer
-//! applied, and macOS asked again.
-//!
-//! A session wrapper owns responsibility for its tree for its entire lifetime.
-//! Sessions granted `computer.use` use `.deploy/tm`; other sessions use the
-//! separately signed `.deploy/tm-agent` with its own macOS grants. Harnesses
-//! inherit that stable agent identity, so
-//! updating a harness no longer creates another TCC client. The child still
-//! checks live authority and disclaims if its responsible process is not the
+//! macOS charges a privacy (TCC) check to the caller's responsible process, which a child inherits
+//! from its spawner. A session wrapper owns responsibility for its tree: `computer.use` sessions run
+//! under `.deploy/tm`, others under the separately signed `.deploy/tm-agent`, so harness updates never
+//! create another TCC client. A child disclaims responsibility when its responsible process is not the
 //! agent identity and it has no computer-use grant.
 
 #[cfg(target_os = "macos")]
@@ -35,8 +25,6 @@ pub(crate) fn is_responsibility_reexec() -> bool {
     false
 }
 
-/// Whether this session may run agent processes under Team Machine's macOS
-/// grants. A session that cannot be verified may not.
 pub(crate) fn session_may_use_computer(session: &str, token: &str) -> bool {
     session_may_perform(session, token, crate::authorization::Action::ComputerUse)
 }
@@ -175,7 +163,6 @@ fn request_may_use_computer(request: &crate::cli::RunRequest) -> Result<bool> {
     ))
 }
 
-/// whether this process's responsible executable is the stable agent sibling.
 /// use the kernel path and signed identity rather than argv or an environment marker.
 #[cfg(target_os = "macos")]
 pub(crate) fn responsible_is_agent() -> bool {
@@ -190,8 +177,7 @@ pub(crate) fn responsible_is_agent() -> bool {
     else {
         return false;
     };
-    // the responsible process's path should match the tm-agent sibling of our
-    // canonical exe location, not our current exe (which might be via a symlink).
+    // match the tm-agent sibling of the canonical exe, not a possibly symlinked current exe.
     let expected_agent = canonical_current.with_file_name("tm-agent");
     if std::path::Path::new(&path) != expected_agent {
         return false;
@@ -209,17 +195,12 @@ pub(crate) fn responsible_is_agent() -> bool {
     false
 }
 
-/// Make this process responsible for itself, re-executing it in place with the
-/// same pid, arguments, and environment when its spawner still is.
 #[cfg(target_os = "macos")]
 pub(crate) fn own_responsibility(request: &crate::cli::RunRequest) -> Result<()> {
     let pid = std::process::id();
     let responsible = responsible_pid(pid);
-    // reading config charges the volume access to the responsible process.
-    // while a spawner is responsible (or has exited, so macOS charges this
-    // image's own ungranted executable) the read fails on external volumes, as
-    // when a daemon roll lands mid-launch. become the data identity first and
-    // read config only as that.
+    // reading config charges the volume access to the responsible process, which fails on external
+    // volumes while a spawner is responsible or has exited. become the data identity first.
     if responsible != pid {
         let executable = std::env::current_exe()?.canonicalize()?;
         if executable.file_name() == Some(OsStr::new("tm-agent")) && running_data_identity() {
@@ -227,10 +208,8 @@ pub(crate) fn own_responsibility(request: &crate::cli::RunRequest) -> Result<()>
         }
         return own_daemon_responsibility();
     }
-    // the previous stage already read config and chose this image. reading it
-    // again here charges the volume to this image, which is the computer-use
-    // executable and has no grant on external volumes, so the second read
-    // fails with EPERM and the launch dies after the first stage succeeded.
+    // the previous stage already read config; reading it again would charge this image, which has no
+    // grant on external volumes, and the launch would die with EPERM.
     if is_responsibility_reexec() {
         return Ok(());
     }
@@ -296,12 +275,9 @@ fn running_data_identity() -> bool {
     }
 }
 
-/// `tm window run` starts its command as a child, so the command is charged to
-/// whatever is responsible for the caller. a launchd agent that runs bun is
-/// responsible for itself and has no grant on external volumes, so every build
-/// it windows fails with EPERM on them. adopt the data identity unless the
-/// caller already runs under `tm` or `tm-agent`; a build with no `tm-agent`
-/// sibling (cargo target dirs) has no identity to adopt.
+/// `tm window run` starts its command as a child charged to the caller's responsible process; a
+/// launchd agent running bun has no grant on external volumes. adopt the data identity unless the
+/// caller already runs under `tm` or `tm-agent` (cargo target dirs have no `tm-agent` sibling).
 #[cfg(target_os = "macos")]
 pub(crate) fn adopt_data_responsibility() -> Result<()> {
     let executable = std::env::current_exe()?.canonicalize()?;
@@ -329,7 +305,6 @@ pub(crate) fn adopt_data_responsibility() -> Result<()> {
     Ok(())
 }
 
-/// daemon filesystem work uses the data identity.
 #[cfg(target_os = "macos")]
 pub(crate) fn own_daemon_responsibility() -> Result<()> {
     let executable = std::env::current_exe()?.canonicalize()?;
@@ -388,7 +363,6 @@ fn own_executable_responsibility(
     if executable == target && std::env::var(REEXEC_ENV).ok() == Some(pid.to_string()) {
         anyhow::bail!("macOS kept {responsible} responsible for {pid} after it disclaimed");
     }
-    // report a missing deployed sibling before entering the exec syscall.
     std::fs::metadata(target)
         .with_context(|| format!("open responsibility executable {}", target.display()))?;
     let argv: Vec<OsString> = std::env::args_os().collect();
@@ -407,8 +381,6 @@ pub(crate) fn own_responsibility(_request: &crate::cli::RunRequest) -> Result<()
     Ok(())
 }
 
-/// Replace this process with `argv`, responsible for itself rather than for
-/// whatever spawned it. Returns only on failure.
 #[cfg(target_os = "macos")]
 pub(crate) fn exec_disclaimed(argv: &[OsString]) -> anyhow::Error {
     match DisclaimedExec::new(&argv[0], argv, std::env::vars_os()) {
@@ -428,8 +400,6 @@ pub(crate) fn exec_disclaimed(argv: &[OsString]) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("execute {}", argv[0].display()))
 }
 
-/// Make `command` start responsible for itself. Everything is prepared here,
-/// so the forked child only makes the exec system call.
 #[cfg(target_os = "macos")]
 pub(crate) fn disclaim_on_exec(command: &mut std::process::Command) -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -457,8 +427,6 @@ pub(crate) fn disclaim_on_exec(_command: &mut std::process::Command) -> Result<(
     Ok(())
 }
 
-/// An exec in place (`POSIX_SPAWN_SETEXEC`) that disclaims responsibility,
-/// with every string and attribute allocated up front.
 #[cfg(target_os = "macos")]
 struct DisclaimedExec {
     program: std::ffi::CString,
@@ -577,7 +545,6 @@ impl DisclaimedExec {
         })
     }
 
-    /// Returns only on failure.
     fn exec(&self) -> std::io::Error {
         let error = unsafe {
             libc::posix_spawn(
@@ -669,7 +636,6 @@ mod tests {
             "unknown actions fail closed for every model"
         );
         std::fs::write(&policy, "export default [").unwrap();
-        // a repository tree that does not compile refuses the launch outright
         assert!(
             !request_may_use_computer(&request).unwrap_or(false),
             "unreadable policy fails closed"

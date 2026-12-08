@@ -1,13 +1,6 @@
-//! Pausing a session: nothing automated reaches it, and the session stays
-//! alive and idle.
-//!
-//! The flag is one durable desired state (`paused`) in the agent desired-state
-//! store, keyed by the agent id when the session has an agent definition (so a
-//! relaunch, respawn or `tm profile start` stays paused and the standing-agent
-//! scripts that read `tm profile status` skip it) and by `session:<id>`
-//! otherwise. Delivery reads it through [`is_paused`]. Held mail lives in the
-//! recipient mailbox's `paused/` directory (`mailbox::hold_paused`), out of
-//! reach of the idle nudge, ride-along claims and release.
+//! a paused session stays alive and idle; nothing automated reaches it.
+//! the flag is durable desired state keyed by agent id (else `session:<id>`), so relaunch, respawn and `tm profile start` stay paused.
+//! held mail lives in the mailbox's `paused/` directory, out of reach of the idle nudge and ride-along claims.
 
 use anyhow::Result;
 
@@ -15,8 +8,7 @@ use crate::agent_desired_state::{self as desired, DesiredRuntimeState};
 use crate::mailbox;
 use crate::session::SessionRecord;
 
-/// More held messages than this are not delivered on resume; they go to the
-/// app as attachments so the person chooses.
+/// more held messages than this go to the app as attachments instead of being delivered on resume.
 pub const RESUME_DELIVER_LIMIT: usize = 5;
 
 pub fn subject(record: &SessionRecord) -> String {
@@ -33,15 +25,10 @@ pub fn is_paused(record: &SessionRecord) -> Result<bool> {
     )
 }
 
-/// Message IDs for explicit wakes, including a scheduled `tm session wake --in`.
-/// Wakes bypass mail windows and still respect a deliberate session pause.
+/// explicit wakes, including `tm session wake --in`; they bypass mail windows but respect a pause.
 pub const WAKE_MESSAGE_ID_PREFIX: &str = "wake:";
 
-/// Whether a send is a person's own words. Everything automated carries a
-/// source session, a wake id, or arrives as an agent or service actor.
-/// Phone and desktop app sends over direct/tunnel auth arrive under the shared
-/// `daemon-client@` service actor carrying a client-minted `local:` message id
-/// (not `local:cli:` or `local:lane-heal:`).
+/// whether a send is a person's own words. app sends arrive as the shared `daemon-client@` actor with a client-minted `local:` message id (not `local:cli:` or `local:lane-heal:`).
 pub fn is_human_send(
     actor: &crate::authorization::Actor,
     source_session: Option<&str>,
@@ -71,7 +58,6 @@ pub fn is_human_send(
 pub enum PauseOp {
     Pause,
     Resume,
-    /// hand the held backlog to the app, which offers it as attachments.
     Take,
 }
 
@@ -88,11 +74,8 @@ pub struct HeldMail {
 pub struct PauseResult {
     pub session: String,
     pub paused: bool,
-    /// held messages delivered the normal way on resume.
     pub delivered: usize,
-    /// held messages waiting for the app to offer them.
     pub backlog: usize,
-    /// the backlog bodies, returned only by `take`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldMail>,
 }
@@ -151,8 +134,6 @@ pub(crate) fn apply_take(record: &SessionRecord) -> Result<PauseResult> {
     })
 }
 
-/// Pause every session sharing this record's subject. Queued agent mail moves
-/// into the held directory so the idle nudge cannot submit it.
 pub fn pause(record: &SessionRecord) -> Result<PauseResult> {
     desired::set(
         &subject(record),
@@ -169,8 +150,7 @@ pub fn pause(record: &SessionRecord) -> Result<PauseResult> {
     })
 }
 
-/// Resume: with few held messages, deliver them as one batch the normal way;
-/// with more, leave them held for the app, which offers them in the composer.
+/// with few held messages, deliver them as one batch; with more, leave them held for the app.
 pub fn resume(record: &SessionRecord) -> Result<PauseResult> {
     let (delivered, backlog) = crate::session::with_record_lock(&record.id, || {
         desired::set(
@@ -197,16 +177,12 @@ pub struct PauseState {
     pub held_mail: u32,
 }
 
-/// The paused flag and held-mail count the session row publishes: this
-/// machine's own reading for a session it owns, and the owner's reading,
-/// carried on the record by federation, for a mirrored one.
+/// this machine's reading for an owned session; the owner's reading, carried by federation, for a mirrored one.
 pub fn projection(record: &SessionRecord) -> Option<PauseState> {
     let machine = desired::this_machine_id().ok()?;
     projection_for_machine(record, &machine)
 }
 
-/// [`projection`] when the caller already holds this machine's id, avoiding a
-/// `machine.json` stat on every session every tick.
 pub fn projection_for_machine(record: &SessionRecord, machine: &str) -> Option<PauseState> {
     if record
         .machine_id
@@ -219,8 +195,6 @@ pub fn projection_for_machine(record: &SessionRecord, machine: &str) -> Option<P
     owned_state(record, paused)
 }
 
-/// Carries this machine's pause on its own records for federation, reading
-/// the desired-state store once for all of them.
 pub fn enrich_owned(records: &mut [SessionRecord]) {
     let Ok(machine) = desired::this_machine_id() else {
         return;

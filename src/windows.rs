@@ -1,37 +1,10 @@
-//! Resource windows (plans/fleet-policy.md §3): per-machine leases tm grants
-//! from policy, so no agent asks a person for a build slot or a quiet
-//! measurement.
+//! per-machine resource windows (plans/fleet-policy.md §3) granted from policy, so no agent asks a person for a build slot or a quiet measurement.
 //!
-//! `heavy` admits by requested cores (`heavy_windows = 0` disables it) and refuses while
-//! the machine is under its configured CPU floor or cannot
-//! fit the requested cores beside all consumers and reservations. A held heavy
-//! job idle for [`IDLE_HEAVY_LEND_MS`] lends its slot: heavy and quiet waiters
-//! are admitted beside it, still subject to the CPU, disk and memory floors.
-//! Idle streaks live in the gate state itself, sampled by every admission
-//! check, so a heavy attempt that refuses still seeds the history the next
-//! attempt or a polling quiet request lends on. `quiet` is exclusive once
-//! granted, and a waiting quiet request drains later heavy work.
-//! Narrow requests share slots in occupancy reporting; every heavy request
-//! admits on core capacity.
-//! Later quiet requests wait behind queued heavy work. One bounded quiet run
-//! can pass a queue whose earlier heavy requests lack available memory.
-//! Quiet holds end when the command exits or its max duration passes.
-//! On Macs with quiet simulator isolation, quiet also drains windows with
-//! simulator claims and shuts down idle foreign claimed devices unless a
-//! pending or granted window on this host owns that claim. two prepared
-//! simulators keep FIFO order instead of waiting on each other's drain.
+//! `heavy` admits by requested cores (`heavy_windows = 0` disables it) and refuses while the machine is under its CPU floor or cannot fit the cores beside all consumers and reservations. a held heavy job idle for [`IDLE_HEAVY_LEND_MS`] lends its slot to heavy and quiet waiters, still subject to the CPU, disk and memory floors; idle streaks live in the gate state, sampled by every admission check. `quiet` is exclusive once granted, and a waiting quiet request drains later heavy work; later quiet requests wait behind queued heavy work, except one bounded quiet run may pass a queue whose earlier heavy requests lack memory. quiet holds end when the command exits or its max duration passes. on Macs with quiet simulator isolation, quiet also drains simulator claims and shuts down idle foreign claimed devices unless a window on this host owns the claim.
 //!
-//! One admission gate, not bare flock: every grant and pending request lives
-//! in `windows/state.json`, and every check-and-grant, release and cleanup
-//! runs under one short exclusive flock on `windows/admission.lock`. flock
-//! alone has no writer priority (a queued exclusive lock lets new shared
-//! locks through on macOS), so the pending quiet request is explicit state.
+//! one admission gate, not bare flock: grants and pending requests live in `windows/state.json` and every check-and-grant, release and cleanup runs under one short exclusive flock on `windows/admission.lock`. flock alone has no writer priority (a queued exclusive lock lets new shared locks through on macOS), so the pending quiet request is explicit state.
 //!
-//! A grant is live while its holder (the `tm window` process, identified by
-//! pid and kernel start time) lives or while any process remains in the
-//! command's process group: a holder killed outright leaves its command
-//! running, and that command still holds the slot. an authenticated phase
-//! release returns capacity early while the wrapper keeps supervising cleanup.
+//! a grant is live while its holder (pid and kernel start time) lives or any process remains in the command's process group: a holder killed outright leaves its command running, and that command still holds the slot. an authenticated phase release returns capacity early while the wrapper keeps supervising cleanup.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -65,15 +38,11 @@ impl WindowKind {
     }
 }
 
-/// `ps` text of a `tm window run quiet` or `tm run --window quiet` holder.
 pub fn argv_is_quiet_window(args: &str) -> bool {
     argv_window_kind(args) == Some("quiet")
 }
 
-/// the window kind a `tm window run <kind>` or `tm run --window <kind>` command
-/// takes. the kind may follow flags; a flag `tm window run` grows has to be
-/// listed here: a holder the governor cannot recognize loses its isolation,
-/// and the measurement's descendants are stopped.
+/// the window kind a `tm window run <kind>` or `tm run --window <kind>` command takes; a flag `tm window run` grows must be listed here, or the holder loses its isolation and the measurement's descendants are stopped.
 pub fn argv_window_kind(args: &str) -> Option<&str> {
     let mut argv = args.split_whitespace().skip(1);
     match argv.next() {
@@ -128,141 +97,95 @@ pub fn argv_window_kind(args: &str) -> Option<&str> {
     None
 }
 
-/// a window that explicitly takes ownership from its launching observer.
-/// the command start is a kernel identity, not the wall-clock run timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndependentWindow {
     pub max_ms: u64,
     pub command_started_ms: u64,
 }
 
-/// one holder of a grant or a pending request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowEntry {
     pub id: String,
     pub kind: WindowKind,
     #[serde(default)]
     pub cores: u32,
-    /// policy-classified narrow probe; like a caller-declared `narrow` grant it
-    /// skips the governor-pause barrier (and the heavy queue while it holds), and
-    /// still obeys active quiet windows, queue order and resource fit.
+    /// policy-classified narrow probe; like a `narrow` grant it skips the governor-pause barrier and the heavy queue, but still obeys active quiet windows, queue order and resource fit.
     #[serde(default)]
     pub resource_sized: bool,
-    /// policy-classified movable heavy work (`remote` or `portable`): must not
-    /// consume a queued quiet request's local noise-yield turn.
+    /// policy-classified movable heavy work (`remote` or `portable`): must not consume a queued quiet request's noise-yield turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub movable: bool,
-    /// caller-declared service provisioning (a recorder or runtime setup):
-    /// even without --wait it holds a queue place, so under a held quiet window it
-    /// waits in line instead of refusing at once. held services reserve
-    /// cores and drain for quiet work, but consume no build slots.
+    /// caller-declared service provisioning: holds a queue place even without --wait, so under a held quiet window it waits in line. held services reserve cores and drain for quiet work, but consume no build slots.
     #[serde(default)]
     pub service: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent: Option<IndependentWindow>,
     pub holder_pid: u32,
-    /// kernel start time of the holder, so a recycled pid is not the holder.
     pub holder_started_ms: u64,
-    /// the command's process group, once it is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgid: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) maintenance_reserves_core: bool,
-    /// a quiet window's workload, including prepared predecessor processes,
-    /// by pid and kernel start identity. a process that detaches to pid 1
-    /// stays a member and is never governed as outside work.
+    /// a quiet window's workload by pid and kernel start identity; a process that detaches to pid 1 stays a member and is never governed as outside work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<(u32, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     pub command: String,
-    /// the command's argument vector, the only input to dev-server
-    /// classification: `command` is its space-joined display form, which
-    /// cannot tell `--cwd '/tmp/a b'` from two words. `Some(empty)` for a
-    /// label that is not a launched command (maintenance windows). `None` only
-    /// in an entry persisted before this field existed: [`read_state`] gives it
-    /// the words it was admitted under (a whitespace split of `command`), once,
-    /// so no consumer sees `None` and a live dev-server grant stays outside the
-    /// window accounting across the upgrade.
+    /// the argument vector, the only input to dev-server classification (`command` is its space-joined display form, which cannot tell `--cwd '/tmp/a b'` from two words). `Some(empty)` for a label that is not a launched command (maintenance windows). [`read_state`] fills `None` from a whitespace split of `command`, so no consumer sees it.
     #[serde(default)]
     pub argv: Option<Vec<String>>,
-    /// when the request arrived, for queue age. a grant's held age reads
-    /// [`WindowEntry::granted_ms`] instead, so queued time never counts as
-    /// held time.
+    /// when the request arrived, for queue age; held age reads [`WindowEntry::granted_ms`] so queued time never counts as held time.
     pub since_ms: u64,
-    /// when the grant was admitted, stamped at grant time. `None` for pending
-    /// requests and for grants written before grant timestamps existed
-    /// (legacy: age unknown, never invented).
+    /// when the grant was admitted; `None` for pending requests and legacy grants (age unknown, never invented).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub borrowed_quiet: bool,
-    /// when the granted command's child started, stamped right after spawn.
-    /// `None` while the grant waits to spawn and for grants written before
-    /// command-start timestamps existed (legacy: run age unknown, never
-    /// invented from the grant time).
+    /// when the granted command's child started, stamped after spawn; `None` while waiting to spawn and for legacy grants (never invented from the grant time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_started_ms: Option<u64>,
-    /// why a pending request is waiting, from its latest admission check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_wait: Option<QuietWait>,
-    /// a pending quiet request whose latest check waits only on observed
-    /// outside CPU activity or a caller's CPU or GPU threshold.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noise_wait: bool,
-    /// a pending request outside a host eligibility floor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unavailable: bool,
-    /// later heavy requests admitted ahead of this quiet request through its
-    /// noise yield. status reports it so a long quiet wait names its cause.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub yielded: u32,
-    /// caller timing thresholds for a quiet request: the grant waits for at
-    /// least this much CPU idle and at most this much GPU busy. `None` means
-    /// the caller named no threshold and the sample never gates the grant.
+    /// caller timing thresholds for a quiet request: wait for at least this much CPU idle and at most this much GPU busy; `None` means the sample never gates the grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cpu_idle_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_gpu_busy_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_load_1m: Option<f64>,
-    /// a heavy grant its caller declared narrow (a bounded probe, not a
-    /// suite): narrow grants share reported slots. cores still reserve.
+    /// a heavy grant its caller declared narrow (a bounded probe): narrow grants share reported slots; cores still reserve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrow: bool,
-    /// retain reserved cores when work runs outside the sampled process tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_cores: bool,
-    /// caller-declared purpose priority. higher goes first; waiting adds
-    /// `priority_aging_secs` steps so a low priority request is not starved.
+    /// higher goes first; waiting adds `priority_aging_secs` steps so a low priority request is not starved.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub priority: i32,
-    /// live boost read from the caller's boost file while waiting; the better
-    /// of it and `priority` orders the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boost: Option<i32>,
-    /// memory (MiB) reserved against the machine's `heavy_memory_mib`
-    /// budget while the grant is held. zero uses the heavy default.
+    /// memory (MiB) reserved against `heavy_memory_mib` while held; zero uses the heavy default.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub memory_mib: u64,
-    /// the profile opted out of the memory budget and the memory-pressure
-    /// gate: work that compiles nothing reserves none and shares with any holder.
+    /// the profile opted out of the memory budget and pressure gate: work that compiles nothing reserves none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub memory_exempt: bool,
-    /// named resources: `name` is exclusive; `name=group` shares only with
-    /// the same group. different groups and exclusive holders conflict.
+    /// `name` is exclusive; `name=group` shares only with the same group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
-    /// the heavy ancestor grant this quiet request replaces when it is
-    /// admitted: the ancestor's grant converts to the quiet grant under one
-    /// gate lock, so isolation never has a gap another request can fill.
+    /// the heavy ancestor grant this quiet request replaces on admission: converted under one gate lock, so isolation never has a gap another request can fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor_of: Option<String>,
-    /// configured execution profile the terms came from, for status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
 }
@@ -277,8 +200,7 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-/// the order key of a waiting request: priority plus one step per aging
-/// period waited. aging of zero disables it.
+/// priority plus one step per aging period waited; zero disables aging.
 fn effective_priority(entry: &WindowEntry, policy: &MachinePolicy, now_ms: u64) -> i64 {
     let base = i64::from(entry.priority.max(entry.boost.unwrap_or(i32::MIN)));
     let periods = match policy.priority_aging_secs {
@@ -293,7 +215,6 @@ fn effective_priority(entry: &WindowEntry, policy: &MachinePolicy, now_ms: u64) 
     }
 }
 
-/// how long a grant has actually held; legacy grants have unknown held age.
 pub fn held_ms(entry: &WindowEntry, now_ms: u64) -> Option<u64> {
     entry
         .granted_ms
@@ -308,17 +229,12 @@ pub(crate) fn exclusive_limit(lease: Option<u64>, ceiling: u64) -> Option<u64> {
         .min()
 }
 
-/// how long the request queued before its grant; `None` while pending and
-/// for grants written before grant timestamps existed (never invented).
 pub fn queued_ms(entry: &WindowEntry) -> Option<u64> {
     entry
         .granted_ms
         .map(|granted| granted.saturating_sub(entry.since_ms))
 }
 
-/// how long the granted command has run; `None` until the child starts and
-/// for grants written before command-start timestamps existed (never
-/// invented from the grant time, so queue delay never reads as execution).
 pub fn run_ms(entry: &WindowEntry, now_ms: u64) -> Option<u64> {
     entry
         .command_started_ms
@@ -331,28 +247,22 @@ pub struct WindowState {
     pub quiet_idle_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) quiet_backfilled_head: Option<String>,
-    /// capacity returned at a phase boundary; independent ownership still
-    /// protects these commands until their wrapper finishes cleanup.
+    /// capacity returned at a phase boundary; independent ownership still protects these commands until their wrapper finishes cleanup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<WindowEntry>,
-    /// completed heavy runs still owe this core capacity. these reservations
-    /// expire without a live holder, sleeper, or stopped command.
+    /// completed heavy runs still owe this core capacity; expires without a live holder, sleeper or stopped command.
     #[serde(default)]
     pub cpu_repayments: Vec<CpuRepayment>,
     #[serde(default)]
     pub grants: Vec<WindowEntry>,
-    /// waiting requests in arrival order.
     #[serde(default)]
     pub pending: Vec<WindowEntry>,
-    /// last job-cpu census per held heavy grant, shared by every admission
-    /// check so refused-at-once heavy and polling quiet read one idle
-    /// history. absent in states written before idle lending existed.
+    /// last job-cpu census per held heavy grant, shared by every admission check so refused-at-once heavy and polling quiet read one idle history.
     #[serde(default)]
     pub idle_samples: std::collections::HashMap<String, IdleSample>,
 }
 
-/// excess CPU repays at the command's admitted core rate. it counts only
-/// toward heavy core fit, not live job counts or quiet drains.
+/// excess CPU repays at the command's admitted core rate, counting only toward heavy core fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CpuRepayment {
     pub id: String,
@@ -360,27 +270,21 @@ pub struct CpuRepayment {
     pub until_ms: u64,
 }
 
-/// what the machine looks like to admission right now.
 #[derive(Debug, Clone)]
 pub struct Measured {
     pub host: MeasuredHost,
     pub cores: u64,
     pub governor_paused_jobs: u32,
-    /// idle the policy reserves for paused jobs to resume.
     pub recovery_idle_percent: f64,
-    /// the daemon's fresh sample; `None` when it has none to give.
     pub cpu_idle_percent: Option<f64>,
-    /// the existing GPU busy sample; `None` when the machine reports none.
     pub gpu_busy_percent: Option<f64>,
     pub free_disk_gib: Option<f64>,
     pub home_free_disk_gib: Option<f64>,
     pub memory_pressure: Option<MemoryPressureLevel>,
     pub memory_available_bytes: Option<u64>,
-    /// one-minute load average, `None` when unreadable; judged only against
-    /// the configured load cap.
+    /// one-minute load average, judged only against the configured load cap.
     pub load_1m: Option<f64>,
     pub io_stalled_processes: Option<u32>,
-    /// when the sample was taken, to age pending requests.
     pub now_ms: u64,
 }
 
@@ -392,10 +296,8 @@ pub struct MeasuredHost {
     pub(crate) admission: crate::window_policy::Decision,
 }
 
-/// how long a heavy grant's job must stay idle before its slot is lent.
 pub const IDLE_HEAVY_LEND_MS: u64 = 0;
 
-/// how often an admission check samples the held grants' jobs.
 pub const IDLE_HEAVY_SAMPLE_MS: u64 = 0;
 
 const HEAVY_CPU_AVERAGE_MS: u64 = 30_000;
@@ -427,21 +329,15 @@ struct HeavyCpuAverage {
     fresh_until_ms: u64,
 }
 
-/// the last job-cpu census of one held heavy grant, plus its current idle
-/// streak. the per-process map is a vec because json maps need string keys.
+/// the last job-cpu census of one held heavy grant plus its idle streak (a vec because json maps need string keys).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IdleSample {
-    /// when this census was taken.
     pub at_ms: u64,
-    /// cumulative cpu centiseconds per (pid, kernel start ms).
     pub cpu_cs: Vec<((u32, u64), u64)>,
-    /// when the current idle streak began; none while the job works or before
-    /// its second sample (one sample proves nothing about idleness).
+    /// none while the job works or before its second sample (one sample proves nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_since_ms: Option<u64>,
-    /// when the job began averaging under the configured light-job cores,
-    /// which lends its reservation to heavy requests only. none while it
-    /// works harder or when no light threshold is configured.
+    /// when the job began averaging under the light-job cores; lends its reservation to heavy requests only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,7 +360,6 @@ impl WindowState {
         .then_some(lending.max_ms.get())
     }
 
-    /// a quiet window is held or able to drain the host.
     pub(crate) fn has_quiet(&self) -> bool {
         self.grants
             .iter()
@@ -486,10 +381,7 @@ impl WindowState {
         }
     }
 
-    /// fold one job-cpu census into the idle streaks, dropping streaks for
-    /// grants no longer held. a job that used under
-    /// [`crate::process_hygiene::IDLE_BURN_WORK_CORES`] since the previous
-    /// sample extends its streak; any real work resets it.
+    /// fold one census into the idle streaks, dropping grants no longer held. a job using under [`crate::process_hygiene::IDLE_BURN_WORK_CORES`] since the last sample extends its streak; real work resets it.
     pub fn record_idle_samples(
         &mut self,
         totals: &std::collections::HashMap<String, std::collections::HashMap<(u32, u64), u64>>,
@@ -556,8 +448,6 @@ impl WindowState {
                     } else {
                         previous.idle_since_ms.get_or_insert(since);
                     }
-                    // a job that polls or waits on remote work averages a
-                    // little CPU forever; that is light, not working.
                     if light_cores > 0.0 && cores < light_cores {
                         previous.light_since_ms.get_or_insert(since);
                     } else {
@@ -568,21 +458,12 @@ impl WindowState {
         }
     }
 
-    /// heavy grants freshly proven idle for the whole lend period (engine
-    /// `windows.idle_heavy_lend_ms`, [`IDLE_HEAVY_LEND_MS`] when unconfigured).
-    /// a streak lends only on the check that just sampled it (`at_ms` is this
-    /// check's `now_ms`), so a decision never rests on another check's stale
-    /// streak while the job burns now.
+    /// heavy grants freshly proven idle for the whole lend period (`windows.idle_heavy_lend_ms`). a streak lends only on the check that just sampled it, so a decision never rests on another check's stale streak.
     pub fn lent_grants(&self, now_ms: u64, lend_ms: u64) -> std::collections::HashSet<String> {
         self.lent(now_ms, lend_ms, None)
     }
 
-    /// grants whose reservation a heavy request may sit beside: the idle ones
-    /// [`Self::lent_grants`] lends, plus jobs that stayed under the light-job
-    /// cores for the lend period. the sample may be up to `fresh_ms` old
-    /// (both placement and heavy admission skip rescanning within
-    /// `idle_heavy_sample_ms`, so both accept samples up to two intervals old;
-    /// measured CPU still gates heavy admission, dropping only promised cores).
+    /// grants whose reservation a heavy request may sit beside: those [`Self::lent_grants`] lends plus jobs under the light-job cores for the lend period. the sample may be up to `fresh_ms` old; measured CPU still gates heavy admission, dropping only promised cores.
     pub fn lent_to_heavy(
         &self,
         now_ms: u64,
@@ -635,8 +516,6 @@ impl WindowEntry {
     }
 }
 
-/// cores the counted heavy grants and repayments reserve once `lent` grants
-/// stop holding theirs; what placement charges a host.
 pub fn reserved_heavy_cores_beside(
     state: &WindowState,
     lent: &std::collections::HashSet<String>,
@@ -645,9 +524,7 @@ pub fn reserved_heavy_cores_beside(
     reserved_heavy_cores(state, now_ms, Some(lent))
 }
 
-/// one job-cpu census for every held heavy grant: per-(pid, start) cumulative
-/// cpu centiseconds. no heavy grant means no scan; a failed scan samples
-/// nothing, which lends nothing.
+/// one job-cpu census for every held heavy grant; a failed scan samples nothing, which lends nothing.
 pub fn sample_heavy_jobs(
     state: &WindowState,
     now_ms: u64,
@@ -682,7 +559,6 @@ pub fn sample_heavy_jobs(
     .collect()
 }
 
-/// `state` as a request sees it once `lent` grants stop holding slots.
 pub fn without_lent(state: &WindowState, lent: &std::collections::HashSet<String>) -> WindowState {
     WindowState {
         quiet_idle_since_ms: state.quiet_idle_since_ms,
@@ -709,21 +585,12 @@ pub enum Decision {
     Unavailable(String),
 }
 
-/// a long-lived development server holds no window: it runs until stopped,
-/// so a grant for one never drains and starves every queued request behind
-/// it. setup (install, build) runs in a window; the server itself runs
-/// directly without one, as unenrolled work beside later grants.
-///
-/// the process is the selected script or subcommand. a later argument, a
-/// word after `--`, or the operand of a flag is not that selection, so
-/// `bun run test -- dev` and `bun run --cwd dev build` stay bounded work.
+/// a long-lived development server holds no window: a grant for one never drains and would starve every queued request. setup (install, build) runs in a window; the server runs directly, as unenrolled work. the process is the selected script or subcommand, so `bun run test -- dev` and `bun run --cwd dev build` stay bounded work.
 pub fn is_dev_server_command(argv: &[String]) -> bool {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     is_dev_server_words(&words)
 }
 
-/// flags whose next word is an operand (path, package, port), never the
-/// selected script. `--flag=value` carries its operand in the same word.
 const PACKAGE_VALUE_FLAGS: &[&str] = &[
     "--cwd",
     "--prefix",
@@ -785,7 +652,6 @@ pub(crate) fn is_dev_server_words(words: &[&str]) -> bool {
     if invocation_is_dev_server(words) {
         return true;
     }
-    // wrappers re-exec after `--`, e.g. `bun src/env.ts -- bun scripts/dev/dev-inner.ts`.
     if let Some(index) = words.iter().position(|word| *word == "--") {
         return is_dev_server_words(&words[index + 1..]);
     }
@@ -829,7 +695,6 @@ fn invocation_is_dev_server(words: &[&str]) -> bool {
     }
 }
 
-/// package script or file basename of a long-lived server, never prepare/hygiene.
 fn script_is_dev_server(script: &str) -> bool {
     let base = script.rsplit('/').next().unwrap_or(script);
     let stem = script_stem(base);
@@ -850,7 +715,6 @@ fn script_stem(base: &str) -> &str {
     }
 }
 
-/// program name and its arguments, after a leading `env`/`sudo` and `KEY=value`.
 fn command_program<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
     let mut i = 0;
     while i < words.len() {
@@ -874,9 +738,7 @@ fn command_program<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])>
     Some((name, &words[i + 1..]))
 }
 
-/// the package script this invocation runs. `run` selects the following
-/// positional; bun/yarn/pnpm shorthand selects the first. words after that
-/// script, including everything past `--`, are arguments to it.
+/// `run` selects the following positional; bun/yarn/pnpm shorthand selects the first. words after it, including everything past `--`, are its arguments.
 fn package_script<'a>(program: &str, args: &'a [&'a str]) -> Option<&'a str> {
     let mut index = 0;
     let first = next_positional(args, &mut index, PACKAGE_VALUE_FLAGS)?;
@@ -893,8 +755,7 @@ fn vite_is_server(args: &[&str]) -> bool {
     if is_help_or_version(args, true) {
         return false;
     }
-    // watch builds stay up too. skip required option operands and stop at the
-    // separator so a filename named --watch cannot turn a build into a server.
+    // skip required option operands and stop at the separator so a filename named --watch cannot turn a build into a server.
     if selected_positional(args, CLI_VALUE_FLAGS) != Some("build") {
         return true;
     }
@@ -946,8 +807,7 @@ fn python_http_server(args: &[&str]) -> bool {
     false
 }
 
-/// `--help` / `--version` before `--` exits. `-v` is vite's version flag;
-/// other tools use `-v` for something that can still be a server.
+/// `--help` / `--version` before `--` exits; `-v` is vite's version flag, but other tools use it for something that can still be a server.
 fn is_help_or_version(args: &[&str], short_v: bool) -> bool {
     for arg in args {
         if *arg == "--" {
@@ -995,9 +855,7 @@ fn next_positional<'a>(
     None
 }
 
-/// heavy grants that count toward slots, cores and quiet drains: a held dev
-/// server is unenrolled work that never drains, so admission ignores it and
-/// the cpu floor and caller thresholds still gate beside it.
+/// heavy grants that count toward slots, cores and quiet drains: a held dev server never drains, so admission ignores it while the cpu floor and caller thresholds still gate beside it.
 fn counted_heavy(grants: &[WindowEntry]) -> impl Iterator<Item = &WindowEntry> {
     grants.iter().filter(|grant| {
         grant.kind == WindowKind::Heavy
@@ -1018,7 +876,6 @@ pub(crate) fn heavy_admission_counts(
     }
 }
 
-/// caller-declared `--narrow` and policy-classified resource-sized probes.
 pub(crate) fn light_heavy(entry: &WindowEntry) -> bool {
     entry.kind == WindowKind::Heavy && (entry.narrow || entry.resource_sized)
 }
@@ -1052,8 +909,6 @@ pub(crate) fn heavy_limit_blocker(
     })
 }
 
-/// shared by local admission and placement snapshots, including completed
-/// jobs whose excess CPU still reserves core capacity.
 fn reserved_heavy_cores(
     state: &WindowState,
     now_ms: u64,
@@ -1063,8 +918,7 @@ fn reserved_heavy_cores(
         counted_heavy(&state.grants).filter(|grant| lent.is_none_or(|ids| !ids.contains(&grant.id)))
     };
     counted()
-        // in-process maintenance joins the gate for quiet ordering; its cpu is the daemon's, which measured idle
-        // still gates. counting it let an older daemon's pile of grants refuse the promotion that replaces it.
+        // in-process maintenance joins the gate for quiet ordering; its cpu is the daemon's, which measured idle still gates, so counting it would refuse the promotion that replaces it.
         .filter(|grant| !(grant.id.starts_with("maintenance-") && grant.pgid.is_none()))
         .map(|grant| charged_heavy_cores(state, grant, now_ms))
         .chain(
@@ -1072,9 +926,7 @@ fn reserved_heavy_cores(
                 .cpu_repayments
                 .iter()
                 .filter(|debt| debt.until_ms > now_ms)
-                // a finishing job records its debt under its grant's id before
-                // the grant is removed; the live grant already reserves those
-                // cores, so counting both reserved the job twice.
+                // a finishing job records its debt under its grant's id before the grant is removed; the live grant already reserves those cores.
                 .filter(|debt| counted().all(|grant| grant.id != debt.id))
                 .map(|debt| debt.cores),
         )
@@ -1094,14 +946,12 @@ fn measured_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -
 
 fn charged_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -> u32 {
     let reserved = f64::from(grant.cores);
-    // keep half the request for phases the census has not seen yet.
     measured_heavy_cores(state, grant, now_ms).map_or(grant.cores, |cores| {
         cores.clamp(reserved / 2.0, reserved).ceil() as u32
     })
 }
 
-/// heavy slots the counted grants occupy: a wide grant takes a slot,
-/// `per_slot` narrow grants share one. services use the core budget instead.
+/// a wide grant takes a slot, `per_slot` narrow grants share one; services use the core budget instead.
 fn heavy_slots_used<'a>(grants: impl Iterator<Item = &'a WindowEntry>, per_slot: u32) -> usize {
     let (narrow, wide) =
         grants
@@ -1115,7 +965,6 @@ fn heavy_slots_used<'a>(grants: impl Iterator<Item = &'a WindowEntry>, per_slot:
     wide + narrow.div_ceil(per_slot.max(1) as usize)
 }
 
-/// block foreground admission and maintenance only during an active quiet window.
 pub(crate) fn heavy_quiet_wait(state: &WindowState, now_ms: u64) -> Option<String> {
     if state
         .grants
@@ -1151,7 +1000,6 @@ pub(crate) fn quiet_noise_wait(
     }
 }
 
-/// give outside noise one later heavy turn while the quiet request can still wait.
 fn quiet_yields_to_heavy(
     state: &WindowState,
     quiet: &WindowEntry,
@@ -1167,8 +1015,6 @@ fn quiet_yields_to_heavy(
         })
 }
 
-/// whether a quiet request still has heavy work to drain: every counted heavy
-/// grant except its own ancestor and the narrow work the policy admits beside it.
 pub(crate) fn quiet_is_draining(
     state: &WindowState,
     quiet: &WindowEntry,
@@ -1179,14 +1025,10 @@ pub(crate) fn quiet_is_draining(
     })
 }
 
-/// narrow work the policy admits beside a held quiet window is not drained
-/// before one either.
 fn drains_before_quiet(grant: &WindowEntry, policy: &MachinePolicy) -> bool {
     !(policy.quiet_admits_narrow && (grant.narrow || grant.resource_sized))
 }
 
-/// count a heavy grant that is about to take its turn through an earlier quiet
-/// request's noise yield on that request, before the grant is recorded.
 pub(crate) fn record_quiet_yield(
     state: &mut WindowState,
     heavy: &WindowEntry,
@@ -1206,7 +1048,6 @@ pub(crate) fn record_quiet_yield(
     }
 }
 
-/// idle lending cannot hide the heavy turn from the quiet drain.
 pub(crate) fn retain_quiet_drain(
     state: &WindowState,
     view: &mut WindowState,
@@ -1227,13 +1068,11 @@ fn quiet_blocks_later_heavy(
     policy: &MachinePolicy,
     now_ms: u64,
 ) -> bool {
-    // bounded narrow work can use the host while the head waits on outside load.
     !(light_heavy(heavy) && quiet.noise_wait)
         && (heavy.movable || !quiet_yields_to_heavy(state, quiet, policy, now_ms))
 }
 
-/// background maintenance has its own capacity admission, but must join the
-/// window gate so an active quiet measurement blocks new maintenance.
+/// maintenance has its own capacity admission but must join the gate so an active quiet measurement blocks it.
 pub(crate) struct BackgroundWindow(WindowEntry, BackgroundMode);
 
 #[derive(Clone, Copy)]
@@ -1245,7 +1084,6 @@ enum BackgroundMode {
 
 pub(crate) const BACKGROUND_CHILD_CORES: usize = 2;
 
-// a release stays pending until the gate has written the new state.
 static MAINTENANCE_RELEASES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1306,7 +1144,6 @@ fn background_denial(
             if grant.command == me.command {
                 same_command += 1;
             }
-            // reserve a child's core before spawn so simultaneous launches share the cap.
             if grant.maintenance_reserves_core || grant.pgid.is_some() {
                 child_cores += grant.cores as usize;
             }
@@ -1338,8 +1175,7 @@ impl BackgroundWindow {
         Self::acquire_outcome(command, BackgroundMode::Light)
     }
 
-    /// a grant released once its command spawns orders the launch after quiet
-    /// work but bounds nothing after it, so the maintenance cap does not apply.
+    /// released once its command spawns: orders the launch after quiet work but bounds nothing after, so the maintenance cap does not apply.
     pub(crate) fn try_acquire_launch(command: &str) -> Result<Option<Self>> {
         Ok(match Self::try_acquire_light(command)? {
             BackgroundAcquire::Granted(window) => Some(*window),
@@ -1361,7 +1197,6 @@ impl BackgroundWindow {
             movable: false,
             priority: 0,
             boost: None,
-            // an unsized heavy grant reserves the whole budget; maintenance is light.
             memory_mib: 1024,
             memory_exempt: false,
             scopes: Vec::new(),
@@ -1412,13 +1247,7 @@ impl BackgroundWindow {
         self.output_within(command, prepare, None)
     }
 
-    /// spawn `command` enrolled in its own process group tracked in this grant,
-    /// so the grant outlives its holder while the group lives. the shell waits
-    /// for enrollment before exec, so a holder death before tracking stops only
-    /// the waiting shell (the target never starts). on track failure the shell
-    /// is killed before exec, never a live target. the caller waits; unlike
-    /// `output_within` this never aborts on quiet or timeout, for work quiet
-    /// must drain rather than kill.
+    /// spawn `command` enrolled in its own process group tracked in this grant, so the grant outlives its holder while the group lives. the shell waits for enrollment before exec, so a holder death before tracking stops only the waiting shell; on track failure it is killed before exec. unlike `output_within` this never aborts on quiet or timeout, for work quiet must drain rather than kill.
     pub(crate) fn spawn_tracked(
         &self,
         command: &std::process::Command,
@@ -1430,7 +1259,6 @@ impl BackgroundWindow {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
-        // exec the shell first so spawn returns; eof without acknowledgement cancels before exec.
         let mut held = std::process::Command::new("/bin/sh");
         held.args([
             "-c",
@@ -1485,7 +1313,6 @@ impl BackgroundWindow {
             ))),
         };
         if let Err(error) = released {
-            // the unreaped child owns this fresh group; failed enrollment must stop it before exec.
             unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
             let _ = child.wait();
             return Err(error);
@@ -1493,7 +1320,6 @@ impl BackgroundWindow {
         Ok(child)
     }
 
-    /// rejoin before continuing a pass after its enrolled command ends.
     pub(crate) fn resume_outcome(&self) -> Result<Option<BackgroundDenial>> {
         let policy = configured_local_policy()?;
         let now = crate::events::now_ms();
@@ -1511,7 +1337,6 @@ impl BackgroundWindow {
         })?
     }
 
-    /// like `output`, ending the group with `TimedOut` once `timeout` passes.
     pub(crate) fn output_within(
         &self,
         command: std::process::Command,
@@ -1520,7 +1345,6 @@ impl BackgroundWindow {
     ) -> std::io::Result<std::process::Output> {
         use std::io::Seek;
 
-        // files keep captured output from blocking a child while we watch admission.
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
         let mut child =
@@ -1559,7 +1383,6 @@ impl BackgroundWindow {
             }
         })();
         if status.is_err() {
-            // deletion is restartable; end its whole group before releasing admission.
             crate::session_resources::end_owned_group_within(&mut child, Duration::ZERO);
         }
         let status = status?;
@@ -1598,8 +1421,6 @@ impl Drop for BackgroundWindow {
     }
 }
 
-/// The admission rule, pure: may `me` (already in `state.pending`) be granted?
-/// admission uses requested cores; slot sharing only affects occupancy reporting.
 pub fn decide(
     state: &WindowState,
     me: &WindowEntry,
@@ -1609,19 +1430,14 @@ pub fn decide(
     if crate::daemon_restart::launches_closed() {
         return Decision::Wait("waiting for daemon restart".into());
     }
-    // a dev server never holds a window, including a request queued before
-    // this rule landed: it runs directly without one.
     if is_dev_server_command(me.argv.as_deref().unwrap_or_default()) {
         return Decision::Refuse(
             "a dev server holds its window until stopped; run setup in a window, then run the server directly without one"
                 .into(),
         );
     }
-    // probes use capacity that fits without joining the heavy queue.
     let light = light_heavy(me);
-    // the governor resumes paused jobs once idle clears its recovery margin,
-    // so a request that leaves idle above that margin takes nothing the
-    // paused jobs need; only a request that would eat into it waits.
+    // the governor resumes paused jobs once idle clears its recovery margin, so only a request that would eat into that margin waits.
     let leaves_recovery_margin = measured
         .cpu_idle_percent
         .filter(|_| measured.cores > 0)
@@ -1636,8 +1452,7 @@ pub fn decide(
     {
         return Decision::Wait(reason);
     }
-    // quiet work drains heavy work instead of holding a cpu floor; memory and
-    // disk hold both kinds.
+    // quiet work drains heavy work instead of holding a cpu floor; memory and disk hold both kinds.
     if let Some(reason) = console_aqua_blocker(&me.command, measured.host.console_aqua) {
         return Decision::Unavailable(reason);
     }
@@ -1656,9 +1471,7 @@ pub fn decide(
     };
     let floors = crate::admission::Floors {
         idle_percent: match me.kind {
-            // a probe's own load is one short bounded command; the floor
-            // exists so builds do not pile on, and a saturated host would
-            // otherwise hold a one-second probe behind every larger request.
+            // a probe's own load is one short bounded command; without this a saturated host would hold a one-second probe behind every larger request.
             WindowKind::Heavy => measured.host.admission.idle_floor(light),
             WindowKind::Quiet => 0.0,
         },
@@ -1668,8 +1481,6 @@ pub fn decide(
     if let Some(reason) = crate::admission::disk_blocker(reading, floors) {
         return Decision::Unavailable(reason);
     }
-    // cores of earlier requests this one lets run first: `ahead_cores` runs
-    // now beside held grants; `after_release_cores` runs once the largest ends.
     let mut ahead_cores = 0u32;
     let mut after_release_cores = 0u32;
     let held_cores = reserved_heavy_cores(state, measured.now_ms, None);
@@ -1678,16 +1489,13 @@ pub fn decide(
             if policy.heavy_windows == 0 {
                 return Decision::Refuse("this machine takes no heavy windows".into());
             }
-            // a request over the machine's cores never fits however long it waits.
             if measured.cores > 0 && u64::from(me.cores) > measured.cores {
                 return Decision::Refuse(format!(
                     "{} cores requested, over the machine's {}",
                     me.cores, measured.cores
                 ));
             }
-            // a request over the budget above the idle floor never fits either,
-            // however idle the host: refuse it so the caller picks a feasible
-            // core count instead of queueing ahead of work that can run.
+            // a request over the budget above the idle floor never fits however idle the host: refuse it so the caller picks a feasible core count.
             let largest = crate::admission::max_request_cores(measured.cores, floors.idle_percent);
             if measured.cores > 0 && u64::from(me.cores) > largest {
                 return Decision::Refuse(format!(
@@ -1708,8 +1516,6 @@ pub fn decide(
             let quiet_blocker = earlier_quiet.filter(|quiet| {
                 quiet_blocks_later_heavy(state, quiet, me, policy, measured.now_ms)
             });
-            // a successor converts an existing holder and must be able to
-            // finish the work the quiet request is already draining.
             if me.successor_of.is_none()
                 && !(light && policy.quiet_admits_narrow)
                 && let Some(quiet) = quiet_blocker
@@ -1719,14 +1525,7 @@ pub fn decide(
             if let Some(reason) = browser_wait(me, policy) {
                 return Decision::Wait(reason);
             }
-            // the shared core budget below admits another window whenever its
-            // expected cores fit above the idle floor and held reservations.
-            // a fixed holder count would refuse idle hosts before that check.
-            // a larger earlier request that cannot fit cannot use capacity a
-            // smaller later one fits in, so the smaller one runs beside it
-            // for a bounded time. an earlier request that fits does not hold
-            // out a later one the idle host also fits: order is irrelevant
-            // when both run. every floor still gates the smaller one.
+            // the shared core budget admits another window whenever its cores fit above the idle floor and held reservations; a fixed holder count would refuse idle hosts. a larger earlier request that cannot fit does not block a smaller later one that does (for a bounded time); every floor still gates the smaller one.
             let fits_beside_blocked = |ahead: &WindowEntry| {
                 if policy.heavy_backfill_secs == 0
                     || memory_wait(state, me, policy).is_some()
@@ -1784,8 +1583,6 @@ pub fn decide(
                         if counted_heavy(&state.grants).all(|grant| grant.service) {
                             return true;
                         }
-                        // even a full release cannot start the head while
-                        // outside load consumes the capacity it needs.
                         let releasable_cores: f64 = counted_heavy(&state.grants)
                             .map(|grant| {
                                 measured_heavy_cores(state, grant, measured.now_ms)
@@ -1798,11 +1595,7 @@ pub fn decide(
                         }
                     }
                 }
-                // draining for the aged head only helps if the head's start
-                // waits on a release. when the head fits beside this request
-                // once the largest held grant ends, running it delays the head
-                // not at all, so a long-held grant (a vm or active build)
-                // cannot hold small requests behind it for its whole life.
+                // draining for the aged head only helps if its start waits on a release; when it fits beside this request once the largest held grant ends, a long-held grant (a vm or active build) must not hold small requests behind it.
                 if patient
                     && quiet_allows
                     && smaller_fits
@@ -1836,17 +1629,12 @@ pub fn decide(
                         return true;
                     }
                 }
-                // both fit beside the held reservations at once, so granting
-                // this one cannot starve the earlier one: each grant consumes
-                // the shared budget before the next check, and passes stop as
-                // soon as both no longer fit.
+                // both fit beside the held reservations at once, so granting this one cannot starve the earlier one: each grant consumes the shared budget before the next check.
                 let beside = (!patient || quiet_allows)
                     && me_fits
                     && ahead_fits
                     && fits_under(ahead.cores.saturating_add(me.cores));
                 if beside {
-                    // the earlier request runs first, so the requests behind
-                    // it are judged against the capacity it leaves.
                     ahead_cores = ahead_cores.saturating_add(ahead.cores);
                 }
                 beside
@@ -1865,9 +1653,7 @@ pub fn decide(
             if let Some(wait) = quiet_queue_wait(state, me, policy, measured) {
                 return wait;
             }
-            // caller timing thresholds gate the same grant decision without
-            // holding a grant: the request keeps its queue position and waits.
-            // a requested threshold is never satisfied by a missing sample.
+            // caller timing thresholds gate the grant without holding it: the request keeps its queue position, and a missing sample never satisfies a threshold.
             if let Some(minimum) = me.min_cpu_idle_percent {
                 match measured.cpu_idle_percent {
                     None => {
@@ -2041,10 +1827,7 @@ pub(crate) fn simulator_heavy_wait(
     })
 }
 
-/// the earlier requests a quiet successor passes, or `None` when `me` is no
-/// successor or its ancestor grant is gone. the ancestor stays held until the
-/// successor is admitted, so a conflicting waiter cannot use the capacity
-/// the successor is trying to return. runnable heavy work keeps its place.
+/// or `None` when `me` is no successor or its ancestor grant is gone. the ancestor stays held until the successor is admitted, so a conflicting waiter cannot use capacity it is returning.
 fn successor_passes<'a>(
     state: &'a WindowState,
     me: &WindowEntry,
@@ -2068,8 +1851,6 @@ fn successor_passes<'a>(
     )
 }
 
-/// the named-scope blocker of `me`, judged on the same queue the decision
-/// used: a successor does not wait on a scope claim of a request it passes.
 pub(crate) fn admission_scope_wait(
     state: &WindowState,
     me: &WindowEntry,
@@ -2083,16 +1864,11 @@ pub(crate) fn admission_scope_wait(
     scope_wait(state, me, &passed)
 }
 
-/// how long a larger request that does not fit can be passed by smaller ones
-/// that do, from `heavy_backfill_secs`. past it, held reservations drain for
-/// the larger request once doing so could let it run. zero keeps
-/// strict arrival order and disables both passes.
+/// how long a larger request that does not fit can be passed by smaller ones (`heavy_backfill_secs`); past it, held reservations drain for it. zero keeps strict arrival order.
 fn backfill_patience_ms(policy: &MachinePolicy) -> u64 {
     policy.heavy_backfill_secs.saturating_mul(1000)
 }
 
-/// the heavy request ahead of `me` by priority, then arrival. aging adds a
-/// step per configured period, so equal-age requests keep arrival order.
 fn heavy_ahead(
     state: &WindowState,
     me: &WindowEntry,
@@ -2107,8 +1883,7 @@ fn heavy_ahead(
         .iter()
         .enumerate()
         .filter(|(_, p)| p.kind == WindowKind::Heavy && !light_heavy(p) && p.id != me.id)
-        // a later heavy request cannot overtake an earlier quiet request and
-        // deadlock a heavy predecessor that quiet itself is waiting for.
+        // a later heavy request cannot overtake an earlier quiet request and deadlock a heavy predecessor the quiet request waits for.
         .filter(|(place, heavy)| {
             !my_place.is_some_and(|mine| {
                 mine < *place
@@ -2118,8 +1893,6 @@ fn heavy_ahead(
                     })
             })
         })
-        // a later priority request cannot hold up the scope predecessor it
-        // must wait for itself. otherwise opposite groups deadlock.
         .filter(|(_, p)| scope_wait(state, p, &[]).is_none())
         .find(|(place, p)| {
             let theirs = effective_priority(p, policy, now_ms);
@@ -2136,7 +1909,6 @@ fn scope_parts(scope: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// validate flags and profile terms before routing or ancestor reuse.
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     for (index, scope) in scopes.iter().enumerate() {
         let (name, group) = scope_parts(scope);
@@ -2153,17 +1925,13 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// an exclusive ancestor covers every group; a grouped ancestor covers only
-/// its own group, and cannot supply exclusive ownership to a nested command.
 pub(crate) fn scope_covers(held: &str, requested: &str) -> bool {
     let (held_name, held_group) = scope_parts(held);
     let (name, group) = scope_parts(requested);
     held_name == name && (held_group.is_none() || held_group == group)
 }
 
-/// a conflicting scope held by another grant, or claimed by an earlier
-/// request, keeps `me` waiting. compatible holders share, but cannot pass a
-/// queued opposite group. a successor's own ancestor is not a rival.
+/// a conflicting scope held by another grant, or claimed by an earlier request, keeps `me` waiting; compatible holders share but cannot pass a queued opposite group. a successor's own ancestor is no rival.
 fn scope_wait(state: &WindowState, me: &WindowEntry, passed: &[&str]) -> Option<String> {
     if me.scopes.is_empty() {
         return None;
@@ -2205,9 +1973,7 @@ fn scope_wait(state: &WindowState, me: &WindowEntry, passed: &[&str]) -> Option<
         })
 }
 
-/// a command that launches a browser waits while every browser lane on this
-/// host is held: granted anyway it would sit on a slot until its own deadline.
-/// a ticket counts while its process lives; the launcher prunes dead ones.
+/// a command that launches a browser waits while every browser lane is held, or it would sit on a slot until its own deadline. a ticket counts while its process lives.
 fn browser_wait(me: &WindowEntry, policy: &MachinePolicy) -> Option<String> {
     let gate = policy.browser_admission.as_ref()?;
     if !gate.matches_command(&me.command) {
@@ -2225,8 +1991,6 @@ fn browser_wait(me: &WindowEntry, policy: &MachinePolicy) -> Option<String> {
         .count();
     let limit = gate.limit.map_or_else(
         || {
-            // machine-wide like the launcher's os.cpus(), not this process's affinity
-            // SAFETY: sysconf only reads a system constant.
             let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
             (cpus / 3).max(2)
         },
@@ -2235,8 +1999,6 @@ fn browser_wait(me: &WindowEntry, policy: &MachinePolicy) -> Option<String> {
     (live >= limit).then(|| format!("{live} of {limit} browser lanes are held on this host"))
 }
 
-/// reservations beyond the machine's configured memory budget wait. no
-/// budget configured means reservations are recorded but never gate.
 fn memory_reservation(entry: &WindowEntry, budget: u64) -> u64 {
     if entry.memory_exempt {
         0
@@ -2247,9 +2009,7 @@ fn memory_reservation(entry: &WindowEntry, budget: u64) -> u64 {
     }
 }
 
-/// an unsized heavy request takes the whole memory budget, so any memory a
-/// non-service grant holds makes it wait; placement reads this to pass over
-/// a builder whose idle cores it could not use.
+/// an unsized heavy request takes the whole memory budget, so any memory a non-service grant holds makes it wait; placement reads this to pass over a builder whose idle cores it could not use.
 pub fn heavy_memory_full(state: &WindowState, policy: &MachinePolicy) -> bool {
     policy.heavy_memory_mib.is_some_and(|budget| {
         state
@@ -2280,8 +2040,6 @@ fn memory_wait(state: &WindowState, me: &WindowEntry, policy: &MachinePolicy) ->
     if requested == 0 {
         return None;
     }
-    // an unsized request takes the budget to exclude other heavy work; a
-    // service grant the daemon renews would otherwise hold it back forever.
     let exclusive = me.kind == WindowKind::Heavy && me.memory_mib == 0;
     let held: u64 = state
         .grants
@@ -2298,8 +2056,6 @@ fn memory_wait(state: &WindowState, me: &WindowEntry, policy: &MachinePolicy) ->
     })
 }
 
-/// whether a heavy wait rests on the CPU idle sample alone: the same request
-/// on a fully idle CPU would be granted, so the sample deserves confirming.
 pub fn waits_on_cpu_idle(
     state: &WindowState,
     me: &WindowEntry,
@@ -2313,8 +2069,6 @@ pub fn waits_on_cpu_idle(
     me.kind == WindowKind::Heavy && decide(state, me, policy, &idle) == Decision::Grant
 }
 
-/// whether a quiet wait rests on outside CPU or GPU noise alone: the same
-/// request on a silent machine would be granted.
 pub fn quiet_waits_on_noise(
     state: &WindowState,
     me: &WindowEntry,
@@ -2333,8 +2087,6 @@ pub fn quiet_waits_on_noise(
     me.kind == WindowKind::Quiet && decide(state, me, policy, &silent) == Decision::Grant
 }
 
-/// the live holder handles its deadline. orphaned quiet and lent grants keep
-/// blocking until their recorded work has been ended.
 pub(crate) fn expired_grants(
     state: &WindowState,
     now_ms: u64,
@@ -2351,9 +2103,6 @@ pub(crate) fn expired_grants(
         })
 }
 
-/// tracked maintenance groups whose scheduler died. only a live scheduler ends
-/// its group for quiet, so a waiting quiet request ends these instead; git
-/// handles TERM. a leader started before its grant is a reused pid.
 pub fn orphaned_maintenance_groups(state: &WindowState) -> Vec<u32> {
     state
         .grants
@@ -2368,10 +2117,7 @@ pub fn orphaned_maintenance_groups(state: &WindowState) -> Vec<u32> {
         .collect()
 }
 
-/// zero leaves the admission deadline unconfigured. an expired waiter no
-/// longer blocks other work even before its owner next checks the gate.
-/// how much longer a pending quiet request keeps heavy work behind it, or
-/// `None` when neither the machine nor the request bounds its wait.
+/// zero leaves the admission deadline unconfigured. how much longer a pending quiet request keeps heavy work behind it, or `None` when neither machine nor request bounds its wait.
 fn quiet_wait_remaining_ms(
     quiet: &WindowEntry,
     policy: &MachinePolicy,
@@ -2388,7 +2134,6 @@ fn quiet_wait_remaining_ms(
         })
 }
 
-/// names the quiet request ahead, the held jobs and its admission deadline.
 fn earlier_quiet_reason(
     state: &WindowState,
     quiet: &WindowEntry,
@@ -2407,13 +2152,7 @@ fn earlier_quiet_reason(
     )
 }
 
-/// whether a pending quiet request's outside-tree CPU sample can change its
-/// place: only the first live quiet request is admitted next, and only its
-/// sample is needed for admission. a successor passes earlier requests and its
-/// ancestor grant, but an unrelated quiet holder still blocks sampling. on a
-/// host that isolates simulators for quiet, a later waiter that inherited this
-/// host's live simulator claim also samples, so it can go before an earlier
-/// quiet that would otherwise drain that device.
+/// only the first live quiet request is admitted next, so only its outside-tree CPU sample matters. a successor passes earlier requests and its ancestor, but an unrelated quiet holder still blocks sampling; on a host isolating simulators, a later waiter that inherited this host's live simulator claim also samples.
 pub fn quiet_needs_sample(
     state: &WindowState,
     me: &WindowEntry,
@@ -2449,9 +2188,7 @@ fn simulator_claim_outranks(
     }
 }
 
-/// who holds or asked for a window, so a waiter can name the owner to ask.
 fn holder_label(entry: &WindowEntry) -> String {
-    // inspect only a bounded prefix; the full command remains in window status.
     let prefix: String = entry.command.chars().take(121).collect();
     let (preview, truncated) = crate::mailbox::truncate_preview(&prefix, 120);
     let command = preview.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2475,8 +2212,6 @@ fn age(now_ms: u64, since_ms: u64) -> String {
     }
 }
 
-/// the held quiet window a heavy request waits on. exclusivity holds it to
-/// one; a second can only ever appear mid-handoff, so all are named.
 fn held_quiet_summary(state: &WindowState, now_ms: u64) -> String {
     let held: Vec<String> = state
         .grants
@@ -2496,9 +2231,6 @@ fn held_quiet_summary(state: &WindowState, now_ms: u64) -> String {
     }
 }
 
-/// the held heavy windows a quiet request drains, oldest known grant first,
-/// then legacy grants with unknown age. the wait ends when the last one does.
-/// a held dev server never drains, so it is not named as a blocker.
 fn held_heavy_summary<'a>(grants: impl Iterator<Item = &'a WindowEntry>, now_ms: u64) -> String {
     let mut held: Vec<_> = grants.collect();
     held.sort_by_key(|grant| (grant.granted_ms.is_none(), grant.granted_ms));
@@ -2526,20 +2258,14 @@ pub fn windows_dir() -> Result<PathBuf> {
 
 pub(crate) type StateStamp = WindowStateStamp;
 
-/// cheap change stamp for `windows/state.json` (one stat, no lock or parse).
 pub(crate) fn current_state_stamp() -> Option<StateStamp> {
     let meta = fs::metadata(windows_dir().ok()?.join("state.json")).ok()?;
     Some(state_stamp(&meta))
 }
 
-/// how long a gate call other than an admission attempt waits for the lock
-/// before failing; the lock is held for milliseconds, so this is a stuck owner.
 pub(crate) const GATE_WAIT: Duration = Duration::from_secs(30);
 
-/// Run `f` over the window state under the admission gate, after dropping
-/// entries whose tracked work is gone. The state is written
-/// back only when it changed. Fails when the gate stays busy past
-/// [`GATE_WAIT`].
+/// run `f` over the window state under the admission gate after dropping entries whose tracked work is gone; written back only when changed. fails when the gate stays busy past [`GATE_WAIT`].
 pub fn with_gate<T>(f: impl FnOnce(&mut WindowState) -> T) -> Result<T> {
     try_gate(GATE_WAIT, f)?.ok_or_else(|| {
         anyhow::anyhow!(
@@ -2549,13 +2275,10 @@ pub fn with_gate<T>(f: impl FnOnce(&mut WindowState) -> T) -> Result<T> {
     })
 }
 
-/// [`with_gate`], waiting at most `wait` for the lock; `None` when it stayed
-/// busy, so a caller with its own deadline can count that as waiting.
 pub fn try_gate<T>(wait: Duration, f: impl FnOnce(&mut WindowState) -> T) -> Result<Option<T>> {
     use std::os::unix::io::AsRawFd;
     let dir = windows_dir()?;
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    // a rendezvous file never replaced, so every process locks the same inode.
     let lock_path = dir.join("admission.lock");
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -2564,11 +2287,8 @@ pub fn try_gate<T>(wait: Duration, f: impl FnOnce(&mut WindowState) -> T) -> Res
         .truncate(false)
         .open(&lock_path)
         .with_context(|| format!("open {}", lock_path.display()))?;
-    // flock has no timed form: try without blocking until `wait` runs out.
     let until = Instant::now() + wait;
     loop {
-        // safety: `lock` owns the descriptor for this whole call; closing it
-        // releases the lock on every return path.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             break;
         }
@@ -2582,8 +2302,6 @@ pub fn try_gate<T>(wait: Duration, f: impl FnOnce(&mut WindowState) -> T) -> Res
         std::thread::sleep(Duration::from_millis(20));
     }
     stamp_gate_holder(&lock);
-    // the stamp is cleared on every exit, including an unreadable or
-    // unwritable state, so a waiter never blames a finished holder.
     let _unstamp = UnstampOnDrop(&lock);
     let state_path = dir.join("state.json");
     let before = read_state(&state_path)?;
@@ -2601,7 +2319,6 @@ pub fn try_gate<T>(wait: Duration, f: impl FnOnce(&mut WindowState) -> T) -> Res
                 return true;
             }
             if grant.pgid.is_some_and(crate::pty::process_group_alive) {
-                // only the surviving child group owns the released reservation.
                 grant.holder_pid = 0;
                 grant.holder_started_ms = 0;
                 return true;
@@ -2644,9 +2361,7 @@ impl Drop for UnstampOnDrop<'_> {
     }
 }
 
-/// record who holds the gate in the lock file itself, so a waiter whose lock
-/// attempt times out can name the holder. best effort: the lock is the
-/// authority and the stamp only explains it.
+/// record who holds the gate in the lock file so a waiter whose attempt times out can name the holder; best effort, the lock is the authority.
 fn stamp_gate_holder(lock: &fs::File) {
     let argv: Vec<String> = std::env::args().take(4).collect();
     let label: String = argv.join(" ").chars().take(80).collect();
@@ -2654,16 +2369,12 @@ fn stamp_gate_holder(lock: &fs::File) {
     let _ = (&*lock).write_all(format!("pid {}: {label}", std::process::id()).as_bytes());
 }
 
-/// who holds the admission gate right now, read after a lock attempt timed
-/// out; `None` when the holder has not stamped yet or released since.
 pub fn gate_holder() -> Option<String> {
     let stamp = fs::read_to_string(windows_dir().ok()?.join("admission.lock")).ok()?;
     let stamp = stamp.trim();
     (!stamp.is_empty()).then(|| stamp.to_string())
 }
 
-/// continue what a quiet window stopped once its holder died without a gate
-/// call of its own; a stat while nothing is stopped.
 pub fn recover_quiet_pause() {
     if windows_dir().is_ok_and(|dir| crate::quiet_pause::journal_exists(&dir))
         && snapshot().is_ok_and(|state| !state.has_quiet())
@@ -2672,10 +2383,7 @@ pub fn recover_quiet_pause() {
     }
 }
 
-/// a daemon that re-execs keeps its pid and start time, so a maintenance grant
-/// its previous incarnation left behind still reads as held by a live holder and
-/// blocks quiet windows for good. call once at boot, before any task of this
-/// process can hold one.
+/// a daemon that re-execs keeps its pid and start time, so a maintenance grant its previous incarnation left behind reads as held and blocks quiet windows for good. call once at boot.
 pub fn release_inherited_maintenance_grants() {
     let pid = std::process::id();
     let Some(started) = process_started_ms(pid) else {
@@ -2702,9 +2410,7 @@ pub fn release_inherited_maintenance_grants() {
     }
 }
 
-/// the current state with dead entries left out, read without the gate: the
-/// state file is only ever replaced whole, so a reader (the daemon's load
-/// sample) never waits on a gate owner.
+/// read without the gate: the state file is only ever replaced whole, so a reader never waits on a gate owner.
 pub fn snapshot() -> Result<WindowState> {
     let mut state = read_state(&windows_dir()?.join("state.json"))?;
     state.released.retain(entry_alive);
@@ -2742,25 +2448,18 @@ pub(crate) fn load_snapshot(
     Ok(state)
 }
 
-/// a quiet measurement holds the host or waits for it: daemon background work
-/// that would spawn heavy children defers now, since it would contaminate the
-/// timing, and a fresh run would make a waiting measurement drain it first.
-/// an unreadable gate reads as not active; acquisition handles that case.
+/// daemon background work that would spawn heavy children defers while a quiet measurement holds or waits for the host, since it would contaminate the timing. an unreadable gate reads as not active.
 pub(crate) fn quiet_active() -> bool {
     recover_quiet_pause();
     snapshot().is_ok_and(|state| state.has_quiet())
 }
 
-/// a quiet grant is held now. an explicit, time-boxed operator command yields
-/// only to this: a host whose quiet queue never empties would otherwise refuse
-/// it forever.
+/// an explicit, time-boxed operator command yields only to a held quiet grant, or a host whose quiet queue never empties would refuse it forever.
 pub(crate) fn quiet_held() -> bool {
     recover_quiet_pause();
     snapshot().is_ok_and(|state| state.grants.iter().any(WindowEntry::quiet_barrier))
 }
 
-/// a hidden command's executor and wrapper start before its body can ask for
-/// admission. keep that startup outside another session's held quiet grant.
 pub(crate) fn quiet_launch_blocker(owners: &[String]) -> Option<String> {
     recover_quiet_pause();
     let grant = snapshot().ok()?.grants.into_iter().find(|grant| {
@@ -2780,7 +2479,6 @@ pub(crate) fn quiet_launch_blocker(owners: &[String]) -> Option<String> {
     ))
 }
 
-/// the identities held quiet windows published as their command's members.
 pub(crate) fn quiet_members(state: &WindowState) -> std::collections::HashSet<(u32, u64)> {
     state
         .grants
@@ -2793,7 +2491,6 @@ pub(crate) fn quiet_members(state: &WindowState) -> std::collections::HashSet<(u
         .collect()
 }
 
-/// nearest live ancestor's grant; an inherited environment marker is not authority.
 pub(crate) fn ancestor_window(pid: u32) -> Result<Option<WindowKind>> {
     Ok(ancestor_grant(pid)?.map(|grant| grant.kind))
 }
@@ -2815,7 +2512,6 @@ pub(crate) fn try_restart(restarting: bool, close: impl FnOnce() -> Result<()>) 
     .unwrap_or(false))
 }
 
-/// the nearest live ancestor's granted entry, verified by kernel start identity.
 pub(crate) fn ancestor_grant(pid: u32) -> Result<Option<WindowEntry>> {
     Ok(ancestor_entry(pid, &snapshot()?.grants))
 }
@@ -2829,8 +2525,6 @@ fn ancestor_entry(pid: u32, entries: &[WindowEntry]) -> Option<WindowEntry> {
         }
         if let Some(grant) = entries.iter().find(|grant| {
             grant.holder_pid == pid
-                // maintenance reservations belong to a daemon task, not every
-                // unrelated command that daemon launches while it holds one.
                 && grant.argv.as_ref().is_some_and(|argv| !argv.is_empty())
                 && grant.granted_ms.is_some()
                 && holder_alive(pid, grant.holder_started_ms)
@@ -2839,9 +2533,7 @@ fn ancestor_entry(pid: u32, entries: &[WindowEntry]) -> Option<WindowEntry> {
         }
         ancestor = crate::session::pid_parent(pid);
     }
-    // work backgrounded out of the command is reparented, but a live member of
-    // the grant's process group is still bounded by it: the pgid cannot be
-    // reused while a member lives, and the holder kills the group at the end.
+    // work backgrounded out of the command is reparented but a live member of the grant's process group is still bounded by it: the pgid cannot be reused while a member lives.
     #[cfg(unix)]
     {
         let group = unsafe { libc::getpgid(pid as i32) };
@@ -2861,13 +2553,9 @@ fn ancestor_entry(pid: u32, entries: &[WindowEntry]) -> Option<WindowEntry> {
     None
 }
 
-/// read-only authority for cleanup, including owners continuing after phase
-/// release; pending requests and legacy grants never transfer ownership.
-/// an unavailable registry cannot authorize cleanup of possible transfers.
+/// read-only authority for cleanup, including owners continuing after phase release; an unavailable registry cannot authorize cleanup of possible transfers.
 pub(crate) fn independent_grants() -> Result<Vec<WindowEntry>> {
     let path = windows_dir()?.join("state.json");
-    // admission may initialize missing state, but cleanup must distinguish a
-    // verified empty registry from one that disappeared or cannot be read.
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let state = parse_state(&path, &raw)?;
     Ok(state
@@ -2968,17 +2656,13 @@ fn write_state(path: &Path, state: &WindowState) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
     file.write_all(&serde_json::to_vec_pretty(state)?)?;
-    // atomic replacement publishes the whole state before the gate unlocks.
-    // these leases track live processes, so they need no power-loss durability:
-    // a reboot ends their holders too. sync_all forces a device flush on macOS
-    // and makes every changing wait reason hold up the entire admission queue.
+    // atomic replacement publishes the whole state before the gate unlocks. these leases track live processes and need no power-loss durability; sync_all forces a device flush on macOS and would hold up the whole admission queue.
     fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
     state_cache().lock().unwrap().remove(path);
     Ok(())
 }
 
 fn entry_alive(entry: &WindowEntry) -> bool {
-    // a daemon's passive label owns no work after its enrolled group ends.
     if entry.service
         && entry.argv.as_ref().is_some_and(Vec::is_empty)
         && let Some(pgid) = entry.pgid
@@ -3012,14 +2696,11 @@ pub(crate) fn bsdinfo_started_ms(info: &libc::proc_bsdinfo) -> u64 {
 
 #[cfg(not(target_os = "macos"))]
 pub fn process_started_ms(pid: u32) -> Option<u64> {
-    // the start time in clock ticks since boot, field 22 of /proc/<pid>/stat;
-    // only equality matters here, so ticks stand in for milliseconds.
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = &stat[stat.rfind(')')? + 1..];
     after_comm.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// GUI and simulator work cannot draw without a live console Aqua session.
 pub(crate) fn console_aqua_blocker(command: &str, aqua: Option<bool>) -> Option<String> {
     (aqua == Some(false) && tm_policy::needs_console_aqua(command))
         .then(|| "console has no live Aqua session; restoring it needs a console login".into())
@@ -3039,8 +2720,6 @@ pub(crate) fn claims_screen_recording(scopes: &[String]) -> bool {
         .any(|scope| scope_parts(scope).0 == "macos-screen-recording")
 }
 
-/// The volume a heavy window's job uses: the declared heavy data dir, which
-/// must exist, else home.
 pub fn job_volume(policy: &MachinePolicy) -> Result<PathBuf> {
     let volume = match &policy.heavy_data_dir {
         Some(dir) if dir.is_dir() => dir.clone(),
@@ -3054,7 +2733,6 @@ pub fn job_volume(policy: &MachinePolicy) -> Result<PathBuf> {
     Ok(volume)
 }
 
-/// free space on the configured job volume, shared by placement and admission.
 pub fn disk_free_bytes(policy: &MachinePolicy) -> Result<u64> {
     let volume = job_volume(policy)?;
     crate::machine::disk_free_bytes_at(&volume)
@@ -3089,8 +2767,6 @@ pub fn measure(policy: &MachinePolicy) -> Result<Measured> {
         cores: load.as_ref().map_or(0, |load| load.cores),
         governor_paused_jobs: crate::governor::paused_jobs()?,
         recovery_idle_percent: 0.0,
-        // timing admission uses the current sample, not the daemon's older
-        // placement ranking. unavailable readings remain unknown.
         cpu_idle_percent: load.as_ref().and_then(|load| load.cpu_idle_percent),
         gpu_busy_percent: load.as_ref().and_then(|load| load.gpu_busy_percent),
         free_disk_gib: Some(free_disk_bytes as f64 / GIB),
@@ -3106,15 +2782,12 @@ pub fn measure(policy: &MachinePolicy) -> Result<Measured> {
     })
 }
 
-/// this machine's resolved policy from the runtime engine.
 pub fn configured_local_policy() -> Result<MachinePolicy> {
     let engine = crate::config_engine::runtime_global_engine()?;
     let machine = crate::machine::Machine::load_or_init().context("loading machine identity")?;
     Ok(engine.machine_policy(machine.id(), machine.label()))
 }
 
-/// the policy a launch here runs under: the configured storage paths, or the
-/// internal fallback root while those paths stall.
 pub fn local_policy() -> Result<MachinePolicy> {
     let mut policy = configured_local_policy()?;
     let stalled = crate::storage_admission::read(&policy);
@@ -3122,10 +2795,7 @@ pub fn local_policy() -> Result<MachinePolicy> {
     Ok(policy)
 }
 
-/// the floors a worktree write holds its destination volume (and HOME) to,
-/// resolved once so a long write can re-measure free space cheaply. one check
-/// before an install is outrun by the install, so hydration and each setup
-/// command re-run `check` while they write.
+/// the floors a worktree write holds its destination volume (and HOME) to; a long write re-measures free space cheaply, since one check before an install is outrun by the install.
 pub(crate) struct WorktreeDiskGuard {
     target: PathBuf,
     home: PathBuf,
@@ -3183,8 +2853,6 @@ impl WorktreeDiskGuard {
                 .with_context(|| format!("find volume for {}", path.display()))?;
             let real = fs::canonicalize(ancestor)?;
             let device = fs::metadata(&real)?.dev();
-            // finding the mount point walks every ancestor, only for diagnostics.
-            // each successful per-entry check still takes its fresh sample.
             let free = crate::machine::disk_free_bytes_at(&real).with_context(|| {
                 format!(
                     "read free disk space on {}",
@@ -3236,9 +2904,7 @@ impl WorktreeDiskGuard {
     }
 }
 
-/// `emulator_heavy` slots held by claimed emulators count as held heavy
-/// windows, so placement reads the same occupancy admission does.
-/// `per_slot` is the configured narrow grants per heavy slot.
+/// `emulator_heavy` slots held by claimed emulators count as held heavy windows, so placement reads the same occupancy as admission.
 pub fn summarize(
     state: &WindowState,
     policy: &MachinePolicy,
@@ -3272,8 +2938,7 @@ pub fn summarize(
             .max(),
         quiet: quiet_grant.is_some(),
         quiet_waiting: count(&state.pending, WindowKind::Quiet) > 0,
-        // placement must not treat a quiet request's local noise-yield turn as
-        // open capacity for movable heavy work; only pinned local work keeps it.
+        // placement must not treat a quiet request's noise-yield turn as open capacity for movable heavy work.
         quiet_blocks_heavy: Some(
             state
                 .pending
@@ -3283,8 +2948,6 @@ pub fn summarize(
         heavy_slots: Some(policy.heavy_windows),
         heavy_admission_counts: None,
         heavy_memory_full: false,
-        // the grant's own timestamp, never the request age; legacy grants
-        // carry none and placement treats their age as unknown.
         quiet_granted_ms: quiet_grant.and_then(|grant| grant.granted_ms),
         quiet_lease_ms: quiet_grant.and_then(|grant| grant.lease_ms),
         quiet_lend_max_ms: state.quiet_lend_max_ms(policy, now_ms),
@@ -3328,7 +2991,6 @@ mod tests {
 
         {
             crate::test_env::with_temp_team_machine_home(|_| {
-                // a re-exec keeps pid and start time, so the leaked grant reads as live.
                 std::mem::forget(
                     BackgroundWindow::try_acquire("pty retention")
                         .unwrap()
@@ -3345,7 +3007,6 @@ mod tests {
             let home = env.set_temp_state_home();
             let pid = std::process::id();
             let start = super::process_started_ms(pid).unwrap();
-            // reader-only metadata controls; this does not grant or exempt a process.
             let mut valid = entry("transfer", WindowKind::Heavy);
             valid.cores = 1;
             valid.holder_pid = pid;
@@ -3589,8 +3250,6 @@ mod tests {
                     Decision::Wait(_)
                 ));
             }
-            // a machine that admits narrow work beside a measurement lets it pass a
-            // queued quiet request, and that request does not drain it.
             let mut admitting = policy.clone();
             admitting.quiet_admits_narrow = true;
             let mut chore = later.clone();
@@ -3658,9 +3317,6 @@ mod tests {
                 Decision::Grant
             );
 
-            // movable heavy work cannot consume a quiet request's noise-yield turn,
-            // and placement sees the waiting quiet request as blocking heavy work
-            // while pinned local heavy work still gets that single turn.
             let mut yielding_quiet = quiet.clone();
             yielding_quiet.since_ms = crate::events::now_ms();
             yielding_quiet.noise_wait = true;
@@ -3848,8 +3504,7 @@ mod tests {
         }
     }
 
-    // admission reads the real daemon-restart marker; a deploy restarting the
-    // host's daemon mid-run would close launches under every pure decision test.
+    // admission reads the real daemon-restart marker; a deploy restarting the daemon mid-run would close launches under every pure decision test.
     fn decide(
         state: &WindowState,
         me: &WindowEntry,

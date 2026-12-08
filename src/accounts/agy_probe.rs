@@ -1,9 +1,4 @@
-//! Antigravity revalidation probe. [`probe_model_turn`] spends one minimal
-//! `agy --print` turn against one model, so an explicit `tm account refresh`
-//! can revalidate a quota refusal the provider already lifted; only an
-//! explicit refresh runs it, because each run spends a sliver of the window
-//! it measures. It bounds the whole exchange and always reaps the child.
-//! The `/usage` reading lives in harness/agy.ts.
+//! one minimal `agy --print` turn against one model, so an explicit `tm account refresh` can revalidate a quota refusal the provider already lifted. only explicit refresh runs it, since each run spends a sliver of the window it measures. the `/usage` reading lives in harness/agy.ts.
 
 use std::collections::BTreeMap;
 use std::process::ExitStatus;
@@ -13,18 +8,11 @@ use anyhow::{Result, bail};
 
 use super::{apply_probe_env, real_cli_command, run_bounded_probe};
 
-/// What one revalidation turn proved about the probed model.
 pub(crate) enum AgyProbeOutcome {
-    /// The provider served the turn: the model's quota is back.
     Available,
-    /// The provider refused the turn for quota. The message is the refusal
-    /// line, which names the reset when the provider gives one.
     Refused { message: String },
 }
 
-/// Run one minimal turn on `model` (`None` is the default model, what a bare
-/// run launches). Bounded by `timeout` for the whole exchange, descendants
-/// and pipe reads included; the child is always reaped before returning.
 pub(crate) fn probe_model_turn(
     env: &BTreeMap<String, String>,
     model: Option<&str>,
@@ -81,8 +69,7 @@ mod tests {
 
     #[test]
     fn agy_quota_parser_distinguishes_refusals_from_discussion() {
-        // The exact banner a live probe meets on a capped model (r32337,
-        // 2026-09-16): the refusal line carries its own reset countdown.
+        // the banner a live probe meets on a capped model: the refusal line carries its own reset countdown.
         {
             let banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h58m25s.";
             let outcome = classify(exited(1), "", banner).expect("banner classifies");

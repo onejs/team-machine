@@ -1,5 +1,3 @@
-//! global context command implementation.
-
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -221,8 +219,8 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                 let result = global_context::accept_proposal(&proposal.id, false);
                 match result {
                     Err(error) if recent => {
-                        // a failed validation deletes the stored proposal; the
-                        // edit must stay preserved before any overwrite.
+                        // a failed validation deletes the stored proposal; keep the edit preserved
+                        // first.
                         global_context::store_proposal(&proposal)?;
                         eprintln!(
                             "kept {} from {target} as proposal {} for review: {error:#}",
@@ -413,9 +411,7 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                     },
                 )
                 .collect();
-            // bundles are built from the writer's checkout. a peer without one
-            // only knows itself, so --all used to print one missing-repo error
-            // and leave every other machine where it was (t-mvwh6m2x).
+            // bundles are built from the writer's checkout; a peer without one only knows itself.
             if commit.is_none() && !global_context::context_repo()?.is_dir() {
                 let writer = global_context::credential_writer()
                     .map(|writer| format!(" `{writer}`"))
@@ -436,8 +432,7 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                 None
             };
             let mut online = std::collections::BTreeSet::from([local_machine.clone()]);
-            // a failed machines read means we could not ask, not that every
-            // peer is offline, so it surfaces instead of skipping the target.
+            // a failed machines read means we could not ask, not that every peer is offline.
             if let Some(client) = daemon_client.as_ref() {
                 let machines = client
                     .get_json::<Vec<FleetMachine>>("/api/machines")
@@ -482,7 +477,6 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                                     );
                                     return Ok(());
                                 }
-                                // both reviewable conflicts continue to the reviewed apply.
                                 Err(error)
                                     if format!("{error:#}").contains("target drifted:")
                                         || format!("{error:#}")
@@ -562,7 +556,6 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                             Err(error) => return Err(error),
                         }
                     }
-                    // a previous delivery may use one ack window before this one.
                     let response: ContextDeployResponse = match client.post_json_with_timeout(
                         "/api/context/deploy",
                         &ContextDeployBody {
@@ -573,10 +566,8 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                         std::time::Duration::from_secs(250),
                     ) {
                         Ok(response) => response,
-                        // a slow or saturated peer never answered. its bundle is
-                        // stored pending (for unreviewed deploys) and lands on its
-                        // next connect or publish, so it lags without failing the
-                        // fleet deploy.
+                        // a slow peer never answered; its bundle is stored pending and lands on its
+                        // next connect or publish.
                         Err(error)
                             if reviews.is_empty()
                                 && (crate::commands::federated::daemon_rejection_status(
@@ -612,7 +603,6 @@ pub fn run(request: GlobalContextRequest) -> Result<i32> {
                 }
             }
             if !errors.is_empty() {
-                // peers grant policy.write to manager sessions only.
                 let hint = if forbidden {
                     "; this session lacks policy.write on those peers: run it as a manager, `tm run --machine <context writer> --permissions global:manager --in-place -- tm context deploy --all`"
                 } else {
@@ -651,9 +641,7 @@ struct FleetMachine {
     online: bool,
 }
 
-/// ask a peer's owner what managed context it actually has. the cloud machine
-/// row no longer carries context (`machine.context_status` is a retired
-/// column), so the owner answering through the fleet route is the one source.
+/// the owner answering through the fleet route is the one source of a peer's managed context.
 pub(crate) fn peer_context_status(
     client: &crate::commands::federated::DaemonClient,
     machine_id: &str,

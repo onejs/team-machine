@@ -17,6 +17,7 @@ import { hideFeedback, showFeedback } from '~/interface/platform/toastFeedback'
 import { repoThemeName } from '../repoTheme'
 import { relativeTime } from '../textUtils'
 import { column, fill, lines, row, singleLine, textSize } from '~/interface/layout'
+import { IS_MOBILE } from '~/features/tm/platform'
 
 const inboxThreadRowBase = style(column, { width: '100%' })
 const inboxThreadRow = style(inboxThreadRowBase, {
@@ -51,7 +52,10 @@ const firstLine = style(row, { height: 'var(--f-lineHeight-3)', alignItems: 'cen
 
 const threadAnswerText = style(textSize[3], singleLine, fill, { color: 'var(--color9)', letterSpacing: -0.2 })
 
-const inboxQuestionOptionsColumn = style(column, { gap: 'var(--c-space-2)', marginTop: 'var(--c-space-2)' })
+// a phone stacks full-width choices for the thumb; a pointer gets a row of buttons sized to their words
+const inboxQuestionOptionsColumn = IS_MOBILE
+  ? style(column, { gap: 'var(--c-space-2)', marginTop: 'var(--c-space-2)' })
+  : style(row, { flexWrap: 'wrap', gap: 'var(--c-space-2)', marginTop: 'var(--c-space-2)' })
 
 // a glass capsule: the material is a layer under the label
 const answer = style(row, {
@@ -60,8 +64,8 @@ const answer = style(row, {
   alignItems: 'center',
   justifyContent: 'center',
   gap: 'var(--c-space-2)',
-  minHeight: 44,
-  padding: 'var(--c-space-2) var(--c-space-4)',
+  minHeight: IS_MOBILE ? 44 : 30,
+  padding: IS_MOBILE ? 'var(--c-space-2) var(--c-space-4)' : '5px 14px',
   borderRadius: 9999,
   borderWidth: 1,
   borderStyle: 'solid',
@@ -75,9 +79,9 @@ const answerFailed = style(answerSelected, { borderColor: 'var(--red8)' })
 const glassLayer = { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: -1 } as const
 const answerLabel = style(lines[3], {
   fontFamily: 'var(--f-family)',
-  fontSize: 17,
-  lineHeight: '22px',
-  fontWeight: '700',
+  fontSize: IS_MOBILE ? 17 : 13,
+  lineHeight: IS_MOBILE ? '22px' : '18px',
+  fontWeight: IS_MOBILE ? '700' : '500',
   color: 'var(--color12)',
   textAlign: 'center',
   userSelect: 'none',

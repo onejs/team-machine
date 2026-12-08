@@ -40,17 +40,14 @@ const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
 // an unprompted agy reply ends with `usage_update`; this closes one that never does.
 const ACP_WAKE_QUIET: Duration = Duration::from_secs(60);
-// How long an armed Grok `session/prompt` waits for any child traffic proving
-// the brief was accepted before failing loudly instead of idling with an open
-// turn. Lifted the moment traffic arrives, so healthy long turns are unchanged.
+// how long an armed Grok `session/prompt` waits for child traffic proving the brief was accepted before failing loudly; lifted once traffic arrives, so healthy long turns are unchanged.
 const ACP_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const EMBEDDED_TERMINAL_ROWS: u16 = 40;
 const EMBEDDED_TERMINAL_COLS: u16 = 120;
 
 pub(crate) fn run(request: RunRequest, handshake: bool) -> Result<i32> {
-    // same orphan refusal as the PTY wrapper: a spawn in flight past its
-    // run's stop must never boot (see pty::run).
+    // same orphan refusal as the PTY wrapper: a spawn in flight past its run's stop must never boot (see pty::run).
     if let Some(run_id) = crate::commands::workflow::stopped_run_id_from_env() {
         eprintln!("workflow run {run_id} was stopped; refusing to boot past it");
         return Ok(0);
@@ -222,15 +219,12 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
                 attach_terminal.start_attach(stream, history, live);
             }),
             attached_clients: Arc::new(move || count_terminal.attached_client_count()),
-            // embedded sessions have no live pty; lossless input refuses honestly.
             pty_master_fd: None,
             settings: None,
         },
         Arc::clone(&human_input),
         None,
     )?;
-    // announce only once the record and control socket are published: a spawn
-    // reply that names the id must be able to load it (see pty::run).
     crate::diag::session_ready(&record.id, &record.scope, handshake);
     crate::note!("phase ready");
     let _artifact_sync_guard = crate::artifacts::start_debounced_sync(record.clone())?;
@@ -246,11 +240,7 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
             home: &fx_home,
             workspace_root: &cwd,
             gateway_chat_url: &core_endpoint,
-            // native tools run inside this wrapper, which holds Team Machine's
-            // macOS grants whatever the session's computer.use. none of them
-            // reaches TCC today: the terminal tool needs the unimplemented
-            // __fx_foreground_session__ runner, which must exec through
-            // _session-child when it lands (src/tcc.rs).
+            // native tools run inside this wrapper, which holds Team Machine's macOS grants whatever the session's computer.use. none reaches TCC today: the terminal tool needs the unimplemented `__fx_foreground_session__` runner, which must exec through `_session-child` when it lands (src/tcc.rs).
             allow_native_tools: true,
         },
         ProviderBridge::new(authority)?,
@@ -289,13 +279,9 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
             .unwrap_or_default()
     ));
 
-    // The in-process harness has no terminal banner for the generic PTY state
-    // detector to classify. A completed ACP session/new is its authoritative
-    // input-readiness boundary, so publish the initial idle state explicitly.
+    // the in-process harness has no terminal banner for the PTY state detector; a completed ACP session/new is its input-readiness boundary, so publish idle explicitly.
     state_machine.mark_native_turn_ended(TurnStatus::Completed);
     crate::state::persist_state_to_record(&record, &state_machine.snapshot());
-    // the runner has no PTY state ticker, so it starts the same mail delivery
-    // loop itself; without it, due mail would wait for a live send forever.
     crate::mail_nudge::MailNudge::new(
         record.clone(),
         events.clone(),
@@ -507,7 +493,6 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
                 attach_terminal.start_attach(stream, history, live);
             }),
             attached_clients: Arc::new(move || count_terminal.attached_client_count()),
-            // embedded sessions have no live pty; lossless input refuses honestly.
             pty_master_fd: None,
             settings: Some(Arc::new(move |model, effort| {
                 let offered = settings_offered.lock().map_err(|error| error.to_string())?;
@@ -527,8 +512,6 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
         None,
     )?;
     let _child_startup = child_startup.release()?;
-    // announce only once the record and control socket are published: a spawn
-    // reply that names the id must be able to load it (see pty::run).
     crate::diag::session_ready(&record.id, &record.scope, handshake);
     crate::note!("phase ready");
     let _artifact_sync_guard = crate::artifacts::start_debounced_sync(record.clone())?;
@@ -576,8 +559,6 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
     ));
     state_machine.mark_native_turn_ended(TurnStatus::Completed);
     crate::state::persist_state_to_record(&record, &state_machine.snapshot());
-    // the runner has no PTY state ticker, so it starts the same mail delivery
-    // loop itself; without it, due mail would wait for a live send forever.
     crate::mail_nudge::MailNudge::new(
         record.clone(),
         events.clone(),
@@ -704,9 +685,6 @@ impl Write for PromptWriter {
                     self.cancel_requested.store(true, Ordering::Release);
                     continue;
                 }
-                // Navigation and function keys are ESC-prefixed. This minimal
-                // editor does not move the cursor, but it must consume those
-                // sequences without cancelling a turn or inserting their tail.
                 if matches!(bytes[index], b'[' | b'O') {
                     index += 1;
                     while index < bytes.len() {
@@ -761,7 +739,6 @@ fn prompt_loop(
 ) -> Result<i32> {
     let mut turn_number = 0u64;
     let attempt_ms = now_ms();
-    // shared orphan monitor: same grace window as the PTY wrapper watchdog.
     let mut orphan_monitor = crate::session::OrphanMonitor::new();
     loop {
         if orphan_monitor.poll(&record.id) {
@@ -934,7 +911,6 @@ trait AcpTransport {
     }
     fn exited(&mut self) -> Result<bool>;
     fn exit_code(&mut self) -> Result<i32>;
-    // the session whose record mirrors what the agent advertises.
     fn owner(&self) -> Option<&str> {
         None
     }
@@ -945,11 +921,8 @@ struct AcpClient<T> {
     next_id: u64,
     messages: VecDeque<Value>,
     output_tail: Vec<u8>,
-    // When set, a `session/prompt` request must observe child traffic proving
-    // the brief was accepted before this elapses, else it fails with a stable
-    // prompt_unconfirmed receipt. None leaves the request unbounded, as before.
+    // when set, a `session/prompt` must observe child traffic proving the brief was accepted before this elapses, else it fails with a `prompt_unconfirmed` receipt. `None` leaves it unbounded.
     prompt_submit_timeout: Option<Duration>,
-    // the agent advertised `promptCapabilities.image`.
     prompt_images: bool,
 }
 
@@ -983,11 +956,7 @@ impl<T: AcpTransport> AcpClient<T> {
         )
     }
 
-    // `steer` carries user messages sent while this prompt runs. Each goes out
-    // as another `session/prompt` on the same session: agy answers the running
-    // prompt `end_turn` and carries the turn on under the new one, so the turn
-    // ends with the newest prompt's response. The notification sees each one
-    // as a `_tm/steer` message.
+    // `steer` carries user messages sent while this prompt runs, each as another `session/prompt` on the same session: agy answers the running prompt `end_turn` and carries the turn on under the new one.
     fn steered_request(
         &mut self,
         method: &str,
@@ -1009,18 +978,13 @@ impl<T: AcpTransport> AcpClient<T> {
             ACP_REQUEST_TIMEOUT
         };
         let deadline = Instant::now() + timeout;
-        // A stuck Grok child can swallow the prompt write and never answer,
-        // which used to idle forever with an open turn. While armed, any child
-        // traffic after the write counts as submission confirmed and lifts the
-        // deadline, so confirmed turns run unbounded exactly as before.
+        // a stuck Grok child can swallow the prompt write and never answer. while armed, any child traffic after the write confirms submission and lifts the deadline.
         let submit_timeout = match (method, self.prompt_submit_timeout) {
             ("session/prompt", Some(timeout)) => Some(timeout),
             _ => None,
         };
         let submit_deadline = submit_timeout.map(|timeout| Instant::now() + timeout);
         let mut submit_confirmed = false;
-        // Messages queued before this write predate the prompt and cannot
-        // confirm it; only traffic drained beyond them counts.
         let mut stale_queued = self.messages.len();
         let mut cancel_deadline = None;
         let mut cancelled = false;
@@ -1325,7 +1289,6 @@ struct StdioAcp {
     cancel_requested: Arc<AtomicBool>,
     current_model: Option<String>,
     current_effort: Option<String>,
-    // the session's ACP `configOptions`, as the agent last reported them.
     configuration: Value,
 }
 
@@ -1342,11 +1305,7 @@ impl StdioAcp {
         let current_model = command_option(command, "--model");
         let current_effort = command_option(command, "--reasoning-effort");
         let mut client = AcpClient::new(StdioTransport::spawn(owner, &launch, cwd, env)?);
-        // A Grok launch whose brief is never confirmed submitted must fail
-        // loudly with a prompt_unconfirmed receipt, never idle silently.
-        // Antigravity (`agy`) stays silent on stdout during long context
-        // prefill and compaction (500K+ tokens can exceed 60s), so keep
-        // `session/prompt` unbounded for `agy`.
+        // a Grok launch whose brief is never confirmed submitted must fail loudly with a `prompt_unconfirmed` receipt. Antigravity stays silent on stdout during long prefill and compaction (500K+ tokens can exceed 60s), so `agy` stays unbounded.
         client.prompt_submit_timeout = (harness == Harness::Grok).then_some(ACP_SUBMIT_TIMEOUT);
         Ok(Self {
             source: if harness == Harness::Grok {
@@ -1444,10 +1403,7 @@ impl StdioAcp {
 
     fn prompt(&mut self, prompt: &str, ctx: StdioPromptContext<'_>) -> Result<bool> {
         self.cancel_requested.store(false, Ordering::Release);
-        // the turn is open from the moment the loop takes the prompt, not from
-        // the first ACP message: until then the session would read as parked,
-        // and mail coming due in that gap is written into the prompt channel
-        // that doubles as the permission answer channel.
+        // the turn is open from the moment the loop takes the prompt: until then the session reads as parked, and mail coming due in that gap would land in the prompt channel that doubles as the permission answer channel.
         start_acp_turn(
             ctx.sink,
             ctx.turn_id,
@@ -1537,7 +1493,6 @@ impl StdioAcp {
             .collect()
     }
 
-    // sets model and reasoning through the agent's own ACP config options.
     fn apply_settings(&mut self, model: Option<String>, effort: Option<String>) -> Result<()> {
         let session_id = self.session_id.clone().context("ACP session is not open")?;
         for (value, category) in [(model, "model"), (effort, "thought_level")] {
@@ -1573,7 +1528,6 @@ impl StdioAcp {
         Ok(())
     }
 
-    // drops status traffic between turns and reports whether agy woke with a reply.
     fn woken(&mut self) -> Result<bool> {
         self.client.pump(None)?;
         while self
@@ -1587,8 +1541,6 @@ impl StdioAcp {
         Ok(!self.client.messages.is_empty())
     }
 
-    // carries an unprompted agy reply as its own turn until the reply's
-    // closing `usage_update`, answering any permission request inside it.
     fn wake(&mut self, ctx: StdioPromptContext<'_>) -> Result<()> {
         self.cancel_requested.store(false, Ordering::Release);
         ctx.sink
@@ -1871,7 +1823,6 @@ fn handle_stdio_update(
                 &mut context.assistant.tools,
             );
         }
-        // Chain-of-thought content is deliberately not persisted or cloud-synced.
         Some("agent_thought_chunk") => {}
         _ => {}
     }
@@ -1915,7 +1866,6 @@ fn emit_acp_tool_update(
         return;
     };
     let announced = tool_calls.get(id);
-    // a delayed cancellation update belongs to the turn that opened the call.
     if announced.is_none() && update["sessionUpdate"] == "tool_call_update" {
         return;
     }
@@ -2028,7 +1978,6 @@ fn stdio_prompt_loop(
 ) -> Result<i32> {
     let mut turn_number = 0u64;
     let attempt_ms = now_ms();
-    // shared orphan monitor: same grace window as the PTY wrapper watchdog.
     let mut orphan_monitor = crate::session::OrphanMonitor::new();
     loop {
         if orphan_monitor.poll(&record.id) {
@@ -2038,7 +1987,6 @@ fn stdio_prompt_loop(
             );
             return Ok(143);
         }
-        // a change made mid-turn applies from the next message.
         while let Ok((model, effort)) = settings.try_recv() {
             if let Err(error) = acp.apply_settings(model, effort) {
                 terminal.write_text(&format!("\n\nCould not change settings: {error:#}\n\n❯ "));
@@ -2154,8 +2102,6 @@ fn stdio_prompt_loop(
     }
 }
 
-// a message as ACP prompt content: its text, plus each staged image inline for
-// an agent that takes image content, so it sees the picture without a file read.
 fn acp_prompt(text: &str, images: bool) -> Value {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut blocks = vec![json!({"type": "text", "text": text})];
@@ -2179,7 +2125,6 @@ fn acp_prompt(text: &str, images: bool) -> Value {
     Value::Array(blocks)
 }
 
-// keeps the session's advertised slash commands current for the composer.
 fn note_agent_commands(session_id: &str, message: &Value) {
     let Some(commands) = message
         .pointer("/params/update")
@@ -2207,8 +2152,6 @@ fn note_agent_commands(session_id: &str, message: &Value) {
     }
 }
 
-// whether an agent message between turns carries something to show: a finished
-// background command or timer wakes agy, which replies with no prompt open.
 fn opens_wake(message: &Value) -> bool {
     message.get("method").and_then(Value::as_str) == Some("session/request_permission")
         || matches!(
@@ -2257,9 +2200,7 @@ impl AcpTurn {
 }
 
 impl AcpTurn {
-    // the text written since the last tool call, as one finished message: an
-    // ACP turn can run for hours, and holding its text until the turn ends
-    // would stack every reply above all of the turn's tool calls.
+    // the text written since the last tool call, as one finished message: an ACP turn can run for hours, and holding text until the turn ends would stack every reply above the tool calls.
     fn take_segment(&mut self) -> Option<String> {
         if self.text.is_empty() {
             return None;
@@ -2939,8 +2880,6 @@ mod tests {
         }
     }
 
-    // agy answers the running prompt only once a steer arrives, then carries
-    // the turn on under the steer, as `agy acp` 1.5.24 does on the wire.
     struct SteerTransport {
         written: Vec<u8>,
         answered: bool,
@@ -3324,7 +3263,6 @@ mod tests {
                 .expect("permission fixture")
                 .expect("permission response")
             };
-            // the tool call wrote the text before it as its own message, in order
             assert!(assistant.text.is_empty());
             assert_eq!(permission["outcome"]["optionId"], "allow_once");
             let question = state_machine
@@ -3402,8 +3340,6 @@ mod tests {
                     Activity::Question { .. }
                 ] if text == "hello"
                     && opened == "Read"
-                    // the completion carries no title or input of its own, so it has
-                    // to keep what the opening call announced.
                     && closed == "Read"
                     && closed_args == opened_args
                     && closed_args.contains("/tmp/a")
@@ -3556,9 +3492,6 @@ mod tests {
         }
     }
 
-    /// Answer the bridge's own request on a loopback fixture and hand back the
-    /// raw bytes it sent. Uses [`crate::test_loopback::accept_http_request`] so an
-    /// ephemeral-port sweep on this machine is never mistaken for the bridge.
     fn answer_provider_request(
         listener: TcpListener,
         request_line: &'static str,

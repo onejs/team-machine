@@ -75,6 +75,7 @@ export function useDeckCore(placement: UiState<DeckPlacement>, active: boolean) 
   const archiveKey = useValue(NO_ARCHIVE_KEY)
   const droppedKey = useValue(NO_ARCHIVE_KEY)
   const returningPeekBlend = useValue(0)
+  const trashFade = useValue(0)
 
   useLayoutEffect(() => {
     activeVal.set(active ? 1 : 0)
@@ -116,6 +117,7 @@ export function useDeckCore(placement: UiState<DeckPlacement>, active: boolean) 
     archiveKey,
     droppedKey,
     returningPeekBlend,
+    trashFade,
     peer,
   }
 }
@@ -168,6 +170,7 @@ export function useDeckPosition({
     archiveKey,
     droppedKey,
     returningPeekBlend,
+    trashFade,
   } = core
 
   // place the deck at its saved corner and tuck the first time it has a card;
@@ -198,6 +201,7 @@ export function useDeckPosition({
       archiveKey.set(NO_ARCHIVE_KEY)
       droppedKey.set(NO_ARCHIVE_KEY)
       returningPeekBlend.set(0)
+      trashFade.set(0)
       return
     }
     if (seededRef.current || screen.w <= 0 || screen.h <= 0) return
@@ -223,7 +227,7 @@ export function useDeckPosition({
       tuckedTargetStoredY.set(slot.storedY)
     }
     isHydrated.set(1)
-  }, [active, activeVal, archiveKey, archiveProgress, closeProgress, composerLift, cornerX, cornerY, dockInsets, dockedCorner, dragX, dragY, droppedKey, frontEnter, frontIndex, frontMorph, hiddenSide, isHydrated, order, pageX, pageY, peers, placement, pullX, pullY, returningPeekBlend, returnHiddenSide, screen, tuckedTargetStoredY])
+  }, [active, activeVal, archiveKey, archiveProgress, closeProgress, composerLift, cornerX, cornerY, dockInsets, dockedCorner, dragX, dragY, droppedKey, frontEnter, frontIndex, frontMorph, hiddenSide, isHydrated, order, pageX, pageY, peers, placement, pullX, pullY, returningPeekBlend, returnHiddenSide, screen, trashFade, tuckedTargetStoredY])
 
   // a fold or rotation changes the window while the deck stays mounted. keep
   // the chosen corner (and any edge tuck) in the new window's coordinates.
@@ -302,6 +306,7 @@ export function useDeckPosition({
       archiveKey,
       droppedKey,
       returningPeekBlend,
+      trashFade,
       isHydrated,
       trash,
     }),
@@ -331,6 +336,7 @@ export function useDeckPosition({
       archiveKey,
       droppedKey,
       returningPeekBlend,
+      trashFade,
       isHydrated,
       trash,
     ]

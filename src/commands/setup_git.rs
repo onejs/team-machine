@@ -1,22 +1,10 @@
-//! `tm setup-git`, install git hooks plus hidden note/task ref sync.
+//! `tm setup-git`: git hooks plus hidden note/task ref sync.
 //!
-//! Two carriers, by design:
-//! - **visible** session and model trailers, written by a
-//!   `prepare-commit-msg` hook and baked into the commit message.
-//! - a **hidden** note in `refs/notes/team-machine`, written by a `post-commit`
-//!   hook — travels with the repo via the task lane's explicit fetch into
-//!   owned tracking, union-merge and lease-push. Ordinary `git fetch`/`push`
-//!   never touch it, so a branch sync cannot drop an unpushed local note or
-//!   race a post-commit write on its lock.
-//!
-//! Task refs stay out of ordinary `git fetch`/`git pull` the same way: the
-//! task lane fetches and pushes them itself with explicit refspecs.
-//!
-//! Both attribution carriers feed the same definitive (1.0) link in [`crate::attribution`]
-//! (`git.rs` folds the note into the commit's trailers). The hook reads
-//! `TM_SESSION` from its environment — Team Machine injects it into every
-//! wrapped session (see `roles.rs`), so a `git commit` run by an agent inherits
-//! it while a human's bare-shell commit carries nothing and is left untouched.
+//! session and model trailers ride the commit message (`prepare-commit-msg`); a hidden note in
+//! `refs/notes/team-machine` (`post-commit`) travels via the task lane's explicit fetch, union-merge
+//! and lease-push. ordinary `git fetch`/`push` never touch notes or task refs, so a branch sync
+//! cannot drop an unpushed note or race a post-commit write. hooks read `TM_SESSION`, which
+//! wrapped sessions inject; a bare-shell commit carries nothing and is left untouched.
 
 use crate::git::command as git_command;
 use std::fs;
@@ -34,9 +22,7 @@ use crate::tasks::{LEGACY_NOTES_REF, NOTES_REF};
 mod post_commit;
 pub(crate) use post_commit::reconcile as reconcile_post_commit;
 
-/// exact managed boundary prefix, followed by the hook name and closing delimiter.
 const MARKER: &str = "# >>> tm setup-git (";
-/// Suffix for a backed-up foreign hook our hook chains to.
 const BAK_SUFFIX: &str = ".team-machine.bak";
 
 struct HookSpec {
@@ -202,7 +188,6 @@ pub(crate) fn print_commit_owner(with_model: bool) {
         None => record,
     };
     let model = record.and_then(current_backend_model).or_else(|| {
-        // a remote checkout can have the caller's identity without its record.
         let carried = std::env::var("TM_COMMIT_OWNER").ok()?;
         let (session, model) = carried.split_once('\n')?;
         (session == owner).then(|| model.to_string())
@@ -273,11 +258,7 @@ pub fn run(request: SetupGitRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// bring `cwd`'s repo to the shipped Team Machine hooks once `tm setup git`
-/// configured it: rewrite drifted managed hooks and add hooks shipped since.
-/// foreign hooks, git config, refspecs and maintenance stay `tm setup git`'s
-/// decision; a launch inside an unconfigured repo or outside any repo changes
-/// nothing.
+/// bring a configured repo to the shipped hooks: rewrite drifted managed hooks and add new ones. foreign hooks, git config, refspecs and maintenance stay `tm setup git`'s decision; unconfigured repos change nothing.
 pub fn refresh_managed_hooks(cwd: &Path) -> Result<()> {
     let Some(repo) = crate::git::toplevel(cwd) else {
         return Ok(());
@@ -306,17 +287,11 @@ pub fn refresh_managed_hooks(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- install plan
-
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum HookState {
-    /// No file at the hook path.
     Install,
-    /// Our hook, byte-identical — nothing to do.
     UpToDate,
-    /// Our hook, but content drifted — rewrite to the current version.
     Update,
-    /// A foreign hook owns this path — back up + chain (needs --force).
     Foreign,
 }
 
@@ -324,8 +299,7 @@ struct HookPlan {
     spec: &'static HookSpec,
     path: PathBuf,
     state: HookState,
-    /// the chained backup still holds an older Team Machine hook (the
-    /// per-file phantom-heal loop), which would run after the batched heal.
+    /// the chained backup still holds an older Team Machine hook, which would run after the batched heal.
     retired_bak: bool,
 }
 
@@ -334,69 +308,37 @@ struct Plan {
     remote: String,
     hooks_dir: PathBuf,
     hooks: Vec<HookPlan>,
-    /// A `core.hooksPath` currently resolves somewhere other than our hooks
-    /// dir, so git wouldn't run our hooks; set a repo-local override.
+    /// a `core.hooksPath` elsewhere shadows our hooks dir; set a repo-local override.
     shadowed: bool,
-    /// The shadowing dir our hooks chain to. Never a Team Machine managed
-    /// dir: chaining to one makes the managed hook exec itself forever.
+    /// the shadowing dir our hooks chain to; never a managed dir, or the hook execs itself forever.
     prior_hooks_path: Option<PathBuf>,
-    /// The recorded `team-machine.priorHooksPath` is itself a managed hooks
-    /// dir; drop it so the hooks stop delegating to themselves.
+    /// the recorded prior path is a managed hooks dir; drop it so hooks stop delegating to themselves.
     drop_managed_prior: bool,
-    /// The raw `--local` `core.hooksPath` value, if the shadowing setting was
-    /// itself repo-local — so `--uninstall` restores it rather than unsetting
-    /// (which would expose a different global/system value).
+    /// the raw `--local` `core.hooksPath` if the shadowing value was repo-local, so `--uninstall` restores it instead of exposing a global value.
     prior_hooks_path_local: Option<String>,
-    /// Add `notes.rewriteRef = refs/notes/team-machine` so git copies the note
-    /// across `commit --amend` / rebase (the trailer rides the message already).
+    /// add `notes.rewriteRef` so git copies the note across amend/rebase.
     add_notes_rewriteref: bool,
-    /// A repo-local `notes.rewriteRef = refs/notes/agentbus` left from before
-    /// the rename, while that ref no longer exists: git warns about it on
-    /// every amend/rebase. Only that exact local value is unset.
+    /// a leftover local `notes.rewriteRef = refs/notes/agentbus` whose ref is gone makes git warn on every amend; only that exact value is unset.
     drop_legacy_notes_rewriteref: bool,
-    /// `git maintenance register`: turns off per-command auto maintenance and
-    /// lists the repo for the scheduled runs. Git 2.54's `run --auto --detach`
-    /// drops `objects/maintenance.lock` when it forks, so every commit or
-    /// fetch in a busy repo started another geometric/cruft repack on top of
-    /// the running ones (60 at once in primary-64 ~/one). Scheduled runs keep the
-    /// lock and repack incrementally.
+    /// `git maintenance register`: turns off per-command auto maintenance, which on git 2.54 drops `objects/maintenance.lock` when it forks and stacked repacks on every commit. scheduled runs keep the lock.
     register_maintenance: bool,
-    /// neither the native Git schedule nor the configured maintenance hook is available.
     scheduler_missing: bool,
     script_backed: bool,
-    /// per-command auto maintenance is already off in this repo
-    /// (`maintenance.auto false` or `gc.auto 0`), so with the schedule
-    /// missing nothing maintains it. setup never turns it back on.
+    /// auto maintenance is already off, so a missing schedule means nothing maintains the repo; setup never turns it back on.
     auto_maintenance_off: bool,
-    /// scheduled maintenance runs under launchd, which macOS denies access to
-    /// removable volumes ("Unable to read current working directory"): a
-    /// listed repo there fails every run, so the schedule exits 1 and never
-    /// maintains it. such a repo is kept out of the maintenance list.
+    /// launchd cannot read removable volumes, so a repo there fails every scheduled run; keep it out of the maintenance list.
     unregister_unreachable_maintenance: bool,
-    /// the repo is not yet in the scheduled script's maintenance list
-    /// (`team-machine.maintenanceRepo`), which runs the schedule launchd cannot.
+    /// the repo is not yet in the scheduled script's maintenance list (`team-machine.maintenanceRepo`).
     list_script_maintenance: bool,
-    /// bound the ref count scheduled maintenance leaves behind: the
-    /// incremental strategy's hourly prefetch copies every remote branch into
-    /// `refs/prefetch/*` (7.6k loose refs rewritten each hour in a large repo) and
-    /// its pack-refs task runs weekly, so a busy repo packed 27k loose refs in
-    /// one 15 minute `pack-refs --prune` that saturated the disk. fetches here
-    /// ask for one ref, so prefetched objects buy nothing.
+    /// bound the refs scheduled maintenance leaves: the incremental strategy's hourly prefetch copies every remote branch into `refs/prefetch/*`, and a weekly `pack-refs --prune` over 27k loose refs saturated the disk. our fetches ask for one ref, so prefetch buys nothing.
     bound_maintenance_refs: bool,
     set_fetch_negotiation: bool,
     has_remote: bool,
-    /// an older setup force-fetched notes into a writable ref; drop the
-    /// direct mapping so ordinary fetch stays branch-only and the lane owns
-    /// notes through tracking. covers the pre-rename agentbus mapping, which
-    /// fails every fetch once the remote ref is gone. branch and foreign
-    /// refspecs stay.
+    /// drop an older direct notes fetch mapping (including the pre-rename agentbus one, which fails every fetch) so the lane owns notes through tracking; branch and foreign refspecs stay.
     drop_fetch_notes: bool,
-    /// an older setup mapped task refs into `remote.<name>.fetch`; drop it.
     drop_fetch_tasks: bool,
     set_tasks_remote: bool,
-    /// an older setup pushed notes via ordinary push; drop the direct mapping
-    /// (the lane pushes with a lease). restores `push.default` when the only
-    /// remaining push is the `HEAD` setup added.
+    /// drop an older direct notes push mapping (the lane pushes with a lease) and restore `push.default` when only the `HEAD` setup added remains.
     drop_push_notes: bool,
 }
 
@@ -422,8 +364,7 @@ impl Plan {
             .iter()
             .map(|spec| {
                 let path = hooks_dir.join(spec.name);
-                // a foreign hook's apply renames over the backup, so the old
-                // backup is replaced there and the new one must not be cleaned.
+                // a foreign hook's apply renames over the backup, so the new backup must not be cleaned.
                 let state = hook_state(&path, spec.body);
                 HookPlan {
                     spec,
@@ -435,8 +376,6 @@ impl Plan {
             })
             .collect();
 
-        // Does an existing core.hooksPath (global or local) shadow our local
-        // hooks dir? If so git won't run our hooks until we override it locally.
         let shadowing = git_stdout(repo, &["config", "--get", "core.hooksPath"])
             .map(|raw| resolve_hookspath(repo, &raw))
             .filter(|dir| !same_dir(dir, hooks_dir));
@@ -476,8 +415,7 @@ impl Plan {
                 .any(|v| crate::tasks::is_notes_push_refspec(v));
         }
 
-        // Local, remote-independent: let git carry the note across history
-        // rewrites (amend/rebase) instead of orphaning it on the old SHA.
+        // let git carry the note across amend/rebase instead of orphaning it on the old sha.
         let add_notes_rewriteref = !git_lines(repo, &["config", "--get-all", "notes.rewriteRef"])
             .iter()
             .any(|v| v.contains(NOTES_REF));
@@ -487,8 +425,7 @@ impl Plan {
         )
         .iter()
         .any(|v| v == LEGACY_NOTES_REF)
-            // `--verify --quiet` exits 1 only for a missing ref; a git error
-            // exits 128 and proves nothing, so it keeps the value.
+            // `--verify --quiet` exits 1 only for a missing ref; a git error exits 128 and keeps the value.
             && git_output(
                 repo,
                 &["rev-parse", "--verify", "--quiet", LEGACY_NOTES_REF],
@@ -498,9 +435,7 @@ impl Plan {
             git_stdout(repo, &["config", "--local", "--get", "maintenance.auto"]).as_deref()
                 != Some("false");
         let unreachable_by_launchd = repo.starts_with("/Volumes");
-        // a linked worktree shares its main checkout's object store, which is
-        // already registered. registering the worktree path adds a second
-        // entry that goes stale the moment the worktree is removed.
+        // a linked worktree shares its main checkout's object store, already registered; a second entry goes stale on removal.
         let linked_worktree =
             git_stdout(repo, &["rev-parse", "--path-format=absolute", "--git-dir"])
                 != git_stdout(
@@ -765,10 +700,7 @@ impl Plan {
         fs::create_dir_all(&self.hooks_dir)
             .with_context(|| format!("create {}", self.hooks_dir.display()))?;
 
-        // Re-enable this repo's own hooks when a global core.hooksPath shadows
-        // them: record the prior dir (the hooks chain to it) and point
-        // core.hooksPath at our local dir. `team-machine.priorHooksPath`'s presence
-        // is also how --uninstall knows it was us who set the override.
+        // a global core.hooksPath shadows our hooks: record the prior dir (hooks chain to it) and point core.hooksPath at ours. the recorded prior is how --uninstall knows we set it.
         if self.drop_managed_prior {
             for key in [
                 "team-machine.priorHooksPath",
@@ -912,8 +844,6 @@ impl Plan {
     }
 }
 
-// ------------------------------------------------------------------- uninstall
-
 fn run_uninstall(
     repo: &Path,
     remote: &str,
@@ -931,8 +861,7 @@ fn run_uninstall(
             removable.push((path, bak.exists().then_some(bak)));
         }
     }
-    // We set core.hooksPath locally only when we also recorded the prior dir;
-    // that key's presence is the signal to restore.
+    // the prior dir's presence signals we set core.hooksPath locally.
     let restore_hookspath = git_stdout(
         repo,
         &["config", "--local", "--get", "team-machine.priorHooksPath"],
@@ -1045,11 +974,9 @@ fn run_uninstall(
                 "team-machine.priorHooksPathLocal",
             ],
         ) {
-            // the shadowing value was itself repo-local — put it back verbatim.
             Some(raw) => {
                 let _ = git_ok(repo, &["config", "--local", "core.hooksPath", &raw]);
             }
-            // it came from global/system config — unset ours to expose it again.
             None => {
                 let _ = git_ok(repo, &["config", "--local", "--unset", "core.hooksPath"]);
             }
@@ -1079,9 +1006,7 @@ fn run_uninstall(
             &["config", "--unset-all", "notes.rewriteRef", NOTES_REF],
         );
     }
-    // Remove only the managed direct notes mappings; branch, foreign and
-    // tracking refspecs stay. Push cleanup restores push.default when the
-    // only remainder is the `HEAD` setup added.
+    // remove only managed direct notes mappings; push cleanup restores push.default when only the `HEAD` setup added remains.
     if fetch_has_notes {
         crate::tasks::remove_notes_fetch_refspecs(repo, remote);
     }
@@ -1098,8 +1023,6 @@ fn run_uninstall(
     Ok(0)
 }
 
-// ---------------------------------------------------------------------- helpers
-
 fn resolve_repo(repo: Option<&Path>) -> Result<PathBuf> {
     let start = repo
         .map(PathBuf::from)
@@ -1108,13 +1031,7 @@ fn resolve_repo(repo: Option<&Path>) -> Result<PathBuf> {
         .with_context(|| format!("{} is not inside a git repository", start.display()))
 }
 
-/// The repo's OWN hooks dir (`$GIT_COMMON_DIR/hooks`) — deliberately NOT
-/// `git rev-parse --git-path hooks`, which honors a (often global)
-/// `core.hooksPath` and would point a per-repo install at a shared directory.
-/// Writing there is how we once clobbered a user's global hooks. A global
-/// hooksPath that shadows this dir is handled by [`Plan`] setting a repo-local
-/// override, not by following it here. Linked worktrees share the common dir's
-/// hooks and config, so setup from any worktree targets the same one dir.
+/// the repo's own hooks dir (`$GIT_COMMON_DIR/hooks`), deliberately not `git rev-parse --git-path hooks`, which honors a global `core.hooksPath` and once clobbered a shared hooks dir. linked worktrees share the common dir.
 fn hooks_dir(repo: &Path) -> Result<PathBuf> {
     let common_dir = git_stdout(
         repo,
@@ -1128,25 +1045,21 @@ fn lock_hooks(hooks_dir: &Path) -> Result<FileLock> {
     FileLock::acquire(&hooks_dir.with_file_name("team-machine-setup-git.lock"))
 }
 
-/// recognize the managed boundary rather than incidental command mentions.
 fn is_managed_hook(body: &str, name: &str) -> bool {
     let boundary = format!("{MARKER}{name}) >>>");
     body.lines().any(|line| line == boundary)
 }
 
-/// a managed hooks dir must not be captured as its own prior.
 fn is_managed_hooks_dir(dir: &Path) -> bool {
     fs::read_to_string(dir.join("prepare-commit-msg"))
         .is_ok_and(|body| is_managed_hook(&body, "prepare-commit-msg"))
 }
 
-/// Resolve a `core.hooksPath` value (absolute, or relative to the repo root).
 fn resolve_hookspath(repo: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
     if p.is_absolute() { p } else { repo.join(p) }
 }
 
-/// Same directory, comparing canonical paths when both exist.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -1185,11 +1098,7 @@ fn bak_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// a backup is retired when it carries our own marker block, the old per-file
-/// `heal phantom` loop, or a lefthook shim in a repo with no lefthook config.
-/// either of the first two re-runs work our current hook does; the shim has no
-/// config to run and, with lefthook off the hook's PATH, falls through to
-/// `mint run`, which inherits git's GIT_INDEX_FILE and rewrites the worktree index.
+/// retired when it carries our marker block, the old `heal phantom` loop, or a lefthook shim with no lefthook config (which falls through to `mint run` and rewrites the index under git's GIT_INDEX_FILE).
 fn holds_retired_hook(repo: &Path, path: &Path, name: &str) -> bool {
     fs::read_to_string(bak_path(path)).is_ok_and(|body| {
         is_managed_hook(&body, name)
@@ -1198,8 +1107,7 @@ fn holds_retired_hook(repo: &Path, path: &Path, name: &str) -> bool {
     })
 }
 
-/// only a tracked config counts: lefthook leaves an untracked example template
-/// behind on install, and that stray must not keep the shim alive.
+/// only a tracked config counts; lefthook leaves an untracked example template.
 fn has_lefthook_config(repo: &Path) -> bool {
     let files = [
         "lefthook",
@@ -1219,8 +1127,6 @@ fn has_lefthook_config(repo: &Path) -> bool {
         .is_ok_and(|out| !out.stdout.is_empty())
 }
 
-/// keep only the git-lfs delegation a retired backup carried, or remove the
-/// backup when it held nothing else.
 fn drop_retired_hook(bak: &Path) -> Result<()> {
     let body = fs::read_to_string(bak).with_context(|| format!("read {}", bak.display()))?;
     let name = bak.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -1279,9 +1185,7 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
 const PREFETCH_REFS: &str = "refs/prefetch";
 const FETCH_NEGOTIATION: &str = "fetch.negotiationAlgorithm";
 
-/// Drop the refs a disabled prefetch task left: git only prunes them on its
-/// next prefetch run, which never comes. Disposable copies of remote branches,
-/// removed in one transaction.
+/// drop refs a disabled prefetch task left; git only prunes them on the next prefetch.
 fn delete_prefetch_refs(repo: &Path) -> Result<()> {
     let names = git_lines(
         repo,
@@ -1345,10 +1249,7 @@ fn script_schedule_configured() -> bool {
         })
 }
 
-/// whether the machine-wide `git maintenance start` schedule is loaded:
-/// all three launchd agents on macOS, all three user timers on Linux. any
-/// other platform has no schedule this check understands, so it reports
-/// not loaded rather than guess.
+/// whether the machine-wide `git maintenance start` schedule is loaded (three launchd agents on macOS, three user timers on Linux); other platforms report not loaded.
 fn maintenance_schedule_loaded() -> bool {
     const SCHEDULES: [&str; 3] = ["hourly", "daily", "weekly"];
     if cfg!(target_os = "macos") {
@@ -1380,9 +1281,6 @@ fn maintenance_schedule_loaded() -> bool {
     }
 }
 
-/// the warning for a repo no scheduler would run: neither the host's git
-/// schedule nor a configured hook. setup changes no config here, so it says what
-/// the repo's current settings leave running.
 fn scheduler_missing_message(auto_maintenance_off: bool) -> String {
     let state = if auto_maintenance_off {
         "per-command auto maintenance is already off here (maintenance.auto false or gc.auto 0),\n                 so nothing maintains this repo until a scheduler runs"
@@ -1443,8 +1341,7 @@ mod tests {
         git_in(repo, &["config", "user.email", "t@t.test"]);
         git_in(repo, &["config", "user.name", "T"]);
         git_in(repo, &["config", "commit.gpgsign", "false"]);
-        // pin hooks to this repo's own dir so tests never inherit (or touch) a
-        // machine-global core.hooksPath — the exact bug this module guards.
+        // pin hooks to this repo's own dir so tests never touch a machine-global core.hooksPath.
         let local_hooks = repo.join(".git").join("hooks");
         git_in(
             repo,
@@ -1468,7 +1365,6 @@ mod tests {
             .unwrap()
             .apply()
             .unwrap();
-        // second build sees everything up to date (no remote → no config work)
         let plan = Plan::build_with_schedulers(repo, "origin", &hooks, true, false).unwrap();
         assert!(plan.is_noop(), "re-install should be a no-op");
         assert_eq!(
@@ -1582,8 +1478,7 @@ mod tests {
         );
     }
 
-    /// Run `git commit -aqm` with a deadline: a hook that execs itself never
-    /// returns, and the test must fail instead of hanging.
+    /// deadline: a hook that execs itself never returns.
     fn commit_within(repo: &Path, msg: &str, session: &str) -> bool {
         let mut child = git_command()
             .arg("-C")
@@ -1608,10 +1503,7 @@ mod tests {
         }
     }
 
-    /// A linked worktree shares the main checkout's hooks and config. Setting
-    /// up there must leave one managed hook set that chains once to the real
-    /// prior dir; a per-worktree hooks dir recorded the shared dir as its prior,
-    /// and the shared hook then exec'd itself forever.
+    /// a linked worktree shares the main checkout's hooks: setup there must leave one managed hook set chaining once to the real prior dir, not a per-worktree dir that makes the shared hook exec itself forever.
     #[test]
     fn linked_worktree_setup_keeps_one_hook_chain() {
         let mut guard = crate::test_env::EnvGuard::new();

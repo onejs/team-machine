@@ -20,7 +20,7 @@ The desktop apps and the web app use the same multi-pane workspace. Shortcuts us
 
 ## What every app can do
 
-- **Read the chat, not terminal noise.** Tool calls and file edits are grouped inline. Tap one to open its diff.
+- **Read a clean chat.** Tool calls and file edits are grouped inline. Tap one to open its diff.
 - **Switch to the raw terminal.** The terminal button in the composer flips between the chat view and the live PTY on iPhone, Mac, Linux and web.
 - **Dictate and keep drafts.** Dictation audio goes to your daemon for transcription and is deleted afterward. The composer's `+` menu keeps reusable drafts and your recently sent or cleared messages.
 - **Answer shares and approvals.** Screenshots, videos, proxied localhost dev servers and Markdown approval cards arrive in your inbox. Answering a card unblocks the waiting agent on whatever machine it runs on.
@@ -35,7 +35,9 @@ A narrow browser window gets the mobile layout and a wide one gets the desktop w
 
 ## iOS app
 
-Requires iOS 17 or later. The app is native UIKit with Liquid Glass picture-in-picture cards and optional skins (Hardware, Retro Timeline and Y2K) that work with any color theme.
+Requires iOS 17 or later. Native UIKit with optional skins (Hardware, Retro Timeline and Y2K) that work with any colour theme.
+
+**Stay in your chat while checking the rest of the fleet.** On iPhone, another session's update or live terminal pops up in a floating PiP card over the chat you are in, and the docked bottom sheet stays right beneath the composer. Pull up the sheet to check recent chats, machine load, or account headroom, reply to a second session or approval card, and drop back into the first chat in a few taps without losing your place.
 
 1. Install it from the [App Store](https://apps.apple.com/app/team-machine/id6778793243).
 2. On your Mac or Linux host, run:
@@ -59,8 +61,8 @@ tm app connect --no-qr         # pairing link only
 
 At home, the apps reach your machines over the local network or Tailscale. Away from home you have two options, both on your own Cloudflare account:
 
-- **A named tunnel:** `tm daemon tunnel setup cloudflare --cf-type named --domain example.com` creates a persistent tunnel on your domain. New devices pair by approving a fingerprint.
-- **The encrypted sync relay:** deploy the Orez sync Worker and Durable Objects (`gui/server/wrangler.cloud.toml`). Session history, project names, tasks and commands are encrypted on your machines with XChaCha20-Poly1305 before upload, so Cloudflare can relay them but cannot read or change them.
+- **A named tunnel:** create a tunnel with `cloudflared tunnel create` and point `tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname tm.example.com` at it for a persistent address on your domain. New devices pair by approving a fingerprint.
+- **The encrypted sync relay:** deploy the Orez sync Worker and Durable Objects (`gui/server/wrangler.cloud.toml`). Session history, project names, tasks and commands are encrypted on your machines before upload, so Cloudflare can relay them without reading or changing them.
 
 Setup steps are in [Reach your phone away from home](/guides/reach-your-phone-away-from-home) and [Relay and security](/advanced/relay-and-security). If a phone cannot connect, its logs are on the host in `~/.team-machine/logs/device-logs/<device>.jsonl`.
 

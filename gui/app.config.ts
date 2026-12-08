@@ -17,7 +17,7 @@ export const iosProdProductName = iosProductName
 export const iosDevProductName = `${iosProductName} Dev`
 export const iosDevBundleId = `${bundleId}.dev`
 export const iosDevDisplayName = `${appName} Dev`
-const version = '1.0.2'
+const version = '1.0.3'
 
 export const conformanceBuild = Boolean(process.env.ONE_PUBLIC_TM_CONFORMANCE_BUILD ?? process.env.TM_CONFORMANCE_BUILD ?? process.env.EXPO_PUBLIC_TM_CONFORMANCE_BUILD)
 const devSimulator = process.env.TM_IOS_DEV_SIMULATOR === '1'

@@ -22,6 +22,19 @@ int main(int argc, const char* argv[]) {
   return tmHostMain(argc, argv);
 }
 
+static bool hasChatContent(NSView* view) {
+  if (view.hiddenOrHasHiddenAncestor || NSIsEmptyRect(view.visibleRect)) return false;
+  if ([view isKindOfClass:NSScrollView.class]) {
+    NSScrollView* scroll = (NSScrollView*)view;
+    const NSRect frame = [view convertRect:view.bounds toView:nil];
+    if (NSMinX(frame) >= 200 && scroll.documentView && scroll.documentView.frame.size.height > 120) {
+      return true;
+    }
+  }
+  for (NSView* child in view.subviews) if (hasChatContent(child)) return true;
+  return false;
+}
+
 static bool hasSessionCell(NSView* view) {
   if (view.hiddenOrHasHiddenAncestor || NSIsEmptyRect(view.visibleRect)) return false;
   NSString* label = view.accessibilityLabel;
@@ -190,7 +203,7 @@ static NSArray<NSValue*>* benchSidebarScrubPoints(NSWindow* window) {
   CADisplayLink* _link;
   __weak NSWindow* _window;
   NSRect _initial;
-  double _birth, _ready, _start, _last, _idleLast;
+  double _birth, _ready, _chatReady, _start, _last, _idleLast;
   NSUInteger _idleMisses;
   NSUInteger _ticks;
   NSScrollView* _scroll;
@@ -216,9 +229,11 @@ static NSArray<NSValue*>* benchSidebarScrubPoints(NSWindow* window) {
   if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) abort();
   bench->_birth = info.pbi_start_tvsec + info.pbi_start_tvusec / 1000000.0;
   const double now = CACurrentMediaTime();
-  printf("{\"mainMs\":%.3f,\"windowMs\":%.3f}\n",
+  printf("{\"mainMs\":%.3f,\"windowMs\":%.3f,\"windowHasSidebar\":%s,\"windowHasChat\":%s}\n",
     (NSDate.date.timeIntervalSince1970 - bench->_birth - (now - enteredMain)) * 1000,
-    (NSDate.date.timeIntervalSince1970 - bench->_birth) * 1000);
+    (NSDate.date.timeIntervalSince1970 - bench->_birth) * 1000,
+    hasSessionCell(window.contentView) ? "true" : "false",
+    hasChatContent(window.contentView) ? "true" : "false");
   bench->_link = [window displayLinkWithTarget:bench selector:@selector(tick:)];
   double rate = window.screen.maximumFramesPerSecond;
   bench->_link.preferredFrameRateRange = CAFrameRateRangeMake(rate, rate, rate);
@@ -229,6 +244,11 @@ static NSArray<NSValue*>* benchSidebarScrubPoints(NSWindow* window) {
   if (NSApp.active || _window.keyWindow) {
     fprintf(stderr, "benchmark window acquired focus\n");
     exit(3);
+  }
+  if (!_chatReady && hasChatContent(_window.contentView)) {
+    _chatReady = link.timestamp;
+    printf("{\"chatContentMs\":%.3f}\n", (NSDate.date.timeIntervalSince1970 - _birth) * 1000);
+    fflush(stdout);
   }
   if (!_ready) {
     if (!hasSessionCell(_window.contentView)) {

@@ -1,14 +1,6 @@
-//! `tm session input`, low-level raw input into a live session's PTY (the
-//! terminal-lens write channel). Unlike `send`/`command`/`answer`, these are
-//! NOT recorded as semantic messages — they're raw key events, the way a human
-//! at the keyboard drives a TUI overlay (menus, pickers, filters, y/n prompts).
-//!
-//! - `input key`  — named keys & chords (`enter`, `esc`, `down`, `delete`,
-//!   `ctrl-c`, `shift-tab`, …), one write per invocation, tokens concatenated.
-//! - `input type` — literal text WITHOUT pressing Enter ("send without enter").
-//!
-//! Both resolve to a raw byte payload that travels the same control-socket
-//! path the web/desktop terminal lens uses (`control::term_input`).
+//! `tm session input`: raw key events into a live session's PTY (the terminal-lens write
+//! channel), not recorded as semantic messages. `input key` sends named keys and chords,
+//! `input type` sends literal text without Enter; both use `control::term_input`.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -16,7 +8,6 @@ use base64::Engine as _;
 use crate::cli::InputRequest;
 use crate::{control, session};
 
-/// Long help for `input key`, documenting the key vocabulary.
 pub const KEY_HELP: &str = "\
 Send one or more keys/chords into a session's terminal, in order.
 
@@ -62,7 +53,6 @@ pub fn run(request: InputRequest) -> Result<i32> {
                     request.machine.as_deref(),
                 )
                 .with_context(|| format!("resolve input target `{id}` via the daemon"))?;
-                // bind the write to the verified identity, even if the slug changes.
                 let target = view
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -88,8 +78,6 @@ pub fn run(request: InputRequest) -> Result<i32> {
     control::term_input(&socket, b64)
 }
 
-/// Parse a sequence of key tokens (`down`, `enter`, `ctrl-c`, `shift-tab`, …)
-/// into the raw byte stream a terminal sends for them. Tokens concatenate.
 pub fn parse_keys(tokens: &[String]) -> Result<Vec<u8>> {
     if tokens.is_empty() {
         bail!("`input key` needs at least one key (e.g. enter, down, ctrl-c)");
@@ -105,7 +93,6 @@ fn parse_key_token(token: &str) -> Result<Vec<u8>> {
     if token.is_empty() {
         bail!("empty key");
     }
-    // a single character is always literal (covers `-`, `/`, `y`, `5`, `A`, …)
     if token.chars().count() == 1 {
         return Ok(token.as_bytes().to_vec());
     }
@@ -202,7 +189,6 @@ fn csi_tilde(n: u8, code: u8) -> Vec<u8> {
 }
 
 fn encode_key(base: &str, ctrl: bool, alt: bool, shift: bool) -> Result<Vec<u8>> {
-    // cursor / edit / function keys — modifiers fold into the escape sequence
     if let Some(form) = csi_form(base) {
         let code = mod_code(ctrl, alt, shift);
         return Ok(match form {
@@ -212,7 +198,6 @@ fn encode_key(base: &str, ctrl: bool, alt: bool, shift: bool) -> Result<Vec<u8>>
         });
     }
 
-    // shift-tab → backtab
     if base == "tab" && shift {
         return Ok(if alt {
             vec![0x1b, 0x1b, b'[', b'Z']
@@ -256,7 +241,6 @@ fn encode_key(base: &str, ctrl: bool, alt: bool, shift: bool) -> Result<Vec<u8>>
         );
     };
 
-    // meta/alt prefixes with ESC for non-CSI keys
     if alt {
         bytes.insert(0, 0x1b);
     }

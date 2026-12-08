@@ -34,9 +34,6 @@ pub enum AccountRequest {
         provider: String,
         selector: Option<String>,
     },
-    // `Default` (per-project account policy) was removed: it overrode the
-    // active pointer `tm account use` writes, so `use` silently did nothing
-    // in pinned projects. One canonical switch remains.
     Status {
         provider: Option<String>,
         account: Option<String>,
@@ -207,9 +204,6 @@ pub fn run(request: AccountRequest) -> Result<i32> {
             write_active_account(cfg.as_ref(), &provider, &selected)?;
             let env = provider_env(cfg.as_ref(), &provider, &selected)?;
             println!("{} account: {}", provider.as_str(), selected);
-            // surface the identity the resolved home currently holds so a
-            // wrong-home selection (or a not-logged-in home) is visible before
-            // anyone runs an interactive login into it.
             println!("{}", identity_note(cfg.as_ref(), &provider, &selected));
             for (key, value) in env {
                 println!("{key}={value}");
@@ -222,11 +216,8 @@ pub fn run(request: AccountRequest) -> Result<i32> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
-            // env is eval'd on every wrapper launch - keep stdout to export
-            // lines only. the identity surfaces in the session banner (diag)
-            // and on `use`.
+            // `env` output is eval'd on wrapper launch; emit export lines to stdout only
             if selector == Some("other") {
-                // `other` is a literal pointer-relative pick, never routed.
                 let selected = other_account(cfg.as_ref(), &provider)?;
                 for (key, value) in provider_env(cfg.as_ref(), &provider, &selected)? {
                     println!("export {key}={}", shell_quote(&value));
@@ -245,9 +236,7 @@ pub fn run(request: AccountRequest) -> Result<i32> {
                     excluded_account: None,
                 };
                 let cwd = std::env::current_dir().ok();
-                // manual binding: emit even a paused choice with a warning.
-                // the refusal for all-paused pools lives on the `tm run`
-                // launch boundary, never on an owner at a terminal.
+                // manual binding warns on paused accounts instead of refusing like `tm run`
                 let resolved = crate::accounts::resolve_launch_account(
                     cfg.as_ref(),
                     &provider,
@@ -263,23 +252,13 @@ pub fn run(request: AccountRequest) -> Result<i32> {
                         provider.as_str()
                     )
                 })?;
-                // `account env` is the manual binding primitive used by
-                // interactive account launchers and login/reset commands. It
-                // must still expose an explicitly requested account when its
-                // cached health says it is unusable; automatic `tm run` keeps
-                // the refusal at its launch boundary.
                 for (key, value) in &resolved.env {
                     println!("export {key}={}", shell_quote(value));
                 }
-                // hand the routing decision to the wrapped launch: `tm
-                // run` reads this to record the account on the session instead
-                // of re-resolving (and re-rotating) on its own.
+                // `tm run` reads this metadata env instead of re-resolving and re-rotating
                 let (key, value) = crate::accounts::metadata_env(&resolved.metadata)?;
                 println!("export {key}={}", shell_quote(&value));
-                // routing can only pick the least-bad account when every one is
-                // out; say so on stderr (stdout is eval'd) so a `c`/`cx` wrapper
-                // warns before the harness drops the user into its own
-                // rate-limit prompt mid-task.
+                // emit capacity warnings on stderr so eval'd stdout stays clean
                 if let Some(warning) =
                     launch_capacity_warning(cfg.as_ref(), &provider, &resolved.metadata)
                 {
@@ -342,9 +321,7 @@ pub fn run(request: AccountRequest) -> Result<i32> {
                 !fleet,
                 issued_at_ms,
             )?;
-            // a fleet change is only done when every configured peer took it. printing
-            // FAILED for a machine and still exiting 0 is how a script, or the
-            // app, reads a half-applied fleet as success.
+            // fail non-zero if any peer missed a fleet change
             let refused = if let Some(issued_at_ms) = issued_at_ms {
                 fan_out_account_status(
                     provider.as_deref(),
@@ -362,8 +339,6 @@ pub fn run(request: AccountRequest) -> Result<i32> {
             } else if snapshots.is_empty() {
                 println!("no account changed; nothing was paused");
             } else {
-                // pause/unpause are the only SetStatus callers; the raw
-                // "provider account: unknown" line read like a lookup failure.
                 for snapshot in &snapshots {
                     match snapshot.status {
                         crate::accounts::AccountStatus::Paused => println!(
@@ -391,10 +366,7 @@ pub fn run(request: AccountRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// The scheduled pass: probe readings older than the refresh interval. The
-/// machine named by `accounts.health_refresh_machine` (any machine when unset)
-/// owns the fleet's readings and shares them; every other machine re-measures
-/// only its own signed-out logins, because sign-in is per machine.
+/// probes stale accounts via `accounts.health_refresh_machine`; other machines refresh signed-out logins only
 fn refresh_due(provider: Option<&str>) -> Result<usize> {
     let cfg = crate::config_engine::runtime_global_snapshot()?;
     let machine = crate::machine::Machine::load_or_init()?;
@@ -409,7 +381,7 @@ fn refresh_due(provider: Option<&str>) -> Result<usize> {
             continue;
         }
         let provider = AccountProvider::parse(&name)?;
-        // a timed probe that spends a subscription turn runs only on request.
+        // skip probes that spend a subscription turn on timer passes
         if !provider.probe_on_timer() {
             continue;
         }
@@ -434,11 +406,7 @@ fn refresh_due(provider: Option<&str>) -> Result<usize> {
     Ok(failures)
 }
 
-/// Read account health for one provider or every configured provider.
-///
-/// Providers are probed concurrently for the same reason accounts are (see
-/// `refresh_account_statuses`): a claude status line probe takes ~15s and
-/// nothing in a codex probe depends on it.
+/// probes configured providers concurrently for account health
 pub(crate) fn collect_statuses(
     provider: Option<&str>,
     account: Option<&str>,
@@ -480,7 +448,6 @@ pub(crate) fn collect_statuses(
     Ok(statuses)
 }
 
-// unknown usage must stay distinct from a measured zero.
 fn percent_cell(available: Option<f64>) -> String {
     match available {
         Some(available) => format!("{available:.0}%"),
@@ -488,9 +455,7 @@ fn percent_cell(available: Option<f64>) -> String {
     }
 }
 
-/// The tightest per-model weekly window, because that is the one that actually
-/// stops a launch — an account with 40% of its overall week left and 0% of its
-/// Opus week is out of Opus, and averaging the two hides exactly that.
+/// tightest per-model weekly window across configured model quotas
 fn model_week_cell(available: &std::collections::BTreeMap<String, f64>) -> String {
     match available
         .iter()
@@ -503,8 +468,7 @@ fn model_week_cell(available: &std::collections::BTreeMap<String, f64>) -> Strin
 
 fn relative_reset_cell(reset_at_ms: Option<u64>, now_ms: u64) -> String {
     match reset_at_ms {
-        // a whole-day count truncates: a reset 37h out read "in 1d", which
-        // points at the wrong day once the reset falls late tomorrow.
+        // show hours past 24h so a 37h reset does not truncate to "1d"
         Some(reset_at_ms) if reset_at_ms.saturating_sub(now_ms) >= 86_400_000 => {
             let hours = (reset_at_ms - now_ms) / 3_600_000;
             format!("in {}d{}h", hours / 24, hours % 24)
@@ -750,11 +714,7 @@ fn ensure_account_dir(raw: &str) -> Result<String> {
     Ok(absolute.to_string_lossy().into_owned())
 }
 
-/// A Muse home is a profile root Team Machine owns: `config/` and `data/`
-/// carry the account's XDG roots (see `muse_profile_env`). They must be real
-/// directories inside the home, never symlinks to shared locations like
-/// `~/.config`: a symlinked profile IS the bare CLI state, so any direct
-/// `muse` call rewrites the account it names.
+/// creates real `config/` and `data/` XDG dirs inside a muse home so bare `muse` calls never mutate `~/.config`
 fn ensure_muse_profile_dirs(home: &str) -> Result<()> {
     for sub in ["config", "data"] {
         let dir = PathBuf::from(home).join(sub);
@@ -778,10 +738,7 @@ pub(crate) fn load_account_config(
     crate::config_engine::runtime_global_snapshot()
 }
 
-/// A one-line heads-up when routing had to hand the launch an account that
-/// isn't healthy. Returns `None` for the normal case, so a healthy launch stays
-/// silent. `Low` counts: the account works, but the user should know they're
-/// into the reserve before a long session, not after.
+/// warns when routing picks an unhealthy or `Low` account; returns None when healthy
 fn launch_capacity_warning(
     cfg: &AccountConfig,
     provider: &AccountProvider,
@@ -806,9 +763,7 @@ fn launch_capacity_warning(
     let remaining = if remaining.is_empty() {
         String::new()
     } else {
-        // the percentages are the last measured reading, not live. age them the
-        // way the status table's CHECKED column does, and say when a newer
-        // check failed, so a retained number never reads as current.
+        // include reading age and any newer failure so stale quotas stay visible
         let age = match (snapshot.last_success_ms, snapshot.last_checked_ms) {
             (Some(success), checked) => {
                 let age =
@@ -827,18 +782,12 @@ fn launch_capacity_warning(
         .reset_at_ms
         .map(|ms| format!(" resets {}", crate::timeutil::format_timestamp_utc(ms)))
         .unwrap_or_default();
-    // Describe the account we actually picked. The old copy asserted "every
-    // configured account is out of quota" from the fallback reason alone, which
-    // sat contradicting the "9% weekly left" it printed in the same sentence —
-    // and that false line is what convinced a reader Claude was unusable.
     let scope = match metadata.fallback_reason.as_deref() {
         Some(reason) if reason.contains("exhausted") => {
             " (no configured account was fully healthy)"
         }
         _ => "",
     };
-    // a paused account still binds for the owner at this terminal, but
-    // automatic launches keep skipping it. say both in one line.
     let paused = if status == crate::accounts::AccountStatus::Paused {
         format!(
             " automatic launches stay blocked until `tm account unpause {} {name}`.",
@@ -885,9 +834,7 @@ fn resolve_named_account(
     provider: &AccountProvider,
     account: &str,
 ) -> Result<String> {
-    // not `account_env`: naming a configured account is a question for the
-    // config, while `account_env` also resolves the account's home here, and a
-    // home that is missing on this machine must not block a pause.
+    // use configured_account instead of account_env so missing local homes do not block pauses
     crate::accounts::configured_account(cfg, provider, account)
 }
 
@@ -896,8 +843,7 @@ fn provider_env(
     provider: &AccountProvider,
     account: &str,
 ) -> Result<Vec<(String, String)>> {
-    // `use` and `show` print for humans; the launch token stays out of terminals
-    // and logs, and `account env` is the only command that emits it.
+    // redact launch token from human-facing `use`/`show` output
     Ok(crate::accounts::account_env(cfg, provider, account)?
         .into_iter()
         .map(|(key, value)| {
@@ -914,15 +860,7 @@ fn account_names(cfg: &AccountConfig, provider: &AccountProvider) -> Vec<String>
     crate::accounts::configured_account_names(cfg, provider)
 }
 
-/// Apply the same status change on every online peer. Account status is
-/// per-machine state, so an operator who unpauses here still meets the same
-/// refusal on every other machine until this runs. Peers are reported
-/// individually and one unreachable peer does not abort the rest: a partial
-/// fleet unpause that names what it missed beats an all-or-nothing failure.
-///
-/// Peers without the named provider or account explicitly skip the change.
-/// Returns how many peers failed so the caller can exit nonzero; a configured
-/// target that missed the change must still fail the command.
+/// propagates account status across online peers individually; returns failure count for exit code
 fn fan_out_account_status(
     provider: Option<&str>,
     account: Option<&str>,
@@ -994,7 +932,6 @@ fn account_status_response_message(response: serde_json::Value) -> Result<String
     })
 }
 
-/// fleet shares still posting from this process.
 static PENDING_SHARES: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -1005,10 +942,7 @@ fn spawn_share(share: impl FnOnce() + Send + 'static) {
     pending.push(handle);
 }
 
-/// Give shares still posting up to `budget` before the process exits. A grok
-/// session that died on its 402 took its wrapper, and the share thread with it,
-/// down within seconds, so no peer learned the refusal and each one spent a
-/// launch on the same empty balance (s122630 on stowe-64, 2026-10-31).
+/// waits up to `budget` for pending share threads before exit so fast-failing runs still publish refusals
 pub(crate) fn finish_pending_shares(budget: std::time::Duration) {
     let deadline = std::time::Instant::now() + budget;
     let pending = std::mem::take(&mut *PENDING_SHARES.lock().expect("pending shares"));
@@ -1019,16 +953,13 @@ pub(crate) fn finish_pending_shares(budget: std::time::Duration) {
     }
 }
 
-/// Hand a quota refusal this machine just observed to every other machine,
-/// in the background: the caller is a transcript reader that must not wait on
-/// the network. A machine that misses it learns the same way this one did.
+/// broadcasts an observed quota refusal in the background without blocking transcript reads
 pub(crate) fn share_quota_refusal(
     provider: &str,
     account: &str,
     refusal: crate::accounts::QuotaRefusal,
 ) {
-    // tests record refusals under a temp TM_HOME that another test can swap
-    // out mid-run; none of them may ever reach a real fleet.
+    // tests swap temp TM_HOMEs mid-run and must never hit a live fleet
     if cfg!(test) {
         return;
     }
@@ -1050,8 +981,7 @@ pub(crate) fn share_quota_refusal(
     });
 }
 
-/// Share routing holds and clears. The coordinator exchanges the persisted
-/// state when a peer reconnects.
+/// shares routing holds/clears; coordinator exchanges persisted state on reconnect
 pub(crate) fn share_quota_state(state: crate::accounts::QuotaState) {
     if cfg!(test) {
         return;
@@ -1071,9 +1001,7 @@ pub(crate) fn share_quota_state(state: crate::accounts::QuotaState) {
     });
 }
 
-/// Hand fresh measurements to every other machine without blocking the
-/// caller. The launch-time pre-fallback refresh shares from the routing path,
-/// where waiting on the network would stall the launch.
+/// shares fresh measurements in the background so launch routing stays non-blocking
 pub(crate) fn share_measurements_background(statuses: Vec<crate::accounts::AccountStatusSnapshot>) {
     if cfg!(test) {
         return;
@@ -1083,7 +1011,6 @@ pub(crate) fn share_measurements_background(statuses: Vec<crate::accounts::Accou
     });
 }
 
-/// Share measurements with machines whose account policy permits the account.
 pub(crate) fn share_measurements(statuses: &[crate::accounts::AccountStatusSnapshot]) -> usize {
     if cfg!(test) {
         return 0;
@@ -1159,10 +1086,7 @@ fn measurement_peer_eligible(
     })
 }
 
-/// Store a measurement another machine's refresh took, for an account this
-/// machine configures as the same identity; a name that points at another
-/// login here would otherwise inherit someone else's quota. Machines configure
-/// different accounts, so one this machine lacks is skipped, not an error.
+/// applies a peer measurement only when this machine maps the name to the same identity
 pub(crate) fn apply_account_measurement(
     provider: &str,
     account: &str,
@@ -1198,9 +1122,7 @@ pub(crate) fn apply_account_measurement(
     crate::accounts::adopt_shared_measurement(&provider, &account, snapshot)
 }
 
-/// POST `body` to `/api/machines/{id}/{route}` for every other machine in the
-/// roster, one result per machine, so one unreachable peer does not abort the
-/// rest.
+/// posts `body` to `/api/machines/{id}/{route}` for each eligible peer individually
 fn post_to_every_peer(
     route: &str,
     body: &serde_json::Value,
@@ -1219,18 +1141,12 @@ fn post_to_selected_peers(
     {
         return Ok(Vec::new());
     }
-    // Only the coordinator holds live peer sockets. Routing this at the local
-    // daemon meant a participant got `no connected peer` for every machine even
-    // with all of them online, which is most machines and so most of the time.
-    // load_fleet picks the coordinator on a participant and stays local on the
-    // coordinator itself.
+    // only the coordinator holds live peer sockets
     let client = crate::commands::federated::DaemonClient::load_fleet()?;
     let self_machine_id = crate::machine::Machine::load_or_init()?.id().to_string();
     let peers = crate::commands::network::target_peers(&client, "all")?;
     Ok(peers
         .into_iter()
-        // the coordinator lists this machine among its peers; the local pass
-        // already covered it.
         .filter(|peer| peer.machine_id != self_machine_id && eligible(peer))
         .map(|peer| {
             let sent =
@@ -1245,8 +1161,7 @@ fn post_to_selected_peers(
         .collect())
 }
 
-/// Merge the pause decisions a peer holds and answer with this machine's, so
-/// the sender learns what it lacked in the same round trip.
+/// merges peer pause decisions and returns this machine's decisions in one round trip
 pub(crate) fn apply_account_pauses(
     decisions: Vec<crate::accounts::PauseDecision>,
 ) -> Result<Vec<crate::accounts::PauseDecision>> {
@@ -1255,7 +1170,6 @@ pub(crate) fn apply_account_pauses(
     crate::accounts::pause_decision_table()
 }
 
-/// Store a shared refusal when this machine configures the account.
 pub(crate) fn apply_quota_refusal(
     provider: &str,
     account: &str,
@@ -1274,9 +1188,7 @@ pub(crate) fn apply_quota_refusal(
     Ok(crate::accounts::store_quota_refusal(&provider, account, refusal)?.unwrap_or(false))
 }
 
-/// Set one account's status, or every matching account's when `all`. Shared by
-/// the CLI and by the federated `SetAccountStatus` a peer receives, so a fleet
-/// unpause and a local one cannot drift apart.
+/// sets status for one or all matching accounts (shared by CLI and federated updates)
 pub(crate) fn apply_account_status(
     provider: Option<&str>,
     account: Option<&str>,
@@ -1298,8 +1210,7 @@ pub(crate) fn apply_account_status(
     .accounts)
 }
 
-/// Peers may lack the sender's account. Only absent configuration is a skip;
-/// invalid requests, unreadable configuration and failed writes remain errors.
+/// ignores unconfigured peer accounts; preserves invalid-request and I/O errors
 pub(crate) fn apply_peer_account_status(
     provider: Option<&str>,
     account: Option<&str>,
@@ -1368,10 +1279,6 @@ fn change_account_status(
             });
         }
     }
-    // `--all` is the answer to hunting one pair at a time. A pause lands per
-    // machine, so the account that stopped a launch is rarely the only one
-    // paused, and naming each pair is what made clearing them tedious enough
-    // to skip.
     let targets: Vec<(AccountProvider, String)> = if all {
         let providers = match provider {
             Some(raw) => vec![crate::accounts::configured_provider(cfg.as_ref(), raw)?],
@@ -1469,10 +1376,7 @@ fn provider_settings<'a>(
     cfg.engine.as_ref()?.value.accounts.providers.get(provider)
 }
 
-/// One-line description of the identity the account's resolved home currently
-/// holds (from its `auth.json` id_token / `.claude.json`). Falls back to a
-/// clear "not logged in" note when the home has no credentials yet — that
-/// absence is exactly what makes a wrong-home login visible.
+/// describes the resolved home's credential identity or flags a missing login
 fn identity_note(cfg: &AccountConfig, provider: &AccountProvider, account: &str) -> String {
     match crate::accounts::account_identity(cfg, provider, account) {
         Ok(Some(identity)) => format!("identity: {}", identity.display()),

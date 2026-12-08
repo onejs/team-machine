@@ -1,10 +1,4 @@
-//! executable authorization inventory for the daemon's routed surface.
-//!
-//! the outer HTTP middleware consumes the credential class for every request
-//! and rejects product routes that are absent from this registry. handlers keep
-//! resolving concrete session, project, worktree, task, and spawn resources,
-//! because those relationships are not trustworthy until the request payload
-//! and durable records have been loaded.
+//! authorization inventory for the daemon's routed surface: the outer HTTP middleware consumes the credential class for every request and rejects product routes absent here. handlers still resolve concrete session, project, worktree, task and spawn resources, which are not trustworthy until the payload and durable records are loaded.
 
 use axum::http::Method;
 
@@ -12,13 +6,9 @@ use crate::authorization::Action;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteCredential {
-    /// no transport credential and no configured principal.
     Public,
-    /// the daemon bearer is required when configured, but no product action is.
     Transport,
-    /// the route resolves a configured principal and checks the listed actions.
     Principal,
-    /// the handler or protocol verifies its own narrower credential.
     SelfAuthenticated,
 }
 
@@ -43,8 +33,6 @@ pub struct RouteAuthorizationRule {
     pub method: &'static str,
     pub path: &'static str,
     pub credential: RouteCredential,
-    /// the complete set of actions this route may require. conditional checks
-    /// are resolved by the handler against the request's concrete resource.
     pub actions: &'static [Action],
     pub resource: RouteResource,
 }
@@ -70,8 +58,6 @@ macro_rules! rule {
     };
 }
 
-/// the leading actions gate every Zero subscription. the remaining actions
-/// are enforced by the canonical daemon handlers when a mutation is applied.
 pub const ZERO_SUBSCRIPTION_ACTION_COUNT: usize = 5;
 pub const ZERO_ROUTE_ACTIONS: &[Action] = &[
     Action::FleetObserve,
@@ -86,18 +72,13 @@ pub const ZERO_ROUTE_ACTIONS: &[Action] = &[
     Action::TaskWrite,
 ];
 
-/// operations accepted after a websocket upgrade. each frame resolves its
-/// concrete session before enforcing the corresponding action.
 pub const WS_OPERATION_ACTIONS: &[Action] = &[
     Action::SessionContentRead,
     Action::SessionSend,
     Action::SessionControl,
 ];
 
-/// exact method and path inventory for every daemon route. a `GET` rule also
-/// covers the protocol-defined `HEAD` form that axum installs automatically.
-/// `*` is used only where a nested protocol or reverse proxy accepts arbitrary
-/// HTTP verbs.
+/// exact method and path inventory for every daemon route. a `GET` rule also covers the `HEAD` form axum installs; `*` is used only where a nested protocol or reverse proxy accepts arbitrary verbs.
 pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
     rule!("GET", "/health", Public, ActionPublic, []),
     rule!("GET", "/doc", Transport, ActionPublic, []),
@@ -1345,7 +1326,6 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         Network,
         [FleetObserve]
     ),
-    // Fake-load hook: debug builds only, matching the gated route in serve.rs.
     #[cfg(debug_assertions)]
     rule!("POST", "/api/test/mock-load", Public, ActionPublic, []),
     rule!(
@@ -1574,7 +1554,6 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
     ),
 ];
 
-/// resolve the one policy that covers this routed method and path.
 pub fn resolve(method: &Method, path: &str) -> Option<&'static RouteAuthorizationRule> {
     ROUTE_AUTHORIZATION_INVENTORY.iter().find(|rule| {
         (rule.method == "*"
@@ -1584,8 +1563,6 @@ pub fn resolve(method: &Method, path: &str) -> Option<&'static RouteAuthorizatio
     })
 }
 
-/// product protocol prefixes fail closed when a route is missing from the
-/// inventory. Other paths are GUI assets and need only the daemon bearer.
 pub fn is_product_surface(path: &str) -> bool {
     path == "/server-tunnel"
         || path == "/ws"
@@ -1600,10 +1577,6 @@ pub fn is_product_surface(path: &str) -> bool {
         || path.starts_with("/api/")
 }
 
-/// Does this route pattern cover this path?
-///
-/// Exposed so the daemon's route table can be checked against this inventory in
-/// both directions; `resolve` is the request-time caller.
 pub fn covers(pattern: &str, path: &str) -> bool {
     pattern == path || route_pattern_matches(pattern, path)
 }

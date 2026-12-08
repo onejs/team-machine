@@ -1,26 +1,9 @@
-//! claude live activity transport — the runtime half of the hook bridge
-//! (`plans/r3-api-spike.md`: claude → hooks + transcript-JSONL).
+//! claude live activity transport, the runtime half of the hook bridge (`plans/r3-api-spike.md`) that feeds the pure decoder [`ClaudeNativeAdapter`] (`claude_native.rs`).
+//! 1. `tm _session claude` writes a temporary `--settings` JSON ([`build_hook_settings`]) registering a `tm _harness-hook <id>` shim for lifecycle, tool and display events. claude concatenates hooks across settings sources, so the user's own hooks keep firing.
+//! 2. [`HookBridge`] binds a per-session unix socket; each `_harness-hook` ([`forward_hook_payload`]) writes its stdin payload and exits 0 fast: fail-open, never blocking a tool call.
+//! 3. indexed MessageDisplay batches feed the live draft; lifecycle hooks re-read newly appended rows of `transcript_path` ([`TranscriptTailer`]), decode them and emit into the [`ActivitySink`].
 //!
-//! [`ClaudeNativeAdapter`] (in `claude_native.rs`) is the pure decoder.
-//! This module *feeds* it at runtime:
-//!
-//! 1. `tm _session claude` writes a temporary `--settings` JSON
-//!    ([`build_hook_settings`]) registering a tiny `tm _harness-hook
-//!    <id>` shim for lifecycle, tool and display events, and appends
-//!    `--settings <path>` to the claude argv. The shim entries are
-//!    *merged* with the user's existing global hooks — claude concatenates
-//!    hooks across settings sources, so the user's own `PreToolUse` hooks
-//!    keep firing untouched.
-//! 2. [`HookBridge`] binds a per-session unix socket. Each `_harness-hook`
-//!    invocation ([`forward_hook_payload`]) connects, writes its stdin
-//!    JSON payload, exits 0 fast — fail-open, never blocking a tool call.
-//! 3. Indexed MessageDisplay batches feed the live draft. Lifecycle hooks read the newly-appended rows
-//!    of `transcript_path` ([`TranscriptTailer`]), decodes them with
-//!    [`ClaudeNativeAdapter`], and emits the activity into the session's
-//!    [`ActivitySink`].
-//!
-//! The bridge runs alongside the PTY — the terminal and transcript lenses
-//! are untouched; claude's own TUI never changes.
+//! the bridge runs alongside the PTY and leaves claude's TUI and the terminal and transcript lenses untouched.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -45,13 +28,7 @@ use crate::events::{Confidence, TurnStatus, TurnTrigger};
 use crate::mailbox;
 use crate::policy::{self, Action, Verdict};
 
-/// The hook events Team Machine registers a shim for. `PreToolUse` /
-/// `PostToolUse` / `PostToolUseFailure` bracket successful and failed
-/// tool calls; `Stop` / `UserPromptSubmit` are state edges, and
-/// `StopFailure` replaces `Stop` when an API error ends the turn;
-/// `Notification` fires when claude needs input. Every one carries
-/// `transcript_path`, so each firing lets the bridge re-read the
-/// transcript.
+/// hooks the shim registers for. every one carries `transcript_path`, so each firing lets the bridge re-read the transcript. `StopFailure` replaces `Stop` when an API error ends the turn; `Notification` fires when claude needs input.
 pub const HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
@@ -65,13 +42,7 @@ pub const HOOK_EVENTS: &[&str] = &[
 
 const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Build the `--settings` JSON that registers the Team Machine hook shim.
-///
-/// `exe` is the absolute path to the running Team Machine binary; `id` is
-/// the session id the shim forwards under. The returned value is a claude
-/// settings document with only a `hooks` block — claude merges it with
-/// the user's global/project settings, so this *adds* hooks rather than
-/// replacing them.
+/// `exe` is the absolute path to this binary and `id` the session id the shim forwards under. the document holds only a `hooks` block: claude merges it with the user's settings, so it adds hooks rather than replacing them.
 pub fn build_hook_settings(exe: &Path, id: &str, shell_hook: Option<&Path>) -> serde_json::Value {
     let command = format!(
         "{} _harness-hook {}",
@@ -96,16 +67,11 @@ pub fn build_hook_settings(exe: &Path, id: &str, shell_hook: Option<&Path>) -> s
     serde_json::json!({ "hooks": hooks })
 }
 
-/// The command a harness runs for the configured `execution.shell_hook`
-/// executable: it reads the native `PreToolUse` payload and may answer with a
-/// rewritten shell command.
 pub fn shell_hook_command(path: &Path) -> String {
     format!("{} hook", shell_quote(path.to_string_lossy().as_ref()))
 }
 
-/// Minimal POSIX shell single-quote — a hook `command` string is run through
-/// a shell by claude (`--settings`) and by codex (`$SHELL -lc`) alike, and the
-/// Team Machine path can contain spaces.
+/// a hook `command` runs through a shell in claude (`--settings`) and codex (`$SHELL -lc`), and the path can contain spaces.
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
@@ -116,10 +82,7 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Write the `--settings` JSON to a temp file and return its path. The
-/// caller appends `--settings <path>` to the claude argv. The file lives
-/// under the Team Machine state dir keyed by session id; it is cleaned up
-/// when the session ends.
+/// keyed by session id under the state dir; cleaned up when the session ends.
 pub fn write_hook_settings_file(
     exe: &Path,
     id: &str,
@@ -132,25 +95,14 @@ pub fn write_hook_settings_file(
     Ok(path)
 }
 
-/// Remove the per-session hook settings file (best-effort, on exit).
 pub fn cleanup_hook_settings(id: &str) {
     if let Ok(path) = crate::paths::hook_settings_path(id) {
         let _ = std::fs::remove_file(path);
     }
 }
 
-// --- the `_harness-hook` shim ---------------------------------------------
-
-/// `tm _harness-hook <id>` entry point. Reads the claude hook
-/// payload from stdin, forwards it to the session's hook-bridge socket, and
-/// reads back the policy verdict (roles.md §4). On a `PreToolUse` block it
-/// emits claude's structured `permissionDecision: "deny"` so the tool call
-/// is refused; every other case is observe-only.
-///
-/// Fail-open by contract: the shim must never block or fail a tool call
-/// the policy did not deny. Every error path (no bridge, timeout, parse
-/// failure) still allows the tool and exits 0. The whole call is bounded
-/// by short connect/read timeouts.
+/// `tm _harness-hook <id>`: forwards the hook payload to the session's bridge socket and reads back the policy verdict (roles.md §4). a `PreToolUse` block emits claude's `permissionDecision: "deny"`; everything else is observe-only.
+/// fail-open by contract: any error (no bridge, timeout, parse failure) allows the tool and exits 0, bounded by short timeouts.
 pub fn forward_hook_payload(session_id: &str) -> i32 {
     let mut payload = Vec::new();
     if std::io::stdin().read_to_end(&mut payload).is_err() {
@@ -173,7 +125,6 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
     let Ok(socket_path) = crate::paths::hook_socket_path(session_id) else {
         return 0;
     };
-    // best-effort, short-bounded — a slow or dead bridge never stalls claude.
     let Ok(mut stream) = UnixStream::connect(&socket_path) else {
         return 0;
     };
@@ -186,11 +137,9 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
         return 0;
     }
     let _ = stream.flush();
-    // half-close the write side so the bridge's read-to-end returns and it
-    // can send the verdict back on the same connection.
+    // half-close the write side so the bridge's read-to-end returns and it can send the verdict back.
     let _ = stream.shutdown(Shutdown::Write);
 
-    // read one verdict line; fail-open on any error/timeout.
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return 0;
@@ -207,9 +156,7 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
                 .map(String::from)
         })
         .unwrap_or_default();
-    // held mail the bridge claimed for this prompt rides the submitted turn as
-    // hook context. A failed write must not panic the hook (`println!` would):
-    // the bridge restores the mail when claude's transcript never records it.
+    // held mail the bridge claimed rides the turn as hook context. a failed write must not panic the hook (`println!` would): the bridge restores the mail when the transcript never records it.
     if event == "UserPromptSubmit"
         && let Some(context) = verdict.get("context").and_then(|c| c.as_str())
     {
@@ -221,9 +168,7 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
         return 0;
     }
 
-    // claude lets a hook refuse two events: `PreToolUse` (structured
-    // permission deny) and `Stop` (`{"decision":"block"}` keeps the turn
-    // going). Every other block verdict is observe-only — fail open.
+    // claude lets a hook refuse only `PreToolUse` (structured deny) and `Stop` (`{"decision":"block"}` keeps the turn going); every other block is observe-only.
     let reason = verdict
         .get("reason")
         .and_then(|r| r.as_str())
@@ -239,9 +184,7 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
     0
 }
 
-/// The `Stop`-hook block document — printed to stdout with exit 0 to keep
-/// the turn going. claude re-prompts the agent with `reason`, so it names
-/// the concrete next step, never the machinery.
+/// printed to stdout with exit 0 to keep the turn going: claude re-prompts with `reason`, so it names the concrete next step, not the machinery.
 pub fn stop_block_output(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "decision": "block",
@@ -249,9 +192,7 @@ pub fn stop_block_output(reason: &str) -> serde_json::Value {
     })
 }
 
-/// The `UserPromptSubmit` document that adds `context` to the turn the prompt
-/// opens. claude wraps it in a system reminder beside the prompt and records it
-/// as a `hook_additional_context` transcript attachment.
+/// claude wraps `context` in a system reminder beside the prompt and records it as a `hook_additional_context` attachment.
 pub fn user_prompt_context_output(context: &str) -> serde_json::Value {
     serde_json::json!({
         "hookSpecificOutput": {
@@ -261,10 +202,6 @@ pub fn user_prompt_context_output(context: &str) -> serde_json::Value {
     })
 }
 
-// --- the per-session hook bridge ------------------------------------------
-
-/// Tracks the byte offset already consumed from one transcript JSONL file
-/// so each re-read only decodes the newly-appended rows.
 struct TranscriptTailer {
     offsets: HashMap<PathBuf, u64>,
     prompts: VecDeque<PromptObservation>,
@@ -290,8 +227,7 @@ impl TranscriptTailer {
     }
 
     fn first_prompt_observation(&mut self, path: &Path, text: &str, from_hook: bool) -> bool {
-        // claude can write a prompt after its stop hook, or as a queued command
-        // read during a different turn. pair observations independently of turn ids.
+        // claude can write a prompt after its stop hook, or as a queued command read in a different turn: pair observations independently of turn ids.
         let now = Instant::now();
         let window = Duration::from_millis(crate::events::UserMessageDedup::WINDOW_MS);
         self.prompts
@@ -314,21 +250,13 @@ impl TranscriptTailer {
         true
     }
 
-    /// Prime the offset for a path to its current end **before** any read,
-    /// so a transcript that already holds a prior conversation (the
-    /// `claude --resume` / `--continue` case, which appends to the same
-    /// file) does not get re-ingested wholesale into a fresh session's
-    /// `events.jsonl`. Only sets the baseline on first sight of a path; a
-    /// first-time (non-resume) transcript that does not yet exist primes to
-    /// 0 and grows from empty normally.
+    /// primed to the current end before any read, so a transcript already holding a prior conversation (`claude --resume` / `--continue` appends to the same file) is not re-ingested into a fresh `events.jsonl`. only sets the baseline on first sight; a nonexistent transcript primes to 0.
     fn prime_to_end(&mut self, path: &Path) {
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         self.prime_to_offset(path, len);
     }
 
-    /// Prime a path at the size captured before the native hook verdict was
-    /// returned. Processing can happen later without losing rows appended by
-    /// the tool that the verdict just allowed.
+    /// primed at the size captured before the hook verdict returned, so rows the just-allowed tool appends are not lost to later processing.
     fn prime_to_offset(&mut self, path: &Path, offset: u64) {
         if self.offsets.contains_key(path) {
             return;
@@ -336,9 +264,7 @@ impl TranscriptTailer {
         self.offsets.insert(path.to_path_buf(), offset);
     }
 
-    /// Read the rows appended to `path` since the last call and return
-    /// them as owned lines. A truncated/rotated file (current length below
-    /// the stored offset) is re-read from the start.
+    /// returns rows appended since the last call as owned lines; a truncated or rotated file (shorter than the stored offset) is re-read from the start.
     fn new_rows(&mut self, path: &Path) -> Vec<String> {
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
@@ -368,16 +294,12 @@ impl TranscriptTailer {
             .collect()
     }
 
-    /// Every transcript path seen so far. Used by the final drain to
-    /// re-read trailing rows the last hook may not have triggered.
     fn known_paths(&self) -> Vec<PathBuf> {
         self.offsets.keys().cloned().collect()
     }
 }
 
-/// transcript-only activity capture for isolated claude sessions. safe mode
-/// disables hooks by design, so these sessions use their pinned transcript
-/// uuid as the authoritative activity source instead.
+/// transcript-only capture for isolated claude sessions: safe mode disables hooks, so the pinned transcript uuid is the activity source.
 pub struct ClaudeTranscriptTransport {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -524,41 +446,20 @@ fn transcript_tool_calls(record: &serde_json::Value) -> Vec<Activity> {
         .collect()
 }
 
-/// Held mail claimed to ride a submitted prompt as hook context.
-///
-/// A person typing into claude's TUI never passes through `tm send`, so the
-/// session's held mail (a context-change notice, throttled agent mail) had no
-/// way into that turn. The `UserPromptSubmit` hook fires for the prompt claude
-/// has already accepted, so drafts and dialogs never reach it, and its context
-/// joins that same turn without touching the prompt text.
-///
-/// The claim is the one `serve.rs` takes for every other submitted prompt
-/// ([`mailbox::claim_ride_along`]): only an entirely held queue rides, so due
-/// mail, its order and the idle nudge are unchanged, and the rows are consumed
-/// under the recipient's lock so no other consumer delivers them twice.
-///
-/// The hook cannot report whether claude used its output: it may time out, a
-/// sibling hook may block the prompt, or the shim may die first. The rows stay
-/// claimed until claude's transcript shows them as a `hook_additional_context`
-/// attachment, and go back to the queue if it never does. A process crash
-/// inside that window leaves them in `consumed/`, as for the other ride-along
-/// paths.
+/// held mail claimed to ride a submitted prompt as hook context. a person typing into claude's TUI never passes through `tm send`; the `UserPromptSubmit` hook fires for an accepted prompt and its context joins that turn without touching the prompt text. the claim is `serve.rs`'s ([`mailbox::claim_ride_along`]): only an entirely held queue rides, so due mail, order and the idle nudge are unchanged.
+/// the hook cannot report whether claude used its output (timeout, a sibling hook blocking the prompt, the shim dying): rows stay claimed until the transcript shows a `hook_additional_context` attachment and return to the queue if it never does. a crash in that window leaves them in `consumed/`, as for other ride-along paths.
 struct HookRide {
     scope: String,
     session_id: String,
     rows: Vec<mailbox::Message>,
     context: String,
     transcript: PathBuf,
-    /// transcript bytes already scanned for the attachment.
     scanned: u64,
     deadline: Instant,
 }
 
 impl PendingRide for HookRide {
-    /// Whether claude has recorded this exact context in the turn: scans the
-    /// rows appended since the last look. A batch's rows share one attachment
-    /// and batches of equal size open with the same line, so only the whole
-    /// context tells one batch from another; claude stores it verbatim.
+    /// whether claude recorded this exact context in the turn, scanning rows since the last look. batches share one attachment and equal-size batches open with the same line, so only the whole context, stored verbatim, tells them apart.
     fn recorded(&mut self) -> bool {
         let Ok(mut file) = std::fs::File::open(&self.transcript) else {
             return false;
@@ -601,9 +502,7 @@ impl PendingRide for HookRide {
 
 type HookRides = Rides<HookRide>;
 
-/// Claim the session's held mail for the prompt a `UserPromptSubmit` hook
-/// announces. A hook from a subagent or side agent is not a turn of the
-/// session, and a payload without a transcript could never be confirmed.
+/// a subagent or side agent hook is not a turn of the session, and a payload without a transcript could never be confirmed.
 fn claim_prompt_mail(
     ctx: &PolicyCtx,
     payload: &ClaudeHookPayload,
@@ -625,10 +524,7 @@ fn claim_prompt_mail(
     })
 }
 
-/// The per-session claude hook bridge. Owns a unix socket the shim posts
-/// to, plus the transcript tailer and turn tracker shared with its event
-/// worker and poller so [`HookBridge::cleanup`] can do a final drain and
-/// still attribute it to the last turn.
+/// owns the unix socket the shim posts to, plus the transcript tailer and turn tracker shared with the event worker and poller, so [`HookBridge::cleanup`] can drain and attribute to the last turn.
 pub struct HookBridge {
     draft_path: PathBuf,
     socket_path: PathBuf,
@@ -640,38 +536,22 @@ pub struct HookBridge {
     activity_gate: Arc<Mutex<()>>,
     sink: ActivitySink,
     rides: Arc<HookRides>,
-    // transcript polling captures rows that land after a hook returns.
     transcript_stop: Arc<AtomicBool>,
     listener_thread: Mutex<Option<thread::JoinHandle<()>>>,
     event_thread: Mutex<Option<thread::JoinHandle<()>>>,
-    /// Needed to attribute a provider refusal in the transcript to the account
-    /// this session launched on.
     session_id: String,
 }
 
-/// The policy context a hook stream needs to adjudicate and act: the
-/// compiled policy, plus the identity used for side-effects (mailbox `from`,
-/// scope for tier-resolved message targets).
 #[derive(Clone)]
 struct PolicyCtx {
     policy: Arc<policy::LivePolicy>,
     session_id: String,
     scope: String,
-    /// session cwd — the fallback for `cwd`-filtered rules when a hook
-    /// payload doesn't carry its own tool cwd.
     cwd: PathBuf,
 }
 
 impl HookBridge {
-    /// Bind the bridge socket and start the listener thread. Each forwarded
-    /// payload is adjudicated against the policy (a verdict is sent back so
-    /// the shim can deny the tool), then triggers a transcript re-read whose
-    /// decoded activity is emitted into `sink`.
-    /// `session_cwd` is the session's own directory, the one `run` resolves its
-    /// scope and policy from. It used to read `current_dir()` here, which is the
-    /// wrapper process's cwd and not the same thing: the resulting scope sent
-    /// policy side-effects to the wrong project. Nothing may consult the session record
-    /// here either, because the transport starts before `create_record`.
+    /// binds the socket and starts the listener. each payload is adjudicated against the policy (the verdict goes back so the shim can deny), then triggers a transcript re-read emitted into `sink`. `session_cwd` is the session's own directory, not the wrapper's `current_dir()`, which sent policy side-effects to the wrong project; the session record cannot be consulted because the transport starts before `create_record`.
     pub fn start(session_id: &str, session_cwd: &Path, sink: ActivitySink) -> Result<Self> {
         let ctx = PolicyCtx {
             policy: Arc::new(policy::LivePolicy::load_for(session_cwd)),
@@ -695,7 +575,7 @@ impl HookBridge {
                 ) => {}
             Err(error) => return Err(error).context("check existing claude hook bridge"),
         }
-        // a stale socket from a crashed prior run would block the bind.
+        // a stale socket from a crashed run would block the bind.
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind hook socket {}", socket_path.display()))?;
@@ -706,13 +586,9 @@ impl HookBridge {
 
         let tailer = Arc::new(Mutex::new(TranscriptTailer::new()));
         let turn_state = Arc::new(Mutex::new(TurnTracker::new(session_id)));
-        // A transcript row has no native turn id. Serialize its capture with
-        // hook lifecycle changes so a late row cannot cross a new prompt's
-        // turn boundary while it waits for the poller.
+        // a transcript row has no native turn id: serialize its capture with hook lifecycle changes so a late row cannot cross a new prompt's turn boundary.
         let activity_gate = Arc::new(Mutex::new(()));
 
-        // the poll waits for a transcript path to be populated by the first
-        // hook that carries one.
         let transcript_for_polls = Arc::new(Mutex::new(None::<PathBuf>));
         let transcript_stop = Arc::new(AtomicBool::new(false));
         spawn_transcript_activity_poll(
@@ -830,21 +706,12 @@ impl HookBridge {
         })
     }
 
-    /// Drain any trailing transcript rows and remove the bridge socket.
-    ///
-    /// The `Stop` hook fires as a subprocess that races the claude
-    /// process's own exit; `tm _session` may observe the child exit and
-    /// reach teardown before that subprocess finishes forwarding. A brief
-    /// grace plus a final transcript re-read of every known path closes
-    /// that window, so the last assistant message / tool result is never
-    /// lost.
+    /// the `Stop` hook subprocess races claude's exit and `tm _session` may reach teardown first: a brief grace and a final re-read of every known path keeps the last assistant message and tool result.
     pub fn cleanup(&self) {
-        // stop the transcript poll so no stale rows arrive after the final
-        // events.jsonl entry.
+        // stop the transcript poll so no stale rows follow the final events.jsonl entry.
         if self.transcript_stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // wake accept before retiring this attempt's endpoint.
         let owns_socket = self.owns_socket();
         if owns_socket {
             let _ = UnixStream::connect(&self.socket_path);
@@ -866,8 +733,7 @@ impl HookBridge {
         {
             let _ = thread.join();
         }
-        // let an in-flight Stop-hook subprocess land its payload — this also
-        // gives the polling thread time to exit its current iteration.
+        // let an in-flight Stop-hook subprocess land its payload; this also lets the polling thread finish its iteration.
         thread::sleep(Duration::from_millis(300));
         let paths = {
             let tailer = self.tailer.lock().expect("hook tailer poisoned");
@@ -883,8 +749,7 @@ impl HookBridge {
                 &self.session_id,
             );
         }
-        // nothing is left to confirm mail riding the last prompts: keep what
-        // claude recorded and queue the rest again.
+        // nothing is left to confirm mail riding the last prompts: keep what claude recorded and requeue the rest.
         self.rides.settle(true);
         if let Ok(_lock) = crate::session_id::FileLock::acquire(&self.lock_path)
             && self.owns_socket()
@@ -978,10 +843,7 @@ struct HookEventWork {
     transcript_baseline: Option<(PathBuf, u64)>,
 }
 
-/// Read a forwarded hook payload, adjudicate it, and answer before queuing
-/// transcript and activity work. The provider hook is on the tool's critical
-/// path; transcript processing shares state with a poller and can take much
-/// longer than the policy decision.
+/// answer before queuing transcript and activity work: the provider hook is on the tool's critical path and transcript processing can take far longer than the policy decision.
 #[allow(clippy::too_many_arguments)]
 fn handle_hook_stream(
     mut stream: UnixStream,
@@ -995,7 +857,6 @@ fn handle_hook_stream(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut raw = Vec::new();
-    // a client can be descheduled after writing the request but before half-closing.
     if let Err(error) = stream.read_to_end(&mut raw)
         && !matches!(
             error.kind(),
@@ -1013,13 +874,10 @@ fn handle_hook_stream(
         {
             let _ = work_tx.send(HookQueueItem::Display(batch));
         }
-        // closing the socket acknowledges this display-only hook without delaying rendering.
         return;
     }
 
-    // Capture the resume boundary before allowing the tool to run, then apply
-    // it in the ordered event worker. This avoids waiting on the shared tailer
-    // lock while a poll is reading the transcript.
+    // capture the resume boundary before allowing the tool to run and apply it in the ordered event worker, avoiding the shared tailer lock while a poll reads.
     let transcript_baseline = payload.transcript_path.as_deref().map(|path| {
         let path = PathBuf::from(path);
         let offset = std::fs::metadata(&path)
@@ -1028,9 +886,7 @@ fn handle_hook_stream(
         (path, offset)
     });
 
-    // Flush prior hook work (such as UserPromptSubmit priming the tailer) and
-    // drain transcript before evaluating Stop so a wrap-up usage-limit row
-    // wedges the session before untyped_turn_end decides whether to block.
+    // flush prior hook work and drain the transcript before evaluating Stop, so a wrap-up usage-limit row wedges the session before `untyped_turn_end` decides whether to block.
     if payload.hook_event_name == "Stop" && !payload.stop_hook_active {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if work_tx.send(HookQueueItem::Flush(tx)).is_ok() {
@@ -1056,16 +912,12 @@ fn handle_hook_stream(
         "reason": verdict.reason,
         "context": ride.as_ref().map(|ride| ride.context.as_str()),
     });
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let answered = writeln!(stream, "{response}").and_then(|()| stream.flush());
+    // pending before the answer leaves, so a settle racing the reply still restores it; an unanswered ride is never recorded and restores at its deadline.
     if let Some(ride) = ride {
-        if answered.is_ok() {
-            rides.add(ride);
-        } else {
-            // the shim never saw the context.
-            ride.restore();
-        }
+        rides.add(ride);
     }
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = writeln!(stream, "{response}").and_then(|()| stream.flush());
 
     let _ = work_tx.send(HookQueueItem::Work(Box::new(HookEventWork {
         payload,
@@ -1074,9 +926,7 @@ fn handle_hook_stream(
     })));
 }
 
-/// Apply accepted hook work off the provider's request path. The baseline
-/// offset was sampled before the verdict, so appends from the newly allowed
-/// tool remain visible when this worker eventually reaches the transcript.
+/// the baseline offset was sampled before the verdict, so appends from the newly allowed tool stay visible.
 fn process_hook_event(
     work: HookEventWork,
     tailer: &Mutex<TranscriptTailer>,
@@ -1118,9 +968,7 @@ fn process_hook_event(
             .then(|| verdict.reason.clone().unwrap_or_default()),
     );
 
-    // `process_hook_payload_with_gate` primes the shared tailer before exposing a
-    // resumed transcript to either poller, so a resumed conversation cannot
-    // be replayed as new activity.
+    // `process_hook_payload_with_gate` primes the shared tailer before exposing a resumed transcript to either poller, so a resumed conversation is not replayed as new activity.
     if let Some(transcript_path) = payload.transcript_path.as_deref() {
         let mut guard = transcript_for_polls
             .lock()
@@ -1131,10 +979,7 @@ fn process_hook_event(
     }
 }
 
-/// drain the authoritative transcript even when Claude has already returned
-/// from its last hook. Claude can append its final assistant row after `Stop`
-/// fires; without this poll that row remains invisible until another prompt
-/// happens to trigger a hook read.
+/// claude can append its final assistant row after `Stop`; without this poll it stays invisible until another prompt triggers a hook read.
 fn spawn_transcript_activity_poll(
     transcript_path_arc: Arc<Mutex<Option<PathBuf>>>,
     tailer: Arc<Mutex<TranscriptTailer>>,
@@ -1168,10 +1013,7 @@ fn spawn_transcript_activity_poll(
     });
 }
 
-/// read and emit one transcript delta through the bridge's shared tailer.
-/// hook handlers and the background poll serialize here, which makes each row
-/// visible exactly once while preserving the previous turn for a late final
-/// assistant message.
+/// hook handlers and the poll serialize here, so each row is visible once and the previous turn is kept for a late final assistant message.
 fn drain_hook_transcript(
     transcript_path: &Path,
     activity_gate: &Mutex<()>,
@@ -1184,8 +1026,6 @@ fn drain_hook_transcript(
     drain_hook_transcript_locked(transcript_path, tailer, turn_state, sink, session_id);
 }
 
-/// As [`drain_hook_transcript`], with the activity gate already held by the
-/// caller that is about to change the turn lifecycle.
 fn drain_hook_transcript_locked(
     transcript_path: &Path,
     tailer: &Mutex<TranscriptTailer>,
@@ -1200,8 +1040,7 @@ fn drain_hook_transcript_locked(
         return;
     }
     let activities = ClaudeNativeAdapter::decode_transcript_rows(rows.iter().map(String::as_str));
-    // an unmatched prompt read between turns can precede its submit hook.
-    // compaction continuations have no submit hook and stay with the last turn.
+    // an unmatched prompt read between turns can precede its submit hook; compaction continuations have no submit hook and stay with the last turn.
     let (turn, prompt_turn) = {
         let state = turn_state.lock().expect("turn state poisoned");
         (
@@ -1251,10 +1090,7 @@ fn emit_activities(
     }
 }
 
-/// Mark the account this session launched on exhausted until its reset,
-/// because the provider just refused this session's own turn for quota.
-/// Best-effort: routing losing one hint is far cheaper than a transcript row
-/// failing to be recorded.
+/// best effort: routing losing one hint is cheaper than a transcript row failing to record.
 fn record_quota_refusal_for_session(session_id: &str, message: &str) {
     let Ok(record) = crate::session::load_record(session_id) else {
         return;
@@ -1267,9 +1103,8 @@ fn record_quota_refusal_for_session(session_id: &str, message: &str) {
     }
 }
 
-/// Map a claude hook payload onto the canonical policy input and evaluate it.
 fn evaluate_payload(ctx: &PolicyCtx, payload: &ClaudeHookPayload) -> Verdict {
-    // a continued stop may fire again; never turn a policy block into a loop.
+    // a continued stop may fire again: never turn a policy block into a loop.
     if payload.hook_event_name == "Stop" && payload.stop_hook_active {
         return Verdict::allow();
     }
@@ -1294,16 +1129,10 @@ fn evaluate_payload(ctx: &PolicyCtx, payload: &ClaudeHookPayload) -> Verdict {
     verdict
 }
 
-/// the stop continuation for a turn that ended in none of the contract's
-/// states. it names the legal endings and never the offered action, so it
-/// grants nothing: approval stays with `tm share --question` and the pre-tool guards.
+/// the stop continuation for a turn ending in none of the contract's states. it names the legal endings and never the offered action, so it grants nothing: approval stays with `tm share --question` and the pre-tool guards.
 const UNTYPED_TURN_END: &str = "Your turn is ending without finishing, waiting or asking, and nobody is attached to this session. Approved lane work continues now: do the next step yourself instead of offering it. A decision only the human can make (stable release, force-push to a protected branch, credentials, money, a shared mainline, a product choice) goes through `tm share --question`. A real wait is one `tm wait`. Finished work ends with `tm finish`.";
 
-/// true when a detached session nobody is watching ends its turn in none of
-/// the contract's typed states: finished, an open wait, a pending question,
-/// a provider wedge, or an agent session. a person attached, typing, or messaging
-/// within the conversation window may be owed a plain answer, so those stops
-/// stand. anything unreadable lets the stop stand.
+/// true when a detached, unwatched session ends its turn in none of the contract's typed states (finished, open wait, pending question, provider wedge, agent session). a person attached, typing or messaging within the conversation window may be owed a plain answer, so those stops stand, as does anything unreadable.
 fn untyped_turn_end(session_id: &str) -> bool {
     let Ok(record) = crate::session::load_record(session_id) else {
         return false;
@@ -1317,7 +1146,6 @@ fn untyped_turn_end(session_id: &str) -> bool {
     {
         return false;
     }
-    // a standing agent idles between mail and scheduled wakes by design.
     if record.agent.is_some() {
         return false;
     }
@@ -1325,7 +1153,6 @@ fn untyped_turn_end(session_id: &str) -> bool {
     if crate::commands::wait::has_open_wait(&record.id, now) {
         return false;
     }
-    // no control socket means no terminal can be attached.
     if record.socket_path.exists() {
         match crate::control::probe_presence(&record.socket_path) {
             Ok(presence) if presence.attached_clients == 0 && !presence.unsubmitted_input => {}
@@ -1339,11 +1166,7 @@ fn untyped_turn_end(session_id: &str) -> bool {
     )
 }
 
-/// Run the non-block side-effects of a verdict: `message` delivers mailbox
-/// mail to the rule's target (a canonical agent id or session reference);
-/// `interrupt` injects the harness interrupt key into this
-/// session. `block` is enforced by the shim; `warn`/`log`/`allow` are
-/// observation-only here.
+/// non-block verdict effects: `message` delivers mailbox mail to the rule's target (agent id or session reference); `interrupt` injects the harness interrupt key. `block` is enforced by the shim; `warn`/`log`/`allow` are observation-only here.
 fn perform_side_effects(ctx: &PolicyCtx, payload: &ClaudeHookPayload, verdict: &Verdict) {
     match verdict.action {
         Action::Message => {
@@ -1367,8 +1190,7 @@ fn perform_side_effects(ctx: &PolicyCtx, payload: &ClaudeHookPayload, verdict: &
     }
 }
 
-/// Deliver mailbox mail to `target`. A configured agent id selects its newest
-/// live session in the scope; any other value is a literal session id.
+/// a configured agent id selects its newest live session in the scope; any other value is a literal session id.
 fn deliver_to_target(scope: &str, from: &str, target: &str, body: &str) {
     let recipient = crate::session::list_records(crate::session::ScopeFilter {
         scope: Some(scope),
@@ -1396,18 +1218,8 @@ fn deliver_to_target(scope: &str, from: &str, target: &str, body: &str) {
     }
 }
 
-/// Drive W1a turn-lifecycle transitions and emit activity from one
-/// parsed hook payload. Split from [`handle_hook_stream`] so unit tests
-/// can drive the contract without standing up a unix socket.
-///
-/// The contract:
-/// - `UserPromptSubmit` opens a fresh turn (closing any previous one)
-///   and emits `TurnStart` *before* any activity from this payload.
-/// - Activities from the transcript carry `source="claude_transcript"`;
-///   activities from the hook payload itself carry `source="claude_hook"`.
-///   Both carry the current `turn_id` so consumers can group by turn.
-/// - `Stop` closes the turn *after* its own activities, so row order is
-///   prompt → activities → end.
+/// drives turn-lifecycle transitions and emits activity from one parsed payload, split from [`handle_hook_stream`] so tests need no unix socket.
+/// `UserPromptSubmit` opens a fresh turn (closing any previous) and emits `TurnStart` before the payload's activity. transcript activity carries `source="claude_transcript"`, hook activity `source="claude_hook"`, both with the current `turn_id`. `Stop` closes the turn after its own activity.
 #[cfg(test)]
 fn process_hook_payload(
     payload: &ClaudeHookPayload,
@@ -1416,9 +1228,7 @@ fn process_hook_payload(
     sink: &ActivitySink,
     session_id: &str,
 ) {
-    // Unit callers are single-threaded. The bridge supplies one shared gate
-    // through `process_hook_payload_with_gate` so its poller cannot observe a
-    // half-applied lifecycle transition.
+    // unit callers are single-threaded; the bridge supplies one shared gate so its poller cannot observe a half-applied lifecycle transition.
     let activity_gate = Mutex::new(());
     process_hook_payload_with_gate(
         payload,
@@ -1442,10 +1252,7 @@ fn process_hook_payload_with_gate(
 ) {
     let _activity_gate = activity_gate.lock().expect("activity gate poisoned");
 
-    // A final assistant row may land after Stop, then wait in the transcript
-    // until the next UserPromptSubmit. Drain it against the closed turn before
-    // opening the new one. The first prompt has no prior turn, so it cannot
-    // take this path and its own transcript copy remains deduplicated normally.
+    // a final assistant row may land after Stop and wait in the transcript until the next UserPromptSubmit: drain it against the closed turn before opening the new one. the first prompt has no prior turn, so its transcript copy dedups normally.
     let drain_closed_turn_before_prompt =
         payload.hook_event_name == "UserPromptSubmit" && payload.transcript_path.is_some() && {
             let state = turn_state.lock().expect("turn state poisoned");
@@ -1497,6 +1304,20 @@ fn process_hook_payload_with_gate(
         }
     }
 
+    // a prompt sent while claude writes its final reply fires UserPromptSubmit at once, the
+    // finishing run's Stop then closes that turn, and claude runs the prompt with no further
+    // hook: a main-agent tool call with no open turn is that queued prompt's run.
+    if payload.hook_event_name == "PreToolUse" && payload.agent_id.is_none() {
+        let reopened = {
+            let mut state = turn_state.lock().expect("turn state poisoned");
+            (state.current().is_none() && state.current_or_last().is_some())
+                .then(|| state.open(None).0)
+        };
+        if let Some(turn_id) = reopened {
+            sink.emit_turn_start(&turn_id, None, TurnTrigger::UserPrompt, "claude_hook");
+        }
+    }
+
     let mut hook_activities = Vec::new();
 
     if ClaudeNativeAdapter::hook_triggers_reread(&payload.hook_event_name)
@@ -1511,9 +1332,7 @@ fn process_hook_payload_with_gate(
         );
     }
     hook_activities.extend(ClaudeNativeAdapter::decode_hook_activity(payload));
-    // claude fires no PostToolUse for a call our policy denied, so a running
-    // edge here stayed open forever and every later idle nudge read the
-    // session as busy. the refused call ends at its open edge.
+    // claude fires no PostToolUse for a call our policy denied, so the refused call ends at its open edge or later idle nudges read the session as busy.
     if payload.hook_event_name == "PreToolUse"
         && let Some(reason) = refusal.as_deref()
     {
@@ -1537,9 +1356,7 @@ fn process_hook_payload_with_gate(
         sink.emit_with(activity, "claude_hook", Confidence::Exact, turn_ref);
     }
 
-    // a blocked Stop makes claude continue the same turn with no new
-    // UserPromptSubmit, so closing here left a working session reading idle
-    // until its next prompt. the continued Stop closes it.
+    // a blocked Stop makes claude continue the same turn with no new UserPromptSubmit: the continued Stop closes it, or a working session reads idle.
     if payload.hook_event_name == "Stop" && refusal.is_none() {
         let closed = {
             let mut state = turn_state.lock().expect("turn state poisoned");
@@ -1573,8 +1390,7 @@ fn process_hook_payload_with_gate(
             sink.emit_turn_end(&turn_id, TurnStatus::Completed, "claude_hook");
         }
     }
-    // an API error ends the turn without `Stop`. left open, the turn kept
-    // the idle nudge away and the session sat at its prompt for good.
+    // an API error ends the turn without `Stop`; left open it kept the idle nudge away.
     if payload.hook_event_name == "StopFailure" {
         let closed = {
             let mut state = turn_state.lock().expect("turn state poisoned");
@@ -1663,14 +1479,10 @@ mod tests {
             let exe = Path::new("/usr/local/bin/tm");
             let v = build_hook_settings(exe, "ab-test-1", Some(Path::new("/h/remote shell.ts")));
             let hooks = v.get("hooks").and_then(|h| h.as_object()).expect("hooks");
-            // every Team Machine hook event is present...
             for event in HOOK_EVENTS {
                 assert!(hooks.contains_key(*event), "missing {event}");
             }
-            // ...and *only* a hooks block — nothing that could clobber the
-            // user's other settings on merge.
             assert_eq!(v.as_object().unwrap().len(), 1);
-            // the command points the shim at this session id.
             let cmd = hooks["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap();
@@ -1695,10 +1507,7 @@ mod tests {
         false
     }
 
-    /// The headline P3 deliverable: a `PreToolUse` for `git reset` posted to
-    /// the bridge comes back as a `block` verdict (the recommended guardrails),
-    /// while a safe command comes back `allow`. Exercises the real shim wire
-    /// contract: write payload, half-close, read the verdict line.
+    /// a `PreToolUse` for `git reset` posted to the bridge comes back `block`, a safe command `allow`: exercises the real shim wire contract (write payload, half-close, read the verdict line).
     #[test]
     fn claude_bridge_enforces_policy_and_poll_guard() {
         use crate::events::EventLog;
@@ -1722,7 +1531,6 @@ mod tests {
         let id = format!("ab-policy-test-{}", std::process::id());
         let bridge = HookBridge::start(&id, dir.path(), sink).expect("bridge starts");
 
-        // returns the verdict's `decision` for one PreToolUse payload.
         let ask = |command: &str| -> String {
             let payload = serde_json::json!({
                 "hook_event_name": "PreToolUse",
@@ -1752,7 +1560,6 @@ mod tests {
         assert_eq!(ask("git reset --hard HEAD~1"), "block");
         assert_eq!(ask("rm -rf /"), "block");
         assert_eq!(ask("sudo rm -rf build"), "block");
-        // the path-aware rm guard: a target inside the tool cwd is allowed
         assert_eq!(ask("rm -rf build"), "allow");
         assert_eq!(ask("git status"), "allow");
         assert_eq!(
@@ -1794,11 +1601,7 @@ mod tests {
 
     #[test]
     fn claude_delivery_and_recovery_preserve_pending_turns() {
-        // held mail rides a submitted prompt as `UserPromptSubmit` context and is
-        // kept only once claude's transcript records it; otherwise (a hook that
-        // timed out, a sibling hook that blocked the prompt) it returns to the
-        // queue. Due mail, a subagent's hook and a payload without a transcript
-        // leave the queue alone.
+        // held mail rides a submitted prompt as `UserPromptSubmit` context and is kept only once claude's transcript records it; otherwise (hook timeout, sibling hook blocking the prompt) it returns to the queue. due mail, a subagent's hook and a payload without a transcript leave the queue alone.
         {
             use crate::events::EventLog;
 
@@ -1864,8 +1667,6 @@ mod tests {
                 writeln!(file, "{row}").unwrap();
             };
 
-            // a queue with a due row keeps its order for the idle nudge, and a
-            // subagent's or transcript-less payload is not a turn of this session.
             hold("DUE-ROW", None);
             hold("HELD-ROW", Some(mailbox::NEXT_WAKE));
             assert_eq!(prompt(serde_json::json!({})), None);
@@ -1881,7 +1682,6 @@ mod tests {
             assert_eq!(prompt(serde_json::json!({ "transcript_path": null })), None);
             assert_eq!(unread(), 1);
 
-            // the prompt carries the held mail; claude records it, so it stays consumed.
             let context = prompt(serde_json::json!({})).expect("held mail rides the prompt");
             assert!(context.contains("NOTICE-ONE"), "{context}");
             assert_eq!(unread(), 0, "a claimed row cannot ride a second prompt");
@@ -1890,7 +1690,6 @@ mod tests {
             bridge.rides.settle(true);
             assert_eq!(unread(), 0, "recorded mail is delivered");
 
-            // claude never records the next one: it returns to the queue and rides again.
             hold("NOTICE-TWO", Some(mailbox::NEXT_WAKE));
             let lost = prompt(serde_json::json!({})).expect("held mail rides the prompt");
             assert_eq!(unread(), 0);
@@ -2076,12 +1875,61 @@ mod tests {
     }
 
     #[test]
+    fn prompt_queued_behind_a_finishing_run_keeps_an_open_turn() {
+        use crate::events::{Event, EventLog, read_all};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = crate::test_env::EnvGuard::new();
+        env.set_var("TM_HOME", dir.path());
+        let events_path = dir.path().join("queued.events.jsonl");
+        let sink = ActivitySink::new(EventLog::create(events_path.clone()).unwrap());
+        let tailer = Mutex::new(TranscriptTailer::new());
+        let turn_state = Mutex::new(TurnTracker::new("queued-test"));
+        let hook = |name: &str, prompt: Option<&str>| {
+            process_hook_payload(
+                &ClaudeHookPayload {
+                    tool_use_id: None,
+                    hook_event_name: name.into(),
+                    transcript_path: None,
+                    tool_name: (name == "PreToolUse").then(|| "Bash".into()),
+                    tool_input: (name == "PreToolUse")
+                        .then(|| serde_json::json!({"command": "tm share"})),
+                    prompt: prompt.map(Into::into),
+                    session_id: None,
+                    cwd: None,
+                    stop_hook_active: false,
+                    last_assistant_message: None,
+                    agent_id: None,
+                    error: None,
+                    error_details: None,
+                },
+                &tailer,
+                &turn_state,
+                &sink,
+                "queued-test",
+            );
+        };
+
+        hook("UserPromptSubmit", Some("first"));
+        // sent while the first run writes its final reply
+        hook("UserPromptSubmit", Some("second"));
+        hook("Stop", None);
+        hook("PreToolUse", None);
+
+        let last = read_all(&events_path)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|event| matches!(event, Event::TurnStart { .. } | Event::TurnEnd { .. }));
+        assert!(
+            matches!(last, Some(Event::TurnStart { .. })),
+            "the queued prompt's run has no open turn: {last:?}"
+        );
+    }
+
+    #[test]
     fn claude_hook_and_transcript_share_one_turn() {
-        // W1a integration: a complete claude turn (UserPromptSubmit →
-        // PreToolUse → PostToolUse → Stop) must emit a `TurnStart`, then
-        // every activity row tagged with the same `turn_id`, then a
-        // matching `TurnEnd`. This is the headline deliverable of W1a —
-        // "real prompts grouped by turn in the timeline".
+        // a complete turn (UserPromptSubmit → PreToolUse → PostToolUse → Stop) emits `TurnStart`, activity rows all tagged with one `turn_id`, then `TurnEnd`.
         {
             use crate::events::{Event, EventLog, read_all};
 
@@ -2095,7 +1943,6 @@ mod tests {
             let tailer = Mutex::new(TranscriptTailer::new());
             let turn_state = Mutex::new(TurnTracker::new("ab-w1a-test"));
 
-            // 1) UserPromptSubmit — opens a new turn and captures the prompt.
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
@@ -2118,7 +1965,6 @@ mod tests {
                 "ab-test",
             );
 
-            // 2) PreToolUse — emits a Running ToolCall on the open turn.
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
@@ -2141,7 +1987,6 @@ mod tests {
                 "ab-test",
             );
 
-            // 3) PostToolUse — emits a Done ToolCall (result: Ok).
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
@@ -2164,7 +2009,6 @@ mod tests {
                 "ab-test",
             );
 
-            // 4) Stop — closes the turn.
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
@@ -2188,8 +2032,6 @@ mod tests {
             );
 
             let events = read_all(&events_path).expect("read events");
-            // Expected sequence: TurnStart → Activity(Running) →
-            // Activity(Done) → TurnEnd.
             assert!(
                 events.len() >= 4,
                 "got {} events: {events:#?}",
@@ -2224,8 +2066,6 @@ mod tests {
             assert_eq!(turn_end.0, turn_start.0, "TurnStart/TurnEnd ids differ");
             assert_eq!(turn_end.1, TurnStatus::Completed);
 
-            // Every Activity row between TurnStart and TurnEnd must carry
-            // the same turn_id and source="claude_hook".
             let activity_rows: Vec<_> = events
                 .iter()
                 .filter_map(|e| match e {
@@ -2258,7 +2098,6 @@ mod tests {
                 assert_eq!(source, "claude_hook");
                 assert_eq!(*confidence, Confidence::Exact);
             }
-            // the prompt is captured as the turn's first activity.
             assert_eq!(
                 activity_rows[0].3,
                 crate::activity::Activity::UserMessage {
@@ -2270,9 +2109,7 @@ mod tests {
             );
         }
 
-        // P0 dedup contract: a normally-submitted message fires the
-        // `UserPromptSubmit` hook **and** lands a `type:"user"` transcript
-        // record carrying the same text. It must be captured exactly once.
+        // a normally-submitted message fires `UserPromptSubmit` and lands a `type:"user"` transcript record with the same text: it must be captured once.
         {
             use crate::events::EventLog;
 
@@ -2282,8 +2119,6 @@ mod tests {
             let tailer = Mutex::new(TranscriptTailer::new());
             let turn_state = Mutex::new(TurnTracker::new("ab-dedup"));
 
-            // the transcript starts with prior content; the new prompt's
-            // `user` record will be appended after the hook fires.
             let transcript = dir.path().join("session.jsonl");
             std::fs::write(
                 &transcript,
@@ -2291,7 +2126,6 @@ mod tests {
             )
             .unwrap();
 
-            // 1) the UserPromptSubmit hook fires with the prompt text.
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
@@ -2314,8 +2148,6 @@ mod tests {
                 "ab-test",
             );
 
-            // 2) claude appends the same message as a `type:"user"` record;
-            // a later hook (Stop) triggers the transcript re-read.
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&transcript)
@@ -2357,11 +2189,8 @@ mod tests {
         }
     }
 
-    /// Claude's hook payloads carry its own session UUID; it must ride onto
-    /// the captured `UserMessage` so the session record can map the
-    /// claude↔Team Machine session ids.
+    /// the hook payload's own session UUID rides onto the captured `UserMessage` so the record can map claude and Team Machine session ids.
 
-    /// Collect every `UserMessage` text from an events.jsonl, in order.
     fn user_message_texts(path: &Path) -> Vec<String> {
         use crate::events::{Event, read_all};
         read_all(path)

@@ -29,17 +29,21 @@ fn recovery_reads_checkout_metadata_without_git() {
     )
     .unwrap();
     fs::write(admin.join("commondir"), "../..\n").unwrap();
-    fs::write(bin.join("git"), "#!/bin/sh\nexit 99\n").unwrap();
+    // git answers only the root-commit query that trusting the repository needs
+    let root = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(
+        bin.join("git"),
+        format!("#!/bin/sh\n[ \"$3\" = rev-list ] && echo {root} && exit 0\nexit 99\n"),
+    )
+    .unwrap();
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path =
         std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
     let configure_roots = |roots: &[&Path]| {
         fs::write(
-            home.join("state/config/engine.yaml"),
-            format!(
-                "schema: 1\nprojects:\n  roots: {}\n",
-                serde_json::to_string(roots).unwrap()
-            ),
+            home.join("state/settings.json"),
+            serde_json::json!({"projects": {"roots": roots, "trusted": {"probe": root}}})
+                .to_string(),
         )
         .unwrap();
     };
@@ -155,7 +159,7 @@ fn recovery_reads_checkout_metadata_without_git() {
         )
         .unwrap();
         assert!(check(&separate_primary).status.success());
-        fs::remove_file(home.join("state/config/engine.yaml")).unwrap();
+        fs::remove_file(home.join("state/settings.json")).unwrap();
         let result = check(&linked);
         assert!(
             !result.status.success(),

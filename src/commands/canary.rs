@@ -1,39 +1,17 @@
-//! `tm --_debug=canary`, prove the coordination substrate end to end.
+//! `tm --_debug=canary` proves the coordination substrate end to end with zero-model-cost sessions
+//! against the selected daemon. Chat cases run under the run directory's own `canary-agent` executable:
+//! production refuses chat to shells, and a non-shell name detects as a chat-capable `Other` harness
+//! whose wrapper records each submitted line. A last case proves a real shell still refuses.
 //!
-//! Every case runs zero-model-cost sessions against the selected daemon. Chat
-//! cases run their script under the run directory's own `canary-agent`
-//! executable: production refuses chat to shells (`Harness::Shell`), and a
-//! non-shell name detects as a chat-capable `Other` harness whose wrapper
-//! records each submitted line. A last case proves a real shell still refuses.
+//! Stages: 1 spawn prompt (the first prompt reaches the child as a submitted line). 2 headless round
+//! trip (A→B through the daemon's real `/send`, B replies with the stock CLI; the exact text reaches the
+//! child process, with correct attribution, exactly once). 3 attached delivery (a shell in a real PTY,
+//! interactive and keyboard quiet: a daemon send must be submitted and reach the child, which headless
+//! paths cannot show). 4 queued mail (the durable-mailbox path of a held send, submitted later by the
+//! recipient's idle nudge, with its own exactly-once contract). 5 isolation (a bystander never
+//! addressed receives nothing, so "delivered" means "delivered there").
 //!
-//!
-//! 1. **Spawn prompt** — spawn a detached shell with `prompt_override` and
-//!    assert the first prompt reached the child process as a submitted line.
-//! 2. **Headless round trip** — spawn two detached shell sessions, send A→B
-//!    through the daemon's real `/send` path, have B reply with the stock
-//!    CLI, and assert the exact text reached the target *child process* (not
-//!    just its wrapper), the reply came back with correct agent attribution,
-//!    and each message arrived exactly once.
-//! 3. **Attached delivery** — run a shell session inside a real PTY so it is
-//!    genuinely interactive (`headless=false`), keyboard quiet, and assert a
-//!    daemon send is actually *submitted* and reaches the child. This is the
-//!    axis of the 2026-07-21 incident: a branch build inserted text into
-//!    human-facing PTYs without Enter, every headless path stayed green, and
-//!    the human hand-submitted agent mail for hours. A canary without this
-//!    case gates a restart green while attached delivery is broken.
-//! 4. **Queued mail** — the durable-mailbox path a held send takes (offline,
-//!    busy, mid-question, human typing). The daemon writes the row; the
-//!    recipient's own idle nudge submits it later. This is a *second*
-//!    delivery path with its own submission and exactly-once contract, and
-//!    until 2026-07-24 nothing tested it: the nudge consumed the durable row
-//!    on a bare PTY-write success, so a swallowed Enter parked the text in a
-//!    composer while the row was already destroyed.
-//! 5. **Isolation** — a bystander session that was never addressed receives
-//!    nothing. Every stage above addresses exactly one session; this asserts
-//!    the negative that makes "delivered" mean "delivered *there*".
-//!
-//! Exit codes: 0 pass; 1 a stage failed (the substrate is broken — the
-//! failing stage, delivery status, and evidence paths are printed); 2 the
+//! Exit codes: 0 pass; 1 a stage failed (stage, delivery status and evidence paths are printed); 2 the
 //! canary could not run at all (daemon unreachable).
 
 use std::io::Write as _;
@@ -49,31 +27,23 @@ use crate::commands::spawn::SpawnRequest;
 use crate::session;
 
 pub struct CanaryRequest {
-    /// Overall budget in seconds; each stage draws from what remains.
     pub timeout_secs: u64,
-    /// Leave the sessions and evidence files in place for debugging.
     pub keep: bool,
     pub json: bool,
-    /// Explicit permission set for the canary's inline shell sessions.
     pub permissions: String,
-    /// Write the permission sets and principal this canary needs into a
-    /// throwaway state directory before running.
+    /// write the permission sets and principal this canary needs into a throwaway state directory first.
     pub seed_fixture: bool,
 }
 
 const POLL: Duration = Duration::from_millis(150);
-/// the chat fixture executable each run writes into its own directory.
 const CHAT_AGENT: &str = "canary-agent";
 
-/// What the canary's own spawned sessions must be able to do.
-///
-/// Session B answers the ping with `tm send` addressed to A. A is B's sibling,
-/// not its parent and not its child, so the reply needs a scope that reaches a
-/// session B has no relationship to.
+/// what the canary's own spawned sessions must be able to do: session B answers the ping with `tm send`
+/// to its sibling A, so the reply needs a scope reaching a session B has no relationship to.
 const CANARY_SESSION_GRANTS: &[(&str, &str)] = &[("session.send", "network")];
 
-/// What the canary's caller must be able to do: spawn the shells, send to them
-/// over the daemon's real route, read their state back, and stop them.
+/// what the canary's caller must be able to do: spawn the shells, send to them over the daemon's real
+/// route, read their state back, and stop them.
 const CANARY_CALLER_GRANTS: &[(&str, &str)] = &[
     ("session.spawn", "network"),
     ("session.send", "network"),
@@ -91,15 +61,10 @@ fn permission_set(grants: &[(&str, &str)]) -> serde_json::Value {
     serde_json::json!({ "grants": grants })
 }
 
-/// Write the minimal configuration this canary needs into a disposable home.
-///
-/// The deploy script smoke-tests a candidate daemon in a fresh temporary state
-/// directory, and an empty configuration is deliberately valid and inert with
-/// no runtime defaults, so there is no permission set for the canary's sessions
-/// to run under and no name that could work. The fixture is written here, by
-/// the command that knows which grants it exercises, and never invented at
-/// runtime by whatever finds a home empty: the caller has to ask, and the
-/// request is refused outside a throwaway directory.
+/// write the minimal configuration this canary needs into a disposable home. an empty configuration is
+/// deliberately valid and inert, so a fresh deploy smoke-test home has no permission set for the canary's
+/// sessions. the fixture is written by the command that knows which grants it exercises, only on request,
+/// and is refused outside a throwaway directory.
 fn seed_fixture(permissions: &str) -> Result<()> {
     let home = std::env::var_os("TM_HOME")
         .context("--seed-fixture requires an explicit temporary TM_HOME")?;
@@ -135,11 +100,9 @@ fn seed_fixture(permissions: &str) -> Result<()> {
         "schema: 1\nkind: local_cli\npermissions: global:canary-caller\n",
     )
     .context("write fixture local CLI principal")?;
-    // The canary is two callers wearing one hat. It spawns and stops in
-    // process, which resolves the local CLI principal, and it sends over the
-    // daemon's real HTTP route, which resolves the `daemon-client@<machine>`
-    // service principal instead. Seeding only the first gets as far as three
-    // live sessions and then a 403 on the send.
+    // the canary is two callers wearing one hat: it spawns and stops in process (the local CLI principal)
+    // and sends over the daemon's real HTTP route (the `daemon-client@<machine>` service principal).
+    // seeding only the first ends in a 403 on the send.
     let machine_id = crate::machine::Machine::load_or_init()
         .context("resolve fixture machine identity")?
         .id;
@@ -160,8 +123,7 @@ pub fn run(request: CanaryRequest) -> Result<i32> {
         report_env_failure(&request, &format!("seed fixture: {error:#}"));
         return Ok(2);
     }
-    // Reaching the daemon is a precondition, not a finding: without it the
-    // canary cannot judge the substrate, so this failure is exit 2.
+    // reaching the daemon is a precondition, not a finding: this failure is exit 2.
     let client = match DaemonClient::load() {
         Ok(client) => client,
         Err(error) => {
@@ -246,9 +208,8 @@ pub fn run(request: CanaryRequest) -> Result<i32> {
     Ok(if ok { 0 } else { 1 })
 }
 
-/// A live-looking interactive session record for the legacy-wrapper fixture:
-/// deliberately UNVERSIONED (no wrapper protocol marker), matching every real
-/// pre-contract wrapper in the field.
+/// a live-looking interactive session record for the legacy-wrapper fixture, deliberately unversioned
+/// (no wrapper protocol marker) like every real pre-contract wrapper.
 fn legacy_fixture_record(
     id: &str,
     scope: &str,
@@ -355,10 +316,8 @@ fn legacy_fixture_record(
     }
 }
 
-/// First Team Machine session id visible in raw PTY output. Interactive wrappers
-/// print it inside the styled status badge (ANSI on both sides), headless
-/// ones in the `[team-machine] session <id>` handshake — the id shape itself is
-/// the one stable token in both.
+/// first Team Machine session id visible in raw PTY output: interactive wrappers print it inside the
+/// styled status badge, headless ones in the `[team-machine] session <id>` handshake.
 fn session_id_in_screen(screen: &str, mut accepts: impl FnMut(&str) -> bool) -> Option<String> {
     screen
         .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
@@ -378,9 +337,8 @@ fn report_env_failure(request: &CanaryRequest, message: &str) {
     }
 }
 
-/// the time left for a session to become ready. a budget the earlier stages
-/// already spent says so: the session was never waited on, so it is not a
-/// readiness failure.
+/// the time left for a session to become ready. a budget the earlier stages already spent says so, since
+/// the session was never waited on.
 fn ready_budget(deadline: Instant, id: &str) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     anyhow::ensure!(
@@ -396,15 +354,12 @@ struct CanaryRun {
     nonce: String,
     deadline: Instant,
     stages: Vec<(&'static str, u128)>,
-    /// shared with the signal watcher, which stops them if the canary is ended.
     sessions: Arc<Mutex<Vec<String>>>,
     permissions: String,
 }
 
-/// The canary's sessions are detached workers in their own process sessions,
-/// so a signal that ends the canary (an expired `tm exec` deadline ending the
-/// deploy script's process group) never reaches them: stop them first, or
-/// they outlive the canary with ppid 1.
+/// the canary's sessions are detached workers in their own process sessions, so a signal ending the
+/// canary (e.g. an expired `tm exec` deadline) never reaches them: stop them first or they outlive it.
 fn stop_sessions_on_signal(dir: PathBuf, sessions: Arc<Mutex<Vec<String>>>) -> Result<()> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])
@@ -452,10 +407,8 @@ impl CanaryRun {
         let b_log = self.dir.join("b.log");
         let abus = std::env::current_exe().context("resolve current Team Machine binary")?;
 
-        // A only logs what its shell receives; B logs and replies to the ping
-        // once. `read` sees exactly the bytes the wrapper injects, so these
-        // logs are proof the *child process* got the message — a wrapper that
-        // accepted the write while its child was dead produces nothing here.
+        // A only logs what its shell receives; B logs and replies to the ping once. `read` sees exactly the
+        // bytes the wrapper injects, so these logs prove the child process got the message.
         let logger = r#"while IFS= read -r line; do printf '%s\n' "$line" >> "$CANARY_OUT"; done"#;
         let responder = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$CANARY_OUT"
@@ -508,9 +461,7 @@ done"#;
                 ("CANARY_REPLY_TEXT", pong.clone()),
             ],
         )?;
-        // A bystander nobody ever addresses. Every send below names exactly one
-        // session; this one exists so "delivered" can be checked to mean
-        // "delivered *there and nowhere else*".
+        // a bystander nobody addresses, so "delivered" can be checked to mean "delivered there and nowhere else".
         let bystander_id = self.spawn_chat(
             "canary-bystander",
             logger,
@@ -521,9 +472,8 @@ done"#;
         self.wait_ready(&bystander_id)?;
         self.stage("spawned 3 chat sessions reached input readiness", stage);
 
-        // The real client path: POST /send on the daemon, source attributed
-        // like any CLI/agent sender, with a minted client_message_id so the
-        // exactly-once contract is testable end to end.
+        // the real client path: POST /send on the daemon with a minted client_message_id, so the exactly-once
+        // contract is testable end to end.
         let stage = Instant::now();
         let source = crate::authorization::current_session()
             .unwrap_or_else(|| format!("canary@{}", std::process::id()));
@@ -581,8 +531,6 @@ done"#;
         Ok(())
     }
 
-    /// Negative control for the chat fixture: a real shell session refuses
-    /// ordinary chat at the sender, and its child never sees the text.
     fn shell_refusal_case(&mut self) -> Result<()> {
         let stage = Instant::now();
         let log = self.dir.join("shell.log");
@@ -635,8 +583,6 @@ done"#;
             ),
             "shell session {id} did not refuse chat: {refused:?}"
         );
-        // the final terminal input fences child processing after the refusal.
-        // the logger exits at that fence, so its evidence is complete.
         input(&fence)?;
         self.wait_for_line(&log, &fence)
             .context("shell logger did not process its final terminal-input fence")?;
@@ -654,19 +600,11 @@ done"#;
         Ok(())
     }
 
-    /// The durable-mailbox delivery path. A send held back for any reason
-    /// (target offline/busy/mid-question, or a human mid-keystroke) is written
-    /// to the recipient's mailbox by the daemon and submitted later by the
-    /// recipient's own idle nudge. That is a full second delivery path, with
-    /// the same two obligations as a live send — it must actually be
-    /// *submitted* to the child, and exactly once — plus a third: the durable
-    /// row may only be consumed once submission is real. Consuming on a bare
-    /// PTY-write success loses the message outright when the harness swallows
-    /// the Enter, which is how agent mail ended up parked in composers with no
-    /// pending row left to recover it (2026-07-24).
-    ///
-    /// `mailbox::deliver` is the exact call the daemon's hold path makes, so
-    /// this drives the real queue rather than a mock of it.
+    /// the durable-mailbox delivery path. a send held back for any reason is written to the recipient's
+    /// mailbox by the daemon and submitted later by its own idle nudge: a second delivery path with the
+    /// same obligations as a live send (submitted to the child, exactly once) plus a third: the durable row
+    /// may be consumed only once submission is real, or a swallowed Enter loses the message with no row left.
+    /// `mailbox::deliver` is the exact call the daemon's hold path makes, so this drives the real queue.
     fn queued_mail_case(&mut self, id: &str, log: &Path) -> Result<String> {
         let stage = Instant::now();
         let scope = crate::scope::resolve(&self.dir);
@@ -681,9 +619,6 @@ done"#;
             )
         })?;
 
-        // the child can append to its log before the wrapper consumes the row.
-        // wait for that acknowledgement, then check both durable state and the
-        // final child log so a duplicate during acknowledgement is visible.
         loop {
             let unread = crate::mailbox::read_unread(&scope, id)
                 .with_context(|| format!("read pending mail for {id}"))?;
@@ -704,7 +639,6 @@ done"#;
             log.display()
         );
 
-        // submitted mail must stay readable as evidence after consumption.
         let all = crate::mailbox::read_all(&scope, id)
             .with_context(|| format!("read retained mail for {id}"))?;
         anyhow::ensure!(
@@ -718,13 +652,9 @@ done"#;
         Ok(text)
     }
 
-    /// Nothing addressed to one session may surface in another. `addressed`
-    /// lists each session that legitimately received something, with the texts
-    /// it was entitled to; every text is then checked against every *other*
-    /// session's child log and durable mailbox. A message reaching a session it
-    /// was not addressed to is the worst failure this substrate has — the
-    /// recipient acts on an instruction meant for someone else — so the check
-    /// covers both delivery paths (live inject and durable mail).
+    /// nothing addressed to one session may surface in another. every text in `addressed` is checked
+    /// against every other session's child log and durable mailbox, covering both delivery paths: a message
+    /// reaching a session it was not addressed to makes the recipient act on someone else's instruction.
     fn isolation_case(
         &mut self,
         addressed: &[(&str, &Path, Vec<&str>)],
@@ -755,9 +685,7 @@ done"#;
             }
         }
 
-        // The bystander was addressed by nothing at all, so its mailbox must
-        // also be empty: a message can reach the wrong session as a queued row
-        // just as easily as as a live inject.
+        // the bystander was addressed by nothing, so its mailbox must be empty too.
         let scope = crate::scope::resolve(&self.dir);
         let unread = crate::mailbox::read_unread(&scope, bystander_id).unwrap_or_default();
         anyhow::ensure!(
@@ -766,10 +694,8 @@ done"#;
             unread.len(),
             unread.iter().map(|m| m.body.as_str()).collect::<Vec<_>>()
         );
-        // Positive control. An empty bystander log is only evidence of
-        // isolation if that log would have captured a message it *was* sent —
-        // otherwise a bystander that died at startup passes every check above.
-        // Address it now, through the same daemon path, and require arrival.
+        // positive control: an empty bystander log proves isolation only if that log would have captured a
+        // message it was sent, so address it now through the same daemon path and require arrival.
         let probe = format!("canary-bystander-probe-{}", self.nonce);
         let delivery: crate::delivery::SendDelivery = self.client.post_json(
             &session_path(bystander_id, "send"),
@@ -795,18 +721,12 @@ done"#;
         Ok(())
     }
 
-    /// The mixed-version axis: a live session whose wrapper predates the
-    /// submit contract. All field legacy wrappers are UNVERSIONED (no
-    /// `wrapper_protocol_version` on the record), and their listener answers
-    /// a send with the frozen v1 literal `inserted`. The daemon must map
-    /// that to an honest non-delivered `Inserted` status — never a 5xx that
-    /// drops the message, and never a pending-mail row (the text already
-    /// sits in the legacy composer; queueing it would deliver twice). The
-    /// 2026-07-21 second outage was exactly this reply variant being 503'd.
-    ///
-    /// The fixture speaks the legacy protocol as raw data on a socket it
-    /// binds itself, so it stays a protocol snapshot no refactor of
-    /// control.rs can silently update.
+    /// the mixed-version axis: a live session whose wrapper predates the submit contract. legacy wrappers
+    /// are unversioned and answer a send with the frozen v1 literal `inserted`. the daemon must map that to
+    /// an honest non-delivered `Inserted` status, never a 5xx that drops the message and never a pending
+    /// row (the text already sits in the legacy composer, so queueing would deliver twice). the fixture
+    /// speaks the legacy protocol as raw data on its own socket, so no control.rs refactor can silently
+    /// update the snapshot.
     fn legacy_wrapper_case(&mut self) -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
 
@@ -818,11 +738,8 @@ done"#;
         let listener = std::os::unix::net::UnixListener::bind(&socket_path)
             .context("bind legacy fixture socket")?;
         let fixture = std::thread::spawn(move || {
-            // liveness probes and other verbs get the normal "ok"; a send
-            // gets the pinned legacy reply. The thread parks in accept()
-            // until the canary process exits — unlinking the socket path
-            // does not wake it, and that leak is bounded by the CLI's own
-            // lifetime.
+            // liveness probes and other verbs get "ok"; a send gets the pinned legacy reply. the thread parks in
+            // accept() until the canary exits (unlinking the socket does not wake it), bounded by the CLI's lifetime.
             while let Ok((stream, _)) = listener.accept() {
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
@@ -872,8 +789,6 @@ done"#;
             Ok(())
         })();
 
-        // unconditional cleanup: the fixture record must never linger on the
-        // live bus, and stop() is wrong here (record.pid is this process).
         let _ = std::fs::remove_file(&socket_path);
         let _ = crate::paths::record_path(&id).map(std::fs::remove_file);
         drop(fixture);
@@ -886,11 +801,9 @@ done"#;
         Ok(())
     }
 
-    /// The interactive axis: a session with a real controlling TTY
-    /// (`headless=false`), no human typing, must still have a daemon send
-    /// SUBMITTED — text merely inserted into the composer without Enter never
-    /// reaches the child's `read`, and this stage times out. That failure
-    /// mode shipped on 2026-07-21 and only human eyes caught it.
+    /// the interactive axis: a session with a real controlling TTY and no human typing must still have a
+    /// daemon send submitted: text inserted without Enter never reaches the child's `read`, and this stage
+    /// times out.
     fn attached_case(&mut self, abus: &Path, logger: &str) -> Result<()> {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
@@ -907,9 +820,7 @@ done"#;
                 pixel_height: 0,
             })
             .context("open canary pty")?;
-        // this stage drives the foreground wrapper directly instead of the
-        // detached public `run` command, so it has to state the permission set
-        // that `run` would pass through.
+        // this stage drives the foreground wrapper directly, so it states the permission set `run` would pass.
         let mut command = CommandBuilder::from_argv(vec![
             abus.as_os_str().to_owned(),
             "_session".into(),
@@ -924,14 +835,11 @@ done"#;
         command.cwd(&self.dir);
         command.env("CANARY_OUT", log.as_os_str());
         command.env("TERM", "xterm-256color");
-        // this is a zero-model-cost shell fixture, so it must not inherit the
-        // canary caller's runner or provider-account attribution. a rate-limited
-        // agent launching a deploy would otherwise make the shell look wedged
-        // and prevent the delivery assertion from reaching its child process.
+        // a zero-model-cost shell fixture must not inherit the caller's runner or provider-account
+        // attribution: a rate-limited agent launching a deploy would make the shell look wedged.
         for key in crate::commands::spawn::LAUNCH_METADATA_ENV_KEYS {
             command.env_remove(key);
         }
-        // canary sessions stay off the phone's session list
         command.env(crate::session::ROSTER_HIDDEN_ENV, "1");
         for key in [
             crate::accounts::LAUNCH_ACCOUNT_ENV,
@@ -949,11 +857,9 @@ done"#;
             .spawn_command(command)
             .context("spawn interactive canary session")?;
         drop(pair.slave);
-        // drain the PTY so the wrapper never blocks on a full buffer, keeping
-        // a bounded copy: an interactive wrapper announces itself with the
-        // styled status badge, which carries the session id. Parsing the
-        // screen beats guessing from the latest-session pointer while other
-        // test sessions are becoming live in parallel.
+        // drain the PTY so the wrapper never blocks on a full buffer, keeping a bounded copy: an interactive
+        // wrapper announces itself with the status badge carrying the session id, which beats guessing from the
+        // latest-session pointer while other sessions become live in parallel.
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -1054,7 +960,6 @@ done"#;
         env: &[(&str, String)],
         prompt: Option<String>,
     ) -> Result<String> {
-        // canary workers are addressed by id; explicit slugs need a fleet lineage read.
         let request = SpawnRequest {
             launch: crate::commands::spawn::LaunchSpec {
                 permissions: Some(self.permissions.clone()),
@@ -1102,8 +1007,6 @@ done"#;
         let resolve = || -> Result<SpawnRequest> {
             let mut resolved = crate::commands::spawn::resolved_spawn_request(&request)
                 .with_context(|| format!("resolve {label}"))?;
-            // the caller authorizes the launch, but this fixture authors its
-            // own prompt. keep those two facts distinct.
             resolved.env.insert(
                 crate::commands::spawn::FIRST_PROMPT_ACTOR_ENV.to_string(),
                 serde_json::to_string(&crate::events::ActionActor::system("canary"))?,
@@ -1111,8 +1014,6 @@ done"#;
             Ok(resolved)
         };
         let resolved = resolve()?;
-        // held across the spawn so a signal waits for this id instead of
-        // missing a session that started before it was recorded.
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let id =
             crate::commands::spawn::relaunch_on_revision_change(resolved, resolve, |request| {
@@ -1129,8 +1030,6 @@ done"#;
 
     fn wait_ready(&self, id: &str) -> Result<()> {
         let remaining = ready_budget(self.deadline, id)?;
-        // `wait_for_ready` bounds silence, not total time: a worker that keeps
-        // printing can run past the canary's own deadline.
         crate::commands::spawn::wait_for_ready(id, remaining)
             .with_context(|| format!("canary worker {id} was not send-ready"))?;
         anyhow::ensure!(
@@ -1178,14 +1077,9 @@ mod tests {
 
     #[test]
     fn canary_setup_requires_owned_state_and_narrow_grants() {
-        // The fixture is a fixture, not a runtime default.
-        //
-        // It writes only where the caller asked and only into a throwaway
-        // directory, so no path exists where a command that finds a real state
-        // directory empty invents authority for it.
+        // the fixture writes only where the caller asked and only into a throwaway directory, so no command
+        // that finds a real state directory empty can invent authority for it.
         {
-            // the filesystem root is an existing non-temporary path and keeps
-            // this refusal check independent of where Cargo checked out the crate.
             let error =
                 crate::serve::require_disposable_state_home(Path::new("/"), "--seed-fixture")
                     .expect_err("a directory outside the temp root must be refused");
@@ -1207,8 +1101,6 @@ mod tests {
             );
         }
 
-        // Every grant the fixture writes is one the canary actually exercises, and
-        // the session set stays narrower than the caller set.
         {
             for &(action, scope) in CANARY_SESSION_GRANTS.iter().chain(CANARY_CALLER_GRANTS) {
                 action

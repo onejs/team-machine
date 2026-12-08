@@ -1,34 +1,8 @@
-//! Durable receipt for one local `/api/spawn` attempt, keyed by the launch
-//! token the caller minted before sending the request.
-//!
-//! A local spawn can outlive its HTTP reply: managed-worktree preparation and
-//! harness startup run on the daemon's launch thread after the caller gave up.
-//! Before a session record exists, nothing else names that attempt, so a caller
-//! that saw a timeout could not tell "still preparing" from "never arrived".
-//! The daemon writes `pending` here before any preparation, then transfers
-//! ownership to an independent executor before releasing its request. That
-//! process records the terminal outcome even across a daemon restart.
-//! A caller that finds no receipt writes
-//! `abandoned` in the same create-if-absent step, so a request that reaches the
-//! daemon afterwards refuses to begin: absence becomes a settled answer instead
-//! of a guess.
-//!
-//! New remote logical requests reserve target custody before dispatch. The
-//! target consumes the reservation once and retains its outcome independently
-//! of ordinary receipt pruning. Legacy missing outcomes remain unknown.
-//!
-//! Receipts only cover attempts that carry a caller-minted launch token.
-//! Accepted operations without one are visible while they run through the
-//! in-memory `crate::spawn_inventory` instead (`GET /api/spawn/inventory`).
-//!
-//! A pending orphaned by a daemon restart (no handle left to finish or drop
-//! it) is aged to its canonical outcome on the next settle, begin conflict,
-//! or explicit repair: a token with a session record becomes `started`, a
-//! token proven absent with its launch owner gone becomes `failed`. Anything
-//! that may still be running stays pending: elapsed time plus an absent
-//! record never proves failure, since worktree prep and harness startup are
-//! unbounded (the configured worktree fetch timeout can be long and `begin` runs
-//! before resolution).
+//! durable receipt for one local `/api/spawn` attempt, keyed by the caller-minted launch token.
+//! a spawn can outlive its HTTP reply, and before a session record exists nothing else names the attempt. the daemon writes `pending` before preparation, then hands ownership to an independent executor that records the terminal outcome across daemon restarts. a caller that finds no receipt writes `abandoned` create-if-absent, so a late request refuses to begin.
+//! remote logical requests reserve target custody before dispatch; the target consumes it once and retains the outcome beyond ordinary pruning. legacy missing outcomes stay unknown.
+//! attempts without a token are visible only while running, via `crate::spawn_inventory`.
+//! an orphaned pending ages to its canonical outcome on settle, begin conflict or repair: `started` if a session record exists, `failed` only when the launch owner is proven gone. elapsed time never proves failure, since worktree prep and harness startup are unbounded.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,13 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
-/// ordinary receipts are pruned when an attempt begins, at most once per
-/// [`PRUNE_INTERVAL`]. durable logical request bindings can outlive this window.
+/// ordinary receipts are pruned when an attempt begins, at most once per [`PRUNE_INTERVAL`]; durable request bindings outlive this window.
 pub(crate) const RECEIPT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// a prune stats every receipt in the directory, about 11k files on one machine, so
-/// it cost a launch roughly a quarter second of cpu. receipts expire after a
-/// day, which makes a few minutes of extra life immaterial.
+/// a prune stats every receipt (~11k files on a deep machine, ~0.25s of cpu); receipts expire after a day, so a few extra minutes are immaterial.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 fn prune_due(dir: &Path) -> bool {
@@ -75,9 +46,7 @@ pub(crate) fn is_request_token(token: &str) -> bool {
     token.starts_with(REQUEST_TOKEN_PREFIX)
 }
 
-/// the process that owns a pending receipt, initially the daemon and then its
-/// independent executor. pid plus the kernel's start identity, so a recycled pid reads
-/// as a different owner.
+/// pid plus the kernel's start identity, so a recycled pid reads as a different owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LaunchOwner {
     pub pid: u32,
@@ -88,15 +57,10 @@ pub(crate) struct LaunchOwner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Attempt {
-    /// the daemon accepted the attempt and has not resolved it yet. receipts
-    /// written before ownership carry no owner and age only when they predate
-    /// the current daemon bind.
     Pending {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<LaunchOwner>,
-        /// the detached `_session` wrapper, registered before it starts the
-        /// agent. it outlives the daemon, so the daemon's exit alone never
-        /// proves the launch cannot still publish a session record.
+        /// outlives the daemon, so the daemon's exit alone never proves the launch cannot still publish a session record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wrapper: Option<LaunchOwner>,
     },
@@ -105,14 +69,10 @@ pub(crate) enum Attempt {
     },
     Failed {
         error: String,
-        /// a refusal before wrapper registration, or a completed absence
-        /// scan after the launch ended. failures without this proof may
-        /// still name a session in history.
+        /// a refusal before wrapper registration, or a completed absence scan after the launch ended. failures without it may still name a session in history.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         session_absent: bool,
     },
-    /// the caller settled the attempt before the daemon recorded it; the
-    /// daemon refuses to begin it.
     Abandoned,
 }
 
@@ -133,9 +93,7 @@ impl Attempt {
     }
 }
 
-/// serializes every read-modify-write that decides a receipt's fate, so a
-/// wrapper registering and a repair deciding `failed` cannot interleave: one
-/// of them sees the other's result. dropped (descriptor closed) to release.
+/// serializes every read-modify-write that decides a receipt's fate, so wrapper registration and a repair deciding `failed` cannot interleave.
 pub(crate) struct ReceiptLock {
     // fields drop in order: release the token before the pruning guard.
     _file: fs::File,
@@ -200,23 +158,15 @@ pub(crate) fn lock_pruning(dir: &Path) -> Result<Option<fs::File>> {
     prune_guard(dir, libc::LOCK_EX | libc::LOCK_NB)
 }
 
-/// Registers the wrapper for a run request's optional launch token; shared by
-/// the PTY and embedded wrappers so both account for the receipt.
 pub(crate) fn register_request_wrapper(token: Option<&str>) -> Result<()> {
     let Some(token) = token.filter(|token| !token.is_empty()) else {
         return Ok(());
     };
-    // the receipt lock can wait behind another reader; name the wait.
     crate::note!("phase launch_receipt");
     register_wrapper(token)
 }
 
-/// Called by the detached `_session` wrapper before it starts the agent.
-/// Registers the wrapper on a pending receipt so repair cannot call the
-/// launch failed while the wrapper lives, and refuses to start once the
-/// receipt is already settled (`failed`, `abandoned`): the caller was told a
-/// retry is safe, so this wrapper must never publish a session record. A
-/// token with no receipt is an untracked launch and starts normally.
+/// registers the wrapper on a pending receipt so repair cannot call the launch failed while it lives; refuses to start once the receipt is settled (`failed`, `abandoned`), since the caller was told a retry is safe. a token with no receipt starts normally.
 pub(crate) fn register_wrapper(token: &str) -> Result<()> {
     let path = receipt_path(token)?;
     let _lock = lock_receipt(&path)?;
@@ -249,8 +199,6 @@ pub(crate) fn register_wrapper(token: &str) -> Result<()> {
     }
 }
 
-/// the calling process as a launch owner. `None` when the kernel withholds
-/// our own start time: the receipt then ages as a legacy one.
 fn current_owner() -> Option<LaunchOwner> {
     let pid = std::process::id();
     crate::windows::process_started_ms(pid).map(|started| LaunchOwner { pid, started })
@@ -277,9 +225,7 @@ fn receipt_path(token: &str) -> Result<PathBuf> {
     Ok(dir()?.join(format!("{token}.json")))
 }
 
-/// write `attempt` only when no receipt exists yet. the bytes land in a temp
-/// file first and are hard-linked into place, so a reader never sees a
-/// partial receipt and exactly one of two racing writers wins.
+/// write only when no receipt exists: a temp file hard-linked into place, so readers never see a partial receipt and one of two racing writers wins.
 fn create_new(path: &Path, attempt: &impl Serialize) -> Result<bool> {
     let parent = path.parent().context("launch receipt has no directory")?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -409,10 +355,7 @@ fn prune_expired(dir: &Path) {
         // attempt ages out. its immutable binding pins the canonical receipt
         // and its lock; pending attempts also stay until they settle.
         let path = entry.path();
-        // the immutable `.request` binding stays: it pins its receipt below.
-        // a `.payload` digest only fences reuse of its token while the
-        // attempt itself is retained, so it expires with the receipt; left
-        // out of pruning it accumulated one file per launch forever.
+        // the immutable `.request` binding stays: it pins its receipt. a `.payload` digest only fences token reuse while the attempt is retained, so it expires with the receipt.
         if path
             .file_name()
             .is_some_and(|name| name == ".receipt-prune-guard")
@@ -461,10 +404,7 @@ impl std::fmt::Display for RequestPayloadConflict {
 
 impl std::error::Error for RequestPayloadConflict {}
 
-/// bind before dispatch, and begin a local attempt under the same lock. a
-/// concurrent reader cannot settle absence between binding and begin. remote
-/// new remote bindings reserve durable custody on the target before any frame.
-/// legacy bindings keep reconciling; they never acquire a new token or resend.
+/// bind before dispatch and begin a local attempt under the same lock, so a concurrent reader cannot settle absence between the two. new remote bindings reserve durable custody on the target before any frame; legacy bindings keep reconciling and never acquire a new token or resend.
 pub(crate) fn bind_request(
     key: &str,
     fingerprint: &str,
@@ -544,10 +484,7 @@ pub(crate) fn bind_payload(
     Ok(())
 }
 
-/// The owning process's hold on one attempt. Dropping it without [`Self::finish`]
-/// (a panic or an early return) records a failure, so a receipt never stays
-/// `pending` after its executor is gone. A successful transfer disarms the
-/// daemon's hold before the child adopts it.
+/// dropping without [`Self::finish`] records a failure, so a receipt never stays `pending` after its executor is gone.
 pub(crate) struct PendingAttempt {
     path: PathBuf,
     finished: bool,
@@ -609,11 +546,7 @@ pub(crate) fn session_resume_pending(id: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// Record that the daemon is starting the attempt `token` names. Refuses a
-/// token that already has a receipt: a resent request must reconcile the
-/// first attempt, never launch a second one. An orphaned pending is aged to
-/// its canonical outcome before refusing, so the error names the real result
-/// instead of "still starting".
+/// refuses a token that already has a receipt: a resent request must reconcile the first attempt, never launch a second. an orphaned pending ages to its canonical outcome first, so the error names the real result.
 pub(crate) fn begin(token: &str) -> Result<PendingAttempt> {
     let path = receipt_path(token)?;
     if let Some(dir) = path.parent()
@@ -653,24 +586,14 @@ pub(crate) fn begin(token: &str) -> Result<PendingAttempt> {
     Ok(attempt)
 }
 
-/// Age one orphaned pending receipt to its canonical outcome. A token with a
-/// session record becomes `started` (the launch proved itself; no retry claim
-/// is made). A token proven absent becomes `failed` only when its launch
-/// owner is proven gone: elapsed time never suffices, since a live launch can
-/// still be preparing with no record. Anything unprovable (live owner,
-/// unreadable records, storage errors) stays pending rather than risk a
-/// duplicate.
+/// age one orphaned pending to its canonical outcome: `started` with a session record; `failed` only when the launch owner is proven gone (elapsed time never suffices); anything unprovable stays pending rather than risk a duplicate.
 fn age_orphaned_pending(token: &str, path: &Path) -> Result<Attempt> {
     let _lock = lock_receipt(path)?;
     let current = read_path(path)?;
     if is_reserved(token)? || !current.is_pending() {
         return Ok(current);
     }
-    // a launch that can still start is resolved by its live record alone. the
-    // archive-wide absence proof is only needed once nothing can publish, and
-    // it takes tens of seconds on a long-lived machine: held under this lock it
-    // stalls the wrapper's `register_wrapper` before any phase line, so the
-    // launch misses its announcement deadline (t-mvgkuzkn-1nmh0).
+    // a launch that can still start is resolved by its live record alone: the archive-wide absence proof takes tens of seconds on a long-lived machine, and held under this lock it stalls `register_wrapper` past the launch's announcement deadline.
     let may_still_start = !launch_proven_gone(&current, path);
     let record = if may_still_start {
         crate::session::find_live_by_launch_token(token)
@@ -751,7 +674,6 @@ fn legacy_owner_proven_gone(receipt_path: &Path) -> bool {
     matches!((receipt_mtime, serve_mtime), (Some(receipt), Some(serve)) if receipt < serve)
 }
 
-/// where a pending launch stands on its target, for `tm show <token>`.
 pub(crate) fn set_progress(token: &str, detail: Option<&str>) -> Result<()> {
     let path = receipt_path(token)?.with_extension("progress");
     if let Some(detail) = detail {
@@ -816,7 +738,6 @@ pub(crate) fn progress(token: &str) -> Result<Option<serde_json::Value>> {
             _ => {}
         }
     }
-    // the wrapper publishes its record before the executor settles the receipt.
     if let Ok(Some(record)) = crate::session::find_live_by_launch_token(token) {
         return Ok(Some(serde_json::json!({
             "stage": "started",
@@ -861,8 +782,6 @@ pub(crate) fn progress(token: &str) -> Result<Option<serde_json::Value>> {
     })))
 }
 
-/// Read one receipt without creating, settling, or aging it. Inspecting a
-/// token must not mint an abandoned attempt.
 pub(crate) fn peek(token: &str) -> Result<Option<Attempt>> {
     let path = receipt_path(token)?;
     if !path.exists() {
@@ -871,9 +790,7 @@ pub(crate) fn peek(token: &str) -> Result<Option<Attempt>> {
     read_path(&path).map(Some)
 }
 
-/// Repair one receipt without creating one. Returns `None` when no receipt
-/// exists. Age orphaned pending attempts and retain a terminal failure's
-/// session lookup, so subsequent reads need no archive-wide absence scan.
+/// ages orphaned pending attempts and retains a terminal failure's session lookup, so later reads need no archive-wide absence scan.
 pub(crate) fn repair(token: &str) -> Result<Option<Attempt>> {
     let path = receipt_path(token)?;
     if !path.exists() {
@@ -994,12 +911,7 @@ impl PendingAttempt {
         self.finished = true;
     }
 
-    /// the receipt lock is held across the read, the decision and the
-    /// replacement, so a wrapper registering or repair settling cannot land
-    /// between them. only a pending receipt is replaced, and a failure never
-    /// replaces a pending whose registered wrapper is still alive: that wrapper
-    /// can yet publish the session, so the receipt stays pending until repair
-    /// proves it gone.
+    /// the lock is held across read, decision and replacement. only a pending receipt is replaced, and a failure never replaces a pending whose registered wrapper is alive: it can still publish the session.
     fn write(&self, attempt: &Attempt) {
         let mut attempt = attempt.clone();
         let _lock = match lock_receipt(&self.path) {
@@ -1033,7 +945,6 @@ impl PendingAttempt {
             tracing::warn!(path = %self.path.display(), error = %format!("{error:#}"), "record launch attempt outcome");
             return;
         }
-        // refusal reads and repairs the attempt under the same lock.
         drop(_lock);
         if let Attempt::Failed {
             error,
@@ -1058,14 +969,7 @@ impl Drop for PendingAttempt {
     }
 }
 
-/// The caller's answer for an attempt whose reply never arrived. An attempt
-/// the daemon never recorded is settled as `abandoned` and can no longer
-/// begin; a `pending` one is awaited until it resolves or `timeout` passes.
-/// A pending that is provably orphaned (record present, or record absent with
-/// its owner gone) is aged to its canonical outcome instead of being returned
-/// still pending; one that may still be running is returned pending rather
-/// than read as absent. legacy missing logical receipts stay unknown. new
-/// remote logical requests reserve durable target custody before dispatch.
+/// the caller's answer for an attempt whose reply never arrived: unrecorded becomes `abandoned` and can no longer begin; `pending` is awaited until it resolves or `timeout` passes. a provably orphaned pending ages to its canonical outcome; one that may still run stays pending rather than reading as absent.
 pub(crate) fn settle(token: &str, timeout: Duration) -> Result<Attempt> {
     let path = receipt_path(token)?;
     if requires_reservation(token) {
@@ -1142,7 +1046,6 @@ mod tests {
             write_pending_with_owner("lt-started-race", Some(dead_owner()));
             register_wrapper("lt-started-race").unwrap();
             let path = receipt_path("lt-started-race").unwrap();
-            // the wrapper published its session and repair aged the receipt to started.
             let started = Attempt::Started {
                 session_id: "real-started".to_string(),
             };
@@ -1290,7 +1193,6 @@ mod tests {
                 "a live wrapper must never age to a retry-safe failure"
             );
             assert!(repair("lt-live-wrapper").unwrap().unwrap().is_pending());
-            // the launch thread giving up cannot overwrite it either.
             let path = receipt_path("lt-live-wrapper").unwrap();
             PendingAttempt {
                 path: path.clone(),
@@ -1298,7 +1200,6 @@ mod tests {
             }
             .finish(&Err(anyhow::anyhow!("announcement timed out")));
             assert!(read_path(&path).unwrap().is_pending());
-            // once the wrapper is gone the same receipt ages to failed.
             let Attempt::Pending { owner, .. } = read_path(&path).unwrap() else {
                 unreachable!()
             };

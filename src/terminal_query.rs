@@ -1,60 +1,24 @@
-//! Headless answers to the terminal capability queries a full-screen TUI
-//! sends at startup.
-//!
-//! A real terminal answers these itself: OSC 10/11 (foreground/background),
-//! OSC 4 (palette entries), DA1 (`ESC[c`), CPR (`ESC[6n`), and the kitty
-//! keyboard query (`ESC[?u`). `tm` runs headless workers with no controlling
-//! TTY, so nothing answered and `muse` exited after ~4s instead of painting
-//! its composer. RAN: python `pty.fork` probe, 40x120, `TERM=xterm-256color` —
-//! silent probe exited after 4.36s, answering probe stayed alive.
-//!
-//! The responder lives in the output-proxy thread (`pty.rs`), which already
-//! sees every child-output chunk. It scans for exact query byte patterns and
-//! writes standard `xterm-256color` replies straight to the shared PTY writer
-//! (child stdin). Replies never go through `human_input.observe()`: they are
-//! machine traffic, not typed drafts.
-//!
-//! Exactly one answerer, enforced two ways. At launch the call site only
-//! passes a writer when `!raw_mode.enabled` (headless). At runtime the drain
-//! thread asks the wrapper whether a raw attached client exists: a raw client
-//! is a real terminal emulator holding the wrapper's state, so it answers
-//! queries itself and a second answer from us would land in the child as
-//! typed input — while one is attached our pending replies are dropped and
-//! scanning pauses. Screen clients render server-side and answer nothing, so
-//! we keep answering for them.
-//!
-//! The drain thread must never block: every other holder of the shared writer
-//! sleeps under it (an urgent send holds it across a bounded multi-second
-//! settle), and the state machine advances on this same thread — a blocked
-//! drain freezes the state the settle waits on, fills the PTY output buffer
-//! until the child stalls, and wedges the send thread's next paste too. So
-//! delivery uses `try_lock`; a contended lock keeps replies pending for the
-//! next chunk instead of stopping the drain. A poisoned lock still writes via
-//! `into_inner` (unlike the sites that can afford `expect`, a panic here
-//! would kill the drain thread outright).
-//!
-//! CPR answers the live cursor, read lazily through a provider the caller
-//! passes: the provider runs only when a CPR query is actually found, so
-//! ordinary chunks pay nothing. A failed cursor read falls back to `1;1`,
-//! which is where the cursor is at startup anyway.
-//!
-//! The kitty reply is `?0u`: zero active progressive enhancements. That is
-//! the honest answer for a PTY whose input plane stays legacy (bracketed
-//! paste, bare ESC, `\r`), and it tells the child not to push flags —
-//! pushes (`CSI > flags u`) are not queries and get no reply, so answering
-//! `0` keeps the child on the legacy path `tm` injects. Per-harness
-//! send/send-urgent probes after rollout confirm no behavior change.
+//! headless answers to the terminal capability queries a full-screen TUI sends at startup:
+//! OSC 10/11, OSC 4, DA1, CPR (`ESC[6n`) and the kitty keyboard query (`ESC[?u`). headless
+//! workers have no controlling TTY, so nothing answered and `muse` exited after ~4s.
+//! replies are standard `xterm-256color` ones, written to the shared PTY writer from the
+//! output-proxy thread (`pty.rs`), never through `human_input.observe()`.
+//! exactly one answerer: the call site passes a writer only when headless, and while a raw
+//! attached client exists (a real terminal that answers itself) pending replies are dropped
+//! and scanning pauses.
+//! the drain thread must never block: other holders of the writer sleep under it, so delivery
+//! uses `try_lock` and keeps replies pending on contention; a poisoned lock still writes via
+//! `into_inner`.
+//! CPR reads the live cursor lazily through a provider that runs only on a real query; a
+//! failed read answers `1;1`. the kitty reply is `?0u`: no enhancements, keeping the child on
+//! the legacy input path `tm` injects.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex, TryLockError};
 
-/// Longest query this responder matches: `ESC ] 4 ; 255 ; ? ST` is 12 bytes.
-/// An incomplete trailing prefix is always shorter than a complete query, so
-/// the carry is bounded by construction and never needs truncating.
+/// an incomplete trailing prefix is shorter than a complete query, so the carry is bounded.
 const MAX_QUERY_LEN: usize = 16;
-/// Caps undelivered replies when the writer stays contended across chunks.
-/// Queries are rare, so reaching this means something else is already wrong;
-//  dropping beats unbounded growth on the hot path.
+/// queries are rare, so reaching this means something is wrong; dropping beats unbounded growth.
 const MAX_PENDING: usize = 4096;
 
 const REPLY_OSC10: &[u8] = b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\";
@@ -113,7 +77,6 @@ enum Parse {
 
 fn parse_osc_at(buf: &[u8], cursor: &dyn Fn() -> Option<(u16, u16)>) -> Parse {
     let _ = cursor;
-    // buf starts with ESC ]. buf.len() >= 2.
     if buf.len() < 3 {
         return Parse::Incomplete;
     }
@@ -183,13 +146,11 @@ fn parse_osc_at(buf: &[u8], cursor: &dyn Fn() -> Option<(u16, u16)>) -> Parse {
                 }
             }
             if pos == buf.len() {
-                // ended mid-digits or right after ';' — could still complete.
                 return Parse::Incomplete;
             }
             if pos == digits_start {
                 return Parse::NotQuery;
             }
-            // pos points at the byte after the digits; it must be ';'.
             if buf[pos] != b';' {
                 return Parse::NotQuery;
             }
@@ -241,7 +202,6 @@ fn parse_osc_at(buf: &[u8], cursor: &dyn Fn() -> Option<(u16, u16)>) -> Parse {
 }
 
 fn parse_csi_at(buf: &[u8], cursor: &dyn Fn() -> Option<(u16, u16)>) -> Parse {
-    // buf starts with ESC [. buf.len() >= 2.
     if buf.len() < 3 {
         return Parse::Incomplete;
     }
@@ -266,8 +226,6 @@ fn parse_csi_at(buf: &[u8], cursor: &dyn Fn() -> Option<(u16, u16)>) -> Parse {
             if buf.len() < 4 {
                 Parse::Incomplete
             } else if buf[3] == b'n' {
-                // the only provider call on the hot path, and only for a real
-                // CPR query — ordinary chunks never reach it.
                 Parse::Complete {
                     reply: cpr_reply(cursor()),
                     len: 4,
@@ -346,11 +304,8 @@ impl TerminalQueryResponder {
         }
     }
 
-    /// Scan one chunk for queries and deliver replies. `raw_observed` must be
-    /// true while a raw attached client exists: that client's terminal
-    /// answers queries itself, so anything we still hold is stale and the
-    /// chunk is not scanned. Delivery never blocks the caller: a contended
-    /// writer keeps replies pending for the next chunk.
+    /// `raw_observed` is true while a raw attached client exists: its terminal answers queries,
+    /// so held replies are stale and the chunk is not scanned.
     pub(crate) fn handle_chunk(
         &mut self,
         chunk: &[u8],
@@ -359,8 +314,7 @@ impl TerminalQueryResponder {
         cursor: &dyn Fn() -> Option<(u16, u16)>,
     ) {
         if raw_observed {
-            // the attached terminal owns every in-flight query now; emitting
-            // our held replies later would land as stray typed input.
+            // a held reply emitted later would land as stray typed input.
             self.carry.clear();
             self.pending.clear();
             return;
@@ -370,8 +324,6 @@ impl TerminalQueryResponder {
                 Self::scan_into(chunk, cursor, &mut self.pending, &mut self.carry);
             }
         } else {
-            // rare: the previous chunk ended mid-query. the carry is shorter
-            // than any complete query, so this copy stays tiny.
             let mut combined = std::mem::take(&mut self.carry);
             combined.extend_from_slice(chunk);
             Self::scan_into(&combined, cursor, &mut self.pending, &mut self.carry);
@@ -398,10 +350,8 @@ impl TerminalQueryResponder {
         }
     }
 
-    /// Scan `data`, appending replies to `out`. A trailing incomplete query
-    /// prefix is retained in the carry; everything else is consumed. The carry
-    /// is bounded by construction (see `MAX_QUERY_LEN`), so a violation
-    /// drops it rather than corrupting the stream.
+    /// a trailing incomplete query prefix is retained in the carry; a carry violating its bound is
+    /// dropped.
     fn scan_into(
         data: &[u8],
         cursor: &dyn Fn() -> Option<(u16, u16)>,
@@ -526,7 +476,6 @@ mod tests {
             let mut responder = TerminalQueryResponder::new();
             let _held = writer.lock().expect("hold the writer");
             responder.handle_chunk(b"\x1b[c", &writer, false, &no_cursor());
-            // the lock was contended, so nothing was delivered yet.
             assert!(seen_bytes(&seen).is_empty());
             drop(_held);
             responder.handle_chunk(b"plain", &writer, false, &no_cursor());
@@ -539,11 +488,8 @@ mod tests {
             let _held = writer.lock().expect("hold the writer");
             responder.handle_chunk(b"\x1b[c", &writer, false, &no_cursor());
             drop(_held);
-            // a raw client attached before the lock freed: its terminal answers,
-            // so our held reply must never surface as stray input.
             responder.handle_chunk(b"plain", &writer, true, &no_cursor());
             assert!(seen_bytes(&seen).is_empty());
-            // and scanning stays paused while observed.
             responder.handle_chunk(b"\x1b[c", &writer, true, &no_cursor());
             assert!(seen_bytes(&seen).is_empty());
         }

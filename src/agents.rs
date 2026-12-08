@@ -1,7 +1,4 @@
-//! Canonical filesystem agent definitions.
-//!
-//! Definitions are tree folders: `agents/<id>/agent.ts` with its prompt in
-//! `instructions.md` beside it. The folder name is the stable identity.
+//! canonical filesystem agent definitions: `agents/<id>/agent.ts` with its prompt in `instructions.md`; the folder name is the stable identity.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -187,8 +184,6 @@ pub struct AgentStartResult {
     pub session: Option<String>,
 }
 
-/// A network-placement agent runs once fleet-wide, on the network host, and
-/// only that host's reconciler reads its stop decision.
 fn is_network_identity(qualified_id: &str, cwd: &Path) -> Result<bool> {
     let snapshot = crate::config_engine::runtime_snapshot(cwd)?;
     let agent = snapshot
@@ -201,11 +196,7 @@ fn is_network_identity(qualified_id: &str, cwd: &Path) -> Result<bool> {
     )
 }
 
-/// The one machine that can hold a network-placement agent named `name`: its
-/// qualified id and the network host named by verified signed membership.
-/// `None` for an unconfigured, non-network or project-active agent, and when
-/// no signed membership names a host. Network agents launch only on that host
-/// (`ensure_network_host_for`), so a peer without rows cannot hold one.
+/// `None` for an unconfigured, non-network or project-active agent, or when no signed membership names a host. network agents launch only on that host (`ensure_network_host_for`).
 pub(crate) fn network_lane_host(name: &str) -> Result<Option<(String, String)>> {
     let global = crate::paths::state_dir()?;
     let snapshot = crate::config_engine::runtime_global_snapshot()?;
@@ -221,10 +212,7 @@ pub(crate) fn network_lane_host(name: &str) -> Result<Option<(String, String)>> 
         .map(|host| (agent.qualified_id.clone(), host)))
 }
 
-/// Stop on the machine whose reconciler owns the agent. A joined participant
-/// addresses the network host named by its signed fleet membership through its
-/// local daemon and the fleet command carrier. With no named host or no
-/// acknowledgement it records nothing: the host would keep launching the agent.
+/// a joined participant addresses the network host named by its signed membership through its local daemon. with no named host or acknowledgement it records nothing: the host would keep launching the agent.
 fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
     if !is_network_identity(qualified_id, cwd)? || crate::federation::Network::load()?.is_none() {
         return stop_agent(qualified_id);
@@ -245,7 +233,6 @@ fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
     stop_result_from_response(response)
 }
 
-/// The machine route wraps the stop result once as `{machine_id, payload}`.
 pub(crate) fn stop_result_from_response(mut response: serde_json::Value) -> Result<Vec<String>> {
     let payload = response
         .get_mut("payload")
@@ -256,8 +243,7 @@ pub(crate) fn stop_result_from_response(mut response: serde_json::Value) -> Resu
     Ok(result.stopped)
 }
 
-/// The machine route's stop, also the owner side of [`stop_on_owner`]:
-/// record and apply the stop for a global agent this machine runs.
+/// also the owner side of [`stop_on_owner`].
 pub(crate) fn stop_agent_here(name: &str, participant: bool) -> Result<AgentStopResult> {
     let agent = global_agent_here(name, participant)?;
     Ok(AgentStopResult {
@@ -266,8 +252,6 @@ pub(crate) fn stop_agent_here(name: &str, participant: bool) -> Result<AgentStop
     })
 }
 
-/// The machine route's start: record running and launch a global agent this
-/// machine runs.
 pub(crate) fn start_agent_here(name: &str, participant: bool) -> Result<AgentStartResult> {
     let agent = global_agent_here(name, participant)?;
     Ok(AgentStartResult {
@@ -276,8 +260,6 @@ pub(crate) fn start_agent_here(name: &str, participant: bool) -> Result<AgentSta
     })
 }
 
-/// A global agent's qualified id, refusing a network agent on a joined
-/// participant: only the network host's reconciler reads its decision.
 fn global_agent_here(name: &str, participant: bool) -> Result<String> {
     let global = crate::paths::state_dir()?;
     let snapshot = crate::config_engine::runtime_global_snapshot()?;
@@ -314,7 +296,6 @@ pub(crate) fn adoption_agent(name: &str) -> Result<String> {
     Ok(agent.qualified_id.clone())
 }
 
-// the coordinator validates fleet uniqueness before this owner-local write.
 pub(crate) fn adopt_local_session(
     id: &str,
     agent: &str,
@@ -464,7 +445,6 @@ pub fn run_command(request: AgentRequest) -> Result<i32> {
         }
         AgentRequest::Restart { cwd, name } => {
             let qualified = resolve_control_target(&cwd, &name)?;
-            // a participant refuses before the stop: start would refuse after it.
             ensure_network_host_for(&qualified, &cwd)?;
             let stopped = stop_agent(&qualified)?;
             if !stopped.is_empty() {
@@ -515,8 +495,6 @@ pub fn run_command(request: AgentRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// Resolve a control target (`operator`, `global:operator`, `project:reviewer`)
-/// to its qualified agent id. Unknown names fail before any state is touched.
 pub(crate) fn resolve_control_target(cwd: &Path, name: &str) -> Result<String> {
     let snapshot = crate::config_engine::runtime_snapshot(cwd)?;
     let agent = snapshot
@@ -525,7 +503,6 @@ pub(crate) fn resolve_control_target(cwd: &Path, name: &str) -> Result<String> {
     Ok(agent.qualified_id.clone())
 }
 
-/// Every live session bound to one agent.
 pub(crate) fn live_agent_sessions(
     qualified_id: &str,
 ) -> Result<Vec<crate::session::SessionRecord>> {
@@ -547,10 +524,7 @@ pub(crate) fn inbox_profile() -> Result<Option<String>> {
         .map(|(profile, _)| profile.qualified_id.clone()))
 }
 
-/// Live sessions of a standing agent on every machine, from the same
-/// fleet-wide `/api/sessions?all=true` read `tm list` renders. The local-only
-/// lookup above reported a receiver as not running while its successor ran on
-/// another machine.
+/// read from the fleet-wide `/api/sessions?all=true` like `tm list`; a local-only lookup reports a receiver as not running while its successor runs on another machine.
 pub(crate) fn fleet_agent_sessions(
     qualified_id: &str,
 ) -> Result<Vec<crate::session::SessionRecord>> {
@@ -567,9 +541,7 @@ pub(crate) fn fleet_agent_sessions(
     Ok(live)
 }
 
-/// Record `stopped` BEFORE terminating, so a crash between the two still
-/// converges to stopped. Returns the terminated session ids. Idempotent: a
-/// second stop records again and terminates nothing.
+/// record `stopped` before terminating, so a crash between the two still converges. idempotent.
 pub(crate) fn stop_agent(qualified_id: &str) -> Result<Vec<String>> {
     let machine = crate::agent_desired_state::this_machine_id()?;
     crate::agent_desired_state::set(
@@ -584,18 +556,13 @@ pub(crate) fn stop_agent(qualified_id: &str) -> Result<Vec<String>> {
     Ok(live.into_iter().map(|record| record.id).collect())
 }
 
-/// The config cwd the daemon reconciler keys this agent on (`serve.rs`
-/// `reconcile_agent_activation`): machine/network-global agents resolve to the
-/// state dir, everything per-project resolves to the project root. `tm agent
-/// start` and managed respawns must launch here, or the reconciler converges
-/// the fresh session as an inactive managed agent.
+/// the config cwd the daemon reconciler keys this agent on (`reconcile_agent_activation`): global agents resolve to the state dir, per-project ones to the project root. `tm agent start` and managed respawns must launch here or the reconciler treats the session as an inactive managed agent.
 pub(crate) fn canonical_config_cwd(qualified_id: &str, hint_cwd: &Path) -> Result<PathBuf> {
     let snapshot = crate::config_engine::runtime_snapshot(hint_cwd)?;
     let agent = snapshot
         .resolve_agent(qualified_id)
         .with_context(|| format!("profile `{qualified_id}` is not configured"))?;
     let lifecycle = &agent.value.definition.lifecycle;
-    // project-active fans out per project regardless of placement.
     if lifecycle.activation != crate::config_engine::AgentActivation::ProjectActive
         && agent.scope == crate::config_engine::ConfigScope::Global
         && matches!(
@@ -610,10 +577,7 @@ pub(crate) fn canonical_config_cwd(qualified_id: &str, hint_cwd: &Path) -> Resul
     }))
 }
 
-/// Record `running` and reconcile immediately: launch through the same
-/// resolved detached-spawn path the daemon reconciler uses, so the session
-/// carries the managed-agent record shape (lifecycle-managed, no parent).
-/// Returns the new session id, or `None` when the agent is already live.
+/// launches through the daemon reconciler's detached-spawn path so the session carries the managed-agent record shape. `None` when already live.
 pub(crate) fn start_agent(qualified_id: &str, cwd: &Path) -> Result<Option<String>> {
     ensure_network_host_for(qualified_id, cwd)?;
     let machine = crate::agent_desired_state::this_machine_id()?;
@@ -630,9 +594,7 @@ pub(crate) fn start_agent(qualified_id: &str, cwd: &Path) -> Result<Option<Strin
     if !crate::agent_holder::live_holder_sessions(qualified_id)?.is_empty() {
         return Ok(None);
     }
-    // a destroyed login bootstrap cannot fork a working child here (`pty::run`
-    // refuses), so a global agent starts through the local daemon, which runs
-    // in a current login context and launches the same managed session shape.
+    // a destroyed login bootstrap cannot fork a working child (`pty::run` refuses), so a global agent starts through the local daemon.
     if crate::bootstrap_namespace::is_dead() {
         return start_agent_via_local_daemon(qualified_id, cwd);
     }
@@ -640,7 +602,6 @@ pub(crate) fn start_agent(qualified_id: &str, cwd: &Path) -> Result<Option<Strin
     let resolved = crate::commands::spawn::resolved_spawn_request(&request)?;
     match crate::commands::spawn::spawn_detached(&resolved) {
         Ok(id) => Ok(Some(id)),
-        // another launch took the identity between the check above and the spawn
         Err(error)
             if error
                 .downcast_ref::<crate::agent_holder::HolderExists>()
@@ -652,12 +613,7 @@ pub(crate) fn start_agent(qualified_id: &str, cwd: &Path) -> Result<Option<Strin
     }
 }
 
-/// Start a global agent through the local daemon's agent-start route, for a
-/// caller whose own login bootstrap is destroyed and cannot spawn directly.
-/// The daemon authorizes the caller's actor and launches the same managed
-/// session `start_agent` would have. Project agents have no daemon route:
-/// their config resolves from the caller's own tree, so the caller must
-/// respawn into a current login context first.
+/// for a caller whose login bootstrap is destroyed. project agents have no daemon route (their config resolves from the caller's tree), so that caller must respawn into a current login context first.
 fn start_agent_via_local_daemon(qualified_id: &str, cwd: &Path) -> Result<Option<String>> {
     let snapshot = crate::config_engine::runtime_snapshot(cwd)?;
     let agent = snapshot
@@ -688,7 +644,6 @@ fn start_agent_via_local_daemon(qualified_id: &str, cwd: &Path) -> Result<Option
     start_result_from_response(response)
 }
 
-/// The machine route wraps the start result once as `{machine_id, payload}`.
 pub(crate) fn start_result_from_response(response: serde_json::Value) -> Result<Option<String>> {
     let payload = response
         .get("payload")
@@ -699,10 +654,7 @@ pub(crate) fn start_result_from_response(response: serde_json::Value) -> Result<
     Ok(result.session)
 }
 
-/// A network-placement agent runs once fleet-wide, on the network host. A
-/// joined participant refuses to start one, so the owner-snapshot proof that
-/// trusts a stale empty peer view can rely on only the host launching it. The
-/// daemon reconciler applies the same rule (`reconcile_agent_activation`).
+/// a joined participant refuses to start a network agent, so the owner-snapshot proof that trusts a stale empty peer view can rely on only the host launching it. the reconciler applies the same rule.
 fn ensure_network_host_for(qualified_id: &str, cwd: &Path) -> Result<()> {
     if is_network_identity(qualified_id, cwd)? && crate::federation::Network::load()?.is_some() {
         bail!(
@@ -712,8 +664,6 @@ fn ensure_network_host_for(qualified_id: &str, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The one spawn request for a lifecycle-managed agent session, shared by
-/// `tm profile start` and the daemon reconciler.
 pub(crate) fn managed_spawn_request(
     qualified_id: &str,
     config_cwd: PathBuf,
@@ -723,8 +673,6 @@ pub(crate) fn managed_spawn_request(
             agent: Some(qualified_id.to_string()),
             options: std::collections::BTreeMap::new(),
             artifact_overrides: crate::config::ArtifactConfigOverrides::default(),
-            // standing agents answer to their definition id, so `tm list` names
-            // each one once instead of a title minted from its prompt.
             slug: Some(
                 qualified_id
                     .split_once(':')
@@ -756,7 +704,6 @@ pub(crate) fn managed_spawn_request(
         env: std::collections::BTreeMap::new(),
         stdin_b64: None,
         pty_raw_output: false,
-        // standing agents stay present but quiet until someone sends to them.
         idle: true,
         tier_via_named_agent: false,
         wait: false,
@@ -767,7 +714,6 @@ pub(crate) fn managed_spawn_request(
     }
 }
 
-/// Block until no session is live for one agent (or `timeout` elapses).
 fn wait_until_agent_gone(qualified_id: &str, timeout: Duration) {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -796,11 +742,7 @@ struct AgentStatusView {
     running: bool,
     session_ids: Vec<String>,
     sessions: Vec<AgentStatusSession>,
-    /// proactive sessions needing their first turn or idle without continuing
-    /// work. fresh proactive launches deliver their startup instruction;
-    /// this list also exposes idle sessions needing attention afterward.
     awaiting_kick: Vec<String>,
-    /// set while the reconciler holds the agent down for its runner's quota.
     #[serde(skip_serializing_if = "Option::is_none")]
     held_until: Option<String>,
 }
@@ -832,7 +774,6 @@ fn print_status(cwd: &Path, name: &str, json: bool) -> Result<()> {
     let now_ms = crate::session::now_ms();
     let awaiting_kick: Vec<String> = live
         .iter()
-        // the kick state reads this machine's event files, so remote sessions are not judged here
         .filter(|record| record.machine_id.as_deref().is_none_or(|m| m == machine))
         .filter(|record| session_awaits_kick(record, start, now_ms))
         .map(|record| record.id.clone())
@@ -929,8 +870,6 @@ fn catalog_with_live(cwd: &Path, live: &[crate::session::SessionRecord]) -> Resu
     catalog_from_snapshot(cwd, &identities, &snapshot)
 }
 
-/// One live record's catalog identity: everything the runtime filter reads,
-/// resolved once per call instead of once per (agent, record) pair.
 #[derive(Debug, Clone)]
 struct LiveCatalogIdentity {
     id: String,
@@ -956,8 +895,6 @@ fn resolve_live_identities(live: &[crate::session::SessionRecord]) -> Vec<LiveCa
         .collect()
 }
 
-/// The runtime half of a catalog entry, from current live sessions: the ids
-/// of live records running this agent, in this bundle unless global.
 fn agent_session_ids(
     qualified_id: &str,
     is_global: bool,
@@ -993,16 +930,11 @@ fn catalog_from_snapshot(
     Ok(catalog)
 }
 
-/// The expensive half of [`catalog_from_snapshot`]: everything but the live
-/// `runtime` rows. Runner selection, account resolution, and capability
-/// catalogs read configuration plus machine/account state only, so one build
-/// serves every caller until the TTL expires; the caller overlays current
-/// sessions with [`overlay_catalog_runtime`]. Returned runtimes are empty.
+/// everything but the live `runtime` rows: runner selection, account resolution and capability catalogs read only configuration and machine/account state, so one build serves every caller until the TTL; overlay current sessions with [`overlay_catalog_runtime`].
 fn catalog_static_from_snapshot(
     cwd: &Path,
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
 ) -> Result<(AgentCatalog, Option<PathBuf>)> {
-    // every agent's default runner asks for the same checkout's origin.
     crate::git::with_origin_memo(|| catalog_static_build(cwd, snapshot))
 }
 
@@ -1044,9 +976,7 @@ fn catalog_static_build(
                         .filter(|group| !snapshot.group_has_selectors(group)),
                     Some(agent),
                     crate::launch_plan::LaunchOverrides {
-                        // the catalog answers what runs here when this machine is
-                        // the target; placement enforces an explicit-only policy
-                        // itself, so it must not mark every runner unavailable.
+                        // the catalog answers what runs here; placement enforces an explicit-only policy itself, so it must not mark every runner unavailable.
                         explicit_machine: true,
                         likeliest: true,
                         ..Default::default()
@@ -1088,9 +1018,6 @@ fn catalog_static_build(
                     })
                     .unwrap_or_default();
                 option_defaults.extend(definition.runner_options());
-                // runtimes stay empty here; the caller fills them from current
-                // sessions with overlay_catalog_runtime so session churn never
-                // forces this expensive build again.
                 let session_ids = agent_session_ids(
                     agent.qualified_id.as_str(),
                     agent.scope == crate::config_engine::ConfigScope::Global,
@@ -1136,8 +1063,7 @@ fn catalog_static_build(
                     },
                 })
             };
-            // one stale agent file (for example an older checkout referencing a
-            // retired runner group) must not blind the whole project catalog.
+            // one stale agent file must not blind the whole project catalog.
             match build() {
                 Ok(entry) => Some(entry),
                 Err(error) => {
@@ -1151,10 +1077,7 @@ fn catalog_static_build(
             }
         })
         .collect::<Vec<_>>();
-    // name order is only the base ordering for anything configuration does not
-    // rank. it must never be what decides which agent a surface offers first:
-    // this sort alone is why `coordinator` became the default agent, ahead of
-    // `gatherer` and `research`, purely because `c` sorts before `g` and `r`.
+    // name order is only the base ordering for what configuration does not rank; it must never decide which agent a surface offers first.
     agents.sort_by(|left, right| left.name.cmp(&right.name));
     crate::config_engine::PresentationSettings::order_by(
         &snapshot.presentation().agents,
@@ -1163,9 +1086,7 @@ fn catalog_static_build(
     );
     let machine_id = crate::machine::this_machine_id()
         .context("machine identity is required to project configured launch routes")?;
-    // Publish launch readiness from the same resolver used by group launches.
-    // A configured runner whose executable, login, or account is unavailable
-    // must not appear selectable on another machine's picker or scheduler.
+    // a runner whose executable, login or account is unavailable must not look selectable on another machine's picker or scheduler.
     let mut runners = snapshot.public_runner_catalog();
     let global_compact_at = crate::global_context::global_compact_at()?;
     for runner in &mut runners.runners {
@@ -1208,9 +1129,7 @@ fn catalog_static_build(
                 }),
             _ => catalog_runner_refusal(snapshot, cwd, &runner.id, &Default::default(), false),
         };
-        // a person launch goes through account pauses and quota limits (the
-        // provider reports them in the session), so the pickers only grey out
-        // what a person cannot launch.
+        // a person launch goes through account pauses and quota limits, so pickers only grey out what a person cannot launch.
         runner.unavailable_reason = agent_refusal.as_ref().and_then(|_| {
             let options = runner
                 .defaults
@@ -1313,7 +1232,6 @@ fn catalog_static_build(
     ))
 }
 
-/// The canonical bundle a project catalog's agents match sessions against.
 fn catalog_project_context(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
 ) -> Option<PathBuf> {
@@ -1323,9 +1241,6 @@ fn catalog_project_context(
         .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
 }
 
-/// The cheap half of [`catalog_from_snapshot`]: fill every entry's live
-/// `runtime` from current sessions. Pure in-memory filtering over resolved
-/// identities, so it runs on every call while the static build stays cached.
 fn overlay_catalog_runtime(
     catalog: &mut AgentCatalog,
     project_context: Option<&PathBuf>,
@@ -1348,11 +1263,7 @@ fn overlay_catalog_runtime(
     }
 }
 
-/// The same launchability verdict `tm run` placement reads from the agent
-/// catalog, for one runner id: whether its harness binary is installed.
-/// The caller names the display spec (a group names `grok-medium`, whose
-/// binary is `grok`). Shared by the agent catalog and the login audit so both
-/// read one verdict.
+/// the same verdict `tm run` placement reads, for one runner id; the caller names the display spec (a group names `grok-medium`, whose binary is `grok`).
 pub(crate) fn runner_binary_refusal(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
     runner_id: &str,
@@ -1389,7 +1300,6 @@ fn catalog_runner_refusal(
         crate::launch_plan::RunnerTiers::one_tier(&candidates),
         None,
         crate::launch_plan::LaunchOverrides {
-            // placement applies explicit-only machine policy separately.
             explicit_machine: true,
             options: Some(options),
             allow_paused: person,
@@ -1431,20 +1341,9 @@ fn launch_program_installed(program: &str) -> bool {
     })
 }
 
-/// How long a built catalog serves while its configuration is unchanged.
-///
-/// One build compiles per-agent launch plans and account resolutions, about
-/// two seconds per project on a busy machine, and it is asked for on every 30s
-/// reference tick and every peer inventory pull. A configuration change
-/// rebuilds at once because each entry is keyed on its snapshot revision; the
-/// TTL only bounds how long account, credential and installed-binary state the
-/// configuration does not carry can lag. Launches resolve that state again
-/// themselves, so the catalog's view of it is advisory. Session churn never
-/// invalidates: live runtimes overlay per call.
+/// one build compiles per-agent launch plans and account resolutions (about two seconds per project on a busy machine) and is asked for on every 30s tick and peer pull. a configuration change rebuilds at once (entries are keyed on the snapshot revision); the TTL only bounds lag in account, credential and binary state. launches resolve that state again themselves. session churn never invalidates: runtimes overlay per call.
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(180);
 
-/// A catalog build without live sessions: the expensive static half plus
-/// the bundle its agents match sessions against at overlay time.
 #[derive(Debug, Clone)]
 struct StaticAgentCatalog {
     context: AgentCatalogContext,
@@ -1458,8 +1357,6 @@ struct CachedCatalog {
     value: StaticAgentCatalog,
 }
 
-/// one entry per project id, `None` for the global catalog, so callers asking
-/// for different project lists share each project's build.
 type CatalogCache = HashMap<Option<String>, CachedCatalog>;
 
 static CATALOG_CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
@@ -1486,10 +1383,7 @@ pub fn catalogs_for_projects(
     let mut statics = vec![static_catalog(None, &global_root, now)?];
     for project in projects {
         let cwd = project.git_root.as_deref().unwrap_or(&project.cwd);
-        // one checkout that cannot be read (a stalled external volume) must
-        // not blind the machine's whole catalog: placement for that project
-        // falls back to the global catalog and the target still validates at
-        // launch. the next call retries it.
+        // one unreadable checkout (a stalled external volume) must not blind the machine's whole catalog: that project falls back to the global catalog and the target still validates at launch. the next call retries.
         match static_catalog(Some(&project.project_id), Path::new(cwd), now) {
             Ok(catalog) => statics.push(catalog),
             Err(error) => tracing::warn!(
@@ -1524,9 +1418,7 @@ fn static_catalog(
         cached.revision == snapshot.revision
             && now.saturating_duration_since(cached.built_at) < CATALOG_CACHE_TTL
     };
-    // bind the lookup before building: the guard from the scrutinee would
-    // otherwise live across the build, and the insert below would
-    // self-deadlock on this non-reentrant mutex.
+    // bind the lookup before building: the scrutinee's guard would live across the build and the insert below would self-deadlock.
     let cached = catalog_cache()
         .lock()
         .expect("agent catalog cache poisoned")
@@ -1808,8 +1700,6 @@ mod tests {
                     .expect("serve.info json"),
                 )
                 .expect("write serve.info");
-                // the start addresses this machine's daemon route, not the cloud
-                // carrier or another machine.
                 let expected_line = format!("POST /api/machines/{machine}/agent-start ");
                 let reply_agent = qualified.clone();
                 let daemon = std::thread::spawn(move || {
@@ -1854,8 +1744,6 @@ mod tests {
                     .expect("resolve local-fixer")
                     .qualified_id
                     .clone();
-                // no daemon is running here: the refusal must come from the scope
-                // check, before any HTTP round trip.
                 let error = start_agent_via_local_daemon(&qualified, project.path())
                     .expect_err("project agent has no daemon route");
                 let text = format!("{error:#}");

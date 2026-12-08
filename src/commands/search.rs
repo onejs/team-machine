@@ -14,21 +14,17 @@ use crate::session::{self, ScopeFilter, SessionRecord};
 use crate::timeutil;
 
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long one machine's corpus walk may run. It stays well under
-/// [`SEARCH_TIMEOUT`], the transport timeout every caller (CLI, peer, cloud)
-/// waits with: a walk that used the whole transport window lost the race and
-/// its partial hits read as "machine unreachable".
+/// how long one machine's corpus walk may run. it stays well under [`SEARCH_TIMEOUT`], the transport
+/// timeout every caller waits with: a walk using the whole window loses the race and its partial hits
+/// read as "machine unreachable".
 const SEARCH_SCAN_BUDGET: Duration = Duration::from_secs(20);
-/// How long the daemon waits on the fleet's owners: a scan plus transport,
-/// and still under [`SEARCH_TIMEOUT`], so the caller gets every answer that
-/// arrived and a named error for each owner that did not.
+/// how long the daemon waits on the fleet's owners: a scan plus transport, still under
+/// [`SEARCH_TIMEOUT`], so the caller gets every answer that arrived and a named error per silent owner.
 pub(crate) const FLEET_SEARCH_BUDGET: Duration = Duration::from_secs(25);
 const _: () = assert!(
     SEARCH_SCAN_BUDGET.as_secs() < FLEET_SEARCH_BUDGET.as_secs()
         && FLEET_SEARCH_BUDGET.as_secs() < SEARCH_TIMEOUT.as_secs()
 );
-/// most hits one machine returns for a search; the CLI refuses a larger
-/// `--limit` and the daemon clamps API requests to it.
 pub(crate) const MAX_LIMIT: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,23 +41,18 @@ pub(crate) struct SearchHit {
     kind: String,
     seq: Option<u64>,
     text: String,
-    /// Relevance+kind rank; higher sorts first. Recency breaks ties.
     score: u32,
-    /// True for human-origin turns (user prompts, send/answer/command control
-    /// turns, mail-relayed instructions). Ranking only: the `--human` lens is
-    /// narrower (see [`SearchHit::is_relayed`]).
+    /// true for human-origin turns (user prompts, send/answer/command control turns, mail-relayed
+    /// instructions). ranking only: the `--human` lens is narrower (see [`SearchHit::is_relayed`]).
     is_human: bool,
-    /// For a mail-relayed instruction, the session that relayed it (the
-    /// envelope is stripped from `text`). `None` otherwise.
+    /// for a mail-relayed instruction, the session that relayed it (the envelope is stripped from `text`).
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
 }
 
 impl SearchHit {
-    /// A mail-relayed instruction: a user_message carrying another session's
-    /// relay in `origin`. Agent-authored even when it quotes the user, so the
-    /// `--human` lens excludes it. (send/command/answer origins are actor
-    /// attribution like `cli:…`, not relays, and stay.)
+    /// a mail-relayed instruction: a user_message carrying another session's relay in `origin`.
+    /// agent-authored even when it quotes the user, so the `--human` lens excludes it.
     pub(crate) fn is_relayed(&self) -> bool {
         self.kind == "user_message" && self.origin.is_some()
     }
@@ -84,9 +75,8 @@ pub(crate) struct SearchCorpusIssue {
     pub retained_start: Option<u64>,
 }
 
-/// One session file the repair pass could not read, excluded from results.
-/// Carried through federation so the coverage report names the file on the
-/// machine that owns it instead of pointing at a daemon log.
+/// one session file the repair pass could not read, excluded from results. carried through federation
+/// so the coverage report names the file on the machine that owns it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SearchQuarantine {
     pub machine_id: String,
@@ -105,19 +95,15 @@ pub(crate) struct LocalSearchResult {
     #[serde(default)]
     pub quarantined_sessions: Vec<SearchQuarantine>,
     pub expected_absent_pty_count: usize,
-    /// Sessions whose raw PTY corpus was reap/rotation-trimmed by retention. A
-    /// benign, expected absence (summaries + events are still searched), so it
-    /// collapses into ONE trailing line instead of a per-session
-    /// `[SEARCH:INCOMPLETE]` wall — a large reclaim otherwise prints thousands.
+    /// sessions whose raw PTY corpus was trimmed by retention: a benign, expected absence (summaries and
+    /// events are still searched), so it collapses into one trailing line instead of a per-session
+    /// `[SEARCH:INCOMPLETE]` wall.
     #[serde(default)]
     pub pty_reaped_count: usize,
-    /// Session files the repair pass could not read (corrupt or truncated),
-    /// excluded from results. Counted, not walling: one trailing coverage
-    /// line names the gap instead of holding the index "still rebuilding".
+    /// session files the repair pass could not read (corrupt or truncated), excluded from results.
+    /// counted, not walling: one trailing coverage line names the gap.
     #[serde(default)]
     pub quarantined_session_count: usize,
-    /// Ranked hits this machine dropped at `--limit`. Nonzero means the
-    /// result is a prefix of the matches, not all of them.
     #[serde(default)]
     pub dropped_at_limit: usize,
 }
@@ -143,21 +129,17 @@ pub(crate) struct NetworkSearchResponse {
     pub quarantined_session_count: usize,
     #[serde(default)]
     pub quarantined_sessions: Vec<SearchQuarantine>,
-    /// More hits matched than `--limit` returned. A reader that sees exactly
-    /// `limit` hits cannot otherwise tell a full answer from a truncated one.
+    /// more hits matched than `--limit` returned; a reader seeing exactly `limit` hits cannot otherwise
+    /// tell a full answer from a truncated one.
     #[serde(default)]
     pub capped: bool,
-    /// Ranked hits dropped at `--limit`, summed over every owner and the
-    /// fleet merge.
     #[serde(default)]
     pub dropped_at_limit: usize,
     pub hits: Vec<SearchHit>,
 }
 
-/// Fleet-wide unless the caller narrowed it: an explicit `--machine` keeps its
-/// single target, `--local` skips the daemon, and everything else fans out to
-/// every connected machine. Work lives across the fleet, so a local-only
-/// default silently misses most of it.
+/// fleet-wide unless the caller narrowed it: an explicit `--machine` keeps its single target,
+/// `--local` skips the daemon, and everything else fans out to every connected machine.
 pub(crate) fn should_federate(request: &SearchRequest) -> bool {
     !request.local_only
 }
@@ -167,9 +149,8 @@ pub fn run(mut request: SearchRequest) -> Result<i32> {
         return archive::run(&request);
     }
     if should_federate(&request) {
-        // Preserve ordinary local-search scope semantics across federation.
-        // The daemon's cwd is not the invoking CLI's cwd, so resolve the
-        // caller's implicit repo scope before sending the owner projection.
+        // the daemon's cwd is not the invoking CLI's, so resolve the caller's implicit repo scope before
+        // sending the owner projection.
         if !request.all_scopes && request.scope.is_none() {
             request.scope = std::env::current_dir()
                 .ok()
@@ -216,8 +197,7 @@ fn federated_search(request: &SearchRequest) -> Result<NetworkSearchResponse> {
     client.post_json_with_timeout("/api/search", request, SEARCH_TIMEOUT)
 }
 
-/// The daemon (or the fleet call) failed: search the local index instead of
-/// failing outright, and say so — one honest error line, still useful hits.
+/// the daemon (or fleet call) failed: search the local index instead and say so in one error line.
 fn render_local_fallback(request: SearchRequest, error: anyhow::Error) -> Result<i32> {
     let index = prepare_local_index(&request)?;
     let local = execute_local(&request, index.as_ref())?;
@@ -247,9 +227,8 @@ fn render_local_fallback(request: SearchRequest, error: anyhow::Error) -> Result
     )
 }
 
-/// the daemon normally repairs the persistent index on startup. a local CLI
-/// search has no daemon to do that work, so a fresh index must be filled before
-/// querying it. existing complete indexes keep the fast query path.
+/// a local CLI search has no daemon to repair the persistent index, so a fresh index must be filled
+/// before querying it. complete indexes keep the fast query path.
 fn prepare_local_index(
     request: &SearchRequest,
 ) -> Result<Option<crate::search_index::SearchIndex>> {
@@ -293,16 +272,14 @@ pub(crate) fn execute_local(
             .or_else(crate::authorization::current_session)
     };
     let machine_id = crate::machine::Machine::load_or_init()?.id().to_string();
-    // retained PTY logs are a large binary corpus, not a reasonable implicit
-    // companion to every text query. search them only when the caller asks for
-    // `--kind pty`; the normal path stays on structured turns and summaries.
+    // retained PTY logs are a large binary corpus: search them only when the caller asks for
+    // `--kind pty`.
     let search_pty_corpus = !request.human && request.kinds.iter().any(|kind| kind == "pty");
     let search_structured_corpus =
         request.kinds.is_empty() || request.kinds.iter().any(|kind| kind != "pty");
 
-    // Topic scope: when `--tag`/`--waiting-on` is given, only sessions the
-    // summarizer tagged accordingly reach the text matcher. Folds synonyms
-    // (`ios`->`mobile`) via the same helper `list` uses.
+    // `--tag`/`--waiting-on` limits the text matcher to sessions the summarizer tagged accordingly,
+    // folding synonyms (`ios`->`mobile`) through the helper `list` uses.
     let want_tags = crate::chunks::normalize_tag_filter(&request.tags);
     let want_waiting = crate::chunks::normalize_waiting_filter(request.waiting_on.as_deref());
     let tag_scoped = !want_tags.is_empty() || want_waiting.is_some();
@@ -317,9 +294,8 @@ pub(crate) fn execute_local(
     let mut timed_out = false;
     if search_structured_corpus {
         const INDEX_ROW_LIMIT: usize = 20_000;
-        /// Below this many AND hits, a multi-term query also runs an OR pass
-        /// so partial matches (2 of 3 terms) still surface — ranked below full
-        /// matches by the relevance scorer, never ahead of them.
+        /// below this many AND hits, a multi-term query also runs an OR pass so partial matches still
+        /// surface, ranked below full matches by the relevance scorer.
         const OR_FALLBACK_MIN_HITS: usize = 5;
         let owned;
         let index = match index {
@@ -329,8 +305,6 @@ pub(crate) fn execute_local(
                 &owned
             }
         };
-        // (session, kind, seq, ts) keys of documents already surfaced, so the
-        // OR fallback pass supplements the AND pass instead of repeating it.
         let mut seen: std::collections::HashSet<(String, String, Option<u64>, u64)> =
             std::collections::HashSet::new();
         let consider = |document: &crate::search_index::IndexedDocument,
@@ -449,9 +423,8 @@ pub(crate) fn execute_local(
                 hits.push(hit);
             }
         }
-        // AND is precise but brittle: one missing term in a document hides an
-        // otherwise perfect session. When it yields almost nothing, spend the
-        // remaining row budget on an OR pass over the same filters.
+        // AND is precise but brittle: when it yields almost nothing, spend the remaining row budget on an
+        // OR pass over the same filters.
         let or_budget = INDEX_ROW_LIMIT.saturating_sub(indexed.documents.len());
         if hits.len() < OR_FALLBACK_MIN_HITS
             && !timed_out
@@ -504,7 +477,6 @@ pub(crate) fn execute_local(
     }
 
     if search_pty_corpus && !timed_out {
-        // false once the budget is spent, which ends the walk.
         let mut scan = |mut record: SessionRecord| -> bool {
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -556,11 +528,8 @@ pub(crate) fn execute_local(
                 }
             }
         } else {
-            // live sessions, then archives newest first, each scanned as it
-            // is read: a long-lived machine holds tens of thousands of
-            // archives, and parsing them all before scanning any spent the
-            // whole budget (and outran the daemon request timeout) without
-            // searching a single transcript.
+            // live sessions, then archives newest first, each scanned as read: a long-lived machine holds tens
+            // of thousands of archives, and parsing them all first spent the whole budget without searching one.
             let filter = || ScopeFilter {
                 scope: scope_filter.as_deref(),
                 all_scopes: request.all_scopes,
@@ -620,14 +589,11 @@ fn effective_scope(request: &SearchRequest) -> Option<String> {
     }
 }
 
-/// Filter, rank, and cap `hits`; returns how many ranked hits fell past
-/// `--limit` so the response can say it was cut.
 pub(crate) fn finalize_hits(request: &SearchRequest, hits: &mut Vec<SearchHit>) -> usize {
     if request.human {
-        // directly-human turns only: a relayed instruction is agent mail even
-        // when it quotes the user, and a daemon action (spawn/stop) is
-        // machinery even when a human CLI triggered it. the index prefilter already excludes these,
-        // but the fleet merge also sees hits from older peers, so filter here.
+        // directly-human turns only: a relayed instruction is agent mail even when it quotes the user, and a
+        // daemon action is machinery even when a human CLI triggered it. the index prefilter excludes these,
+        // but the fleet merge also sees hits from older peers.
         hits.retain(|hit| {
             hit.is_human
                 && hit.kind != "action"
@@ -641,10 +607,9 @@ pub(crate) fn finalize_hits(request: &SearchRequest, hits: &mut Vec<SearchHit>) 
         hits.retain(|hit| request.kinds.iter().any(|k| k == &hit.kind));
     }
 
-    // Rank by relevance+kind, recency only as a tiebreak — so the *oldest*
-    // relevant turn (an original goal is by definition old) is no longer the
-    // first thing dropped. Then cap per session before the global truncate so a
-    // single chatty session can't consume the whole limit.
+    // rank by relevance+kind, recency only as a tiebreak, so the oldest relevant turn (an original goal)
+    // is not the first dropped. cap per session before the global truncate so one chatty session cannot
+    // consume the whole limit.
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -660,13 +625,10 @@ pub(crate) fn finalize_hits(request: &SearchRequest, hits: &mut Vec<SearchHit>) 
     dropped
 }
 
-/// Drop same-session hits with byte-identical text, keeping the best-ranked.
-/// Mail delivery is logged twice (the `send` event and the delivered
-/// `user_message`), and tool calls log start/finish rows with the same
-/// preview — without this, one instruction consumes two of the session's
-/// three per-session slots. Runs after ranking so the surviving hit is the
-/// highest-scored telling (usually the `user_message`, which also carries the
-/// more precise `←mail from` origin).
+/// drop same-session hits with byte-identical text, keeping the best-ranked: mail delivery is logged
+/// twice (the `send` event and the delivered `user_message`) and tool calls log start/finish rows with
+/// the same preview, so one instruction would consume two per-session slots. runs after ranking so the
+/// survivor is the highest-scored telling.
 fn dedup_session_echoes(hits: &mut Vec<SearchHit>) {
     use std::collections::HashSet;
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
@@ -769,10 +731,8 @@ fn write_network_response(
             "[SEARCH:COVERAGE] {} session file(s) unreadable, excluded from results:",
             response.quarantined_session_count
         )?;
-        // the quarantine list is persisted in the owner's search index, so the
-        // report names the files instead of pointing at a daemon log the
-        // reader may never see (startup repair logs there once; the current
-        // log usually does not have the paths).
+        // the quarantine list is persisted in the owner's search index, so the report names the files instead
+        // of pointing at a daemon log the reader may never see.
         const QUARANTINE_RENDER_LIMIT: usize = 10;
         for entry in response
             .quarantined_sessions
@@ -837,8 +797,6 @@ fn write_network_response(
     Ok(())
 }
 
-/// A zero-hit search is usually a too-narrow query, not an absent topic: name
-/// what was actually covered and the cheapest widenings.
 fn write_zero_hit_hint(
     response: &NetworkSearchResponse,
     out: &mut impl Write,
@@ -858,9 +816,6 @@ fn write_zero_hit_hint(
     }
 }
 
-/// Keep at most `cap` hits per session, preserving the (already ranked) order.
-/// Surfaces each session's best matches instead of letting one verbose session
-/// fill the limit and evict every other session's top hit.
 fn cap_per_session(hits: &mut Vec<SearchHit>, cap: usize) {
     use std::collections::HashMap;
     let mut seen: HashMap<&str, usize> = HashMap::new();
@@ -874,8 +829,6 @@ fn cap_per_session(hits: &mut Vec<SearchHit>, cap: usize) {
     hits.retain(|_| iter.next().unwrap_or(false));
 }
 
-/// Relevance+kind score and whether a hit is a human-origin turn. Human turns
-/// (and exact-phrase hits) outrank tool/assistant chatter at equal text match.
 fn rank_weight(kind: &str, is_human: bool) -> u32 {
     if is_human {
         return 30;
@@ -908,10 +861,8 @@ fn collect_pty_hit(
     reaped_count: &mut usize,
 ) -> PtyHitOutcome {
     if record.pty_history_reaped.is_some() {
-        // Fully-reaped PTY corpus: a benign, expected absence (retention policy
-        // removed it). The session's summaries + events were already searched
-        // above, so it is NOT dropped from results. Count it for one trailing
-        // summary line instead of a per-session [SEARCH:INCOMPLETE] wall.
+        // fully-reaped PTY corpus: a benign absence (retention removed it); summaries and events were
+        // already searched, so count it for one trailing summary line instead of a per-session wall.
         *reaped_count += 1;
         return PtyHitOutcome::Complete;
     }
@@ -935,9 +886,8 @@ fn collect_pty_hit(
                 return PtyHitOutcome::TimedOut;
             }
             if scan.retained_start > 0 {
-                // Older PTY history was reap/rotation-trimmed; the retained tail
-                // is still searched (and may hit below). Fold into the same
-                // trailing summary line rather than a per-session noise line.
+                // older PTY history was trimmed; the retained tail is still searched. fold into the same trailing
+                // summary line.
                 *reaped_count += 1;
             }
             let Some(text) = scan.match_line else {
@@ -986,22 +936,18 @@ struct PtySearchScan {
     timed_out: bool,
 }
 
-/// Search retained PTY bytes through the same logical range reader used by
-/// tail/context/history. Physical segment names and rotation generations stay
-/// encapsulated in `transcript`; search cannot accidentally inspect only the
-/// current file or reinterpret a rotated offset.
+/// search retained PTY bytes through the same logical range reader as tail/context/history, so
+/// rotation generations stay encapsulated in `transcript` and search cannot inspect only the current file.
 fn search_pty(
     path: &std::path::Path,
     matcher: &Matcher,
     deadline: Instant,
 ) -> Result<PtySearchScan> {
-    // Large enough to amortize the generation-stability checks and file opens
-    // performed by each logical-range read, while staying far below the 64 MiB
-    // per-session retention cap. Search holds only one chunk at a time.
+    // large enough to amortize the generation-stability checks and file opens of each logical-range
+    // read, far below the 64 MiB per-session retention cap. search holds one chunk at a time.
     const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-    // Query text is capped at 1,024 chars by the daemon. Four KiB preserves a
-    // literal/term split across adjacent logical reads without retaining the
-    // full corpus in memory.
+    // query text is capped at 1,024 chars by the daemon; four KiB preserves a literal/term split across
+    // adjacent logical reads without retaining the corpus.
     const OVERLAP_BYTES: usize = 4096;
 
     let (retained_start, head) = crate::transcript::logical_bounds(path)?;
@@ -1055,10 +1001,8 @@ enum Matcher {
     Terms(Vec<regex::Regex>),
 }
 
-/// Split a `re:` pattern on unescaped `|` only. An escaped `\|` is a
-/// literal pipe inside one alternative, not alternation. Returns `None` on a
-/// dangling escape, which also fails `Matcher` regex compilation and falls
-/// back to `Terms`, so the OR shape below would be wrong.
+/// split a `re:` pattern on unescaped pipes only; an escaped `\|` is a literal pipe. `None` on a
+/// dangling escape, which also fails `Matcher` regex compilation.
 fn split_unescaped_pipes(pattern: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -1077,13 +1021,10 @@ fn split_unescaped_pipes(pattern: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// Unescape one `re:` alternative into its literal text, or `None` when it
-/// uses any regex operator, class, or assertion. Only unescaped
-/// alphanumerics/whitespace/`_-/:` plus `\` + space/ASCII-punctuation
-/// qualify, which Rust always compiles as literals, so `Matcher` stays a
-/// `Regex` and the OR candidate below keeps its meaning. Anything else
-/// (including `\` + alphanumeric like `\d`, dangling escapes, and unescaped
-/// `.` `*` `+` `?` `(` `[` `{` `^` `$`) falls back to an unfiltered scan.
+/// unescape one `re:` alternative into literal text, or `None` when it uses any regex operator, class
+/// or assertion. only unescaped alphanumerics/whitespace/`_-/:` plus `\` + space/ASCII-punctuation qualify,
+/// which Rust always compiles as literals, so `Matcher` stays a `Regex`; anything else falls back to an
+/// unfiltered scan.
 fn unescape_literal_alternative(alternative: &str) -> Option<String> {
     let mut literal = String::with_capacity(alternative.len());
     let mut chars = alternative.chars();
@@ -1143,9 +1084,6 @@ fn fts_safe_path_suffix(literal: &str) -> Option<&str> {
     {
         return None;
     }
-    // conservative last-token check: split on everything except ASCII
-    // alphanumerics (treating `_` as a separator here) so the `*` prefix
-    // covers at least 2 chars however FTS5 tokenizes `_`.
     let last_run = suffix
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .next_back()
@@ -1167,8 +1105,6 @@ fn strip_word_boundaries(alternative: &str) -> &str {
         return alternative;
     };
     match start.strip_suffix("\\b") {
-        // an even run of backslashes before the `b` means the last one is
-        // itself escaped, so the suffix is a literal backslash then `b`.
         Some(head) if head.chars().rev().take_while(|ch| *ch == '\\').count() % 2 == 0 => head,
         _ => start,
     }
@@ -1502,25 +1438,21 @@ mod tests {
                 fts_candidate("dark smoke").as_deref(),
                 Some("\"dark\"* AND \"smoke\"*")
             );
-            // a bare literal can match mid-token (`superNora`), so no token-prefix candidate
             assert_eq!(fts_candidate("re:smoke|glass"), None);
             assert_eq!(fts_candidate("re:Nora"), None);
             assert_eq!(
                 fts_candidate(r"re:\bsmoke|\bglass").as_deref(),
                 Some("\"smoke\"* OR \"glass\"*")
             );
-            // the suffix after a separator starts a token wherever the literal sits
             assert_eq!(
                 fts_candidate("re:foo-barbaz").as_deref(),
                 Some("\"barbaz\"*")
             );
             assert_eq!(fts_candidate("re:swipe.*side"), None);
-            // word boundaries narrow matches, so they keep the bare literal's candidate
             assert_eq!(
                 fts_candidate(r"re:\bNora\b|\bglass").as_deref(),
                 Some("\"Nora\"* OR \"glass\"*")
             );
-            // without a leading boundary the literal can sit mid-token (`superNora`)
             assert_eq!(fts_candidate(r"re:Nora\b"), None);
             assert_eq!(fts_candidate("tm").as_deref(), Some("\"tm\"*"));
             assert_eq!(fts_candidate("x"), None);
@@ -1642,9 +1574,6 @@ mod tests {
             assert_eq!(hits[0].session_id, "ab-pty-search");
             assert_eq!(hits[0].kind, "pty");
             assert!(hits[0].text.contains("headlessRuntimeEnabled"));
-            // Rotation-trimmed older history collapses into the reaped count (one
-            // trailing summary line), NOT a per-session issue; the retained tail
-            // was still searched and hit above.
             assert!(
                 issues.is_empty(),
                 "trimmed history is summarized, not a per-session wall"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { markInboxRead } from '~/features/tm/inbox/inboxActions'
 import { useInboxItems } from '~/features/tm/inbox/useInbox'
+import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { nowMs } from '~/features/tm/now'
 import { onSessionSend } from '~/features/tm/useTeamMachineActions'
 import { observeMutation, zero } from '~/features/tm/zeroClient'
@@ -17,12 +18,17 @@ import {
 } from './needsAttention'
 import type { OverviewCard } from './overviewModel'
 import { useHeldValue } from './mobile/useStableMenuActions'
+import { useStableCallback } from './useStableCallback'
 
 // the Needs attention rows for a board. membership holds still while `holding`
 // (the pointer is over the list), so reaching for a row never moves the rows
 // under the person. opening a chat settles its row (settleAttention).
-export function useNeedsAttention(cards: readonly OverviewCard[], selectedId: string | undefined, holding: boolean | { current: boolean }) {
-  const { rows } = useInboxItems()
+export function useNeedsAttention(
+  cards: readonly OverviewCard[],
+  selectedId: string | { get(): string } | undefined,
+  holding: boolean | { current: boolean },
+) {
+  const { rows } = useInboxItems(useMacStartupSettled())
   const inbox = useMemo(() => attentionInboxBySession(rows), [rows])
   const [now, setNow] = useState(nowMs)
   const [releaseTick, setReleaseTick] = useState(0)
@@ -38,7 +44,8 @@ export function useNeedsAttention(cards: readonly OverviewCard[], selectedId: st
   const isHolding = typeof holding === 'boolean' ? holding : holding.current
 
   const entries = useHeldValue<AttentionEntry[]>((previous = []) => {
-    const resolved = resolveHeldAttention(previous, cards, inbox, time, selectedId, isHolding)
+    const activeSelectedId = typeof selectedId === 'object' ? (selectedId.get() || undefined) : selectedId
+    const resolved = resolveHeldAttention(previous, cards, inbox, time, activeSelectedId, isHolding)
     deferredRef.current = resolved.deferred
     return resolved.entries
   }, [cards, isHolding, inbox, releaseTick, selectedId, time])
@@ -50,10 +57,9 @@ export function useNeedsAttention(cards: readonly OverviewCard[], selectedId: st
   }, [])
 
   const attentionIds = useMemo(() => new Set(entries.map((entry) => entry.card.sessionId)), [entries])
-  const getMenuActions = useCallback(
+  const getMenuActions = useStableCallback(
     (session: SessionRow): readonly MenuAction[] | undefined =>
       attentionIds.has(session.id) ? attentionMenuActions(session, rows) : undefined,
-    [attentionIds, rows],
   )
   return { entries, getMenuActions, flushHeld }
 }

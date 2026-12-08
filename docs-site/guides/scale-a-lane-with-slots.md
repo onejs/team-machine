@@ -1,6 +1,6 @@
 ---
 title: Scale a project with leads, workers and slots
-description: Run a lead and a pool of quiet workers on one project without duplicate work, status chatter or polling loops.
+description: Run a lead and a pool of quiet workers on one project without duplicate work, status messages or polling.
 order: 12
 ---
 

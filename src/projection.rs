@@ -1,35 +1,11 @@
-//! Engine-neutral projection: durable session history → derived store rows.
+//! engine-neutral projection: durable session history to derived store rows. a pure function of the per-session event log and the projection cursor, with no storage engine, so it survives any store replacement; the `durable_history_contract` tests pin it.
+//! 1. the durable event log is the truth; the derived store is a rebuildable cache of a fold over it.
+//! 2. [`MirrorSeq`] claims what the store durably holds and may only advance past a write that landed ([`MirrorSeq::advanced`]).
+//! 3. losing the derived store must cost only the work to refold.
 //!
-//! Everything here is a pure function of the durable sources (the per-session
-//! event log) and the projection cursor. No storage engine appears in this
-//! module, deliberately: it is the half of the mirror that must survive any
-//! store replacement unchanged, and the half whose behaviour the
-//! `durable_history_contract` tests below pin.
-//!
-//! The contract these types encode, learned from a production data-loss
-//! incident (`313f95d8`, 87 durable messages projected as 5 rows):
-//!
-//! 1. The durable event log is the truth. The derived store is a cache of a
-//!    fold over it, and can always be rebuilt from zero.
-//! 2. [`MirrorSeq`] is a claim about what the store *durably holds*. It may
-//!    only advance past a write that actually landed — see [`MirrorSeq::advanced`].
-//! 3. Losing the derived store must cost nothing but the work to refold it.
-//!
-//! Scope note, so the next reader does not mistake it for an omission: of the
-//! projected classes, only messages carry a persistent cursor. the
-//! reconcile pass re-upserts every session, task, project and worktree from a
-//! full enumeration of the durable source on every tick and then prunes to that
-//! same set (`write_tasks_prune`, `write_sessions_reconcile`,
-//! `write_projects_prune`, `write_worktrees_prune`), so losing their rows costs
-//! exactly one tick and cannot amputate history. messages are the class that
-//! can, which is where the incident happened and what these tests therefore
-//! cover in depth. turn consumers fold the durable event log directly instead
-//! of maintaining a second derived row.
+//! only messages carry a persistent cursor: the reconcile pass re-upserts every session, task, project and worktree each tick and prunes to that set, so losing their rows costs one tick.
 
-/// Keep only the most-recent N compact chat rows per session in the Zero store.
-/// Consecutive tool and file activity becomes one message row, so retention is
-/// row-count based instead of raw event-sequence distance. Full detail stays in
-/// the durable event log (the REST `/context` + terminal/transcript lanes).
+/// keep the most recent N compact chat rows per session; tool and file bursts fold into one row, so retention is row-count based. full detail stays in the durable event log.
 pub(crate) const MESSAGE_MIRROR_WINDOW: u64 = 500;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +20,6 @@ pub(crate) struct EventFileFingerprint {
     modified_ns: u128,
 }
 
-/// What one mirror tick folded, and whether each side's write actually landed
-/// in the derived store.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MirrorWrite {
     pub(crate) max_message_seq: u64,
@@ -54,20 +28,8 @@ pub(crate) struct MirrorWrite {
 }
 
 impl MirrorSeq {
-    /// Advance the cursor for one tick's outcome.
-    ///
-    /// The cursor is a record of what the derived store *durably holds*, so it
-    /// only moves for a side whose write landed. Advancing it past a dropped
-    /// write is permanent history loss: later folds project only above the
-    /// watermark, so those rows are never reconsidered and the session's floor
-    /// climbs instead of being rebuilt. Leaving `event_file`
-    /// unset on failure is what schedules the retry — [`mirror_should_scan`]
-    /// rescans a session whose fingerprint is missing, which refolds the whole
-    /// log from the durable event file.
-    ///
-    /// This is the rule that `313f95d8` fixed in production, where a watermark
-    /// that advanced over a failed write left 87 durable messages projected as
-    /// 5 rows.
+    /// advance only for a side whose write landed: advancing past a dropped write is permanent history loss, since later folds project only above the watermark. leaving `event_file` unset on failure schedules the retry ([`mirror_should_scan`] rescans a session with no fingerprint).
+    /// production incident `313f95d8` (87 messages projected as 5 rows).
     pub(crate) fn advanced(self, write: MirrorWrite) -> MirrorSeq {
         MirrorSeq {
             last_message_seq: if write.messages_landed {
@@ -84,28 +46,13 @@ impl MirrorSeq {
     }
 }
 
-/// What a reconcile pass is allowed to do with the keep set a scan produced.
-///
-/// The keep set is returned by value rather than read from the caller's slice so
-/// a prune cannot be issued without first consulting [`prune_plan`].
+/// the keep set is returned by value so a prune cannot be issued without consulting [`prune_plan`].
 pub(crate) enum PrunePlan<'a> {
-    /// The scan is authoritative: delete every row outside this set.
     PruneTo(&'a [String]),
-    /// The scan could not be trusted. Leave the store alone.
     Skip,
 }
 
-/// Decide whether a scan's keep set may be treated as authoritative.
-///
-/// A reconcile deletes every derived row outside its keep set, so an empty keep
-/// set is the dangerous case: "this class is genuinely empty" and "my scan
-/// found nothing because it failed" are indistinguishable at this point, and
-/// acting on the second reading deletes everything.
-///
-/// This is the same shape as the cursor rule above. A failed read must never be
-/// allowed to look like an empty truth. Production incident `72b29284` is what
-/// it costs when the reconcile half is missing entirely: 15 duplicate projects
-/// and roughly 1300 phantom sessions on device.
+/// an empty keep set is dangerous: "genuinely empty" and "scan failed" look identical, and acting on the second deletes everything. a failed read must never look like an empty truth (incident `72b29284`: 15 duplicate projects, ~1300 phantom sessions).
 pub(crate) fn prune_plan(keep: &[String]) -> PrunePlan<'_> {
     if keep.is_empty() {
         PrunePlan::Skip
@@ -142,16 +89,12 @@ pub(crate) fn mirror_should_scan(
     current.is_none() || previous.event_file != current
 }
 
-/// The per-kind display fields a `message` row carries beyond its identity
-/// (`id`/`session_id`/`seq`/`kind`/`ts_ms`). The GUI's session-detail renders
-/// each kind from these — see `message_fields_for_entry` for the contract.
+/// the GUI's session-detail renders each kind from these fields; see `message_fields_for_entry` for the contract.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct MessageFields {
-    /// `title not null default ''` — never `None`.
     pub title: String,
     pub body: Option<String>,
     pub status: Option<String>,
-    /// jsonb array `[{label, description}]` for question rows; `None` otherwise.
     pub options: Option<serde_json::Value>,
 }
 
@@ -187,12 +130,10 @@ pub(crate) struct ActivityGroup<'a> {
     entries: Vec<&'a crate::turns::TimelineEntry>,
     anchor: &'a crate::turns::TimelineEntry,
     id_override: Option<&'a str>,
-    // a fleet command's own group, keyed by the call's seq.
     fleet_seq: Option<u64>,
 }
 
-// a call that drives the fleet reads as its own timeline event instead of
-// folding into the tool burst around it, so clients can show it as one chip.
+// a call that drives the fleet reads as its own timeline event so clients can show it as one chip.
 const FLEET_VERBS: &[&str] = &[
     "send", "run", "share", "handoff", "respawn", "stop", "finish", "ask", "update", "alert",
     "task", "wait", "git",
@@ -336,8 +277,7 @@ fn is_agent_run_command(args: &[&str]) -> bool {
 }
 
 pub(crate) fn fleet_command_verb(command: &str) -> Option<&'static str> {
-    // adapters preview a command as plain text or json (`{"cmd":"tm send ..."}`,
-    // `["bash","-lc","tm run ..."]`), so quotes and brackets also end a segment.
+    // adapters preview a command as plain text or json, so quotes and brackets also end a segment.
     command
         .split(['&', ';', '|', '(', '"', '\'', ',', '[', '{'])
         .find_map(|segment| {
@@ -418,24 +358,15 @@ pub(crate) struct FederatedBoundarySeed {
     pub(crate) group_id: Option<String>,
 }
 
-/// Project a timeline entry into the per-kind `message` display fields. PURE
-/// (no I/O) so it carries a unit-testable input→output contract. The skeleton
-/// projection used to write the kind label into `title` and drop everything
-/// else; this populates each kind's real fields:
-///
-/// - `message`     → title = role (`user`/`assistant`), body = text.
-/// - `tool_call`   → title = tool name, body = args preview,
-///   status = `running`/`done`, or `error` when the result outcome is an error.
-/// - `question`    → title = `question` (role), body = prompt text,
-///   options = `[{label, description}]`.
-/// - `file_change` → title = change-type (`added`/`modified`/`deleted`/`unknown`),
-///   body = path.
-/// - `turn_marker` → title = marker text (turn trigger / end status).
+/// pure (no I/O) mapping from a timeline entry to the per-kind `message` display fields:
+/// - message: title = role, body = text.
+/// - tool_call: title = tool name, body = args preview, status running/done, or error when the result outcome is an error.
+/// - question: title = `question`, body = prompt, options = `[{label, description}]`.
+/// - file_change: title = change type, body = path.
+/// - turn_marker: title = marker text.
 pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> MessageFields {
     use crate::turns::TimelineKind;
 
-    // role string (`user`/`assistant`/`tool`/`question`/`file`/`state`) — the
-    // legacy skeleton title; reused where it's still the right title.
     let role = serde_json::to_value(entry.role)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -443,8 +374,7 @@ pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> M
 
     match entry.kind {
         TimelineKind::ToolCall => {
-            // `error` overrides the running/done status when the result failed —
-            // ToolStatus has no Error variant; the failure lives in `result`.
+            // ToolStatus has no Error variant; a failed result overrides the status.
             let status = match &entry.result {
                 Some(crate::activity::ToolResult::Error { .. }) => Some("error".to_string()),
                 _ => entry.status.clone(),
@@ -460,14 +390,12 @@ pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> M
             title: role,
             body: entry.text.clone(),
             status: None,
-            // serialize to the [{label, description}] jsonb shape the GUI reads.
             options: entry
                 .options
                 .as_ref()
                 .and_then(|opts| serde_json::to_value(opts).ok()),
         },
         TimelineKind::FileChange => MessageFields {
-            // change-type (added/modified/deleted/unknown) as the title.
             title: entry
                 .change
                 .and_then(|c| serde_json::to_value(c).ok())
@@ -478,7 +406,6 @@ pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> M
             options: None,
         },
         TimelineKind::TurnMarker => MessageFields {
-            // the turn trigger / end status string.
             title: entry.marker.clone().unwrap_or_default(),
             body: None,
             status: None,
@@ -502,7 +429,6 @@ pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> M
                 options: None,
             }
         }
-        // message + session_diff: role is the title, text is the body.
         TimelineKind::Message
         | TimelineKind::SessionDiff
         | TimelineKind::Share
@@ -617,8 +543,6 @@ pub(crate) fn project_markdown_attachments(
     }
 }
 
-/// Place items from other durable files between event rows without moving the
-/// raw event cursor. Ties in the message window use timestamp and row id.
 pub(crate) fn anchor_timeline_items(
     items: &mut [crate::turns::TimelineEntry],
     events: &[(u64, crate::events::Event)],
@@ -687,8 +611,6 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
     let mut active_group: Option<usize> = None;
     let mut latest_chat_boundary = initial_seed.map(|seed| seed.boundary_seq);
     let mut initial_group_available = initial_seed.is_some();
-    // a running fleet call's result joins its call's group: by the same args, or
-    // with empty args (codex) when that call is its tool's latest running call.
     let mut open_fleet_calls = Vec::<(&str, &str, usize)>::new();
     let mut latest_running_tool = std::collections::HashMap::<&str, u64>::new();
     let mut identified_calls = std::collections::HashMap::<_, usize>::new();
@@ -763,9 +685,7 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
                 groups[index].entries.push(entry);
                 continue;
             }
-            // turn markers and cumulative session diffs are operational metadata,
-            // not chat content. They remain available in the durable event/log
-            // views and never consume the initial conversation window.
+            // turn markers and cumulative session diffs are operational metadata, not chat content, and never consume the initial conversation window.
             TimelineKind::TurnMarker | TimelineKind::SessionDiff => continue,
             TimelineKind::Share | TimelineKind::Notice => {}
             TimelineKind::Message | TimelineKind::Question | TimelineKind::ActivityGroup => {
@@ -782,8 +702,7 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "message".to_string());
         let fields = message_fields_for_entry(entry);
-        // entry.id is only session-unique (synthetic `evt-{seq}`); scope it so
-        // it can't collide with another session's row on the global message pk.
+        // entry.id is only session-unique (`evt-{seq}`); scope it so it cannot collide with another session's row on the global message pk.
         let id = crate::turns::scoped_message_id(session_id, &entry.id);
         rows.push(MessageInsertRow {
             id,
@@ -862,11 +781,7 @@ pub(crate) fn compact_chat_timeline_entries(
         .collect()
 }
 
-/// the newest turn progress entry (a message, question, activity group or
-/// turn marker) in a timeline, overall and per turn, read in one pass. each
-/// activity group asks for progress after it; scanning the whole timeline
-/// per group was quadratic in a long session and the largest share of a
-/// hub daemon's cpu.
+/// newest turn progress entry, overall and per turn, in one pass: scanning the whole timeline per activity group was quadratic in long sessions.
 struct TurnProgress<'a> {
     any: Option<&'a crate::turns::TimelineEntry>,
     by_turn: std::collections::HashMap<&'a str, &'a crate::turns::TimelineEntry>,
@@ -900,7 +815,6 @@ impl<'a> TurnProgress<'a> {
         progress
     }
 
-    /// the newest progress after `seq`, within `turn` when the group has one.
     fn after(&self, seq: u64, turn: Option<&str>) -> Option<&'a crate::turns::TimelineEntry> {
         match turn {
             Some(turn) => self.by_turn.get(turn).copied(),
@@ -1554,16 +1468,8 @@ mod message_fields_tests {
     }
 }
 
-/// **P0 contract: derived-store loss must never become durable history loss.**
-///
-/// The derived store is a cache of a fold over the durable event log. Losing it
-/// must cost nothing but the work to refold. Production proved this is not free:
-/// commit `313f95d8` recorded a live daemon projecting 87 durable messages as 5
-/// rows, because the projection cursor claimed rows the store no longer held.
-///
-/// These tests are deliberately engine-free, with no SQLite and no SQL.
-/// They assert the contract in its own terms (durable input → projected
-/// output), so every store implementation inherits the same spec.
+/// **P0 contract: derived-store loss must never become durable history loss.** the store is a cache of a fold over the durable log (`313f95d8`: a cursor claiming rows the store no longer held projected 87 messages as 5).
+/// these tests are engine-free: durable input to projected output, so every store implementation inherits the spec.
 #[cfg(test)]
 mod durable_history_contract {
     use super::*;
@@ -1583,11 +1489,7 @@ mod durable_history_contract {
         }
     }
 
-    /// A durable event log of `exchanges` complete chat exchanges: a turn
-    /// opening, a user message, a tool call opening and closing, an assistant
-    /// reply, the turn closing. That is the ordinary shape of a coding session,
-    /// so the fold has real activity bursts to collapse and real turn
-    /// boundaries to refold across rather than a flat run of chat rows.
+    /// `exchanges` complete chat exchanges (turn open, user message, tool call, assistant reply, turn close), so the fold has real bursts to collapse and turn boundaries to refold across.
     fn durable_chat_log(exchanges: usize) -> Vec<(u64, Event)> {
         let mut events = Vec::new();
         for i in 0..exchanges {
@@ -1600,9 +1502,7 @@ mod durable_history_contract {
                 trigger: TurnTrigger::UserPrompt,
                 source: "test".into(),
             });
-            // every text is unique: `UserMessageDedup` drops a repeat of the
-            // same text inside a 10-minute window, which would silently shrink
-            // the durable set these assertions count against.
+            // every text is unique: `UserMessageDedup` drops a repeat inside a 10-minute window and would shrink the counted set.
             events.push(activity_event(
                 ts + 100,
                 &turn,
@@ -1658,14 +1558,11 @@ mod durable_history_contract {
             .collect()
     }
 
-    /// one mirror tick's projection, exactly as the writer sequences it: replay
-    /// the retained horizon, then project only rows above the cursor.
     fn tick(events: &[(u64, Event)], cursor: MirrorSeq) -> (Vec<MessageInsertRow>, u64) {
         let entries = crate::turns::build_timeline(events, 0);
         message_insert_rows_for_entries(SESSION, &entries, cursor.last_message_seq)
     }
 
-    /// The chat bodies a client would render, in durable order.
     fn chat_bodies(rows: &[MessageInsertRow]) -> Vec<String> {
         let mut chat: Vec<&MessageInsertRow> =
             rows.iter().filter(|row| row.kind == "message").collect();
@@ -1675,7 +1572,6 @@ mod durable_history_contract {
             .collect()
     }
 
-    /// The projected store keyed the way the writer upserts it.
     fn store_of(rows: &[MessageInsertRow]) -> BTreeMap<String, serde_json::Value> {
         rows.iter()
             .map(|row| {
@@ -1697,11 +1593,7 @@ mod durable_history_contract {
 
     #[test]
     fn projection_rebuild_and_incremental_fold_keep_the_same_durable_rows() {
-        // Arm 1 — an empty store rebuilds the *complete* durable history.
-        //
-        // The failure this guards against reads as a windowing bug in the client:
-        // "chat only loads the last few things". So the assertion is content and
-        // order over the whole log, never "some rows came back".
+        // an empty store rebuilds the complete durable history: assert content and order over the whole log, never "some rows came back".
         {
             const EXCHANGES: usize = 150;
             let events = durable_chat_log(EXCHANGES);
@@ -1717,20 +1609,15 @@ mod durable_history_contract {
                 "a cold rebuild must reproduce every durable message in order"
             );
 
-            // the activity between the messages survives as one bounded group per
-            // burst, so a rebuild does not quietly drop the tool history either.
             let groups = rows
                 .iter()
                 .filter(|row| row.kind == "activity_group")
                 .count();
             assert_eq!(groups, EXCHANGES);
 
-            // turn views and checkpoints rebuild from the same durable log.
             let raw: Vec<Event> = events.iter().map(|(_, event)| event.clone()).collect();
             assert_eq!(crate::turns::build_turns(&raw).len(), EXCHANGES);
 
-            // keep the fixture inside the retention bound, so the assertions above
-            // are about the fold and not about the separate, intentional window.
             assert!(
                 (rows.len() as u64) < MESSAGE_MIRROR_WINDOW,
                 "fixture must not collide with the retention window"
@@ -1738,13 +1625,7 @@ mod durable_history_contract {
             assert_eq!(new_max, events.len() as u64);
         }
 
-        // Arm 3, the stronger form — the incremental fold and the cold rebuild
-        // agree.
-        //
-        // The store is a cache of a fold, so ticking event by event and upserting
-        // each row set by id must land on exactly the state one cold rebuild
-        // produces. If they diverge, a rebuild silently changes what the user sees,
-        // which makes recovery itself a data-loss event.
+        // incremental fold equals cold rebuild: ticking event by event and upserting by id must land on the state one rebuild produces, or recovery itself changes what the user sees.
         {
             let events = durable_chat_log(40);
 
@@ -1762,23 +1643,13 @@ mod durable_history_contract {
     }
 }
 
-/// **Reconcile authority: an incomplete scan must never look like an empty
-/// truth.**
-///
-/// The sibling of the cursor contract above. Sessions, tasks, projects and
-/// worktrees have no cursor because every reconcile tick re-upserts them from a
-/// full enumeration of the durable source and then deletes everything outside
-/// that set. That is only safe while the enumeration is complete: a scan that
-/// failed returns the same empty set as a class that is genuinely empty, and
-/// acting on it deletes real rows.
+/// **reconcile authority: an incomplete scan must never look like an empty truth.** sessions, tasks, projects and worktrees have no cursor; each tick re-upserts from a full enumeration and deletes everything outside it, which is only safe while the enumeration is complete.
 #[cfg(test)]
 mod reconcile_authority_contract {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// One reconcile pass over a derived store, gated the way the writers gate
-    /// it. The delete is `not (id = any($keep))` in SQL; here it is `retain`,
-    /// which is the same statement about which rows survive.
+    /// the writers' delete is `not (id = any($keep))` in SQL; here `retain`.
     fn reconcile(store: &mut BTreeSet<String>, scanned: &[String]) {
         let PrunePlan::PruneTo(keep) = prune_plan(scanned) else {
             return;
@@ -1796,7 +1667,6 @@ mod reconcile_authority_contract {
 
     #[test]
     fn an_incomplete_scan_never_prunes_the_rows_it_failed_to_see() {
-        // a complete scan is authoritative: rows outside it are stale and go.
         let mut derived = store(&["machine-a", "machine-b", "machine-dead"]);
         reconcile(&mut derived, &scan(&["machine-a", "machine-b"]));
         assert_eq!(
@@ -1805,10 +1675,7 @@ mod reconcile_authority_contract {
             "a complete scan must still prune the stale row"
         );
 
-        // a scan that produced nothing is not evidence that nothing exists.
-        // Reading it as authoritative deletes every row in the class, which is
-        // the failure `72b29284` fixed by adding the reconcile, and the failure
-        // the guard exists to keep from being reintroduced by it.
+        // a scan that produced nothing is not evidence nothing exists; reading it as authoritative deletes every row in the class (`72b29284`).
         let mut derived = store(&["machine-a", "machine-b", "machine-dead"]);
         reconcile(&mut derived, &scan(&[]));
         assert_eq!(
@@ -1817,7 +1684,6 @@ mod reconcile_authority_contract {
             "an empty scan wiped the derived store"
         );
 
-        // and the skip is not permanent: the next complete scan reconciles.
         reconcile(&mut derived, &scan(&["machine-a"]));
         assert_eq!(derived, store(&["machine-a"]));
     }

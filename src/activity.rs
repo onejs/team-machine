@@ -1,37 +1,14 @@
-//! `src/activity.rs` — the activity decoder (`remote.md` §5).
+//! the activity decoder: emits typed [`Activity`] events into `<id>.events.jsonl` alongside state-machine transitions (`tool_call` open/close, `assistant_message`, `model_usage`, `question`, and provenance rows such as `user_message`, `file_change`, `session_diff`).
+//! each tier-1 harness has exactly one activity source, chosen statically, never a runtime fallback:
+//! - pi: the universal PTY parser ([`PiPtyParser`]); its RPC mode is headless and its session JSONL lacks question structure.
+//! - codex: session JSONL under `~/.codex/sessions`.
+//! - claude: hook bridge plus transcript-JSONL tail ([`ClaudeNativeAdapter`]).
+//! - opencode: injected local plugin JSONL capture ([`OpenCodeNativeAdapter`]).
+//! - grok: ACP stdio for configured control sessions, the on-disk `updates.jsonl` tailer for interactive TUI wrappers.
+//! - agy: the on-disk conversation sqlite under `~/.gemini/antigravity-cli/conversations`.
+//! - muse: the on-disk `session.jsonl` under `~/.local/share/muse/sessions/YYYY/MM/DD/<uuid>`.
 //!
-//! Emits typed [`Activity`] events into `<id>.events.jsonl` alongside the
-//! state-machine transitions. Core activity types are `tool_call` (open /
-//! close), `assistant_message` (a prose block), `model_usage` (provider token
-//! counts), `question` (a prompt plus any visible options), and
-//! provenance-bearing rows such as `user_message`, `file_change`, and
-//! `session_diff`.
-//!
-//! Per the R3 API spike (`plans/r3-api-spike.md`) each tier-1 harness has
-//! exactly **one** activity source, chosen statically — never a runtime
-//! fallback:
-//!
-//! - **pi** → the universal PTY parser ([`PiPtyParser`]). pi's RPC mode is
-//!   headless (fails the concurrency gate) and its session JSONL lacks
-//!   question structure, so pi is parsed off the decoded PTY byte stream.
-//! - **codex** → Codex's session JSONL under `~/.codex/sessions`.
-//! - **claude** → the hook bridge + transcript-JSONL tail
-//!   ([`ClaudeNativeAdapter`]).
-//! - **opencode** → injected local plugin JSONL capture
-//!   ([`OpenCodeNativeAdapter`]).
-//! - **grok** → Grok Build ACP stdio for configured control sessions, and
-//!   the on-disk `updates.jsonl` tailer for interactive TUI wrappers. TUI
-//!   bytes stay terminal-only.
-//! - **agy** → the on-disk conversation sqlite under
-//!   `~/.gemini/antigravity-cli/conversations`. Its rich interactive
-//!   terminal stays the runtime; print mode is a different, unused path.
-//! - **muse** → the on-disk `session.jsonl` under
-//!   `~/.local/share/muse/sessions/YYYY/MM/DD/<uuid>`. The interactive
-//!   TUI stays the runtime; `exec --json` is a separate one-shot path.
-//!
-//! For process-backed harnesses the decoder runs alongside the PTY. Embedded
-//! ACP harnesses feed the same sink directly and never create a second
-//! conversation path from their synthetic terminal.
+//! process-backed harnesses run the decoder alongside the PTY; embedded ACP harnesses feed the same sink directly and never create a second conversation path from their synthetic terminal.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize, de};
@@ -43,11 +20,7 @@ use crate::events::{Event, EventLog, now_ms};
 use crate::harness::Harness;
 use crate::state::StateMachine;
 
-/// A semantic activity event decoded above the raw PTY stream.
-///
-/// `type`-tagged so the wire form is `activity.tool_call`, etc. — the
-/// prefix `remote.md` §3/§14 calls for. Carried inside [`Event::Activity`]
-/// in `events.jsonl`.
+/// a semantic activity event decoded above the raw PTY stream; `type`-tagged so the wire form is `activity.tool_call` etc., carried inside [`Event::Activity`] in `events.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Activity {
@@ -98,11 +71,7 @@ pub enum Activity {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         approval: bool,
     },
-    /// A user-authored message observed through a harness-native channel.
-    /// This is distinct from [`crate::events::Event::Send`] /
-    /// [`crate::events::Event::Command`] /
-    /// [`crate::events::Event::Answer`], which are low-level control
-    /// actions initiated through Team Machine itself.
+    /// a user-authored message observed through a harness-native channel, distinct from the low-level control events [`crate::events::Event::Send`], [`crate::events::Event::Command`] and [`crate::events::Event::Answer`].
     UserMessage {
         text: String,
         session_id: Option<String>,
@@ -361,10 +330,7 @@ impl Activity {
     }
 }
 
-/// A bounded preview of tool arguments — `remote.md` §3's `args_preview`.
-/// Sized to match `ACTIVITY_GROUP_ITEM_BODY_MAX` (2,000 chars) and preserves
-/// multi-line formatting so commands and tool calls stay legible in detail
-/// sheets without bloating event rows. Shared by every adapter.
+/// a bounded preview of tool arguments, sized to match `ACTIVITY_GROUP_ITEM_BODY_MAX` (2,000 chars); keeps multi-line formatting so commands stay legible in detail sheets.
 pub(crate) fn args_preview(s: &str) -> String {
     const MAX: usize = 2_000;
     let normalized = s.replace("\r\n", "\n");
@@ -376,8 +342,7 @@ pub(crate) fn args_preview(s: &str) -> String {
     format!("{}…", truncated.trim_end())
 }
 
-/// Which activity source a harness uses, recorded in the adapter metadata
-/// (`PLAN.md` phase 6, `plans/r3-api-spike.md` "adapter metadata").
+/// which activity source a harness uses, recorded in the adapter metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivitySource {
     /// The universal PTY parser — best-effort, lossy, works for any
@@ -397,8 +362,7 @@ impl ActivitySource {
     }
 }
 
-/// The activity source for a harness, per the R3 spike verdicts. This is
-/// static — there is no runtime fallback.
+/// the activity source for a harness; static, no runtime fallback.
 pub fn source_for(harness: Harness) -> ActivitySource {
     match harness {
         // codex session JSONL, claude hooks+transcript, opencode plugin
@@ -488,13 +452,7 @@ impl ActivitySink {
         self.emit_with(activity, "native", crate::events::Confidence::Exact, None);
     }
 
-    /// Persist one activity event with explicit row-level provenance
-    /// (`source`, `confidence`, optional `turn_id`). Per W1a — see
-    /// `plans/learning-checkpoints.md` §"schema additions".
-    ///
-    /// Best-effort: a write failure is logged by the underlying
-    /// [`EventLog`] and dropped — the raw transcript is always ground
-    /// truth (§5).
+    /// persists one activity event with explicit row-level provenance (`source`, `confidence`, optional `turn_id`). best-effort: a write failure is logged by the underlying [`EventLog`] and dropped, since the raw transcript is always ground truth.
     pub fn emit_with(
         &self,
         activity: Activity,
@@ -659,12 +617,7 @@ impl ActivitySink {
         }
     }
 
-    /// Write the state machine's latest emit onto the session record.
-    ///
-    /// PTY harnesses get this from the wrapper ticker. Embedded Grok does
-    /// not: its ACP turn emits `running` into the event log and, without
-    /// this write, `tm list` keeps the idle record from session start for
-    /// the whole turn.
+    /// writes the state machine's latest emit onto the session record. PTY harnesses get this from the wrapper ticker; embedded Grok does not, and without it `tm list` keeps the idle record for the whole ACP turn.
     fn persist_machine_state(&self) {
         let Some(state_machine) = &self.state_machine else {
             return;
@@ -683,10 +636,7 @@ impl ActivitySink {
         crate::state::persist_state_to_record(&record, &state_machine.snapshot());
     }
 
-    /// Open a conversation turn — emits an [`Event::TurnStart`] row into
-    /// the same event log activities ride on. Per W1a the turn is the
-    /// grouping handle every other activity row references through its
-    /// `turn_id` field.
+    /// opens a conversation turn with an [`Event::TurnStart`] row; the turn is the grouping handle every other activity row references through `turn_id`.
     pub fn emit_turn_start(
         &self,
         turn_id: &str,
@@ -761,26 +711,15 @@ pub(crate) fn is_question_tool(tool: &str) -> bool {
         || normalized.ends_with("_request_user_input")
 }
 
-// --- the universal PTY parser ---------------------------------------------
-
 mod pty_parser;
 
 pub use pty_parser::PiPtyParser;
-
-// --- shared turn bookkeeping (W1a) ----------------------------------------
 
 mod turn;
 
 pub use turn::TurnTracker;
 
-/// The streaming activity decoder bound to one session.
-///
-/// `tm _session` feeds it the same decoded PTY byte stream the state
-/// machine sees (`pty.rs::spawn_output_proxy`). For a PTY-sourced harness
-/// the bytes are parsed; for a native-sourced harness the byte stream is
-/// ignored here (the native adapter feeds the sink directly) so the
-/// decoder is a no-op on this path — the PTY still flows for the terminal
-/// and transcript lenses regardless.
+/// the streaming activity decoder bound to one session: `tm _session` feeds it the decoded PTY byte stream. a PTY-sourced harness parses the bytes; for a native-sourced harness the native adapter feeds the sink directly and this is a no-op.
 pub struct ActivityDecoder {
     inner: DecoderInner,
 }
@@ -823,17 +762,7 @@ impl ActivityDecoder {
     }
 }
 
-// --- native adapters + their live transport -------------------------------
-//
-// codex, claude, grok, agy, muse, and opencode are native-API harnesses.
-// The `*_native` modules are the pure *decode* half — the mapping from a
-// native event (a codex JSON-RPC notification, a claude hook payload +
-// transcript row, a grok updates.jsonl ACP row, an agy conversation
-// sqlite step, a muse session.jsonl record) to an [`Activity`]. The
-// `*_transport` modules are the
-// runtime half: they feed the decoders from a live harness process and
-// route the decoded [`Activity`] into the session's [`ActivitySink`],
-// running alongside the PTY (never replacing it).
+// native-API harnesses (codex, claude, grok, agy, muse, opencode): the `*_native` modules are the pure decode half, mapping a native event to an [`Activity`]; the `*_transport` modules feed the decoders from a live harness process into the session's [`ActivitySink`], alongside the PTY.
 
 mod agy_hook;
 pub(crate) use agy_hook::is_generated_agy_plugin_file;

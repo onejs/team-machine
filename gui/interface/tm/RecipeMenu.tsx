@@ -1,5 +1,6 @@
 import * as UI from 'one/ui'
 import { Fragment, type ReactNode } from 'react'
+import { menuPopup } from './menuActions'
 import './one-ui-menu.css'
 
 export type RecipeMenuOption = { id: string; label: string; disabled?: boolean }
@@ -52,41 +53,47 @@ export function RecipeMenu({
       <UI.Menu.Trigger className={triggerClassName} aria-label={triggerLabel}>
         {trigger}
       </UI.Menu.Trigger>
-      <UI.Menu.Popup className="tm-menu tm-recipe-menu" side={side}>
-        {sections.map((section, index) => (
-          <Fragment key={section.key}>
-            {index > 0 ? <UI.Menu.Separator className="tm-menu-separator" /> : null}
-            <UI.Menu.Group>
-              <UI.Menu.GroupLabel className="tm-menu-label">{section.label}</UI.Menu.GroupLabel>
-              <UI.Menu.RadioGroup value={section.value} onValueChange={section.onChange}>
-                {section.options.map((option) => (
-                  <UI.Menu.RadioItem
-                    key={option.id}
-                    value={option.id}
-                    disabled={option.disabled}
-                    className="tm-menu-item"
-                    closeOnClick
-                  >
-                    {option.label}
-                  </UI.Menu.RadioItem>
-                ))}
-              </UI.Menu.RadioGroup>
-            </UI.Menu.Group>
-          </Fragment>
-        ))}
-        {actions.length ? (
-          <>
-            {sections.length ? <UI.Menu.Separator className="tm-menu-separator" /> : null}
-            <UI.Menu.Group>
-              {actions.map((action) => (
-                <UI.Menu.Item key={action.id} className="tm-menu-item" label={action.label} onClick={action.onSelect}>
-                  {action.label}
-                </UI.Menu.Item>
-              ))}
-            </UI.Menu.Group>
-          </>
-        ) : null}
-      </UI.Menu.Popup>
+      {menuPopup({
+        side,
+        className: 'tm-recipe-menu',
+        children: (
+          <div className="tm-menu-scroll">
+            {sections.map((section, index) => (
+              <Fragment key={section.key}>
+                {index > 0 ? <UI.Menu.Separator className="tm-menu-separator" /> : null}
+                <UI.Menu.Group>
+                  <UI.Menu.GroupLabel className="tm-menu-label">{section.label}</UI.Menu.GroupLabel>
+                  <UI.Menu.RadioGroup value={section.value} onValueChange={section.onChange}>
+                    {section.options.map((option) => (
+                      <UI.Menu.RadioItem
+                        key={option.id}
+                        value={option.id}
+                        disabled={option.disabled}
+                        className="tm-menu-item"
+                        closeOnClick
+                      >
+                        {option.label}
+                      </UI.Menu.RadioItem>
+                    ))}
+                  </UI.Menu.RadioGroup>
+                </UI.Menu.Group>
+              </Fragment>
+            ))}
+            {actions.length ? (
+              <>
+                {sections.length ? <UI.Menu.Separator className="tm-menu-separator" /> : null}
+                <UI.Menu.Group>
+                  {actions.map((action) => (
+                    <UI.Menu.Item key={action.id} className="tm-menu-item" label={action.label} onClick={action.onSelect}>
+                      {action.label}
+                    </UI.Menu.Item>
+                  ))}
+                </UI.Menu.Group>
+              </>
+            ) : null}
+          </div>
+        ),
+      })}
     </UI.Menu.Root>
   )
 }

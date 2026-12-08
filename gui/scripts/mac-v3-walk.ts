@@ -128,7 +128,7 @@ async function state(window_id = main, file?: string) {
   // a window whose accessibility tree is not resolved yet comes back with no elements
   const snapshot = await call<State>('get_window_state', {
     pid, window_id, include_screenshot: !!file, max_image_dimension: 0,
-    max_depth: 30, max_elements: 4200, timeout_ms: 2500, tree_format: 'both',
+    max_depth: 30, max_elements: 4200, timeout_ms: 2500,
     ...(file ? { screenshot_out_file: join(out, file) } : {}),
   })
   return { ...snapshot, elements: snapshot.elements ?? [], tree_markdown: snapshot.tree_markdown ?? '' }

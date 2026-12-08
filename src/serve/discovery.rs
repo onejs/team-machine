@@ -1,7 +1,5 @@
 use super::*;
 
-// --- /api/scopes -----------------------------------------------------------
-
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct ScopeSummary {
     pub(super) scope: String,
@@ -46,8 +44,6 @@ pub(super) async fn scopes_handler(
     Ok(axum::Json(out))
 }
 
-// --- /api/search -----------------------------------------------------------
-
 pub(super) async fn owner_search_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -75,9 +71,8 @@ pub(super) async fn owner_search_handler(
     .map_err(ApiError::from)
 }
 
-/// `POST /api/fleet/spawn-preview` carries structured selectors in the signed
-/// JSON body. Preview uses the actor-aware resolver with no launch, task,
-/// worktree, round-robin cursor or state workspace writes.
+/// carries structured selectors in the signed JSON body; resolves with no launch, task,
+/// worktree, round-robin or state workspace writes.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnPreviewBody {
@@ -86,9 +81,8 @@ pub(super) struct SpawnPreviewBody {
     pub(super) automated: bool,
 }
 
-/// Selector-only means exactly that: a plan carrying a launch command, env,
-/// prompt, task contents, worktree, or launch token is refused rather than having the
-/// dangerous field quietly ignored.
+/// a plan carrying a launch command, env, prompt, task contents, worktree or launch token
+/// is refused rather than quietly ignored.
 pub(super) fn reject_forbidden_preview_fields(
     spec: &federation::SpawnSpec,
 ) -> Result<(), ApiError> {
@@ -116,13 +110,8 @@ pub(super) fn reject_forbidden_preview_fields(
     }
 }
 
-/// Validate a preview plan's options against the runner the canonical chooser
-/// resolves, before the plan is serialized into a request body or accepted from one.
-/// One validator (`validate_preview_options`) runs at every boundary — the CLI,
-/// the requester daemon, and the target — so no boundary has a second policy.
-/// The resolution here is read-only (no launch, no round-robin commit, no
-/// task/worktree write); when it cannot resolve a runner the validator fails
-/// closed on any option.
+/// one validator runs at every boundary (CLI, requester daemon, target) so no boundary has
+/// a second policy. resolution is read-only; when no runner resolves it fails closed on any option.
 pub(super) fn validate_preview_options_for_spec(
     spec: &federation::SpawnSpec,
 ) -> Result<(), ApiError> {
@@ -160,12 +149,8 @@ fn preview_has_runner_selector(spec: &federation::SpawnSpec) -> bool {
     !spec.who.is_empty() || spec.agent.is_some() || spec.runner.is_some() || spec.group.is_some()
 }
 
-/// Read-only carried-reference preflight for a preview: the same checkout
-/// admission the launch's `materialize` enforces, run against the
-/// already-mapped target cwd. The preview carries only home-relative paths,
-/// never prompt bytes. A reference that would refuse the launch refuses the
-/// preview as data; admitted paths ride the outcome so the dry-run reports
-/// exactly what the launch would carry. t-mv06z916-1zxt0.
+/// the same checkout admission the launch's `materialize` enforces, against the already-mapped
+/// target cwd. a reference that would refuse the launch refuses the preview as data.
 pub(super) fn preview_carried_paths_for(
     relative_paths: &[String],
     cwd: &str,
@@ -184,9 +169,8 @@ pub(super) fn preview_carried_for_cwd(
     cwd: &str,
     relative_paths: &[String],
 ) -> Result<Vec<String>, String> {
-    // Canonicalize exactly like the launch's `materialize`, so a
-    // case/normalization alias of the checkout refuses here the way it
-    // refuses there instead of slipping through the prefix test.
+    // canonicalize like the launch's `materialize`, so a case alias of the checkout refuses here
+    // too.
     let home = home
         .canonicalize()
         .map_err(|error| format!("resolve target home: {error:#}"))?;
@@ -207,15 +191,9 @@ pub(super) fn preview_carried_for_cwd(
     .map_err(|error| format!("{error:#}"))
 }
 
-/// The target's own read-only resolution, shared by the in-process requester
-/// branch and the `/api/fleet/spawn-preview` route.
-///
-/// It maps and validates the cwd with the same helper the real launch uses,
-/// then runs the SAME actor-aware resolver with `commit_round_robin = false`
-/// and a `dry_run` request. A raw command (no agent/runner/group) is validated
-/// for cwd only and claims no account, because its argv — which can carry
-/// secrets — is never sent. Every refusal (cwd, delegation, model, account)
-/// comes back as data, never a launch.
+/// the target's own read-only resolution, shared by the in-process requester branch and
+/// `/api/fleet/spawn-preview`. a raw command is validated for cwd only and claims no account,
+/// since its argv can carry secrets. every refusal comes back as data, never a launch.
 pub(super) fn preview_spawn_spec(
     spec: &federation::SpawnSpec,
     automated_launch: bool,
@@ -271,9 +249,7 @@ pub(super) fn preview_spawn_spec(
         }
     };
     let cwd = cwd.to_string_lossy().into_owned();
-    // The preview never sees prompt bytes, but the launch would carry these
-    // references: preflight the same checkout admission here so a
-    // reference-only refusal surfaces in the dry-run instead of at launch.
+    // preflight the same checkout admission so a reference-only refusal surfaces in the dry-run.
     let (carried, carried_refusal) = match preview_carried_paths_for(&spec.carried_paths, &cwd) {
         Ok(carried) => (carried, None),
         Err(refusal) => (Vec::new(), Some(refusal)),
@@ -294,9 +270,8 @@ pub(super) fn preview_spawn_spec(
     let mut request = spawn_request_from_spec(spec);
     request.cwd = Some(PathBuf::from(&cwd));
     request.dry_run = true;
-    // The plan never carries prompt text, only automated intent. Reflect it here
-    // so the shared signed-out-login decision matches the real prompted launch
-    // instead of admitting a signed-out account a worker would refuse.
+    // the plan carries only automated intent, not prompt text; reflect it so the signed-out-login
+    // decision matches the real launch.
     if automated_launch {
         request.prompt_override = Some(String::new());
     }
@@ -383,8 +358,7 @@ pub(super) fn preview_spawn_spec(
             .map(SpawnPreviewOutcome::account_from),
         skipped_runners: SpawnPreviewOutcome::skips_from(&trace.skipped),
         selection: trace.report,
-        // launch order is resolve, then source policy, then carried files:
-        // the first refusal wins, and the admitted carry list still reports.
+        // launch order is resolve, source policy, carried files: the first refusal wins.
         refusal: refusal.or(source_refusal).or(carried_refusal),
         unresolved: None,
         carried,
@@ -400,16 +374,12 @@ pub(super) async fn spawn_preview_target_handler(
         crate::authorization::Action::SessionContentRead,
         &crate::authorization::Resource::Network,
     )?;
-    // The option/schema validation resolves the plan (config, env) and can
-    // block, so it runs with the preview on the blocking lane.
     let outcome = tokio::task::spawn_blocking(move || preview_spawn_target(body))
         .await
         .map_err(|error| ApiError::internal(format!("spawn preview join failed: {error}")))??;
     Ok(axum::Json(outcome))
 }
 
-/// The target side of a spawn preview, whichever lane carried it: refuse any
-/// field a preview must not carry, validate the selectors, then resolve.
 pub(super) fn preview_spawn_target(
     body: SpawnPreviewBody,
 ) -> Result<crate::commands::spawn::SpawnPreviewOutcome, ApiError> {
@@ -418,10 +388,8 @@ pub(super) fn preview_spawn_target(
     Ok(preview_spawn_spec(&body.plan, body.automated))
 }
 
-/// `POST /api/spawn-preview` — the requester-side preview. Resolutions happen on
-/// the machine that will run them: a reference to this machine is resolved here,
-/// a peer is asked over the cloud capability lane. The target route is
-/// `/api/fleet/spawn-preview`.
+/// the requester-side preview: a reference to this machine resolves here, a peer is asked over
+/// the cloud capability lane. the target route is `/api/fleet/spawn-preview`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnPreviewLoopbackRequest {
@@ -443,10 +411,9 @@ pub(super) async fn spawn_preview_handler(
     let source_cwd = std::path::PathBuf::from(&body.plan.source_cwd);
     let mut spec = body.plan.into_spec(actor.clone());
     reject_forbidden_preview_fields(&spec)?;
-    // Refuse any option that is not a declared public selector, and refuse a
-    // configured `!` command indirection, BEFORE the plan is serialized into
-    // the cloud request body or a machine reference is resolved. The resolution can load
-    // config and block, so it runs off the async worker lane.
+    // refuse undeclared options and a configured `!` command indirection before the plan is
+    // serialized or a machine reference resolved; resolution can block, so it runs off the async
+    // lane.
     let validation_cwd = source_cwd.clone();
     spec = tokio::task::spawn_blocking(move || {
         let mut source_spec = spec.clone();
@@ -485,9 +452,6 @@ pub(super) async fn spawn_preview_handler(
             serde_json::to_value(outcome).map_err(ApiError::from_serde)?,
         ));
     }
-    // the preview takes the lane the spawn itself would: the peer's
-    // federation socket when it is connected here, otherwise the cloud
-    // capability lane.
     let peer = state
         .peers
         .read()
@@ -753,9 +717,8 @@ async fn cloud_search_response(
     local_id: String,
     local_label: String,
 ) -> Result<crate::commands::search::NetworkSearchResponse, ApiError> {
-    // every owner answers inside the caller's window: a peer given the
-    // whole window made the cli time out first, dropping the local and fast
-    // peers' hits for a fallback that rescanned this machine.
+    // every owner answers inside the caller's window: a peer given the whole window made the cli
+    // time out first and drop the fast peers' hits.
     let deadline_ms = crate::session::now_ms()
         .saturating_add(crate::commands::search::FLEET_SEARCH_BUDGET.as_millis() as u64);
     let projection = cloud_machine_projection(state, false)
@@ -937,8 +900,7 @@ fn merge_search_result(
     quarantined_sessions: &mut Vec<crate::commands::search::SearchQuarantine>,
     dropped_at_limit: &mut usize,
 ) {
-    // quarantined file paths ride along so the coverage report names them;
-    // bounded like the corpus issues (older peers send none at all).
+    // quarantined paths ride along so the coverage report names them.
     const QUARANTINE_MERGE_LIMIT: usize = 100;
     hits.extend(result.hits);
     *corpus_issue_count = corpus_issue_count.saturating_add(result.corpus_issue_count);
@@ -952,8 +914,6 @@ fn merge_search_result(
     quarantined_sessions.truncate(QUARANTINE_MERGE_LIMIT);
     *dropped_at_limit = dropped_at_limit.saturating_add(result.dropped_at_limit);
 }
-
-// --- /api/drift ------------------------------------------------------------
 
 #[derive(Deserialize)]
 pub(super) struct OwnerDriftQuery {
@@ -984,9 +944,7 @@ pub(super) async fn owner_drift_handler(
     .map_err(ApiError::from)
 }
 
-/// Wait for an authenticated reconnect after route selection failed, including
-/// when the previous socket has yet to report its disconnection. This runs
-/// before a spawn is submitted, so no uncertain launch is repeated.
+/// runs before a spawn is submitted, so no uncertain launch is repeated.
 #[derive(Deserialize)]
 pub(super) struct CoordinatorReconnectQuery {
     pub(super) since_ns: u64,
@@ -1128,11 +1086,9 @@ pub(super) async fn drift_handler(
                         error: "peer is offline".to_string(),
                     });
                 }
-                // the owner scans every worktree it holds (the project filter
-                // runs in the CLI). the drift budget in `data_request_timeout`
-                // sits under the CLI's 120s, so a slow owner comes back as an
-                // incomplete receipt, and the request's own timeout removes
-                // its pending entry.
+                // the owner scans every worktree it holds; the drift budget sits under the CLI's
+                // 120s, so a slow
+                // owner comes back as an incomplete receipt.
                 let payload = peer_data_request(
                     &peer,
                     &actor,
@@ -1215,10 +1171,8 @@ pub(super) async fn drift_handler(
     }))
 }
 
-/// The requester's own whole-machine drift scan, held to the same budget as a
-/// peer owner's: a slow local scan must not outlast the CLI's 120s window and
-/// lose every other machine's receipt. The blocking scan keeps running and
-/// fills the scan cache for the next request.
+/// held to the same budget as a peer owner's so a slow local scan cannot outlast the CLI's window.
+/// the blocking scan keeps running and fills the scan cache.
 async fn local_drift_scan(
     path_limit: usize,
     refresh: bool,
@@ -1386,10 +1340,6 @@ fn machine_selected(all_machines: bool, target: Option<&str>, id: &str, label: &
         })
 }
 
-// --- /api/summaries --------------------------------------------------------
-
-/// how long after a session's archive is written a sidecar may still land
-/// a summary; see the local scan in [`fleet_summaries_handler`].
 const SUMMARY_AFTER_EXIT_GRACE_MS: u64 = 30 * 60_000;
 
 #[derive(Debug, Deserialize)]
@@ -1403,8 +1353,8 @@ pub(super) async fn fleet_summaries_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     axum::Json(request): axum::Json<FleetSummariesRequest>,
 ) -> Result<axum::Json<crate::commands::summary::FleetSummaryResponse>, ApiError> {
-    // summaries are the coordination surface agents need from each other, so
-    // this is deliberately a weaker gate than raw transcript/terminal access.
+    // summaries are a coordination surface, so this gate is deliberately weaker than transcript
+    // access.
     require_actor(
         &actor,
         crate::authorization::Action::SessionSummaryRead,
@@ -1511,11 +1461,8 @@ pub(super) async fn fleet_summaries_handler(
             all_scopes: true,
             include_exited: true,
         };
-        // a cutoff reads only archives written inside the window instead of
-        // every archive on the machine (65k on the hub). an archive is
-        // written at exit and a sidecar can finish after that, so the
-        // window opens SUMMARY_AFTER_EXIT_GRACE_MS early; the exact summary
-        // cutoff below still decides.
+        // read only archives written inside the window: an archive is written at exit and a sidecar
+        // can finish after, so the window opens SUMMARY_AFTER_EXIT_GRACE_MS early.
         let records = match since_ms {
             Some(cutoff) => session::list_records_since(
                 filter,
@@ -1536,9 +1483,8 @@ pub(super) async fn fleet_summaries_handler(
             }
             candidates.push((record, summary));
         }
-        // Rank on the small summary preview first. Model enrichment reads an
-        // event log, so do it only for the bounded candidates that can survive
-        // this owner's contribution to the global result.
+        // rank on the small preview first; model enrichment reads an event log, so only for
+        // survivors.
         candidates.sort_by(|a, b| b.1.ts_ms.cmp(&a.1.ts_ms).then(a.0.id.cmp(&b.0.id)));
         candidates.truncate(limit);
         let mut items = Vec::with_capacity(candidates.len());
@@ -1612,10 +1558,8 @@ pub(super) async fn fleet_summaries_handler(
     }
     drop(peers);
 
-    // A joined participant can report its own hosted peers, but it cannot
-    // reverse-query its upstream coordinator through the one-way data lane.
-    // Say that explicitly so `--all-machines` can never present a local-only
-    // answer as a complete federation view.
+    // a joined participant cannot reverse-query its upstream coordinator through the one-way data
+    // lane; say so, so `--all-machines` never presents a local-only answer as complete.
     if let Some(network) = crate::federation::Network::load().map_err(ApiError::from)? {
         errors.push(crate::commands::summary::FleetSummaryError {
             machine_id: "upstream-coordinator".to_string(),
@@ -1643,8 +1587,7 @@ pub(super) async fn search_index_external_loop(index: crate::search_index::Searc
     const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const WORK_BUDGET: Duration = Duration::from_millis(250);
 
-    // Native Codex history can be many gigabytes. Let startup and interactive
-    // work settle first, then advance the derived index in short slices.
+    // native Codex history can be many gigabytes: let startup settle, then index in short slices.
     let mut interval = time::interval_at(time::Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {

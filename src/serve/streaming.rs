@@ -1,10 +1,5 @@
 use super::*;
 
-// --- WS streaming ----------------------------------------------------------
-
-/// Channel capacity per session fanout. New events arrive at chunk granularity
-/// (event-log lines + summary chunks + pty bursts). 256 is plenty of slack
-/// for slow clients before we start dropping.
 pub(super) const FANOUT_CAPACITY: usize = 256;
 pub(super) const TERMINAL_INPUT_STREAM_LIMIT: usize = 256;
 pub(super) const TERMINAL_INPUT_STREAM_TTL_MS: u64 = 30 * 60 * 1000;
@@ -14,77 +9,33 @@ pub(super) struct TerminalInputStreamState {
     pub(super) touched_at_ms: u64,
 }
 
-/// Terminal-lens state for one session, owned by its [`SessionFanout`].
-///
-/// the wrapper owns the live libghostty state and streams it directly to
-/// attached terminal clients. The daemon owns winsize negotiation here
-/// (`remote.md` section 4): a PTY has exactly one size, so the **last
-/// interacted** client drives it. A phone joining in the background no longer
-/// shrinks the desktop view; the PTY follows whichever client most recently
-/// focused or typed.
+/// terminal-lens state for one session. the wrapper owns the live libghostty state and streams it to attached clients; the daemon negotiates winsize here: a PTY has one size, so the last interacted (focused or typing) client drives it and a background phone never shrinks the desktop view.
 pub(super) struct TermState {
-    /// the Ghostty model used only to render archived terminal snapshots.
     pub(super) engine: StdMutex<Option<crate::terminal_engine::TerminalEngine>>,
-    /// Serializes wrapper state replacement with pty.log tail feeding at the
-    /// logical offset carried by the wrapper handshake.
     grid_sync: StdMutex<()>,
-    /// Registered client viewports, keyed by per-connection id. Viewport-only
-    /// clients can size the PTY without becoming human-attached.
     pub(super) viewports: StdMutex<HashMap<u64, (u16, u16)>>,
-    /// clients that explicitly attached the wrapper terminal stream.
-    /// safe-send uses this, not bare viewport registration, so
-    /// a passive mobile PiP cannot reroute chat messages into pending mail.
+    /// clients that explicitly attached the wrapper terminal stream. safe-send uses this, not bare viewport registration, so a passive mobile PiP cannot reroute chat messages into pending mail.
     pub(super) attached_clients: StdMutex<HashSet<u64>>,
-    /// clients using the daemon renderer for archived terminal products.
-    /// The engine is released when this set becomes empty.
     pub(super) renderer_clients: StdMutex<HashSet<u64>>,
-    /// human-origin terminal bytes that form a non-empty, unsubmitted input
-    /// buffer. Attachment alone is passive; safe-send holds only on this state.
+    /// human-origin terminal bytes forming a non-empty unsubmitted input buffer; attachment alone is passive and safe-send holds only on this state.
     pub(super) human_input: Arc<crate::control::HumanInputState>,
-    /// orders accepted terminal keystrokes with safe-send's final input check
-    /// and PTY injection. Without one lane, async control writes can reorder.
+    /// orders accepted keystrokes with safe-send's final input check and PTY injection; without one lane async control writes can reorder.
     pub(super) input_order: tokio::sync::Mutex<()>,
-    /// The conn id of the last-interacted (focused/typing) client — the one
-    /// whose viewport currently drives the PTY size. `None` until a client
-    /// is promoted (sole attach, focus, or keystroke).
     pub(super) active: StdMutex<Option<u64>>,
-    /// Last PTY size we asked `tm _session` to adopt (cols, rows).
-    /// `(0, 0)` means unknown: the last viewers detached without reverting,
-    /// or a local attach may have sized the PTY behind our back, so the next
-    /// attach or focus re-applies unconditionally. A redundant same-size
-    /// resize is free at the wrapper (no SIGWINCH), while a skipped resize
-    /// would leave the client on the wrong geometry.
+    /// last PTY size we asked `tm _session` to adopt. `(0, 0)` means unknown (viewers left, or a local attach sized the PTY), so the next attach or focus re-applies; a redundant same-size resize is free at the wrapper (no SIGWINCH) while a skipped one strands the client.
     pty_size: StdMutex<(u16, u16)>,
-    /// The session fanout's broadcast bus, so a size renegotiation reaches
-    /// *every* attached client (not just the one that triggered it) — they
-    /// all reflow together to the active client's geometry.
     pub(super) bus: broadcast::Sender<Arc<WsEvent>>,
-    /// pty.log byte offset the grid was synchronously primed up to at
-    /// fanout-spawn time. The pty tailer resumes from here so it neither
-    /// re-feeds nor skips bytes.
+    /// pty.log byte offset the grid was primed up to at fanout spawn; the tailer resumes here so it neither re-feeds nor skips bytes.
     pub(super) primed_offset: std::sync::atomic::AtomicU64,
-    /// The worker's `pty.log` path, captured at prime time, so a
-    /// `history`-flagged attach can replay a raw tail for scrollback.
     pub(super) pty_log_path: StdMutex<Option<PathBuf>>,
-    /// Live wrapper control socket. Present only for live-session fanouts.
     pub(super) wrapper_socket_path: StdMutex<Option<PathBuf>>,
-    /// Whether this wrapper supports the authoritative terminal handshake.
     pub(super) wrapper_authoritative: std::sync::atomic::AtomicBool,
-    /// Raw-history page size in bytes (`[terminal] history_page_kb`), read once
-    /// at fanout spawn. The size of each `history` attach / `term.history` page;
-    /// the client pages older ranges on demand by byte offset, so this bounds a
-    /// single frame, not total scrollback.
+    /// raw-history page size (`[terminal] history_page_kb`), read once at fanout spawn; bounds a single frame, not total scrollback.
     pub(super) history_page_bytes: std::sync::atomic::AtomicU64,
-    /// Repaint-dominant detector inputs: total bytes fed to the grid and total
-    /// newlines / absolute cursor moves among them. codex repaints in place via
-    /// absolute cursor addressing and can emit few durable newlines — its raw
-    /// log has no real line-scrollback, so deep paging would ship repaint noise
-    /// the client's emulator collapses anyway. claude/shell output is
-    /// newline-dense and pages into genuine scrollback.
+    /// repaint-dominant detector inputs: bytes fed and newlines / absolute cursor moves among them. codex repaints in place and emits few durable newlines, so deep paging would ship repaint noise; claude/shell output is newline-dense and pages into real scrollback.
     pub(super) bytes_fed: std::sync::atomic::AtomicU64,
     newlines_fed: std::sync::atomic::AtomicU64,
     cursor_positions_fed: std::sync::atomic::AtomicU64,
-    /// Passive counters for the current daemon terminal path.
     pub(super) metrics: TerminalMetrics,
 }
 
@@ -191,43 +142,23 @@ fn duration_nanos_u64(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
-/// Default raw `pty.log` page a `history` attach / `term.history` replays when
-/// the client doesn't request a specific size. Overridden per session from
-/// `[terminal] history_page_kb`. Bounded so one page never floods the client;
-/// older history is paged on demand by byte offset.
 const DEFAULT_TERM_HISTORY_BYTES: u64 = 128 * 1024;
 
-/// Below this newline density (1 newline per N bytes) over a meaningful sample,
-/// a session is repaint-dominant (full-screen TUI) and deep scrollback paging is
-/// pointless. codex ≈ 0 newlines/MB, claude ≈ 11k/MB — the threshold sits in a
-/// wide empty gap, so the classification is robust.
+/// below this newline density a session over a meaningful sample is repaint-dominant (full-screen TUI) and deep paging is pointless; codex ≈ 0 newlines/MB, claude ≈ 11k/MB, so the threshold sits in a wide empty gap.
 pub(super) const REPAINT_NEWLINE_STRIDE: u64 = 2048;
-/// Absolute cursor-positioning above this density (1 move per N bytes), paired
-/// with sparse-ish newlines, is also repaint-dominant. This catches real Codex
-/// tails that happen to contain enough newlines to evade the pure newline test
-/// while still being mostly `ESC[row;colH` frame repaint traffic.
+/// absolute cursor-positioning above this density, with sparse newlines, is also repaint-dominant: catches Codex tails with enough newlines to evade the pure newline test.
 const REPAINT_CURSOR_POSITION_STRIDE: u64 = 512;
 const REPAINT_CURSOR_NEWLINE_STRIDE: u64 = 64;
-/// Minimum bytes fed before the repaint detector will judge — don't classify a
-/// session that has barely produced output.
 const REPAINT_MIN_SAMPLE_BYTES: u64 = 256 * 1024;
 
-/// Geometry the daemon terminal model uses before any client attaches. Wide
-/// enough not to wrap a real TUI; the model is re-sized to the negotiated PTY
-/// size as soon as a client attaches.
+/// geometry before any client attaches: wide enough not to wrap a real TUI; resized to the negotiated PTY size on attach.
 pub(super) const TERM_GRID_COLS: u16 = 200;
 pub(super) const TERM_GRID_ROWS: u16 = 50;
-// terminal panes can report tiny dimensions transiently during layout; keep the
-// daemon engine useful and keep client geometry stable.
+// terminal panes can report tiny dimensions transiently during layout; keep the engine useful and client geometry stable.
 const TERM_GRID_MIN_COLS: u16 = 2;
 const TERM_GRID_MIN_ROWS: u16 = 2;
 pub(super) const TERM_GRID_SCROLLBACK: usize = 1000;
-/// Maximum raw `pty.log` bytes replayed to rebuild the daemon-side terminal
-/// grid after a daemon restart or while no terminal client was attached.
-///
-/// The full log can be hundreds of MB in Codex/build sessions because TUIs
-/// repaint in place. The grid only needs a recent suffix to paint the current
-/// screen; deep scrollback is paged separately through `term.history`.
+/// max raw `pty.log` bytes replayed to rebuild the grid after a restart or with no client attached: the full log can be hundreds of MB since TUIs repaint in place, and the grid only needs a recent suffix; deep scrollback pages through `term.history`.
 pub(super) const TERM_GRID_PRIME_MAX_BYTES: u64 = 1024 * 1024;
 pub(super) fn count_absolute_cursor_positions(bytes: &[u8]) -> u64 {
     let mut count = 0u64;
@@ -509,8 +440,6 @@ impl TermState {
         }
     }
 
-    /// Set the configured raw-history page size (`[terminal] history_page_kb`).
-    /// Called once at fanout spawn; a zero/absent config keeps the default.
     fn set_history_page_bytes(&self, bytes: u64) {
         if bytes > 0 {
             self.history_page_bytes
@@ -518,9 +447,6 @@ impl TermState {
         }
     }
 
-    /// Feed raw PTY bytes into the engine. Called by the pty tailer while at
-    /// least one terminal client is attached. Also feeds the repaint-dominant
-    /// detector (bytes + newline counts).
     pub(super) fn feed(&self, bytes: &[u8]) {
         let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
         let cursor_positions = count_absolute_cursor_positions(bytes);
@@ -604,11 +530,7 @@ impl TermState {
         self.has_attached_clients() && self.human_input.pending()
     }
 
-    /// True once enough bytes have been seen AND newline density is so low the
-    /// stream is a full-screen repaint (codex/pi/TUI) with no real line
-    /// scrollback — so deep history paging would ship repaint noise the client's
-    /// emulator collapses anyway. The pager uses this to cap such a session to
-    /// one page instead of letting it walk MBs of cursor-addressing noise.
+    /// true once enough bytes are seen and newline density is so low the stream is a full-screen repaint with no real scrollback, so the pager caps it to one page instead of walking MBs of cursor-addressing noise.
     pub(super) fn is_repaint_dominant(&self) -> bool {
         let bytes = self.bytes_fed.load(std::sync::atomic::Ordering::SeqCst);
         if bytes < REPAINT_MIN_SAMPLE_BYTES {
@@ -625,8 +547,7 @@ impl TermState {
         newline_sparse || cursor_repaint
     }
 
-    /// Initialize a live fanout from the owning wrapper. Pre-rollout wrappers
-    /// remain on the bounded tail prime until their sessions are relaunched.
+    /// pre-rollout wrappers remain on the bounded tail prime until relaunched.
     fn prime_live_from_record(&self, record: &SessionRecord) {
         *self
             .pty_log_path
@@ -641,8 +562,6 @@ impl TermState {
             .is_some_and(|version| version >= crate::session::WRAPPER_PROTOCOL_TERM_ATTACH);
         self.wrapper_authoritative
             .store(authoritative, std::sync::atomic::Ordering::SeqCst);
-        // idle live fanouts intentionally own no terminal engine. The wrapper
-        // provides terminal state on demand.
         self.primed_offset
             .store(self.head_offset(), std::sync::atomic::Ordering::SeqCst);
     }
@@ -654,9 +573,7 @@ impl TermState {
             .expect("wrapper_socket_path lock poisoned")
             .clone()
             .context("terminal wrapper socket is unavailable")?;
-        // A REST snapshot is exactly the current screen, so it never asks for
-        // the retained scrollback it would immediately drop. It reads one state
-        // frame and hangs up, so the live mode never comes into play.
+        // a REST snapshot is exactly the current screen: it never asks for retained scrollback it would drop, reads one state frame and hangs up.
         let mut stream =
             crate::control::open_term_attach(&socket, false, crate::control::TermLiveMode::Raw)?;
         let state = match crate::control::read_term_attach_frame(&mut stream)? {
@@ -698,7 +615,6 @@ impl TermState {
             }))
     }
 
-    /// Synchronously prime an archived or pre-rollout engine from pty.log.
     pub(super) fn prime_from(&self, pty_log_path: &FsPath) {
         *self
             .pty_log_path
@@ -756,8 +672,6 @@ impl TermState {
         self.metrics.record_grid_rebuild(started.elapsed());
     }
 
-    /// Current head of the append-only `pty.log` (its length in bytes).
-    /// Returns 0 if no path is registered or the file is unreadable.
     pub(super) fn head_offset(&self) -> u64 {
         let Some(path) = self
             .pty_log_path
@@ -772,24 +686,12 @@ impl TermState {
             .unwrap_or(0)
     }
 
-    /// Configured raw-history page size in bytes.
     pub(super) fn history_page_bytes(&self) -> u64 {
         self.history_page_bytes
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Read a bounded raw `pty.log` slice ending at `until_offset` (exclusive,
-    /// clamped to the log head), at most `max_bytes`. When the slice cuts into
-    /// the middle of the log it is trimmed forward to the next line boundary so
-    /// replay never begins mid-escape-sequence. Returns
-    /// `(start_offset, end_offset, bytes, at_log_start)` — the exact byte range
-    /// the bytes cover (after trimming) and whether `start_offset` reached the
-    /// retained boundary (no older history remains, possibly because rotation
-    /// explicitly truncated it). `None` if no path / read fails / empty.
-    ///
-    /// This is the one read path behind both the `history` attach (first page,
-    /// `until_offset = u64::MAX`) and `term.history` (older pages,
-    /// `until_offset = the client's current oldest offset`).
+    /// read a bounded raw `pty.log` slice ending at `until_offset` (exclusive, clamped to head), at most `max_bytes`. a slice cutting into the log is trimmed forward to the next line boundary so replay never starts mid-escape-sequence. returns `(start, end, bytes, at_log_start)` for the range covered after trimming; the one read path behind the `history` attach and `term.history`.
     pub(super) fn history_page(
         &self,
         until_offset: u64,
@@ -803,9 +705,7 @@ impl TermState {
         let (retained_start, len) = crate::transcript::logical_bounds(&path).ok()?;
         let end = until_offset.min(len);
         if end <= retained_start {
-            // A stale cursor must name the retained boundary explicitly. An
-            // empty page at the caller's old offset would look like complete
-            // history beginning at byte zero and silently hide rotation.
+            // a stale cursor must name the retained boundary explicitly: an empty page at the old offset would look like complete history from byte zero and hide rotation.
             return (retained_start > 0).then_some((
                 retained_start,
                 retained_start,
@@ -819,8 +719,6 @@ impl TermState {
         slice_history_page(range.bytes, range.start, range.end, retained_start)
     }
 
-    /// Build a self-contained reset+repaint of the current engine plus its
-    /// dimensions for static `term.snapshot` responses.
     pub(super) fn snapshot(&self) -> (u16, u16, Vec<u8>) {
         let started = Instant::now();
         let mut engine = term_engine_lock(&self.engine);
@@ -838,10 +736,7 @@ impl TermState {
         snapshot
     }
 
-    /// Select the first static `term.snapshot` payload for a non-live session.
-    /// Line-oriented sessions get raw history so emulator clients own real
-    /// scrollback; repaint-dominant TUIs get the clean current grid because
-    /// their raw log is cursor-addressed frame noise, not useful scrollback.
+    /// line-oriented sessions get raw history so emulator clients own real scrollback; repaint-dominant TUIs get the clean current grid, since their raw log is frame noise.
     pub(super) fn initial_snapshot_payload(
         &self,
         history: bool,
@@ -858,11 +753,7 @@ impl TermState {
         (head, head, grid_blob)
     }
 
-    /// Mark `conn_id` as the active (last-interacted) client — the one whose
-    /// viewport should drive the PTY size. Returns `true` if this changed the
-    /// active client, so the caller knows to renegotiate. A no-op (and `false`)
-    /// when `conn_id` is already active, so the hot path (typing into the
-    /// client you're already looking at) never renegotiates.
+    /// mark `conn_id` as the active (last-interacted) client; true only when it changed, so typing into the already-active client never renegotiates.
     pub(super) fn note_active(&self, conn_id: u64) -> bool {
         let mut active = self.active.lock().expect("active lock poisoned");
         if *active == Some(conn_id) {
@@ -872,29 +763,11 @@ impl TermState {
         true
     }
 
-    /// Mark the cached PTY size unknown so the next renegotiation
-    /// re-applies unconditionally. Used when a viewer arrives (a local attach
-    /// may have sized the PTY behind our back) and when the last viewer
-    /// leaves (the PTY keeps its size; nothing is sent to the wrapper).
     pub(super) fn invalidate_pty_size(&self) {
         *self.pty_size.lock().expect("pty_size lock poisoned") = (0, 0);
     }
 
-    /// Resolve the PTY size from the active client's viewport. Returns the new
-    /// `(cols, rows)` if it changed from the last negotiated size, else `None`.
-    ///
-    /// When no viewport remains, the PTY keeps its last size: reverting to
-    /// the launch size SIGWINCHed the child into a repaint nobody watches
-    /// and guaranteed the next attach resized again into a second repaint.
-    /// The cache is poisoned to `(0, 0)` instead, so the next attach or
-    /// focus re-applies (a redundant same-size resize is free at the
-    /// wrapper, while a skipped one would strand the client).
-    ///
-    /// The active client drives the size. If none is set — or it just detached
-    /// — and exactly one client remains, that sole viewer is promoted so it is
-    /// never stuck on a departed client's geometry. With several clients and no
-    /// active one we keep the current size (return `None`) and wait for an
-    /// interaction (focus/keystroke) rather than guess.
+    /// resolve the PTY size from the active client's viewport; returns the new size only if it changed. with no viewport left the PTY keeps its size (reverting SIGWINCHed the child into a repaint nobody watches) and the cache is poisoned to `(0, 0)`. if no client is active and exactly one remains it is promoted; with several and none active keep the current size and wait for an interaction.
     pub(super) fn recompute_size(&self) -> Option<(u16, u16)> {
         let viewports = self.viewports.lock().expect("viewports lock poisoned");
         let mut active = self.active.lock().expect("active lock poisoned");
@@ -914,8 +787,6 @@ impl TermState {
                 }
                 _ => None,
             };
-            // Several clients attached, none active yet: hold the current size
-            // until one focuses or types.
             let c = chosen?;
             let (cols, rows) = viewports[&c];
             let (rows, cols) = sane_term_grid_size(rows, cols);
@@ -924,9 +795,7 @@ impl TermState {
         drop(active);
         drop(viewports);
         let mut size = self.pty_size.lock().expect("pty_size lock poisoned");
-        // pty_size starts at the grid default; (0,0) is the "unknown" poison
-        // (see invalidate_pty_size), which no sanitized viewport can equal,
-        // so a poisoned cache always re-applies the remote size.
+        // `(0,0)` is the unknown poison (see invalidate_pty_size), which no sanitized viewport equals, so a poisoned cache always re-applies.
         let prev_remote = *size;
         if next == prev_remote {
             return None;
@@ -936,16 +805,11 @@ impl TermState {
     }
 }
 
-/// One per live session. Owns the file-tail tasks and broadcasts decoded
-/// events to subscribed WS clients.
 pub(super) struct SessionFanout {
-    /// current live record shared with the event tailer. artifact paths remain
-    /// available for the final Zero projection when the record is archived.
     pub(super) record: Arc<StdMutex<SessionRecord>>,
     pub(super) tx: broadcast::Sender<Arc<WsEvent>>,
     pub(super) event_cursor: Arc<StdMutex<EventFileCursor>>,
     pub(super) refresh_draft: Arc<tokio::sync::Notify>,
-    /// Terminal-lens grid + attach registry.
     pub(super) term: Arc<TermState>,
     pub(super) _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -967,13 +831,7 @@ pub(super) fn load_event_file_cursor(
     events_path: &std::path::Path,
 ) -> Result<Option<EventFileCursor>> {
     let path = event_file_cursor_path(events_path);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {}", path.display()))
-            .map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
+    crate::paths::read_json_opt(&path)
 }
 
 pub(super) fn persist_event_file_cursor(
@@ -1035,20 +893,14 @@ pub(super) fn resolve_event_file_cursor(
     Ok(cursor)
 }
 
-/// Server -> client event envelope. `seq` is monotonic per session,
-/// generated by the fanout. Survives WS reconnect via `cursor.json`.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum WsEvent {
-    /// Forwarded line from `<id>.events.jsonl`.
     Event {
         seq: u64,
         session_id: String,
         event: Json,
     },
-    /// Durable session state update. Derived from a `kind == "state"` row
-    /// and enriched with the same structured question/controls shape that
-    /// REST session views expose.
     #[serde(rename = "session.state")]
     SessionState {
         seq: u64,
@@ -1062,7 +914,6 @@ pub(super) enum WsEvent {
         pending_question: Option<PendingQuestion>,
         controls: SessionControls,
     },
-    /// a session's pinned human-facing identity changed.
     #[serde(rename = "session.identity")]
     SessionIdentity {
         seq: u64,
@@ -1073,10 +924,6 @@ pub(super) enum WsEvent {
         slug: String,
         slug_pinned: bool,
     },
-    /// Semantic activity — a tool call open/close (`remote.md` §5).
-    /// Derived from an `Event::Activity` row in `events.jsonl`; forwarded
-    /// as a typed frame so a client switches on `type` not on a nested
-    /// payload.
     #[serde(rename = "activity.tool_call")]
     ActivityToolCall {
         seq: u64,
@@ -1093,7 +940,6 @@ pub(super) enum WsEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Json>,
     },
-    /// Semantic activity — a block of assistant prose.
     #[serde(rename = "activity.assistant_message")]
     ActivityAssistantMessage {
         seq: u64,
@@ -1105,17 +951,12 @@ pub(super) enum WsEvent {
         source: String,
         confidence: Confidence,
         text: String,
-        /// Harness-reported model id that produced this message, when known.
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        /// True while the message is still being generated; false (or absent)
-        /// for the final, persisted entry. An empty streaming snapshot clears
-        /// the draft for its turn, or the current subscription if unscoped.
-        /// Streaming frames are transient and never enter events.jsonl.
+        /// true while the message is still being generated; an empty streaming snapshot clears the draft for its turn. streaming frames are transient and never enter events.jsonl.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_streaming: bool,
     },
-    /// Semantic activity — the harness is soliciting an answer.
     #[serde(rename = "activity.question")]
     ActivityQuestion {
         seq: u64,
@@ -1129,12 +970,7 @@ pub(super) enum WsEvent {
         prompt: String,
         options: Option<Vec<QuestionOption>>,
     },
-    /// Semantic activity — a user-authored message. Either intercepted
-    /// from the harness's own channel (`source` like `claude_hook`) or
-    /// injected by Team Machine (`source` = `team_machine_send` /
-    /// `team_machine_command` / `team_machine_answer`, see
-    /// `control::record_injection`). `source` lets a client tell the two
-    /// apart.
+    /// a user-authored message, either intercepted from the harness (`source` like `claude_hook`) or injected by Team Machine (`team_machine_send`/`_command`/`_answer`, see `control::record_injection`).
     #[serde(rename = "activity.user_message")]
     ActivityUserMessage {
         seq: u64,
@@ -1151,7 +987,6 @@ pub(super) enum WsEvent {
         native_session_id: Option<String>,
         message_id: Option<String>,
     },
-    /// Semantic activity — a file mutation with optional unified diff.
     #[serde(rename = "activity.file_change")]
     ActivityFileChange {
         seq: u64,
@@ -1170,7 +1005,6 @@ pub(super) enum WsEvent {
         tool_call_id: Option<String>,
         native_session_id: Option<String>,
     },
-    /// Semantic activity — a cumulative harness session diff.
     #[serde(rename = "activity.session_diff")]
     ActivitySessionDiff {
         seq: u64,
@@ -1184,9 +1018,6 @@ pub(super) enum WsEvent {
         native_session_id: String,
         files: Json,
     },
-    /// A conversation turn opens. W1a row-level event — every activity
-    /// emitted between this and the matching `turn.end` references its
-    /// `turn_id`.
     #[serde(rename = "turn.start")]
     TurnStart {
         seq: u64,
@@ -1199,7 +1030,6 @@ pub(super) enum WsEvent {
         trigger: String,
         source: String,
     },
-    /// A conversation turn closes.
     #[serde(rename = "turn.end")]
     TurnEnd {
         seq: u64,
@@ -1210,13 +1040,11 @@ pub(super) enum WsEvent {
         status: String,
         source: String,
     },
-    /// Forwarded row from `<id>.summaries.jsonl`.
     SummaryChunk {
         seq: u64,
         session_id: String,
         chunk: SummaryChunk,
     },
-    /// Local dev server appeared in the daemon's scan cache.
     #[serde(rename = "local_server.started")]
     LocalServerStarted {
         seq: u64,
@@ -1224,7 +1052,6 @@ pub(super) enum WsEvent {
         origin_machine_id: Option<String>,
         server: LocalServerRecord,
     },
-    /// Local dev server metadata changed without disappearing.
     #[serde(rename = "local_server.updated")]
     LocalServerUpdated {
         seq: u64,
@@ -1232,7 +1059,6 @@ pub(super) enum WsEvent {
         origin_machine_id: Option<String>,
         server: LocalServerRecord,
     },
-    /// Local dev server disappeared from the daemon's scan cache.
     #[serde(rename = "local_server.stopped")]
     LocalServerStopped {
         seq: u64,
@@ -1240,7 +1066,6 @@ pub(super) enum WsEvent {
         origin_machine_id: Option<String>,
         server_id: String,
     },
-    /// A session opted in to publish a browsable site (`src/sites.rs`).
     #[serde(rename = "site.exposed")]
     SiteExposed {
         seq: u64,
@@ -1248,7 +1073,6 @@ pub(super) enum WsEvent {
         origin_machine_id: Option<String>,
         site: SiteRecord,
     },
-    /// An exposed site's metadata changed without disappearing.
     #[serde(rename = "site.updated")]
     SiteUpdated {
         seq: u64,
@@ -1256,7 +1080,6 @@ pub(super) enum WsEvent {
         origin_machine_id: Option<String>,
         site: SiteRecord,
     },
-    /// An exposed site went away (unexposed, or its session ended).
     #[serde(rename = "site.unexposed")]
     SiteUnexposed {
         seq: u64,
@@ -1264,7 +1087,6 @@ pub(super) enum WsEvent {
         origin_machine_id: Option<String>,
         site_id: String,
     },
-    /// Raw PTY bytes (base64-encoded). Clients opt in via subscribe option.
     TranscriptChunk {
         seq: u64,
         session_id: String,
@@ -1276,12 +1098,7 @@ pub(super) enum WsEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         history_truncated: bool,
     },
-    /// Static terminal lens snapshot for non-live sessions.
-    ///
-    /// `start_offset` is the history cursor for
-    /// `term.history { until_offset: start_offset }`: raw pty.log bytes for
-    /// line-oriented sessions, or synthesized semantic-chat bytes for
-    /// repaint-dominant sessions. Plain grid repaints use `start_offset == head`.
+    /// static terminal lens snapshot for non-live sessions. `start_offset` is the history cursor for `term.history { until_offset }`: raw pty.log bytes for line-oriented sessions, synthesized chat bytes for repaint-dominant ones; plain grid repaints use `start_offset == head`.
     #[serde(rename = "term.snapshot")]
     TermSnapshot {
         seq: u64,
@@ -1294,7 +1111,6 @@ pub(super) enum WsEvent {
         #[serde(default)]
         end_offset: u64,
     },
-    /// Wrapper-authoritative O(screen) attach baseline.
     #[serde(rename = "term.state")]
     TermState {
         seq: u64,
@@ -1305,7 +1121,6 @@ pub(super) enum WsEvent {
         pty_offset: u64,
         screen_b64: String,
     },
-    /// The state baseline is installed; input and live output may now flow.
     #[serde(rename = "term.ready")]
     TermReady {
         seq: u64,
@@ -1313,14 +1128,12 @@ pub(super) enum WsEvent {
         #[serde(skip)]
         attach_token: Option<(u64, u64)>,
     },
-    /// Exact live bytes from the wrapper after the ready boundary.
     #[serde(rename = "term.output")]
     TermOutput {
         seq: u64,
         session_id: String,
         bytes_b64: String,
     },
-    /// One retained history chunk, newest chunk first.
     #[serde(rename = "term.scrollback")]
     TermScrollback {
         seq: u64,
@@ -1330,17 +1143,16 @@ pub(super) enum WsEvent {
         bytes_b64: String,
     },
     #[serde(rename = "term.scrollback.end")]
-    TermScrollbackEnd { seq: u64, session_id: String },
-    /// The wrapper stream ended or lost framing. Clients restart the cheap
-    /// state/ready handshake instead of attempting local recovery.
+    TermScrollbackEnd {
+        seq: u64,
+        session_id: String,
+    },
     #[serde(rename = "term.stream.end")]
     TermStreamEnd {
         seq: u64,
         session_id: String,
         message: String,
     },
-    /// A terminal input batch was written exactly once, or was an
-    /// already-applied retransmission on the same logical input stream.
     #[serde(rename = "term.input.ack")]
     TermInputAck {
         seq: u64,
@@ -1348,9 +1160,7 @@ pub(super) enum WsEvent {
         stream_id: String,
         input_seq: u64,
     },
-    /// The daemon no longer holds this logical input lane, usually because it
-    /// restarted or expired an idle lane. The client must mint a new stream id,
-    /// resequence its unacknowledged input from `next_input_seq`, and replay it.
+    /// the daemon no longer holds this input lane (restart or idle expiry): the client mints a new stream id, resequences unacknowledged input from `next_input_seq`, and replays it.
     #[serde(rename = "term.input.reset")]
     TermInputReset {
         seq: u64,
@@ -1358,12 +1168,7 @@ pub(super) enum WsEvent {
         stream_id: String,
         next_input_seq: u64,
     },
-    /// Terminal lens — an older history page, in reply to `term.history`.
-    /// Line-oriented sessions page raw `pty.log`; repaint-dominant sessions
-    /// page a plain semantic chat transcript built from events.jsonl. The
-    /// client prepends `bytes_b64` to its scrollback. `start_offset..end_offset`
-    /// is the covered range in that history source; `at_log_start` is true when
-    /// `start_offset` reached byte 0 (no older history remains — stop paging).
+    /// an older history page in reply to `term.history`: raw `pty.log` for line-oriented sessions, a plain chat transcript built from events.jsonl for repaint-dominant ones. `at_log_start` is true when `start_offset` reached byte 0.
     #[serde(rename = "term.history.chunk")]
     TermHistoryChunk {
         seq: u64,
@@ -1373,8 +1178,6 @@ pub(super) enum WsEvent {
         end_offset: u64,
         at_log_start: bool,
     },
-    /// Terminal lens — the PTY winsize changed (the active client's viewport
-    /// now drives it). Every attached client reflows together.
     #[serde(rename = "term.resize")]
     TermResize {
         seq: u64,
@@ -1382,10 +1185,7 @@ pub(super) enum WsEvent {
         cols: u16,
         rows: u16,
     },
-    /// Immediate acknowledgement for a successful client control op. Durable
-    /// provenance is still recorded as `send` / `command` / `answer` rows in
-    /// the session event log; this frame gives native clients the resolved
-    /// text synchronously, especially for answer option selectors.
+    /// immediate acknowledgement for a successful control op; durable provenance is still the `send`/`command`/`answer` rows, and this gives native clients the resolved text synchronously.
     #[serde(rename = "control.ack")]
     ControlAck {
         seq: u64,
@@ -1394,10 +1194,10 @@ pub(super) enum WsEvent {
         text: String,
         enter: bool,
     },
-    /// Heartbeat from the server (every ~10s) so disconnected clients are
-    /// detected promptly.
-    Ping { seq: u64, ts_ms: u64 },
-    /// Server-side notice (errors, lifecycle).
+    Ping {
+        seq: u64,
+        ts_ms: u64,
+    },
     Notice {
         seq: u64,
         level: String,
@@ -1405,85 +1205,43 @@ pub(super) enum WsEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
-    /// A mutation the client was already told had succeeded did not apply.
-    ///
-    /// The sync push transaction commits before the work is attempted — the
-    /// engine's `MutateFn` is synchronous and runs *inside* that transaction,
-    /// so it can only queue the work, never await it. That makes the success
-    /// the client sees mean "queued", not "done". This frame is the only thing
-    /// that ever contradicts it, so without it a rejected send is invisible:
-    /// the optimistic row sits queued forever and the user's text looks eaten.
+    /// a mutation the client was told succeeded did not apply: the sync push commits before the work is attempted, so success only means "queued". this frame is the only thing that contradicts it; without it a rejected send is invisible and the user's text looks eaten.
     #[serde(rename = "mutation.failed")]
     MutationFailed {
         seq: u64,
-        /// Absent for mutations that target no session (the task lane).
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
-        /// The id the client minted for its optimistic row, echoed so it can
-        /// mark that exact row failed instead of guessing which one died.
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
-        /// Mutator name, e.g. `message|send`.
         mutation: String,
         message: String,
     },
-    /// The authoritative outcome of one send, addressed to the optimistic row
-    /// the client drew for it.
-    ///
-    /// A client cannot learn this from its own write. The sync push commits
-    /// before the send is even attempted, so the success it sees means
-    /// "queued", never "delivered". Nor can it wait for the message to appear
-    /// in the durable chat: that row is the harness's own later re-observation
-    /// of the prompt, which lags tens of seconds behind delivery, is collapsed
-    /// by the write-time dedup window, is merged when a TUI coalesces two
-    /// prompts into one, and never appears at all for a prompt the harness
-    /// swallows (a slash command). Treating it as the acknowledgement is what
-    /// left delivered messages sitting pending for the life of a session.
-    ///
-    /// `Delivered` rides the wrapper's own injection row rather than being
-    /// emitted here, so it is stamped at the exact moment the bytes reached the
-    /// PTY, is durable, and covers a held message the idle mail nudge submits
-    /// minutes later. Every other status is emitted by the send decision, which
-    /// is the only place that knows a message was held back or refused.
+    /// the authoritative outcome of one send, addressed to the client's optimistic row. a client cannot learn this from its own write (success means "queued"), nor from the durable chat row, which is the harness's later re-observation: it lags, is deduped or merged, and never appears for a swallowed slash command. `Delivered` rides the wrapper's own injection row, stamped when bytes reached the PTY and covering a held message the idle nudge submits later; every other status is emitted by the send decision.
     #[serde(rename = "send.delivery")]
     SendDelivery {
         seq: u64,
         session_id: String,
         #[serde(skip_serializing)]
         origin_machine_id: Option<String>,
-        /// The id the client minted for its optimistic row. A send without one
-        /// draws no row to address and never produces this frame.
         client_message_id: String,
         delivery: crate::delivery::SendDelivery,
     },
-    /// User-requested attention signal. Subtle alerts stay in-app; strong alerts
-    /// may also be promoted to a platform notification by the client.
     Alert {
         seq: u64,
         title: String,
         message: String,
         tier: crate::commands::alert::AlertTier,
-        /// The session that raised the alert, so the app can deep-link the
-        /// notification tap into that session's chat.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
-        /// Human-friendly label for that session (title or slug), so the app
-        /// can show WHICH session sent the alert without a second lookup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_label: Option<String>,
-        /// Machine the alert was raised on, carried from the origin. A machine
-        /// service (a fleet-loop probe, a supervisor) has no session, so this is
-        /// often the only thing that names the sender.
+        /// machine the alert was raised on; a machine service has no session, so this is often the only thing naming the sender.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
-        /// The share or question this alert announces. The app presents that
-        /// item itself, so it draws no separate banner for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
     },
-    /// A pre-serialized frame forwarded verbatim — the federated terminal
-    /// lens ships fully-formed, already-redacted ws frames from the owning
-    /// peer (`FedClientMsg::TermStream`). Serializes as the inner value.
+    /// a pre-serialized frame forwarded verbatim: the federated terminal lens ships already-redacted ws frames from the owning peer.
     #[serde(untagged)]
     #[schema(value_type = Object)]
     Raw(Json),
@@ -1515,8 +1273,6 @@ impl WsEvent {
     pub(super) fn origin_machine_id(&self) -> Option<&str> {
         match self {
             WsEvent::Event { event, .. } => event.get("machine_id").and_then(Json::as_str),
-            // Federated frames arrive already stamped with the peer's id —
-            // preserve it so the writer doesn't restamp with the coordinator's.
             WsEvent::Raw(frame) => frame.get("machine_id").and_then(Json::as_str),
             WsEvent::SessionState {
                 origin_machine_id, ..
@@ -1587,14 +1343,7 @@ impl WsEvent {
     }
 }
 
-/// Board-relevant events every connected client should see live for the
-/// overview/projects board, even without a per-session subscription: rolling
-/// summaries (the card body) and session-state transitions (the card border /
-/// status dot). The board can't subscribe to every live session — a fresh
-/// subscribe replays history and would storm — so these two low-frequency event
-/// types are side-channelled to the global bus instead. High-frequency streaming
-/// tokens and full chat activity are deliberately NOT bridged; they stay
-/// per-subscription (the open chat) so a busy board can't flood every client.
+/// board-relevant events every client sees live without a per-session subscription: rolling summaries and session-state transitions. a fresh subscribe replays history and would storm, so only these two low-frequency types ride the global bus; streaming tokens and chat activity stay per-subscription.
 fn is_board_event(ev: &WsEvent) -> bool {
     matches!(
         ev,
@@ -1642,9 +1391,6 @@ fn is_terminal_lens_event(ev: &WsEvent) -> bool {
     )
 }
 
-/// Forward a session fanout's [`is_board_event`] frames onto the daemon-wide
-/// global bus (which every WS client already mirrors). Held in the fanout's task
-/// set alongside the file tailers and ends when the fanout's bus closes.
 fn spawn_board_bridge(
     mut rx: broadcast::Receiver<Arc<WsEvent>>,
     global_tx: broadcast::Sender<Arc<WsEvent>>,
@@ -1679,23 +1425,14 @@ impl SessionFanout {
         let event_cursor = Arc::new(StdMutex::new(initial_event_cursor));
         let shared_record = Arc::new(StdMutex::new(record.clone()));
         let term = Arc::new(TermState::new(tx.clone()));
-        // configured history page size (read once per session; a daemon restart
-        // picks up a changed value, which is how daemon config goes live anyway).
         if let Ok(engine) = crate::config_engine::runtime_global_engine() {
             term.set_history_page_bytes(engine.terminal.history_page_kb().saturating_mul(1024));
         }
-        // Prime the terminal engine from the owning wrapper before the tailer
-        // starts, so the first attach has a byte-exact authoritative baseline.
         term.prime_live_from_record(&record);
         let mut tasks = Vec::new();
 
-        // board bridge — mirror this session's summaries + state transitions onto
-        // the global bus so the overview/projects board is live without a
-        // per-session subscription. subscribes to the fanout's own bus, so it sees
-        // every tailer's frames.
         tasks.push(spawn_board_bridge(tx.subscribe(), global_tx.clone()));
 
-        // events.jsonl tailer
         tasks.push(spawn_line_tailer(
             record.events_path.clone(),
             record.id.clone(),
@@ -1715,7 +1452,6 @@ impl SessionFanout {
                 Arc::clone(&refresh_draft),
             ));
         }
-        // summaries.jsonl tailer (best-effort path)
         if let Ok(summaries_path) = chunks::chunks_path(&record.scope, &record.id) {
             tasks.push(spawn_line_tailer(
                 summaries_path,
@@ -1727,8 +1463,6 @@ impl SessionFanout {
                 None,
             ));
         }
-        // pty bytes feed transcript storage and explicit history pages. Live
-        // terminal frames come directly from the wrapper stream.
         tasks.push(spawn_pty_tailer(
             record.pty_log_path.clone(),
             record.id.clone(),
@@ -1736,7 +1470,6 @@ impl SessionFanout {
             seq_counter.clone(),
             Arc::clone(&term),
         ));
-        // heartbeat
         tasks.push(spawn_pinger(tx.clone(), seq_counter.clone()));
 
         SessionFanout {
@@ -1780,8 +1513,7 @@ pub(super) fn next_seq(counter: &Arc<std::sync::atomic::AtomicU64>) -> u64 {
 }
 
 pub(super) fn fanout_real_subscribers(tx: &broadcast::Sender<Arc<WsEvent>>) -> usize {
-    // The board bridge owns one permanent subscription to each session fanout.
-    // It is not a real per-session viewer, so do not let it keep idle tails hot.
+    // the board bridge holds one permanent subscription to each fanout and is not a real viewer, so it must not keep idle tails hot.
     tx.receiver_count().saturating_sub(1)
 }
 
@@ -1808,11 +1540,6 @@ fn file_len(path: &FsPath) -> Option<u64> {
     fs::metadata(path).ok().map(|meta| meta.len())
 }
 
-/// Convert one `events.jsonl` JSON row into a [`WsEvent`].
-///
-/// State/activity/turn rows are re-shaped into typed frames so clients
-/// switch on the frame `type` directly. Unrecognized rows are forwarded
-/// verbatim as a generic `Event` frame.
 pub(super) fn ws_event_for_row_with_context(
     seq: u64,
     session_id: &str,
@@ -1825,9 +1552,6 @@ pub(super) fn ws_event_for_row_with_context(
         .and_then(Json::as_str)
         .map(str::to_string);
     let activity_meta = ActivityFrameMeta::from_row(&row);
-    // W1a turn lifecycle events ride at the row level — re-shape them
-    // into typed `turn.start` / `turn.end` frames so a client can switch
-    // on the frame type without parsing the underlying JSON.
     match row.get("kind").and_then(Json::as_str) {
         Some("turn_start") => {
             return Some(WsEvent::TurnStart {
@@ -1860,10 +1584,7 @@ pub(super) fn ws_event_for_row_with_context(
                 question_tracker.as_deref_mut(),
             ));
         }
-        // The wrapper writes this row the instant a send's bytes reach the PTY,
-        // so a send that named a client row becomes that row's delivery
-        // acknowledgement. One that named none has no row to address and stays
-        // a generic event.
+        // the wrapper writes this row the instant a send's bytes reach the PTY, so a send naming a client row becomes that row's delivery acknowledgement; one naming none stays a generic event.
         Some("send") => {
             if let Some(client_message_id) = json_optional_string(&row, "message_id") {
                 return Some(WsEvent::SendDelivery {
@@ -1935,7 +1656,6 @@ pub(super) fn ws_event_for_row_with_context(
                     confidence: activity_meta.confidence,
                     text: json_str(&row, "text"),
                     model: row.get("model").and_then(Json::as_str).map(str::to_string),
-                    // events.jsonl only ever holds final, persisted messages.
                     is_streaming: false,
                 });
             }
@@ -2257,8 +1977,6 @@ pub(super) fn spawn_draft_tailer(
                     published_turn.clone_from(&draft.turn_id);
                     Some(draft)
                 }
-                // the producer retires the draft. raw event positions can
-                // advance independently while the rollout is projected.
                 Ok(None) if tail.current().is_none() => {
                     let turn_id = published_turn.take();
                     (turn_id.is_some() || refresh_requested).then(|| {
@@ -2303,32 +2021,21 @@ pub(super) fn spawn_line_tailer(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut state_question_tracker = StateQuestionTracker::default();
-        // event history is replayed explicitly for each subscriber. the live
-        // tail starts at the durable cursor so a daemon restart does not parse
-        // and broadcast every historical row again.
+        // event history is replayed explicitly per subscriber; the live tail starts at the durable cursor so a restart does not rebroadcast every historical row.
         let initial_cursor = event_context
             .as_ref()
             .map(|(_, cursor)| *cursor.lock().expect("event cursor lock poisoned"))
             .unwrap_or_default();
         let mut offset = initial_cursor.offset;
         let mut line = Vec::new();
-        // For `TailKind::Events`: the raw 1-based JSONL line seq, counting
-        // every newline-terminated line (incl. blanks) from the start of
-        // the file — the same cursor `read_all_indexed` / `/timeline` use.
-        // Stamping it on each frame gives one seq space end to end, so the
-        // append-only client store keys snapshot, replay, and live deltas
-        // by the same `evt-{seq}` id (`plans/chat-overhaul.md` §3.1).
+        // the raw 1-based JSONL line seq counts every newline-terminated line including blanks, the same cursor `read_all_indexed` and `/timeline` use, so snapshot, replay and live deltas share one `evt-{seq}` id space.
         let mut line_seq = initial_cursor.line_seq;
         loop {
             let Some(size) = file_len(&path) else {
-                if tx.receiver_count() == 0 && offset == 0 {
-                    // No subscribers yet AND no file — keep waiting.
-                }
                 time::sleep(line_tail_poll_interval(&tx, global_tx.as_ref())).await;
                 continue;
             };
             if size < offset {
-                // file truncated/recreated — restart the line seq too.
                 offset = 0;
                 line_seq = 0;
                 if let Some((_, cursor)) = &event_context {
@@ -2338,9 +2045,6 @@ pub(super) fn spawn_line_tailer(
             }
             if size > offset {
                 let _ = visit_log_lines(&path, &mut offset, size, &mut line, |line| {
-                    // Every newline-terminated line advances the raw
-                    // line seq, blanks included — so it stays aligned
-                    // with `read_all_indexed` / `last_seq`.
                     line_seq += 1;
                     if line.is_empty() {
                         return;
@@ -2400,15 +2104,11 @@ fn spawn_pty_tailer(
     seq: Arc<std::sync::atomic::AtomicU64>,
     term: Arc<TermState>,
 ) -> tokio::task::JoinHandle<()> {
-    // Start tailing from the grid's primed offset (see `SessionFanout::
-    // spawn`): the grid was synchronously fed the existing pty.log before
-    // this task spawned, so we must not re-feed those bytes.
+    // tail from the grid's primed offset: the grid was already fed the existing pty.log, so those bytes must not be fed again.
     let start_offset = term.primed_offset.load(std::sync::atomic::Ordering::SeqCst);
     tokio::spawn(async move {
         let mut offset: u64 = start_offset;
         let mut was_idle = false;
-        // appends, truncation and rotation all move the log's inode, length or
-        // mtime, so an unmoved log since the last handled read has no new bytes.
         let mut handled: Option<(u64, u64, Option<std::time::SystemTime>)> = None;
         loop {
             let daemon_rendering = term.has_daemon_engine();
@@ -2426,13 +2126,7 @@ fn spawn_pty_tailer(
                 time::sleep(pty_tail_poll_interval(&tx)).await;
                 continue;
             }
-            // One layout per iteration, not two. This loop runs every
-            // `PTY_TAIL_ACTIVE_POLL` (24 ms) for every watched session, and the
-            // size check plus the range read used to resolve the layout
-            // separately — two manifest reads, two stats, and two JSON parses
-            // each, in the hottest loop in the daemon. Resolving once bounds the
-            // iteration to a single resolution and makes the bytes and the
-            // bounds it is measured against come from one generation.
+            // one layout per iteration: this loop runs every 24 ms per watched session, and resolving the layout twice cost two manifest reads, stats and JSON parses in the hottest loop in the daemon; once also ties the bytes to the bounds they are measured against.
             let Ok(layout) = crate::transcript::layout(&path) else {
                 time::sleep(pty_tail_poll_interval(&tx)).await;
                 continue;
@@ -2469,7 +2163,6 @@ fn spawn_pty_tailer(
                     }
                 }
                 if has_subscribers {
-                    // transcript.chunk — the denoised firehose lens.
                     let _ = tx.send(Arc::new(WsEvent::TranscriptChunk {
                         seq: next_seq(&seq),
                         session_id: session_id.clone(),
@@ -2488,12 +2181,7 @@ fn spawn_pty_tailer(
             } else {
                 handled = None;
             }
-            // adaptive cadence: when a real client is watching this session
-            // (terminal lens / conversation), poll fast so keystroke echo feels
-            // immediate; when idle, fall back to a lazy poll (the grid is
-            // re-primed from the file on attach, so no snapshot latency is lost).
-            // gating on real subscribers keeps the hot engine loop off idle
-            // sessions — the board bridge alone must NOT count as a watcher.
+            // poll fast when a real client watches (keystroke echo feels immediate) and lazily when idle, since the grid is re-primed on attach; the board bridge alone must not count as a watcher.
             time::sleep(pty_tail_poll_interval(&tx)).await;
         }
     })
@@ -2552,9 +2240,6 @@ fn visit_log_lines(
 }
 
 pub(super) fn split_lines(text: &str) -> Vec<(usize, &str)> {
-    // Returns (byte-end-of-line, line-without-trailing-\n).
-    // Lines without a trailing newline are not yielded — caller keeps the
-    // remainder in `leftover`.
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0;
@@ -2654,10 +2339,6 @@ pub(super) fn base64_decode(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Subscribe a UI connection to a remote (peer-mirrored) session's
-/// [`RemoteFanout`]. Coordinator-only. Replays the coordinator's bounded
-/// in-memory history, then streams new frames. Returns `Some(())` if a remote
-/// fanout existed.
 pub(super) async fn subscribe_remote(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -2683,9 +2364,6 @@ pub(super) async fn subscribe_remote(
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    // re-authorized per event for the same reason the local
-                    // forwarder is: a client that subscribes and then goes
-                    // quiet is never re-checked by the connection's main loop.
                     if !forwarder_still_authorized(
                         &forwarder_state,
                         &mut forwarder_actor,
@@ -2710,9 +2388,7 @@ pub(super) async fn subscribe_remote(
             }
         }
     });
-    // Remote sessions have no terminal lens (no local PTY) — install a
-    // dummy TermState so the Subscription type is satisfied; it is never
-    // exercised because remote sessions reject `term.attach` upstream.
+    // remote sessions have no terminal lens; a dummy TermState satisfies the Subscription type and is never used because `term.attach` is rejected upstream.
     let (dummy_bus, _) = broadcast::channel(1);
     subs.insert(
         session.to_string(),
@@ -2731,9 +2407,6 @@ pub(super) async fn subscribe_remote(
     Some(())
 }
 
-/// Load the selected remote conversation through the enrolled sidecar. The
-/// owner supplies the bounded history and live frames; Zero remains the GUI's
-/// durable read model, just as it is for a local session.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn subscribe_cloud_conversation(
     state: &AppState,
@@ -2899,8 +2572,6 @@ async fn stream_remote_conversation(
                     if !forwarder_still_authorized(state, actor, session, out).await {
                         return Ok(());
                     }
-                    // one bounded reopen repairs a transient owner/carrier close. the
-                    // delta catches the gap before resubscribing from the durable cursor.
                     cursor = mirror_remote_conversation(state, actor, session, cursor).await?;
                     reopened = true;
                     break;
@@ -2918,7 +2589,6 @@ async fn stream_remote_conversation(
                 return Ok(());
             }
             let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
-            // keep this classification aligned with sessionSocketProtocol.ts.
             if (kind.starts_with("activity.")
                 && frame.get("is_streaming").and_then(Json::as_bool) != Some(true))
                 || kind.starts_with("turn.")

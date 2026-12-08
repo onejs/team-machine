@@ -1,17 +1,9 @@
-//! One live holder per standing agent identity, enforced at the single spawn
-//! seam every launch path passes through (the reconciler's managed executor,
-//! `tm profile start`, `tm session resume`, startup recovery, respawn successors and a
-//! plain `tm run --agent`).
-//!
-//! A standing agent's holder is the root session `tm send <agent>` reaches. A
-//! helper is a subordinate launched beside a live holder (`tm run --agent
-//! disk --parent-id <lead>`); it shares the binding but never owns the
-//! identity. A record carries its role from the launch that created it, so a
-//! resume cannot reclaim a holder role that a replacement took in the meantime:
-//! a cascade stop followed by a managed relaunch and then a native resume of the
-//! stopped run used to leave two holders. A launch reserves the identity under
-//! a per-identity file lock, rechecks the live holders under it, and keeps the
-//! lock until the new session has announced its id.
+//! One live holder per standing agent identity, enforced at the single spawn seam every launch path
+//! passes through. A standing agent's holder is the root session `tm send <agent>` reaches; a helper
+//! launched beside a live holder (`tm run --agent disk --parent-id <lead>`) shares the binding but never
+//! owns the identity. A record carries its role from the launch that created it, so a resume cannot
+//! reclaim a role a replacement took. A launch reserves the identity under a per-identity file lock,
+//! rechecks live holders, and keeps the lock until the new session has announced its id.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,7 +12,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::commands::spawn::SpawnRequest;
 use crate::config_engine::{AgentActivation, EffectiveConfigSnapshot, Placement};
-use crate::home_layout::{AGENT_HOLDERS, LivePaths};
+use crate::home_layout::AGENT_HOLDERS;
 use crate::session_id::FileLock;
 
 /// Set by respawn on a fresh replacement: the session it continues. That
@@ -28,8 +20,6 @@ use crate::session_id::FileLock;
 /// counts as the holder nor blocks the launch, and the replacement keeps its role.
 pub(crate) const SUCCEEDS_ENV: &str = "TM_AGENT_HOLDER_SUCCEEDS";
 
-/// A launch can queue behind another launch of the same identity for as long
-/// as that one takes to become ready.
 const LOCK_WAIT: Duration = Duration::from_secs(180);
 
 /// The identity already has a live holder. The managed executor treats this as
@@ -55,16 +45,13 @@ impl std::error::Error for HolderExists {}
 pub(crate) struct Reservation {
     helper: bool,
     _lock: FileLock,
-    layout: LivePaths,
 }
 
 impl Reservation {
-    /// Record the launched session's role. Only helpers need a marker: a record
-    /// without one is a holder, which is also what every session launched before
-    /// markers existed was.
+    /// record the launched session's role. only helpers carry a marker; a record without one is a holder.
     pub(crate) fn mark(&self, session_id: &str) -> Result<()> {
         if self.helper {
-            let path = helper_marker(&self.layout, session_id)?;
+            let path = helper_marker(session_id)?;
             std::fs::write(&path, b"")
                 .with_context(|| format!("write helper marker {}", path.display()))?;
         }
@@ -72,17 +59,15 @@ impl Reservation {
     }
 }
 
-fn helper_marker(layout: &LivePaths, session_id: &str) -> Result<PathBuf> {
-    let directory = layout.path(AGENT_HOLDERS)?.join("helpers");
+fn helper_marker(session_id: &str) -> Result<PathBuf> {
+    let directory = AGENT_HOLDERS.prepare()?.join("helpers");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("create {}", directory.display()))?;
     Ok(directory.join(session_id))
 }
 
 pub(crate) fn is_helper(session_id: &str) -> bool {
-    LivePaths::acquire()
-        .and_then(|layout| Ok(helper_marker(&layout, session_id)?.exists()))
-        .unwrap_or(false)
+    helper_marker(session_id).is_ok_and(|marker| marker.exists())
 }
 
 pub(crate) fn live_holder_sessions(
@@ -94,8 +79,7 @@ pub(crate) fn live_holder_sessions(
         .collect())
 }
 
-/// Reserve the holder identity for `request`, or `None` when its agent is not a
-/// standing one. Manual agents run any number of instances.
+/// reserve the holder identity for `request`, or `None` for a manual agent (any number of instances).
 pub(crate) fn reserve(
     request: &SpawnRequest,
     snapshot: &EffectiveConfigSnapshot,
@@ -127,8 +111,7 @@ pub(crate) fn reserve(
         .adopt_session_id
         .as_deref()
         .or_else(|| request.env.get(SUCCEEDS_ENV).map(String::as_str));
-    let layout = LivePaths::acquire()?;
-    let lock_path = layout.path(AGENT_HOLDERS)?.join(format!(
+    let lock_path = AGENT_HOLDERS.prepare()?.join(format!(
         "{}.lock",
         crate::federation::sha256_hex(identity.as_bytes())
     ));
@@ -187,7 +170,6 @@ pub(crate) fn reserve(
     Ok(Some(Reservation {
         helper,
         _lock: lock,
-        layout,
     }))
 }
 

@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react'
-import { style, systemColor } from 'one'
+import { style } from 'one'
 import * as UI from 'one/ui'
 import { IS_MACOS } from '~/features/tm/platform'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 import { SIDEBAR_SELECTED_BACKGROUND } from './workspace/appearance'
+import { ink } from '~/interface/ink'
 
 // Shared geometry for every desktop sidebar mode so rows, headers, controls,
 // and dividers line up to the exact same left and right edges as Chats.
@@ -29,8 +30,8 @@ const rowBase = style(row, {
   userSelect: 'none',
   backgroundColor: {
     default: 'transparent',
-    hover: IS_MACOS ? '-apple-system-quaternary-fill' : 'var(--color3)',
-    active: IS_MACOS ? '-apple-system-tertiary-fill' : 'var(--color4)',
+    hover: ink.hover,
+    active: ink.pressed,
   },
 })
 
@@ -47,18 +48,18 @@ const rowLabel = style(textSize[3], singleLine, {
   fontSize: 13,
   lineHeight: '17px',
   fontWeight: '400',
-  color: IS_MACOS ? '-apple-system-label' : 'var(--color12)',
+  color: ink.label,
 })
 const selectedRowLabel = style(rowLabel, {
-  color: IS_MACOS ? '-apple-system-label' : 'var(--color12)',
+  color: ink.label,
 })
 const rowSubtitle = style(textSize[1], singleLine, {
   fontSize: 11,
   lineHeight: '14px',
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color10)',
+  color: ink.secondary,
 })
 const selectedRowSubtitle = style(rowSubtitle, {
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color11)',
+  color: ink.secondary,
 })
 const rowTrailing = style(row, {
   alignItems: 'center',
@@ -69,10 +70,10 @@ const countText = style(textSize[1], singleLine, {
   fontSize: 11,
   lineHeight: '14px',
   fontVariantNumeric: 'tabular-nums',
-  color: IS_MACOS ? '-apple-system-tertiary-label' : 'var(--color9)',
+  color: ink.tertiary,
 })
 const selectedCountText = style(countText, {
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color11)',
+  color: ink.secondary,
 })
 
 const sectionHeader = style(row, {
@@ -88,16 +89,11 @@ const sectionTitle = style(textSize[1], singleLine, {
   fontSize: 11,
   lineHeight: '15px',
   fontWeight: '600',
-  color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)',
+  color: ink.secondary,
 })
 
 const divider = style(column, {
-  height: 1,
-  marginLeft: SIDEBAR_TEXT_INSET,
-  marginRight: SIDEBAR_TEXT_INSET,
-  marginTop: 6,
-  marginBottom: 4,
-  backgroundColor: IS_MACOS ? systemColor.separator : 'var(--color4)',
+  height: 8,
   flexShrink: 0,
 })
 
@@ -114,7 +110,7 @@ const emptyText = style(textSize[2], {
   paddingRight: SIDEBAR_TEXT_INSET,
   paddingTop: 12,
   paddingBottom: 12,
-  color: IS_MACOS ? '-apple-system-secondary-label' : 'var(--color10)',
+  color: ink.secondary,
 })
 
 export const SIDEBAR_ICON_COLOR = IS_MACOS ? '-apple-system-secondary-label' : 'color10'

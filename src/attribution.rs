@@ -1,10 +1,4 @@
-//! M2 attribution: `tm git why <commit>` and `explain <path:line>`.
-//!
-//! Computed on-demand from hard evidence, no LLM (design rule #2): a
-//! commit's diff + trailers + timing (via [`crate::git`]) scored against
-//! the file changes, prompts, and time window of the Team Machine sessions in
-//! that repo's scope. The output is honest — when evidence is thin it says
-//! so and shows what *was* found, never a fabricated link.
+//! `tm git why <commit>` and `explain <path:line>`: computed on demand from hard evidence, no LLM. a commit's diff, trailers and timing are scored against the file changes, prompts and time window of the sessions in that repo's scope. thin evidence says so and shows what was found, never a fabricated link.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,86 +13,56 @@ use crate::events::{Event, read_all};
 use crate::git::{self, CommitInfo};
 use crate::session::{self, ScopeFilter, SessionRecord};
 
-/// The Team Machine trailer a new commit carries to name its session exactly.
 const SESSION_TRAILER: &str = "Team-Machine-Session";
 const LEGACY_SESSION_TRAILER: &str = "Agentbus-Session";
 const WORKFLOW_RUN_TRAILER: &str = "Team-Machine-Workflow-Run";
 const COMMIT_TIME_GRACE_MS: u64 = 5 * 60 * 1000;
 
-/// One session scored against a commit, with the evidence behind the score.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionLink {
     pub session_id: String,
-    /// 0.0–1.0. 1.0 only from an exact trailer match.
     pub confidence: f64,
     pub reasons: Vec<String>,
-    /// True for an exact trailer match or a session that touched at least
-    /// [`STRONG_OVERLAP_FRACTION`] of the commit's files. A weaker file overlap
-    /// (a mass rename touching thousands of files overlaps many unrelated
-    /// sessions by one file each) is a candidate, not a cause.
+    /// true for an exact trailer match or a session that touched at least [`STRONG_OVERLAP_FRACTION`] of the commit's files. a weaker overlap (a mass rename overlaps many unrelated sessions by one file each) is a candidate, not a cause.
     #[serde(default = "default_strong")]
     pub strong: bool,
-    /// User prompts captured in the session — the "why". Carried only for a
-    /// strong link; a weak link reports `prompt_count` and leaves the text to
-    /// `tm show prompts <session>`.
+    /// carried only for a strong link; a weak link reports `prompt_count` and leaves the text to `tm show prompts <session>`.
     pub prompts: Vec<String>,
-    /// Substantive prompts the session holds, whether or not `prompts` carries them.
     #[serde(default)]
     pub prompt_count: usize,
 }
 
-/// A session must touch at least this share of a commit's files to be a
-/// strong heuristic link.
 const STRONG_OVERLAP_FRACTION: f64 = 0.5;
 
-/// Links written before the tier existed carried their prompts, so they read as strong.
 fn default_strong() -> bool {
     true
 }
 
-/// What a landing rewrite did to the attributed commit: the stable authored
-/// id and the newest landed copy, in whichever direction the lookup ran.
-/// Informational only; session links still derive from the commit's own
-/// trailers and notes (plus the mapped counterpart's note), never from the
-/// mapping alone.
+/// what a landing rewrite did to the attributed commit. informational only: session links derive from the commit's own trailers and notes (plus the mapped counterpart's note), never from the mapping alone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommittedIdentity {
-    /// the commit the caller asked about.
     pub requested: String,
-    /// authored commits the answer resolves to or through.
     pub originals: Vec<String>,
-    /// newest landed copy.
     pub landed: String,
-    /// how the newest landing carries the authored work.
     pub kind: String,
-    /// owning lander ticket, when the chain names one.
     pub ticket: String,
-    /// intermediate rewrites between the original and the newest landing.
     pub aliases: Vec<String>,
-    /// the identity publication that recorded the mapping.
     pub record: String,
 }
 
-/// The result of attributing a commit to sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhyResult {
     pub sha: String,
     pub subject: String,
     pub repo_root: String,
-    /// Ranked desc; only sessions with non-zero evidence are included.
     pub links: Vec<SessionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowCommitProvenance>,
-    /// Set when the commit is an authored original with a landed rewrite, or
-    /// a landed rewrite (or alias) of a mapped original. Absent when no
-    /// authoritative identity maps the commit. Boxed so the sidecar does not
-    /// grow every `WhyResult` (and the `Explained` enum holding it) by a
-    /// commit's worth of strings.
+    /// set when the commit is an authored original with a landed rewrite, or a landed rewrite of a mapped original. boxed so the sidecar does not grow every `WhyResult`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Box<CommittedIdentity>>,
 }
 
-/// Workflow execution that prepared a commit owned by its source session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowCommitProvenance {
     pub run_id: String,
@@ -108,7 +72,6 @@ pub struct WorkflowCommitProvenance {
 }
 
 impl WhyResult {
-    /// True when no session links with usable confidence and strong evidence.
     pub fn is_unknown(&self) -> bool {
         !self
             .links
@@ -117,8 +80,6 @@ impl WhyResult {
     }
 }
 
-/// Attribute `rev` (a commit-ish) in `repo_root` to the sessions that
-/// produced it.
 pub fn why(repo_root: &Path, rev: &str) -> Result<WhyResult> {
     if !git::commit_exists(repo_root, rev) {
         anyhow::bail!(
@@ -128,15 +89,9 @@ pub fn why(repo_root: &Path, rev: &str) -> Result<WhyResult> {
     }
     let mut commit =
         git::commit_info(repo_root, rev).with_context(|| format!("reading commit {rev}"))?;
-    // follow the authoritative identity in either direction, so an authored
-    // original and its landed rewrite explain each other. the mapping only
-    // selects the counterpart note; session links still come from trailers
-    // and notes, never from the mapping alone, and a forged message trailer
-    // cannot redirect this lookup.
+    // follow the authoritative identity in either direction so an authored original and its landed rewrite explain each other. the mapping only selects the counterpart note; session links still come from trailers and notes, and a forged message trailer cannot redirect this lookup.
     let identity = committed_identity(repo_root, &commit.sha);
     if let Some(resolved) = &identity {
-        // an original reads its newest landing's note; a landed rewrite or
-        // alias reads its authored original's note. same commit: no counterpart.
         let counterpart = if resolved.originals.len() == 1 && resolved.originals[0] == commit.sha {
             Some(resolved.landed.clone())
         } else {
@@ -180,9 +135,6 @@ pub fn why(repo_root: &Path, rev: &str) -> Result<WhyResult> {
     })
 }
 
-/// The authoritative identity for `sha` in `repo_root`, original direction
-/// first (the commit is authored and rewritten), then landed direction (the
-/// commit carries authored work). `None` keeps the plain answer.
 fn committed_identity(repo_root: &Path, sha: &str) -> Option<Box<CommittedIdentity>> {
     if let Some(resolved) = crate::source_identity::resolve_original(repo_root, sha) {
         return Some(Box::new(CommittedIdentity {
@@ -211,39 +163,28 @@ fn committed_identity(repo_root: &Path, sha: &str) -> Option<Box<CommittedIdenti
     }))
 }
 
-/// Outcome of `explain <path>:<line>` — attributing a single source line.
-/// Working-tree aware: a plain `git blame` maps the line number to the file
-/// *as it stands in the working tree*, so an uncommitted line has no commit
-/// to attribute, and a committed line in an otherwise-dirty file may not be
-/// the line the caller currently sees. We surface both rather than silently
-/// blaming a pre-edit commit.
+/// outcome of `explain <path>:<line>`. working-tree aware: a plain `git blame` maps the line to the file as it stands in the working tree, so an uncommitted line has no commit and a committed line in a dirty file may not be the line the caller sees. both are surfaced rather than blaming a pre-edit commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Explained {
-    /// The line traces to a committed sha, with its attribution. `dirty_file`
-    /// warns that the file has *other* uncommitted edits, so the blamed line
-    /// may not match the current line at that number.
+    /// `dirty_file` warns that the file has other uncommitted edits, so the blamed line may not match the current line number.
     Committed {
         sha: String,
         dirty_file: bool,
         why: WhyResult,
     },
-    /// The line itself is changed in the working tree (not yet committed), so
-    /// there is no commit to attribute.
-    Uncommitted { path: String, line: usize },
+    Uncommitted {
+        path: String,
+        line: usize,
+    },
 }
 
-/// Attribute a single source line: blame it to the commit that introduced
-/// it, then attribute that commit — unless the line is uncommitted, in which
-/// case there is nothing to blame yet.
 pub fn explain(path: &Path, line: usize) -> Result<Explained> {
     let abs =
         std::fs::canonicalize(path).with_context(|| format!("no such file: {}", path.display()))?;
-    // `git -C` needs a directory; resolve the repo from the file's parent.
     let dir = abs.parent().unwrap_or(&abs);
     let repo_root = git::toplevel(dir)
         .with_context(|| format!("{} is not inside a git repository", abs.display()))?;
-    // blame wants a repo-relative path.
     let rel = abs
         .strip_prefix(&repo_root)
         .unwrap_or(&abs)
@@ -263,14 +204,11 @@ pub fn explain(path: &Path, line: usize) -> Result<Explained> {
     }
 }
 
-/// Up to `limit` commits attributed to a session, newest first.
 pub fn commits_for_session(session_id: &str, limit: usize) -> Result<Vec<CommitLink>> {
     let record = session::load_record(session_id)?;
     commits_for_record(&record, limit)
 }
 
-/// Find attributed commits in local repositories for an already-resolved
-/// session, including archived records owned by other machines.
 pub fn commits_for_record(record: &SessionRecord, limit: usize) -> Result<Vec<CommitLink>> {
     Ok(attributed_commits(std::iter::once(record), limit)?
         .into_iter()
@@ -286,7 +224,6 @@ pub fn commits_for_record(record: &SessionRecord, limit: usize) -> Result<Vec<Co
         .collect())
 }
 
-/// A commit scored against one session (the `commits` inverse view).
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct CommitLink {
     pub sha: String,
@@ -295,9 +232,7 @@ pub struct CommitLink {
     pub reasons: Vec<String>,
 }
 
-/// One session's live uncommitted files inside a parent/child agent tree: the
-/// checkout it works in, minus files already claimed by an ancestor sharing
-/// that checkout, so the tree sums without double-counting.
+/// one session's live uncommitted files in an agent tree: its checkout minus files already claimed by an ancestor sharing it, so the tree sums without double-counting.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SessionGitChanges {
     pub session_id: String,
@@ -307,7 +242,6 @@ pub struct SessionGitChanges {
     pub files: Vec<crate::turns::ChangeSetFile>,
 }
 
-/// One session linked to a commit in a parent/child agent tree.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SessionGitCommitLink {
     pub session_id: String,
@@ -315,7 +249,6 @@ pub struct SessionGitCommitLink {
     pub reasons: Vec<String>,
 }
 
-/// A recent commit attributed to at least one session in an agent tree.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SessionGitCommit {
     pub sha: String,
@@ -339,8 +272,6 @@ fn attributed_commits<'a>(
         detached_heads: BTreeSet<String>,
     }
 
-    // a session can commit in another configured repository, or its own
-    // worktree can be gone by the time someone opens the chat.
     let machine = crate::machine::this_machine_id();
     let mut repos: BTreeMap<PathBuf, Repo> =
         crate::projects::configured_projects(machine.as_deref())
@@ -411,11 +342,7 @@ fn attributed_commits<'a>(
     Ok(commits)
 }
 
-/// Live uncommitted changes plus attributed commits for one session and every
-/// worker it spawned. `file_count` is the number of files uncommitted right
-/// now across the distinct checkouts the tree works in — never committed
-/// files, never files outside a repo. The endpoint builds this once so the
-/// mobile client does not fan out one expensive Git-history scan per child.
+/// `file_count` is files uncommitted right now across the distinct checkouts the tree works in, never committed files or files outside a repo. built once per request so the mobile client does not fan out a Git-history scan per child.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SessionGitActivity {
     pub root_session_id: String,
@@ -424,9 +351,6 @@ pub struct SessionGitActivity {
     pub commits: Vec<SessionGitCommit>,
 }
 
-/// Build Git activity from descendant ids already resolved by the daemon's
-/// session projection. This keeps the request path proportional to the agent
-/// tree instead of the machine's complete archived session history.
 pub fn git_activity_for_descendants(
     session_id: &str,
     limit: usize,
@@ -448,16 +372,7 @@ fn git_activity_for_records(
     ordered: Vec<(SessionRecord, usize)>,
 ) -> Result<SessionGitActivity> {
     let mut sessions = Vec::with_capacity(ordered.len());
-    // Live view: one `git status` per distinct checkout in the tree (the
-    // status list itself is shared across requests by checkout path), and each
-    // (checkout, path) pair is claimed exactly once so the rows sum to the
-    // union instead of repeating a shared checkout's dirt under every
-    // contributor. A checkout this tree OWNS (its own worktree) counts every
-    // uncommitted file; a SHARED checkout (the primary checkout, or one another
-    // live tree also works in) counts only files this tree touched, so a
-    // co-tenant's work is never reported as this session's. A session outside
-    // any repo contributes nothing — scratch files outside a checkout never
-    // count.
+    // one `git status` per distinct checkout (shared across requests by path), each (checkout, path) claimed once so rows sum to the union. a checkout this tree owns counts every uncommitted file; a shared one counts only files this tree touched, so a co-tenant's work is never reported as this session's.
     let tree_ids: BTreeSet<String> = ordered
         .iter()
         .map(|(record, _)| record.id.clone())
@@ -598,19 +513,12 @@ fn cached_changed_paths(events_path: &Path, repo_root: &Path) -> BTreeSet<String
     changed_paths
 }
 
-/// A checkout is shared when it is the repository's primary checkout, or
-/// another live session tree also works in it. Shared checkouts count only the
-/// uncommitted files this tree touched, so a co-tenant's dirt is never
-/// reported as this session's changes. A checkout the tree runs in alone (its
-/// own worktree) is owned and counts every uncommitted file.
+/// a checkout is shared when it is the primary checkout or another live session tree also works in it; shared checkouts count only files this tree touched.
 fn checkout_is_shared(repo_root: &Path, tree_ids: &BTreeSet<String>) -> bool {
     if checkout_is_primary(repo_root) {
         return true;
     }
-    // `list_stored_live_records` reads stored records without probing sockets
-    // or archiving anything: a git-activity read must not run session
-    // lifecycle. Liveness is then a read-only socket probe, scoped to the
-    // checkout so an unrelated stale socket cannot stall this read.
+    // `list_stored_live_records` reads without probing sockets or archiving: a git-activity read must not run session lifecycle. liveness is a read-only socket probe scoped to the checkout, so an unrelated stale socket cannot stall it.
     let Ok(records) = session::list_stored_live_records(ScopeFilter {
         scope: Some(&crate::scope::resolve(repo_root)),
         all_scopes: false,
@@ -642,8 +550,6 @@ fn checkout_is_shared(repo_root: &Path, tree_ids: &BTreeSet<String>) -> bool {
     })
 }
 
-/// Whether `repo_root` is the repository's primary (non-linked) checkout — the
-/// one independent lanes conventionally share.
 fn checkout_is_primary(repo_root: &Path) -> bool {
     git::primary_worktree(repo_root).is_some_and(|primary| same_path(&primary, repo_root))
 }
@@ -658,7 +564,6 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Local sessions whose scope and cwd place them in `repo_root`.
 fn candidate_sessions(repo_root: &Path) -> Result<Vec<SessionRecord>> {
     let scope = crate::scope::resolve(repo_root);
     let records = session::list_records(ScopeFilter {
@@ -668,14 +573,10 @@ fn candidate_sessions(repo_root: &Path) -> Result<Vec<SessionRecord>> {
     })?;
     Ok(records
         .into_iter()
-        // guard against scope-name collisions: the session's cwd must
-        // actually live under this repo.
         .filter(|r| Path::new(&r.cwd).starts_with(repo_root))
         .collect())
 }
 
-/// Score one session against a commit. Returns `None` when there is no
-/// evidence at all linking them.
 fn score_session(
     commit: &CommitInfo,
     record: &SessionRecord,
@@ -718,8 +619,7 @@ fn score_evidence(
     let mut reasons = Vec::new();
     let mut strong = false;
 
-    // 1. exact trailer — definitive. Existing commits keep their original
-    // trailer because rewriting them would change their identities.
+    // exact trailer is definitive. existing commits keep their original trailer because rewriting them would change their identities.
     if let Some((key, id)) = session_trailer(commit)
         && id == record.id
     {
@@ -727,11 +627,7 @@ fn score_evidence(
         strong = true;
         reasons.push(format!("commit trailer {key}={id}"));
     } else {
-        // 2. file-path overlap — the primary evidence, up to 0.8 by fraction
-        //    of the commit's files the session also touched. This is the only
-        //    thing that *establishes* a heuristic link: timing alone is not
-        //    evidence (a session merely alive when an unrelated commit lands
-        //    isn't the author), so without overlap we say nothing.
+        // file-path overlap is the primary evidence (up to 0.8). timing alone is not evidence, since a session merely alive when an unrelated commit lands isn't the author.
         let commit_paths: BTreeSet<&str> = commit.files.iter().map(String::as_str).collect();
         let overlap = if commit_paths.is_empty() {
             0
@@ -750,14 +646,11 @@ fn score_evidence(
                 commit_paths.len()
             ));
 
-            // 3. committer time inside the session window — corroboration that
-            //    only counts once overlap has established the link.
             if commit_in_window(commit.committer_time_ms, record, last_activity_ms) {
                 confidence += 0.15;
                 reasons.push("commit time within session window".to_string());
             }
         }
-        // never claim certainty without the trailer.
         confidence = confidence.min(0.95);
     }
 
@@ -771,8 +664,6 @@ fn score_evidence(
     })
 }
 
-/// Repo-relative paths a session touched: per-tool `file_change` rows plus
-/// file-editing `tool_call` arguments, normalized to the repo.
 pub(crate) fn session_changed_paths<'a>(
     events: impl IntoIterator<Item = &'a Event>,
     repo_root: &Path,
@@ -798,14 +689,7 @@ pub(crate) fn session_changed_paths<'a>(
     out
 }
 
-/// Substantive user prompts captured in a session, in order — the "why".
-/// Filtered through [`crate::title::is_substantive_for_retrieval`] (the
-/// retrieval gate, not the titling one) so `<task-notification>` harness blobs,
-/// non-instruction `[team-machine]` digests, and one-word "continue"/"yes" nudges
-/// are dropped, but a `/goal …` relayed to this session via `tm send`,
-/// which is exactly the rationale behind its commits, is **kept** (envelope
-/// stripped to the payload). Otherwise a relay-driven worker's `why` shows no
-/// prompts at all.
+/// substantive user prompts, in order. filtered through [`crate::title::is_substantive_for_retrieval`] so harness blobs, non-instruction digests and one-word nudges are dropped, but a `/goal` relayed via `tm send` (the rationale behind its commits) is kept with its envelope stripped.
 fn session_prompts(events: &[Event]) -> Vec<String> {
     events
         .iter()
@@ -824,13 +708,10 @@ fn session_prompts(events: &[Event]) -> Vec<String> {
         .collect()
 }
 
-/// The timestamp of a session's last recorded event, used to bound the window
-/// of a session that never wrote a clean exit.
 fn last_activity_ms<'a>(events: impl IntoIterator<Item = &'a Event>) -> Option<u64> {
     events.into_iter().map(Event::ts_ms).max()
 }
 
-/// A tool whose argument is a file path it mutated (across harness naming).
 fn is_edit_tool(tool: &str) -> bool {
     matches!(
         tool.to_ascii_lowercase().as_str(),
@@ -838,8 +719,6 @@ fn is_edit_tool(tool: &str) -> bool {
     )
 }
 
-/// Normalize a tool/file-change path to repo-relative, or `None` if it is
-/// an absolute path outside `repo_root`.
 fn normalize_under(path: &str, repo_root: &Path) -> Option<String> {
     let p = Path::new(path);
     if p.is_absolute() {
@@ -862,14 +741,7 @@ fn normalize_under(path: &str, repo_root: &Path) -> Option<String> {
     }
 }
 
-/// True if `commit_time_ms` falls within the session's active window (start
-/// → exit, with a short grace for a commit made right after the session).
-///
-/// A session that never recorded a clean exit must **not** get an open-ended
-/// `[start, ∞)` window — that would match every commit ever made after it
-/// started (70% of real sessions have no exit timestamp). Bound it by the
-/// session's last recorded activity instead, falling back to `start` when the
-/// log is empty.
+/// true if `commit_time_ms` falls within the session's active window, with a short grace after exit. a session with no clean exit must not get an open-ended window, which would match every later commit; bound it by its last recorded activity.
 fn commit_in_window(
     commit_time_ms: u64,
     record: &SessionRecord,
@@ -908,8 +780,6 @@ mod tests {
         }
     }
 
-    // end-to-end against a real git repo and Team Machine session
-
     use crate::events::EventLog;
     use crate::harness::Harness;
     use crate::session::SessionKind;
@@ -929,9 +799,6 @@ mod tests {
         assert!(ok, "git {args:?} failed");
     }
 
-    /// Build a repo with a seed commit, register a Team Machine session whose
-    /// event log records the prompt + the files it edited, then return the
-    /// pieces a `why` test needs. Caller commits the edits.
     fn setup_session_repo(home: &Path) -> (PathBuf, String) {
         let repo = home.join("work");
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -943,8 +810,6 @@ mod tests {
         git_in(&repo, &["config", "commit.gpgsign", "false"]);
         git_in(&repo, &["add", "."]);
         git_in(&repo, &["commit", "-q", "-m", "seed"]);
-        // linked worktrees resolve their project through a configured primary
-        // checkout (61e1aaf81).
         std::fs::write(
             home.join("engine.yaml"),
             format!(
@@ -971,13 +836,10 @@ mod tests {
             None,
         )
         .expect("create record");
-        // backdate the start so a commit made now is comfortably inside the
-        // session window.
         record.started_at_ms = crate::session::now_ms().saturating_sub(600_000);
         session::write_record(&record).expect("rewrite record");
         guard.finalize(0).expect("finalize");
 
-        // the session edited math.js and created subtract.js, after a prompt.
         let log = EventLog::create(record.events_path.clone()).expect("event log");
         log.write(&Event::Activity {
             ts_ms: 1,
@@ -1010,7 +872,6 @@ mod tests {
             .unwrap();
         }
 
-        // apply the same edits on disk so the commit's diff matches.
         std::fs::write(
             repo.join("src/math.js"),
             "export const add = (a,b)=>Number(a)+Number(b)\n",
@@ -1040,7 +901,6 @@ mod tests {
         assert!(!result.is_unknown(), "expected a link: {result:?}");
         let link = &result.links[0];
         assert_eq!(link.session_id, id);
-        // full overlap (2/2 files) → 0.8, plus the in-window bonus.
         assert!(link.confidence >= 0.8, "confidence {}", link.confidence);
         assert!(
             link.reasons.iter().any(|r| r.contains("overlap")),
@@ -1111,8 +971,6 @@ mod tests {
         );
         git_in(&repo, &["switch", "-q", "-"]);
 
-        // everything the tree ever touched is committed: the live view is
-        // empty even though the event log still names three files.
         let clean = git_activity_for_descendants(&parent_id, 50, vec![(child_id.clone(), 1)])
             .expect("session git activity");
         assert_eq!(clean.sessions.len(), 2);
@@ -1145,14 +1003,10 @@ mod tests {
                 .any(|link| link.session_id == child_id && link.confidence == 1.0)
         }));
 
-        // two uncommitted edits read as two, claimed once under the shared
-        // checkout's first session; an ignored scratch file never counts.
         std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
         git_in(&repo, &["add", ".gitignore"]);
         git_in(&repo, &["commit", "-q", "-m", "ignore logs"]);
-        // a shared (primary) checkout counts a file only when this tree
-        // touched it: math.js is already in the parent's log, so name
-        // live-new.js there too. debug.log stays unnamed and must not count.
+        // a shared checkout counts a file only when this tree touched it; debug.log stays unnamed and must not count.
         EventLog::create(
             session::load_record(&parent_id)
                 .expect("parent record")
@@ -1187,7 +1041,6 @@ mod tests {
             "shared-checkout dirt is claimed once, under the tree root"
         );
 
-        // committing one of the two drops the count to one.
         git_in(&repo, &["add", "src/live-new.js"]);
         git_in(&repo, &["commit", "-q", "-m", "keep the live file"]);
         crate::turns::clear_live_status_cache();
@@ -1197,8 +1050,6 @@ mod tests {
         assert_eq!(one.sessions[0].files.len(), 1);
         assert_eq!(one.sessions[0].files[0].path, "src/math.js");
 
-        // a session outside any repo contributes nothing, and a scratch file
-        // outside every checkout never counts.
         let outside_dir = home.path().join("scratch-dir");
         std::fs::create_dir_all(&outside_dir).unwrap();
         std::fs::write(outside_dir.join("notes.txt"), "scratch\n").unwrap();

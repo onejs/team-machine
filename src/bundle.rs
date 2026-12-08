@@ -1,12 +1,7 @@
-//! optional per-project `.team-machine/` bundle: user-defined agents, a
-//! shared `AGENTS.md` prompt, Agent Skills, and policy. It rides with the repo
-//! so the same agents and guidance work across machines.
-//!
-//! Two jobs:
-//!   * **discovery** — find `.team-machine/` for profile and skill loading.
-//!   * **materialization** — on spawn, wire the bundle into each harness's
-//!     own conventions (AGENTS.md → CLAUDE.md `@import`, skills → `.claude/
-//!     skills/`), non-destructively, removing only what Team Machine created.
+//! optional per-project `.team-machine/` bundle: user-defined agents, a shared `AGENTS.md` prompt,
+//! Agent Skills, and policy. Discovery finds it for profile and skill loading; materialization wires it
+//! into each harness's conventions (AGENTS.md → CLAUDE.md `@import`, skills → `.claude/skills/`),
+//! non-destructively, removing only what Team Machine created.
 
 use std::path::{Path, PathBuf};
 
@@ -14,10 +9,7 @@ use crate::harness::Harness;
 
 pub const BUNDLE_DIR: &str = ".team-machine";
 
-/// True when both paths name the same directory once symlinks are resolved.
-///
-/// Path equality alone is not the same question when a caller reaches a
-/// directory through a symlink.
+/// path equality alone fails when a caller reaches a directory through a symlink.
 pub fn is_same_dir(left: &Path, right: &Path) -> bool {
     let canonical = |path: &Path| {
         crate::diag::startup_operation("config_bundle_canonicalize", path, || path.canonicalize())
@@ -28,7 +20,6 @@ pub fn is_same_dir(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Find the `.team-machine/` bundle by walking up from `cwd` to the repo root.
 pub fn find_bundle(cwd: &Path) -> Option<PathBuf> {
     let key = cwd.to_string_lossy();
     if let Some(found) = crate::diag::startup_memo_get::<Option<PathBuf>>("bundle", &key) {
@@ -39,13 +30,8 @@ pub fn find_bundle(cwd: &Path) -> Option<PathBuf> {
     found
 }
 
-/// The bundle walk, with the state directory named explicitly so it is
-/// testable without touching the process environment.
-///
-/// The global state directory is never a project bundle. It has the same name
-/// as the project bundle and sits in `$HOME`, so without this guard a session
-/// under `$HOME` but outside a repository can adopt machine state as repository
-/// configuration.
+/// the bundle walk with the state directory named explicitly. the global state directory has the
+/// project bundle's name and sits in `$HOME`, so it must never be adopted as repository configuration.
 fn find_bundle_outside(cwd: &Path, state_dir: Option<&Path>) -> Option<PathBuf> {
     let mut current = Some(cwd);
     while let Some(dir) = current {
@@ -64,10 +50,6 @@ fn find_bundle_outside(cwd: &Path, state_dir: Option<&Path>) -> Option<PathBuf> 
     None
 }
 
-// ---------------------------------------------------------------------------
-// materialization
-// ---------------------------------------------------------------------------
-
 /// Files Team Machine created while materializing a bundle, removed on session
 /// exit so a repo that had no `CLAUDE.md` / `.claude/skills/` before is left
 /// exactly as it was.
@@ -77,9 +59,7 @@ pub struct Materialization {
 }
 
 impl Materialization {
-    /// Wire the bundle at `cwd` into `harness`'s own conventions. Purely
-    /// additive: an existing `CLAUDE.md` or skill is never overwritten. A
-    /// no-op (empty handle) when there is no bundle.
+    /// purely additive: an existing `CLAUDE.md` or skill is never overwritten.
     pub fn apply(harness: Harness, cwd: &Path) -> Materialization {
         let mut m = Materialization {
             created: Vec::new(),
@@ -88,13 +68,11 @@ impl Materialization {
         let Some(bundle) = find_bundle(cwd) else {
             return m;
         };
-        // 1. shared prompt: import AGENTS.md into the harness's prompt file.
         if bundle.join("AGENTS.md").is_file()
             && let Some(prompt_file) = harness_prompt_file(harness)
         {
             m.import_agents_md(cwd, prompt_file);
         }
-        // 2. skills: link each .team-machine/skills/<name> into .claude/skills/.
         if harness == Harness::Claude {
             m.link_skills_from(cwd, &bundle.join("skills"), ".claude/skills");
         }
@@ -116,22 +94,17 @@ impl Materialization {
         m
     }
 
-    /// Write a harness prompt file (e.g. `CLAUDE.md`) that `@import`s the
-    /// bundle's AGENTS.md — only when the harness file does not already exist.
     fn import_agents_md(&mut self, cwd: &Path, prompt_file: &str) {
         let target = cwd.join(prompt_file);
         if target.exists() {
             return;
         }
-        // claude/gemini honor `@path` imports inside their prompt file.
         let body = format!("@{}/AGENTS.md\n", BUNDLE_DIR);
         if std::fs::write(&target, body).is_ok() {
             self.created.push(target);
         }
     }
 
-    /// symlink each skill directory into the harness's repo-local skill store,
-    /// removing model overrides when targeting Claude.
     fn link_skills_from(&mut self, cwd: &Path, skills_src: &Path, destination: &str) {
         let Ok(entries) = std::fs::read_dir(skills_src) else {
             return;
@@ -152,7 +125,6 @@ impl Materialization {
                 }
                 self.created_dirs.push(dest_dir.clone());
                 if let Some(claude_dir) = dest_dir.parent() {
-                    // track `.claude` too if we just made it.
                     self.created_dirs.push(claude_dir.to_path_buf());
                 }
             }
@@ -193,13 +165,11 @@ impl Materialization {
         }
     }
 
-    /// Remove everything materialization created (files first, then any dirs
-    /// it made, deepest-last so `remove_dir` only deletes empty ones).
+    /// deepest-last so `remove_dir` only deletes empty directories.
     pub fn cleanup(self) {
         for path in &self.created {
             let _ = std::fs::remove_file(path);
         }
-        // dedup + deepest-first: remove .claude/skills before .claude.
         let mut dirs = self.created_dirs;
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         dirs.dedup();
@@ -231,13 +201,10 @@ pub fn transform_skill_for_claude(content: &str) -> String {
             output.push_str(line);
         }
     }
-    // an unclosed header is not frontmatter.
     content.to_string()
 }
 
-/// The prompt file a harness reads from its working directory, for the
-/// AGENTS.md import. opencode/pi read AGENTS.md directly, so they need no
-/// materialized file.
+/// opencode/pi read AGENTS.md directly, so they need no materialized file.
 fn harness_prompt_file(harness: Harness) -> Option<&'static str> {
     match harness {
         Harness::Claude => Some("CLAUDE.md"),
@@ -295,7 +262,6 @@ mod tests {
                 "USER OWNED"
             );
             m.cleanup();
-            // the user's file survives cleanup (we never created it).
             assert!(dir.path().join("CLAUDE.md").is_file());
         }
 

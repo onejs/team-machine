@@ -57,6 +57,7 @@ fn term_wrapper() -> (tempfile::TempDir, PathBuf) {
         "schema: 1\nadapter: pi\ncommand: [pi]\nmode: terminal\ncapture_provider_raw: false\npresentation:\n  label: Pi\n",
     )
     .unwrap();
+    support::tree_fixture::convert(&home.join("config"));
     let script = tmp.join("agent.sh");
     fs::write(&script, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

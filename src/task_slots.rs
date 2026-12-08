@@ -242,7 +242,6 @@ impl Rule {
     }
 
     fn permits_pending_launch(&self, other: &Self, required_slots: usize, same_lead: bool) -> bool {
-        // a staffing rule can reserve more slots than the configured base limit.
         self.lane == other.lane
             && (self.lead == other.lead || same_lead)
             && self.dir == other.dir
@@ -333,16 +332,12 @@ struct RuntimeState {
     pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     in_flight: Vec<Pending>,
-    /// when each series' latest launch attempt settled; the staffing rule
-    /// decides how long a series waits before it retries.
     #[serde(default)]
     settled_at: BTreeMap<String, u64>,
     #[serde(default)]
     last_error: Option<LaunchError>,
 }
 
-/// the newest refusal the daemon met while filling a slot, kept so the preview
-/// shows why a ready series is not starting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LaunchError {
     series: Option<String>,
@@ -433,16 +428,6 @@ fn rule_path(lane: &str) -> Result<PathBuf> {
     Ok(dir()?.join(format!("{lane}.json")))
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("read {}", path.display()))
-            .map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
-}
-
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     crate::paths::atomic_write_private(path, &serde_json::to_vec_pretty(value)?)
 }
@@ -450,7 +435,7 @@ fn write(path: &Path, value: &impl Serialize) -> Result<()> {
 fn load_rule(task_dir: &Path, lane: &str) -> Result<Option<Rule>> {
     match tasks::load_record_for_read(task_dir, lane) {
         Ok(task) => stored_rule(task_dir, &task),
-        Err(_) => read(&rule_path(lane)?),
+        Err(_) => crate::paths::read_json_opt(&rule_path(lane)?),
     }
 }
 
@@ -458,7 +443,7 @@ fn stored_rule(task_dir: &Path, task: &TaskRecord) -> Result<Option<Rule>> {
     if task.extra.contains_key(tasks::TASK_SLOTS_EXTRA_KEY) {
         return Ok(Rule::from_task(task_dir, task));
     }
-    read(&rule_path(&task.id)?)
+    crate::paths::read_json_opt(&rule_path(&task.id)?)
 }
 
 fn local_file_rules() -> Result<Vec<(Rule, u64)>> {
@@ -479,7 +464,7 @@ fn local_file_rules() -> Result<Vec<(Rule, u64)>> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or_else(session::now_ms);
-            match read::<Rule>(&path) {
+            match crate::paths::read_json_opt::<Rule>(&path) {
                 Ok(Some(rule)) => rules.push((rule, mtime_ms)),
                 Err(error) => tracing::warn!("{error:#}"),
                 Ok(None) => {}
@@ -972,8 +957,6 @@ fn validate_rule_effort(rule: &Rule, cwd: &Path) -> Option<String> {
     engine.value.validate_effort_level(&rule.effort).err()
 }
 
-/// Rebind slot rules naming a renamed session so `rule.lead` (and any
-/// slug-only assignee entry) follows the new slug immediately.
 pub(crate) fn rebind_renamed_lead(
     record: &SessionRecord,
     old_slug: Option<&str>,
@@ -1038,7 +1021,6 @@ pub(crate) fn rebind_renamed_lead(
     Ok(updated)
 }
 
-/// Concise one-line slot rule summary for `tm task show`, reading only local state.
 pub(crate) fn summary_for_task_show(task: &TaskRecord) -> Option<String> {
     let value = task.slot_rule()?;
     let published: PublishedRule = serde_json::from_value(value.clone()).ok()?;
@@ -1052,7 +1034,7 @@ pub(crate) fn summary_for_task_show(task: &TaskRecord) -> Option<String> {
     let last_error = rule_path(&task.id)
         .ok()
         .and_then(|path| {
-            read::<RuntimeState>(&path.with_extension("state"))
+            crate::paths::read_json_opt::<RuntimeState>(&path.with_extension("state"))
                 .ok()
                 .flatten()
         })
@@ -1177,7 +1159,8 @@ fn list_all_rules(cwd: &Path) -> Result<i32> {
             }
             let resolution = resolve_lane_lead(&rule, task, &sessions, &get_fleet, machine.id());
             let mut state: RuntimeState =
-                read(&rule_path(&rule.lane)?.with_extension("state"))?.unwrap_or_default();
+                crate::paths::read_json_opt(&rule_path(&rule.lane)?.with_extension("state"))?
+                    .unwrap_or_default();
             let _ = reconcile_state(&mut state, session::now_ms(), &HashSet::new(), false);
             let launch_dir = match &resolution {
                 LeadResolution::Local { lead, .. } => launch_cwd(&rule.dir, lead).ok(),
@@ -1220,11 +1203,7 @@ fn list_all_rules(cwd: &Path) -> Result<i32> {
     Ok(0)
 }
 
-/// a lane task materialized in two project stores carries its slot rule in
-/// each copy, and the copies never merge (different lanes, different
-/// remotes), so a rule read or written from one cwd diverged from the other.
-/// converge every copy on the newest published rule by its `updated_at`
-/// stamp, writing it to the copies that hold an older one (or none).
+/// a lane task materialized in two project stores carries its slot rule in each copy and the copies never merge, so converge every copy on the newest published rule by `updated_at`.
 fn converge_slot_rule_copies(primary: &Path, lane: &str) -> Result<()> {
     let dirs = tasks::lanes_holding_task(primary, lane)?;
     if dirs.len() < 2 {
@@ -1256,21 +1235,13 @@ fn converge_slot_rule_copies(primary: &Path, lane: &str) -> Result<()> {
     };
     for (dir, record) in &copies {
         if record.extra.get(tasks::TASK_SLOTS_EXTRA_KEY) != Some(&newest) {
-            // not the expected-record write: a cloud-backed copy reads
-            // through the cloud row while the mutate reloads the local
-            // fold, so their ownership fields legitimately differ and the
-            // strict check refused every convergence (the original defect's
-            // error, now on the read path too). the rule value itself is
-            // the newest by stamp, which is the whole precondition here.
+            // not the expected-record write: a cloud-backed copy reads through the cloud row while the mutate reloads the local fold, so their ownership fields legitimately differ and the strict check would refuse. the rule is the newest by stamp, the whole precondition.
             tasks::write_slot_rule(dir, lane, newest.clone(), None)?;
         }
     }
     Ok(())
 }
 
-/// write one published slot rule value to every lane copy of `lane` other
-/// than the primary the caller just wrote, so the rule is one rule whichever
-/// project store a later command happens to locate first.
 fn propagate_slot_rule(primary: &Path, lane: &str, value: &serde_json::Value) -> Result<()> {
     for dir in tasks::lanes_holding_task(primary, lane)? {
         if dir == primary {
@@ -1289,9 +1260,7 @@ pub(crate) fn run(args: SlotsArgs) -> Result<i32> {
     };
     let (mut task_dir, lane) = tasks::locate_for_read(&cwd, lane_arg)?;
     converge_slot_rule_copies(&task_dir, &lane)?;
-    // converging a cloud-backed copy follows its parent to the parent's
-    // lane and drops the duplicate here, so the located copy may be gone:
-    // locate again and read the surviving one.
+    // converging a cloud-backed copy drops the duplicate here, so the located copy may be gone: locate again.
     let task = match tasks::load_record_for_read(&task_dir, &lane) {
         Ok(task) => task,
         Err(_) => {
@@ -1427,8 +1396,6 @@ fn authorize_lane_write(
     Ok(actor)
 }
 
-/// Preview `lane` on this machine with `candidate`, an unsaved rule sent by
-/// the machine that ran `tm task slots ... --preview`, or with the saved rule.
 pub(crate) fn preview_lane_rule(
     task_dir: &Path,
     lane: &str,
@@ -1482,7 +1449,6 @@ fn preview_rule(
             .context("lane lead machine is unknown")?;
         crate::paths::validate_machine_id(lead_machine)?;
         let client = DaemonClient::load_fleet_with_timeout(Some(Duration::from_secs(3)))?;
-        // the lead's machine previews this rule, saved or not.
         let mut query = reqwest::Url::parse("http://query.invalid/")?;
         query
             .query_pairs_mut()
@@ -1511,7 +1477,8 @@ fn preview_rule(
         return Ok(payload);
     }
     let mut state: RuntimeState =
-        read(&rule_path(&rule.lane)?.with_extension("state"))?.unwrap_or_default();
+        crate::paths::read_json_opt(&rule_path(&rule.lane)?.with_extension("state"))?
+            .unwrap_or_default();
     reconcile_state(&mut state, session::now_ms(), &HashSet::new(), false)?;
     let lead = match &resolution {
         Some(LeadResolution::Local { lead, .. }) => Some(*lead),
@@ -1554,8 +1521,7 @@ fn preview_rule(
     let effort_error = validate_rule_effort(rule, effort_cwd);
     let fleet = get_fleet();
     let now = session::now_ms();
-    // a claim is called stale only on the holder's own record saying it
-    // exited; missing from a census proves nothing.
+    // a claim is stale only when the holder's own record says it exited; missing from a census proves nothing.
     let unseen: BTreeSet<&str> = rows
         .iter()
         .filter_map(|task| task.claimed_by.as_deref())
@@ -1642,8 +1608,6 @@ fn preview_rule(
     Ok(payload)
 }
 
-/// What is wrong with the lane's task tree, one line each naming the fix.
-/// `exited` describes each claim holder whose own record says it exited.
 fn tree_findings(
     rule: &Rule,
     rows: &[Arc<TaskRecord>],
@@ -1873,8 +1837,7 @@ fn configure_rule(
         || input.staffing.is_some()
         || input.max.is_some();
     let edit_settings = !has_previous || settings_given || input.lead.is_some();
-    // settings passed with --limit 0 are saved and validated like any others,
-    // so a paused lane opens later with what was asked for.
+    // settings passed with --limit 0 are saved and validated, so a paused lane opens later with what was asked for.
     let apply_settings = (input.limit > 0 && edit_settings) || settings_given;
     if apply_settings || rule.lead.is_empty() {
         sessions = local_live_sessions()?;
@@ -2093,7 +2056,6 @@ fn preview_series_json(
     item
 }
 
-/// where a series' launch choice comes from.
 fn model_choice(rule: &Rule, series: &Series<'_>) -> String {
     let labeled = |prefix: &str| {
         series
@@ -2453,7 +2415,6 @@ impl Series<'_> {
         execution_target: Option<String>,
         permissions: Option<&str>,
     ) -> crate::commands::spawn::LaunchSpec {
-        // a series' own who or model label wins over the lane's who.
         let who = if self.who.is_empty() {
             rule.who.clone()
         } else {
@@ -2486,8 +2447,6 @@ struct Decision {
     reason: Option<String>,
 }
 
-/// the staffing rule's answer for one lane: its worker limit, the series
-/// it counts as occupied, and the ready series in launch order.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -2545,7 +2504,6 @@ fn planned_pieces<'a>(
         .collect()
 }
 
-/// the lane's staffing rule: `rules/staffing.ts` unless the lane names another.
 fn staffing_rule(rule: &Rule) -> &str {
     rule.staffing.as_deref().unwrap_or("staffing")
 }
@@ -2685,7 +2643,6 @@ fn choose_series_shell(
 struct Selection<'a> {
     limit: usize,
     occupied: usize,
-    // series id -> holders counted for it, one slot unit per series
     counted: BTreeMap<String, Vec<String>>,
     in_flight: Vec<String>,
     ready: Vec<Series<'a>>,
@@ -2740,9 +2697,6 @@ fn select<'a>(
     )
 }
 
-/// the lane's facts go to its staffing rule, which answers which series
-/// are occupied and which are ready in launch order; each ready series is
-/// checked against what its claim fence will accept before it can launch.
 #[allow(clippy::too_many_arguments)]
 fn select_with_terminal<'a>(
     rule: &Rule,
@@ -2781,7 +2735,6 @@ fn select_with_terminal<'a>(
         }
     }
     let kids = |id: &str| children.get(id).map(Vec::as_slice).unwrap_or_default();
-    // a child lane with its own rule is another lead's lane, not a series
     let series: Vec<&TaskRecord> = kids(&lane.id)
         .iter()
         .copied()
@@ -3010,7 +2963,6 @@ fn select_with_terminal<'a>(
             }
         }
     }
-    // a bad label holds its own series, never the whole lane
     let mut checked = Vec::with_capacity(ready.len());
     for mut series in ready {
         let result = (|| -> Result<()> {
@@ -3255,13 +3207,12 @@ impl SeriesFence {
     }
 }
 
-/// remember the daemon's newest launch refusal for a lane, or clear it with `None`.
 pub(crate) fn record_error(
     lane: &str,
     error: Option<(Option<&str>, &str)>,
 ) -> Result<Option<LaunchError>> {
     let path = rule_path(lane)?.with_extension("state");
-    let mut state: RuntimeState = read(&path)?.unwrap_or_default();
+    let mut state: RuntimeState = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     let next = error.map(|(series, message)| LaunchError::new(series, message, session::now_ms()));
     if let Some(next) = &next
         && state.last_error.as_ref().is_none_or(|previous| {
@@ -3275,11 +3226,9 @@ pub(crate) fn record_error(
     Ok(state.last_error)
 }
 
-/// a preparation that completed clears the lane-wide refusal an earlier one
-/// recorded; lead-resolution errors clear when the lead resolves.
 pub(crate) fn clear_prepare_error(lane: &str) -> Result<()> {
     let path = rule_path(lane)?.with_extension("state");
-    let mut state: RuntimeState = read(&path)?.unwrap_or_default();
+    let mut state: RuntimeState = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     if state
         .last_error
         .as_ref()
@@ -3293,7 +3242,7 @@ pub(crate) fn clear_prepare_error(lane: &str) -> Result<()> {
 
 pub(crate) fn clear_launch_error(lane: &str, series: &str) -> Result<()> {
     let path = rule_path(lane)?.with_extension("state");
-    let mut state: RuntimeState = read(&path)?.unwrap_or_default();
+    let mut state: RuntimeState = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     if state
         .last_error
         .as_ref()
@@ -3308,9 +3257,7 @@ pub(crate) fn clear_launch_error(lane: &str, series: &str) -> Result<()> {
 pub(crate) fn enabled_rules(scans: &[Snapshot]) -> Result<Vec<Rule>> {
     let mut published_lanes = HashSet::new();
     let mut rules: Vec<Rule> = Vec::new();
-    // one lane, one rule: a task materialized in two project stores appears
-    // in two scans, and staffing both copies would double its limit. the
-    // copy with the newest published stamp wins, at its first position.
+    // a task materialized in two project stores appears in two scans and would double the limit: the copy with the newest published stamp wins.
     let stamp_of = |task: &TaskRecord| {
         task.extra
             .get(tasks::TASK_SLOTS_EXTRA_KEY)
@@ -3626,7 +3573,7 @@ fn remote_slot_attempt(machine: &str, token: &str, settle: bool) -> SlotAttempt 
 
 pub(crate) fn reserve_launch(lane: &str, series: &str, machine: Option<&str>) -> Result<String> {
     let path = rule_path(lane)?.with_extension("state");
-    let mut state: RuntimeState = read(&path)?.unwrap_or_default();
+    let mut state: RuntimeState = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     ensure!(
         !state.in_flight.iter().any(|entry| entry.series == series),
         "task slot launch already reserved for {series}"
@@ -3644,7 +3591,7 @@ pub(crate) fn reserve_launch(lane: &str, series: &str, machine: Option<&str>) ->
 
 pub(crate) fn settle_launch(lane: &str, token: &str, cooldown: bool) -> Result<()> {
     let path = rule_path(lane)?.with_extension("state");
-    let mut state: RuntimeState = read(&path)?.unwrap_or_default();
+    let mut state: RuntimeState = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     if let Some(index) = state
         .in_flight
         .iter()
@@ -3702,7 +3649,7 @@ pub(crate) fn prepare(
     preview: &mut Option<LivePreview>,
 ) -> Result<Option<Launch>> {
     let state_path = rule_path(&rule.lane)?.with_extension("state");
-    let mut state: RuntimeState = read(&state_path)?.unwrap_or_default();
+    let mut state: RuntimeState = crate::paths::read_json_opt(&state_path)?.unwrap_or_default();
     let now = session::now_ms();
     let Some((_, rows)) = scans.iter().find(|(dir, _)| *dir == rule.dir) else {
         return Ok(None);
@@ -3862,7 +3809,6 @@ pub(crate) fn prepare(
     }))
 }
 
-/// the series and its ready pieces in order, with a resumed series' recent notes.
 fn series_brief(
     dir: &Path,
     rows: &[Arc<TaskRecord>],
@@ -3916,7 +3862,6 @@ fn worker_brief(finish: bool, series: &str) -> String {
     )
 }
 
-/// ask the staffing rule for a continuation and claim any successor it offers.
 pub(crate) fn continue_slot_worker(worker: &SessionRecord) -> Result<Option<String>> {
     let (Some(parent), Some(slug)) = (worker.parent_id.as_deref(), worker.slug.as_deref()) else {
         return Ok(None);
@@ -3942,8 +3887,6 @@ pub(crate) fn continue_slot_worker(worker: &SessionRecord) -> Result<Option<Stri
                     && rule.names_lead(&lead.id, lead.slug.as_deref(), lead.agent.as_deref())
             })
         {
-            // only a worker the lane's slots staffed continues: one of its
-            // series, finished or not, holds the worker's claim or slug.
             let (subtree, _) = tasks::scan_subtree_indexed(&dir, &rule.lane, false, true)?;
             if !subtree.iter().any(|series| {
                 series.parent_id.as_deref() == Some(rule.lane.as_str())
@@ -4706,7 +4649,6 @@ mod tests {
             };
             let lead = make_session("s1", "lead", None);
 
-            // Derived slugs are always valid explicit slugs within length bounds.
             for (title, id) in [
                 ("ab test", "t-mwgrir7o-1sn30"),
                 ("!!!", "t-123"),
@@ -4843,7 +4785,6 @@ mod tests {
                         .is_some_and(|r| r.contains("claimed by live-author"))
             }));
 
-            // Explicit assignee override before claim rejects the stale derived launch.
             let fence = SeriesFence {
                 rule: rule.clone(),
                 children: vec![piece.id.clone()],
@@ -4860,7 +4801,6 @@ mod tests {
                     .is_err()
             );
 
-            // Live worker occupies one seat before assignees are written too.
             let occupied_pre = select(
                 &rule,
                 &rows,
@@ -4885,7 +4825,6 @@ mod tests {
             )
             .unwrap();
 
-            // Claiming the unassigned series atomically records its derived slug.
             let claimed =
                 tasks::claim_series(&dir, &series.id, &fence, &worker, &expected_slug).unwrap();
             assert_eq!(claimed.claimed_by.as_deref(), Some("w1"));
@@ -4917,7 +4856,6 @@ mod tests {
                 "events_path": cwd.join("unused.events"), "summary_path": cwd.join("unused.md"),
             }))
             .unwrap();
-            // the slot gate reads the acting session
             session::write_record(&lead).unwrap();
             let mut actor =
                 Actor::unprivileged(ActorKind::AgentSession, &lead.id, session::now_ms());
@@ -5021,7 +4959,6 @@ mod tests {
         }
 
         {
-            // Pure capacity errors stay concise and hide account/login names.
             assert_eq!(
                 sanitize_slot_preview_reason(
                     "runner group `lg` has no available runner: agy-orchestrator (agy account `secret@example.com` (quota_exceeded)): agy login `secret@example.com` is out of quota until 2026-11-21T12:00:00Z; choose another runner or group"
@@ -5035,7 +4972,6 @@ mod tests {
                 "no available capacity (paused)"
             );
 
-            // Policy refusals remain visible ahead of the sanitized quota tail, without leaking logins.
             let mixed = "spare-mac: runner group `lg` has no available runner: \
             codex-sol-xhigh: spawn blocked by policy runner.tier_rules rule `fleet-large-sol-brain-only`: use claude-opus or smaller instead; effective model `gpt-6.2-sol` effort `xhigh` (xl-tier needs --tier-authority <owner quote or approved plan path>); \
             claude-opus-high: spawn blocked by policy runner.tier_rules rule `fleet-large-brain-only`: use claude-sonnet or smaller instead; effective model `claude-opus-4-6` effort `high` (xl-tier needs --tier-authority <owner quote or approved plan path>); \
@@ -5055,7 +4991,6 @@ mod tests {
             assert!(!sanitized.contains("secret@example.com"), "{sanitized}");
             assert_eq!(sanitize_slot_preview_reason(&sanitized), sanitized);
 
-            // Quota appearing before a policy refusal is still ordered after the policy refusal.
             let reversed = "runner group `lg` has no available runner: \
             agy-orchestrator: every agy account in `active` is out of quota until a known reset (secret-a until 12:00); choose another runner or group; \
             codex-sol-xhigh: spawn blocked by policy runner.tier_rules rule `fleet-large-sol-brain-only`: use claude-opus or smaller instead; effective model `gpt-6.2-sol` effort `xhigh`";
@@ -5072,7 +5007,6 @@ mod tests {
                 "{sanitized_reversed}"
             );
 
-            // Empty candidate message is preserved.
             assert_eq!(
                 sanitize_slot_preview_reason(
                     "runner group `empty` has no available runner: no candidate runners were configured for this group"
@@ -5588,16 +5522,12 @@ mod tests {
             staffing: None,
             max: None,
         };
-        // A pre-upgrade local ~/.team-machine/task-slots/<lane>.json file is
-        // automatically published on the first daemon scan.
         write(&rule_path(&lane.id).unwrap(), &rule_v1).unwrap();
         let migrated =
             enabled_rules(&[(dir_a.clone(), Arc::new(vec![Arc::new(lane.clone())]))]).unwrap();
         assert_eq!(migrated.len(), 1);
         fs::remove_file(rule_path(&lane.id).unwrap()).unwrap();
 
-        // Replica B has no ~/.team-machine/task-slots/<lane>.json file, yet sees
-        // the published rule once the remote ref is fetched.
         git(
             &repo_b,
             &[
@@ -5621,9 +5551,6 @@ mod tests {
         );
         assert_eq!(loaded_b.dir, dir_b);
 
-        // Replica A raises limit to 10 first; Replica B later edits an unrelated
-        // field (`title`) before fetching A's slot change. Merging keeps both
-        // B's newer title and A's newer slot rule.
         std::thread::sleep(Duration::from_millis(5));
         let mut rule_v2 = rule_v1.clone();
         rule_v2.limit = 10;
@@ -5657,7 +5584,6 @@ mod tests {
         lowered.effort = "max".into();
         assert!(!lowered.permits_pending_launch(&loaded_b, 2, false));
 
-        // Pausing via published limit=0 overrides any stale local file rule.
         write(&rule_path(&lane.id).unwrap(), &rule_v2).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let mut paused = rule_v2.clone();
@@ -5755,7 +5681,6 @@ mod tests {
             })
         };
 
-        // 1. Live local claim holder with a different slug takes over -> Local { rebound: true }.
         let new_lead = make_session("r326393", "fable-showcase");
         let claimed_lane =
             row("id: t-lane\ntitle: Lane\nclaimed_by: r326393\nassignees: [r326393]");
@@ -5780,7 +5705,6 @@ mod tests {
             );
         }
 
-        // 2. Unclaimed lane with unique live local assignee by session ID -> Local { rebound: true }.
         let assigned_lane = row("id: t-lane\ntitle: Lane\nassignees: [r326393, dead-old-slug]");
         match resolve_lane_lead(
             &rule,
@@ -5796,7 +5720,6 @@ mod tests {
             other => panic!("expected Local rebound via assignee, got {other:?}"),
         }
 
-        // 3. A remote configured lead still owns staffing when a local session holds the claim.
         let both_lane = row("id: t-lane\ntitle: Lane\nclaimed_by: r326393\nassignees: [s-remote]");
         let remote_configured = LiveSessionRef {
             id: "s-remote".into(),
@@ -5838,7 +5761,6 @@ mod tests {
             LeadResolution::Local { lead, rebound: true } if lead.id == new_lead.id
         ));
 
-        // 4. Dead configured lead + no live claim holder or assignee across fleet -> Missing.
         let orphan_lane = row("id: t-lane\ntitle: Orphan lane");
         let nominated = resolve_lane_lead(
             &rule,
@@ -5898,7 +5820,6 @@ mod tests {
             "{err}"
         );
 
-        // 5. Multiple distinct live assignees with dead configured lead -> Ambiguous.
         let second_lead = make_session("r326385", "fable-one-v3");
         let multi_lane = row("id: t-lane\ntitle: Lane\nassignees: [r326393, r326385]");
         let two_leads = [new_lead, second_lead];

@@ -32,12 +32,9 @@ const ARGON_PARALLELISM: u32 = 1;
 const MAX_CREDENTIAL_BYTES: usize = 1024 * 1024;
 const VAULT_AAD: &[u8] = b"team-machine-account-credential-vault-v1";
 
-/// The credential file for a Muse account profile, relative to its home.
-/// Muse derives its config root from `XDG_CONFIG_HOME`, and an account home is
-/// that root (`config/`) plus `data/`; see `muse_profile_env`.
+/// Muse derives its config root from `XDG_CONFIG_HOME`; an account home is that root (`config/`) plus `data/` (see `muse_profile_env`).
 const MUSE_AUTH_FILE: &str = "config/muse/auth.json";
 
-/// what tm commands write fleet-wide, at the root of the context tree
 pub(crate) const REGISTRY_SOURCE: &str = "fleet.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,7 +337,6 @@ fn repository_credential(repo: &Path, provider: &str, account: &str) -> PathBuf 
         .join(format!("{account}.json"))
 }
 
-/// `fleet.json` and its account registrations
 fn read_registry(path: &Path) -> Result<(serde_json::Value, RegistryAccounts)> {
     let document = match fs::read(path) {
         Ok(bytes) => {
@@ -413,13 +409,12 @@ fn store_snapshot_with<T>(
     write(envelope)
 }
 
-/// The installed vault snapshot of a codex account, when there is one.
 pub(crate) fn codex_snapshot(account: &str) -> Result<Option<CredentialFile>> {
     let path = credential_path(&AccountProvider::named("codex"), account)?;
     if !path.is_file() {
         return Ok(None);
     }
-    let envelope: CredentialFile = read_json(&path)?;
+    let envelope: CredentialFile = crate::paths::read_json(&path)?;
     validate_credential_file(&envelope, "codex", account)?;
     Ok(Some(envelope))
 }
@@ -451,8 +446,6 @@ pub(crate) fn write_codex_snapshot(envelope: &CredentialFile) -> Result<()> {
     )
 }
 
-/// Writer-local state of the fleet's codex refresh chains. Context deploys
-/// never touch it, so an older published snapshot cannot move a chain head back.
 #[cfg(test)]
 pub(crate) fn write_test_vault_key() {
     write_local_key(&[7_u8; KEY_BYTES]).unwrap();
@@ -521,7 +514,7 @@ pub(crate) fn restore_revoked_codex_account(account: &str, home: &Path) -> Resul
     if !snapshot_present(&provider, account) || !vault_unlocked() {
         return Ok(false);
     }
-    let envelope: CredentialFile = read_json(&credential_path(&provider, account)?)?;
+    let envelope: CredentialFile = crate::paths::read_json(&credential_path(&provider, account)?)?;
     validate_credential_file(&envelope, provider.as_str(), account)?;
     let key = read_local_key()?;
     let plaintext = open_credential(&envelope, &provider, account, &key)?;
@@ -644,15 +637,10 @@ fn reconcile_snapshot(
     Ok(())
 }
 
-/// Whether this machine holds the cached vault key, so a caller can name the
-/// unlock step once instead of failing once per account.
 pub(crate) fn vault_unlocked() -> bool {
     read_local_key().is_ok()
 }
 
-/// Whether a vault snapshot exists locally for this account, whatever it
-/// holds. A missing file means there is nothing to restore, not a broken
-/// vault.
 pub(crate) fn snapshot_present(provider: &AccountProvider, account: &str) -> bool {
     credential_path(provider, account)
         .map(|path| path.is_file())
@@ -669,7 +657,6 @@ fn restore_snapshot(
     quiet: bool,
 ) -> Result<Option<bool>> {
     validate_credential_file(envelope, provider.as_str(), account)?;
-    // validate every file and conflict before writing any part of the login.
     let mut files = Vec::new();
     for file in std::iter::once(envelope).chain(&envelope.companions) {
         let plaintext = open_credential(file, provider, account, vault_key)?;
@@ -751,9 +738,7 @@ fn restore_snapshot(
         }
         return Err(error).context("remove prior Keychain credential");
     }
-    // the files changed, so the stored health describes a credential that is
-    // gone; without this a stale sign-out keeps routing (and the coordinator
-    // reading this machine's catalog) refusing until a manual refresh.
+    // the files changed, so the stored health describes a gone credential; without this a stale sign-out keeps routing refusing until a manual refresh.
     let reset = crate::accounts::invalidate_restored_account_status(provider, account)?;
     if !quiet {
         println!(
@@ -879,8 +864,7 @@ fn validate_credential_plaintext(
             account
         );
     }
-    // Keep file-credential boundary validation in pure Rust so high-frequency
-    // Codex OAuth token rotations (`seal_codex_snapshot`) never spawn bun.
+    // keep file-credential boundary validation in pure Rust so high-frequency Codex OAuth token rotations never spawn bun.
     match provider.adapter() {
         AccountAdapter::Codex
         | AccountAdapter::Opencode
@@ -1125,7 +1109,7 @@ fn write_synced_json(relative: &Path, value: &impl Serialize) -> Result<()> {
 
 fn read_vault() -> Result<VaultFile> {
     let path = vault_path()?;
-    read_json(&path).with_context(|| {
+    crate::paths::read_json(&path).with_context(|| {
         format!(
             "read account credential vault {}; run `tm context update` or initialize it first",
             path.display()
@@ -1149,11 +1133,6 @@ fn read_local_key() -> Result<Zeroizing<[u8; KEY_BYTES]>> {
 
 fn write_local_key(key: &[u8; KEY_BYTES]) -> Result<()> {
     crate::paths::atomic_write_private(&local_key_path()?, key)
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
 fn decode_array<const N: usize>(label: &str, raw: &str) -> Result<[u8; N]> {
@@ -1186,9 +1165,7 @@ fn validate_vault_file(vault: &VaultFile) -> Result<()> {
 }
 
 fn describe_harness_files(provider: &str) -> Result<Option<(Vec<String>, Vec<String>)>> {
-    // Keep file-credential file tables in pure Rust so high-frequency Codex
-    // OAuth refresh paths (`open_codex_snapshot` / `codex_snapshot`) never
-    // spawn bun.
+    // keep file-credential file tables in pure Rust so high-frequency Codex OAuth refresh paths never spawn bun.
     match provider {
         "codex" | "opencode" | "grok" => {
             return Ok(Some((vec!["auth.json".to_string()], Vec::new())));
@@ -1303,10 +1280,7 @@ fn validate_credential_metadata(
     Ok(())
 }
 
-/// Validate the account-owned portion of a context repository. This keeps the
-/// new top-level directory closed to arbitrary files while ordinary context
-/// validation continues scanning every serialized envelope for leaked secret
-/// patterns.
+/// keeps the account-owned top-level directory closed to arbitrary files while ordinary context validation still scans every envelope for leaked secret patterns.
 pub(crate) fn validate_context_accounts(repo: &Path) -> Result<()> {
     validated_context_account_paths(&repo.join("accounts")).map(|_| ())
 }
@@ -1319,7 +1293,7 @@ fn validated_context_account_paths(root: &Path) -> Result<Vec<PathBuf>> {
         bail!("context accounts path must be a directory");
     }
     let vault_path = root.join("vault.json");
-    let vault: VaultFile = read_json(&vault_path)
+    let vault: VaultFile = crate::paths::read_json(&vault_path)
         .with_context(|| format!("context accounts require {}", vault_path.display()))?;
     validate_vault_file(&vault)?;
     let mut paths = Vec::new();
@@ -1356,7 +1330,7 @@ fn validated_context_account_paths(root: &Path) -> Result<Vec<PathBuf>> {
                 .and_then(|value| value.to_str())
                 .context("context account credential filename is not UTF-8")?;
             crate::commands::account::validate_account_name(account)?;
-            let envelope: CredentialFile = read_json(&credential_path)?;
+            let envelope: CredentialFile = crate::paths::read_json(&credential_path)?;
             validate_credential_file(&envelope, &name, account)?;
             paths.push(credential_path);
         }

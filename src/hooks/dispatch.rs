@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
@@ -130,27 +130,6 @@ impl Drop for SocketPath {
     }
 }
 
-fn link_hook_socket(legacy: &Path, target: &Path) -> Result<()> {
-    // live wrappers still send to the well-known address after a daemon roll.
-    match fs::symlink_metadata(legacy) {
-        Ok(metadata) if metadata.is_symlink() && fs::read_link(legacy)? == target => return Ok(()),
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            match UnixDatagram::unbound()?.connect(legacy) {
-                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
-                    fs::remove_file(legacy)?;
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("probe legacy hook socket"),
-                Ok(()) => anyhow::bail!("legacy hook socket is still live: {}", legacy.display()),
-            }
-        }
-        Ok(_) => anyhow::bail!("unexpected file at hook socket path {}", legacy.display()),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect legacy hook socket"),
-    }
-    symlink(target, legacy).context("link well-known hook socket address")
-}
-
 const MAX_PARALLEL: usize = 8;
 const LIVE_LOG_POLL: std::time::Duration = std::time::Duration::from_secs(30);
 const LIVE_LOG_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -176,7 +155,6 @@ async fn dispatch(
     let socket = tokio::net::UnixDatagram::bind(&path)?;
     let socket_path = SocketPath(path);
     fs::set_permissions(&socket_path.0, fs::Permissions::from_mode(0o600))?;
-    link_hook_socket(&HOOK_SOCKET.legacy_path()?, &HOOK_SOCKET.relative())?;
 
     let root = crate::paths::scopes_dir()?;
     let watched_root = root.clone();
@@ -379,30 +357,6 @@ fn deliver(batch: &[HookEnvelope], machine: &crate::machine::Machine) -> Result<
 mod tests {
     use super::*;
     use std::process::Command;
-
-    #[test]
-    fn runtime_layout_keeps_legacy_hook_senders_connected() {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
-        let legacy = directory.path().join("hooks.sock");
-        let target = HOOK_SOCKET.relative();
-        let path = directory.path().join(&target);
-        fs::create_dir(path.parent().unwrap()).unwrap();
-        let current = UnixDatagram::bind(&path).unwrap();
-        let old = UnixDatagram::bind(&legacy).unwrap();
-        assert!(link_hook_socket(&legacy, &target).is_err());
-        drop(old);
-        link_hook_socket(&legacy, &target).unwrap();
-        link_hook_socket(&legacy, &target).unwrap();
-
-        current.set_nonblocking(true).unwrap();
-        UnixDatagram::unbound()
-            .unwrap()
-            .send_to(b"event", legacy)
-            .unwrap();
-        let mut message = [0; 5];
-        assert_eq!(current.recv(&mut message).unwrap(), message.len());
-        assert_eq!(&message, b"event");
-    }
 
     #[test]
     fn task_hooks_use_the_matching_project() {

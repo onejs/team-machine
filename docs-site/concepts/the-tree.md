@@ -1,6 +1,6 @@
 ---
 title: Your tree
-description: Everything Team Machine does on its own is set by one folder of small TypeScript files. A file's folder says what it is and its name is its id.
+description: One folder of small TypeScript files sets everything Team Machine does on its own. A file's folder says what it is and its name is its id.
 order: 2
 ---
 
@@ -80,7 +80,7 @@ A rule file without a `decide` holds policy data the engine enforces natively (`
 import { defineSchedule } from 'team-machine'
 import audit from 'team-machine/defaults/recipes/login-audit'
 
-export default defineSchedule({ every: '6h', machines: ['studio-64'], notify: 'delivery-desk', run: (ctx) => audit(ctx as never) })
+export default defineSchedule({ every: '6h', machines: ['studio-64'], notify: 'fleet-sync', run: (ctx) => audit(ctx as never) })
 ```
 
 `every` or `cron` sets the cadence. `always: true` keeps a watcher running and gives it the daemon client, durable state and the live event stream (`ctx.tm`, `ctx.state`, `ctx.events`). `command: [...]` runs a program instead of `run`. The shipped `recipes/` folder holds ready schedules (worktree sweep, disk sweeps, io watch, task notices, session notes ...) to enable this way.
@@ -137,4 +137,4 @@ The synced context repository is this same tree: `tm context publish` on the wri
 
 ## Moving from the old layout
 
-The first start after upgrading converts `engine.yaml`, `engine.d/`, `runners/`, `providers/`, `permissions/`, `profiles/`, `workflows/` and `hooks.d/` into this tree. Engine settings keep their comments in `fleet/*.yaml` files that `fleet.ts` imports, and your old `scripts/` overrides move to `lib/`. The old files move intact into `config/.pre-tree/`. To roll back, move them back into `config/` before starting the previous version. A repository converts the same way from a Team Machine checkout: `bun packages/team-machine/src/migrate.ts project <repo>/.team-machine <out>`, then commit `<out>` in place of the old files.
+Start no longer converts the old files. From a Team Machine checkout, `bun packages/team-machine/src/migrate.ts config <config> <out>` turns `engine.yaml`, `engine.d/`, `runners/`, `providers/`, `permissions/`, `profiles/`, `workflows/` and `hooks.d/` into this tree and prints what it consumed and wrote. Engine settings keep their comments in `fleet/*.yaml` files that `fleet.ts` imports, and your old `scripts/` overrides move to `lib/`. A repository converts the same way: `bun packages/team-machine/src/migrate.ts project <repo>/.team-machine <out>`, then commit `<out>` in place of the old files.

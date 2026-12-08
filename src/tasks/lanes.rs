@@ -1,21 +1,12 @@
 use super::*;
 
-/// Resolve the project task cache. Git projects use
-/// `<git-common-dir>/team-machine/tasks/`, shared by every worktree and invisible to
-/// `git status`. In a solo lane this directory holds the durable task files.
-///
-/// This never waits on the network: it ensures the lane marker, merges local
-/// state, and triggers background sync. Every CLI command and daemon request
-/// path resolves through here, so all of them stay fast.
+/// resolve the project task cache: `<git-common-dir>/team-machine/tasks/` for Git projects, shared by every worktree and invisible to `git status`. never waits on the network: it ensures the lane marker, merges local state and triggers background sync.
 pub fn project_dir_for_cwd(cwd: &Path) -> PathBuf {
     let (dir, lane) = lane_target(cwd);
     let Some(lane) = lane else {
         return dir;
     };
-    // Sync trouble never prints from here: the command prints its own result
-    // first and flushes these notices after (see
-    // [`flush_task_sync_notices`]), so a stale error about another task
-    // cannot land ahead of e.g. the `created t-...` line an agent parses.
+    // sync trouble never prints from here: the command prints its own result first and flushes notices after (see [`flush_task_sync_notices`]), so a stale error cannot land ahead of the `created t-...` line an agent parses.
     note_sync_dir(&dir);
     if let Err(error) = prepare_git_lane(&dir, &lane) {
         note_sync_local_error(format!("task ref sync failed: {error:#}"));
@@ -23,11 +14,7 @@ pub fn project_dir_for_cwd(cwd: &Path) -> PathBuf {
     dir
 }
 
-/// Read the project's merged task observations without publishing the lane,
-/// keeping the tasks `filter` keeps. The writer and mirror retain
-/// reconciliation; listing never waits for it. A lane read costs a pass over
-/// every task, so a filtered read asks the lane's read index which tasks can
-/// match and merges only those (see [`indexed_read`]).
+/// read the merged task observations without publishing the lane; listing never waits for reconciliation. a filtered read asks the lane's read index which tasks can match and merges only those (see [`indexed_read`]).
 pub(crate) fn project_records_for_read(
     cwd: &Path,
     project: Option<&str>,
@@ -69,11 +56,7 @@ pub(crate) fn project_records_for_read(
             Ok((records.into_values().collect(), read_gap))
         },
     )?;
-    // listing never starts a lane sync: every concurrent list spawned a
-    // detached fetch when the window was due, and those overlapping fetches
-    // contended on the lane's refs and pack files until the listing itself
-    // timed out (t-mvrs77fx-sjg0). the writer and the daemon mirror own
-    // convergence; staleness surfaces through the freshness note.
+    // listing never starts a lane sync: concurrent detached fetches contended on the lane's refs and pack files until the listing timed out. the writer and daemon mirror own convergence; staleness surfaces through the freshness note.
     records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
     Ok((dir, records))
 }
@@ -166,10 +149,7 @@ pub fn project_dir_for_create(cwd: &Path, parent_id: Option<&str>) -> Result<Pat
     Ok(dir)
 }
 
-/// The configured shared global lane: its repository's git dir, the remote and
-/// the cache dir. `None` while `tasks.global` is not configured, which leaves
-/// the machine-local legacy dir in use. The repository must already exist and
-/// name a real remote: the lane never clones or invents either.
+/// the configured shared global lane's git dir, remote and cache dir; `None` while `tasks.global` is unset. the repository must already exist with a real remote: the lane never clones or invents either.
 pub(super) fn configured_global_lane() -> Result<Option<(PathBuf, GitTaskLane)>> {
     let Some(settings) = crate::config_engine::runtime_global_engine()?.tasks.global else {
         return Ok(None);
@@ -196,7 +176,6 @@ pub(super) fn configured_global_lane() -> Result<Option<(PathBuf, GitTaskLane)>>
     Ok(Some((lane_cache_dir(&lane), lane)))
 }
 
-/// whether the resolved task directory has only file storage, with no Git lane.
 pub fn task_lane_is_machine_local(dir: &Path) -> bool {
     git_lane(dir).is_none()
 }
@@ -206,14 +185,13 @@ pub(crate) fn task_lane_is_shared(dir: &Path) -> bool {
 }
 
 /// The global task dir a command reads and writes. Configured: the shared
-/// Git lane's cache, with machine-local legacy records imported and the lane
-/// merged and synced like a project lane. Unconfigured: the legacy dir.
+/// Git lane's cache, merged and synced like a project lane. Unconfigured: the
+/// machine-local dir.
 pub fn global_tasks_dir() -> Result<PathBuf> {
     let Some((dir, lane)) = configured_global_lane()? else {
         return paths::global_tasks_dir();
     };
     ensure_lane_marker(&dir, &lane)?;
-    import_legacy_global_records(&dir)?;
     prepare_git_lane(&dir, &lane)?;
     Ok(dir)
 }
@@ -228,8 +206,8 @@ pub(crate) fn global_cache_dir() -> Result<PathBuf> {
     }
 }
 
-/// [`global_tasks_dir`] for the daemon mirror: synchronous sync, no import
-/// prompt beyond the same idempotent legacy import, errors logged not raised.
+/// [`global_tasks_dir`] for the daemon mirror: synchronous sync, errors
+/// logged not raised.
 pub fn global_dir_for_mirror() -> Result<PathBuf> {
     let Some((dir, lane)) = configured_global_lane()? else {
         return paths::global_tasks_dir();
@@ -239,85 +217,9 @@ pub fn global_dir_for_mirror() -> Result<PathBuf> {
         refresh_cloud_lane(&dir, &key, true);
         return Ok(dir);
     }
-    import_legacy_global_records(&dir)?;
     finish_lane_sync(&dir, lane_sync_full(&dir, &lane, &[]));
     warn_sync_errors(&dir);
     Ok(dir)
-}
-
-pub(super) const LEGACY_IMPORT_RECEIPT: &str = ".legacy-import.json";
-
-/// Import the machine-local global records into the shared lane through the
-/// normal merger, so every id, body, mark, claim and history survives and a
-/// record already on the lane merges instead of being replaced. The legacy
-/// files stay where they are. A receipt of each file's content digest makes
-/// the import idempotent and lets a later legacy write import again. A record
-/// that does not parse, or whose id disagrees with its file name, refuses the
-/// whole import rather than dropping it.
-pub(super) fn import_legacy_global_records(dir: &Path) -> Result<()> {
-    let legacy = paths::global_tasks_dir()?;
-    if legacy == dir || !legacy.is_dir() {
-        return Ok(());
-    }
-    let mut files = Vec::new();
-    for entry in fs::read_dir(&legacy).with_context(|| format!("read {}", legacy.display()))? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || !name.ends_with(".md") {
-            continue;
-        }
-        files.push(path);
-    }
-    files.sort();
-    let mut digests: BTreeMap<String, String> = BTreeMap::new();
-    let mut parsed = Vec::new();
-    for path in &files {
-        let content =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let record = parse(&content)
-            .with_context(|| format!("legacy global task {} does not parse", path.display()))?;
-        let stem = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("");
-        if record.id != stem {
-            bail!(
-                "legacy global task {} names id `{}`; refusing to import",
-                path.display(),
-                record.id
-            );
-        }
-        paths::validate_task_id(&record.id)?;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&content, &mut hasher);
-        digests.insert(
-            record.id.clone(),
-            format!("{:016x}", std::hash::Hasher::finish(&hasher)),
-        );
-        parsed.push(record);
-    }
-    let receipt_path = dir.join(LEGACY_IMPORT_RECEIPT);
-    let imported: BTreeMap<String, String> = fs::read(&receipt_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    if imported == digests {
-        return Ok(());
-    }
-    for record in parsed {
-        if imported.get(&record.id) == digests.get(&record.id) {
-            continue;
-        }
-        let merged = match load_merged_record(dir, &record.id)? {
-            Some((existing, _)) => merge_records(existing, record),
-            None => record,
-        };
-        write_record(dir, &merged)?;
-    }
-    let receipt = serde_json::to_vec_pretty(&digests).context("serialize legacy import receipt")?;
-    fs::write(&receipt_path, receipt).with_context(|| format!("write {}", receipt_path.display()))
 }
 
 /// Resolve the lane and synchronously reconcile it through the same engine
@@ -466,7 +368,6 @@ pub fn import_to_cloud(cwd: &Path, global: bool) -> Result<(usize, usize)> {
     Ok((imported, kept))
 }
 
-/// Compact closed Git tasks and publish through the normal bounded lease retry path.
 pub fn archive_closed(cwd: &Path) -> Result<()> {
     let (dir, lane) = lane_target(cwd);
     let lane = lane.context("task archive compaction requires a Git repository")?;
@@ -510,7 +411,6 @@ pub(super) const ARCHIVE_COMPACT_CHECK_INTERVAL: Duration = Duration::from_secs(
 pub(super) const ARCHIVE_COMPACT_MARKER: &str = ".archive-compact";
 pub(super) const ARCHIVE_COMPACT_LOG: &str = ".archive-compact.log";
 
-/// Run compaction detached so a large closed-ref backlog cannot hold the mirror tick.
 pub fn compact_closed_refs_if_due(cwd: &Path) {
     let (dir, lane) = lane_target(cwd);
     let marker = dir.join(ARCHIVE_COMPACT_MARKER);
@@ -537,8 +437,7 @@ pub fn compact_closed_refs_if_due(cwd: &Path) {
             }
         }
         Ok(_) => spawn_task_ref_pack(&lane),
-        // a count that timed out is the loose-ref backlog itself; skipping the
-        // pack here left a slow volume's backlog to time out every later hour.
+        // a count that timed out is the loose-ref backlog itself, so the pack must not be skipped.
         Err(error) => {
             append_sync_error(&dir, &format!("archive count failed: {error:#}"));
             spawn_task_ref_pack(&lane);
@@ -596,16 +495,7 @@ pub(super) fn prune_stale_task_locks(dir: &Path, min_age: Duration) {
     }
 }
 
-/// every lane sync writes task and tracking refs as loose files, and on a slow
-/// volume (stowe-64's external disk) thousands of them made `for-each-ref`
-/// take 26s and a task fetch 155s, past the 60s fetch bound; packed, the same
-/// fetch took 15s. Git's own pack-refs maintenance was not running, so the
-/// hourly compaction tick packs them. it packs every family: `tm setup git`
-/// unregisters a checkout on an external volume from launchd maintenance,
-/// so nothing else packs its landing queue, remote and recovery refs, and
-/// 7k of them alone kept `for-each-ref` at 30s. Detached: the first pass over
-/// a large backlog can take minutes and must not hold the mirror tick or be
-/// killed mid-write by a deadline.
+/// every lane sync writes task and tracking refs as loose files, and on a slow volume thousands of them made `for-each-ref` and task fetches exceed the 60s fetch bound; packed, the fetch took a fraction. git's own pack-refs maintenance was not running, and `tm setup git` unregisters checkouts on external volumes from launchd maintenance, so the hourly compaction tick packs every ref family. detached: the first pass over a large backlog can take minutes and must not hold the mirror tick or be killed mid-write.
 pub(super) fn spawn_task_ref_pack(lane: &GitTaskLane) {
     let child = crate::git::command()
         .arg(format!("--git-dir={}", lane.git_dir.display()))
@@ -640,7 +530,6 @@ pub(super) fn closed_task_ref_count(lane: &GitTaskLane) -> Result<usize> {
         .count())
 }
 
-/// task id to object id for every tracking copy of a remote task ref.
 pub(super) fn tracking_task_ref_oids(
     lane: &GitTaskLane,
     remote: &str,
@@ -649,7 +538,6 @@ pub(super) fn tracking_task_ref_oids(
     ref_oids_by_id(lane, &prefix)
 }
 
-/// task id to object id for every individual task ref in `lane`.
 pub(super) fn task_ref_oids(lane: &GitTaskLane) -> Result<BTreeMap<String, String>> {
     ref_oids_by_id(lane, lane.task_prefix())
 }
@@ -676,7 +564,6 @@ pub(super) fn ref_oids_by_id(lane: &GitTaskLane, prefix: &str) -> Result<BTreeMa
         .collect())
 }
 
-/// The task directory for `cwd` and its Git lane when repository sync is enabled.
 pub(super) fn lane_target(cwd: &Path) -> (PathBuf, Option<GitTaskLane>) {
     let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let root = if crate::scope::in_git_project(&canonical) {
@@ -740,7 +627,6 @@ pub(super) fn uses_git_task_lane(git_dir: &Path) -> bool {
     .is_ok_and(|output| output.is_some())
 }
 
-/// Reuse a repository's task remote until its config changes.
 pub(super) fn cached_task_remote(root: &Path, git_dir: &Path) -> Option<String> {
     type Resolved = (Option<String>, (u64, std::time::SystemTime));
     static RESOLVED: OnceLock<Mutex<std::collections::HashMap<PathBuf, Resolved>>> =
@@ -780,8 +666,7 @@ pub(super) fn lane_cache_dir_for_git_dir(git_dir: &Path) -> PathBuf {
     git_dir.join("team-machine").join("tasks")
 }
 
-/// Write the lane marker when it is missing or names a different lane.
-/// Creating the dir and writing one small file: local, fast, no network.
+/// write the lane marker when it is missing or names a different lane: one small local file, no network.
 pub(super) fn ensure_lane_marker(dir: &Path, lane: &GitTaskLane) -> Result<()> {
     if let Some(existing) = git_lane(dir)
         && existing.git_dir == lane.git_dir
@@ -883,11 +768,7 @@ pub(super) fn task_remote(repo: &Path) -> Option<String> {
     let remote = configured.clone().or_else(|| {
         git_stdout_worktree(repo, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
     })?;
-    // the lane fetches and pushes its own refs with explicit refspecs. a task
-    // mapping in `remote.<name>.fetch` made every ordinary `git fetch` rewrite
-    // thousands of task refs, colliding on ref locks with claims and lane
-    // syncs and printing a line per ref, so a repository configured by an
-    // older `setup-git` drops it here.
+    // the lane fetches and pushes its own refs with explicit refspecs. a task mapping in `remote.<name>.fetch` made every ordinary `git fetch` rewrite thousands of task refs and collide on ref locks, so a repository configured by an older `setup-git` drops it here.
     let setup_installed = git_stdout_worktree(repo, &["config", "--get-all", "notes.rewriteRef"])
         .is_some_and(|refs| {
             refs.lines()
@@ -895,10 +776,7 @@ pub(super) fn task_remote(repo: &Path) -> Option<String> {
         });
     if setup_installed {
         remove_task_fetch_refspecs(repo, &remote);
-        // an older setup force-fetched notes into the writable ref, so an
-        // ordinary fetch could drop an unpushed local note and race a
-        // post-commit write on its lock. the lane owns notes now; drop the
-        // direct mappings here so repos that never re-run setup migrate.
+        // an older setup force-fetched notes into the writable ref, so an ordinary fetch could drop an unpushed local note; the lane owns notes now, so repos that never re-run setup migrate here.
         remove_notes_fetch_refspecs(repo, &remote);
         remove_managed_notes_push(repo, &remote);
         if configured.as_deref() != Some(remote.as_str()) {
@@ -908,8 +786,6 @@ pub(super) fn task_remote(repo: &Path) -> Option<String> {
     Some(remote)
 }
 
-/// Drop task and task-archive mappings from `remote.<remote>.fetch`, leaving
-/// every other refspec. Reports whether any were present.
 pub(crate) fn remove_task_fetch_refspecs(repo: &Path, remote: &str) -> bool {
     let key = format!("remote.{remote}.fetch");
     let fetches = git_stdout_worktree(repo, &["config", "--get-all", &key]).unwrap_or_default();

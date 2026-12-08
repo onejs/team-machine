@@ -20,7 +20,6 @@ pub(crate) const STALLED: &str = "[team-machine] Your open turn has produced no 
 const FINISH_REFUSED_PREFIX: &str =
     "[team-machine] Your tm finish was refused, so this session is still open.";
 
-/// told once to a session that ended its turn after its own finish was refused.
 pub(crate) fn finish_refused_text(record: &SessionRecord) -> String {
     let reason = record
         .finish_refusal
@@ -66,7 +65,7 @@ pub(crate) fn idle_since(record: &SessionRecord) -> u64 {
         .max(record.last_agent_message_ts_ms.unwrap_or(0))
 }
 
-// compaction is maintenance; input, work, or a new launch opens another stretch.
+// compaction is maintenance; input, work, or relaunch starts a new epoch
 pub(crate) fn input_epoch(record: &SessionRecord, rows: &[Event]) -> u64 {
     rows.iter()
         .filter_map(|row| {
@@ -114,7 +113,7 @@ pub(crate) fn input_epoch(record: &SessionRecord, rows: &[Event]) -> u64 {
         .unwrap_or(record.started_at_ms)
 }
 
-// a quiet PTY can heuristically look idle while a native request is still open.
+// quiet PTYs can still look idle while a native request is open
 pub(crate) fn has_open_turn(rows: &[Event]) -> bool {
     let mut open = std::collections::HashSet::new();
     for row in rows {
@@ -190,17 +189,10 @@ pub(crate) fn choose(
         IdleAction::Compact
     } else if !continuing
         && supports_nudge(record.harness)
-        // the nudge is only for sessions agents start, never one the human
-        // started directly. a detached launch has no parent but still names
-        // the agent that spawned it.
+        // nudge only agent-started sessions (including detached spawns with spawner_id)
         && (record.parent_id.is_some() || record.spawner_id.is_some())
-        // always-on agents (routers) idle between requests by design and
-        // restart when they exit; a nudge only drives them into sleep loops.
         && !record.lifecycle_managed
-        // a role that opted out of reaping is a standing agent, including one
-        // a scheduled wake runs (the brains): it has no finish to end with, so
-        // the reminder only spends a turn. the same consent already keeps it
-        // out of the ignored-nudge finish below.
+        // opted-out or unknown agents may be standing/scheduled roles with no finish
         && session::agent_auto_reap_optin(record) != Some(false)
         && !unread_mail
         && !record.awaiting_answer
@@ -215,11 +207,7 @@ pub(crate) fn choose(
     (!already_attempted(rows, action, epoch, cfg)).then_some(action)
 }
 
-// the start of the earliest still-open turn with nothing after it: no work
-// activity and no fresh input. user-message rows alone do not count, because
-// a context continuation writes exactly those and then the native request
-// never runs, leaving the turn open forever with every other chooser locked
-// out by has_open_turn (five fleet sessions, 2026-11-12).
+// earliest open turn with no subsequent work or input; ignores bare Send rows written by failed continuations
 fn stalled_since(rows: &[Event]) -> Option<u64> {
     let mut open: Vec<(u64, &str)> = Vec::new();
     for row in rows {
@@ -254,9 +242,7 @@ fn stalled_since(rows: &[Event]) -> Option<u64> {
     quiet.then_some(since)
 }
 
-/// a turn open past the nudge window with no activity since it started never
-/// ran, so a plain continue restarts it. one per input epoch: a turn that
-/// stalls again after fresh input earns another.
+/// restarts a turn open past the nudge window with no activity (at most once per input epoch)
 fn choose_stalled_turn(
     record: &SessionRecord,
     cfg: &SessionConfig,
@@ -268,8 +254,6 @@ fn choose_stalled_turn(
         || !supports_nudge(record.harness)
         || record.finished_at_ms.is_some()
         || record.state != State::Idle
-        // same population as the nudge: sessions agents start, never one the
-        // human started directly.
         || (record.parent_id.is_none() && record.spawner_id.is_none())
         || record.lifecycle_managed
         || unread_mail
@@ -292,9 +276,7 @@ fn choose_stalled_turn(
     .then_some(IdleAction::StalledTurn)
 }
 
-/// a session whose own finish was refused and that has done nothing since.
-/// the refusal may have printed after a short exec yield returned, so the
-/// agent ended its turn as if it had finished (m78007, a59718 on 2026-10-31).
+/// pokes a session that went idle with no activity after a refused finish
 fn choose_finish_refused(
     record: &SessionRecord,
     cfg: &SessionConfig,
@@ -316,7 +298,6 @@ fn choose_finish_refused(
     {
         return None;
     }
-    // any work after the refusal shows the agent read it.
     let epoch = input_epoch(record, rows);
     if refusal.at_ms < epoch {
         return None;
@@ -325,9 +306,7 @@ fn choose_finish_refused(
         .then_some(IdleAction::FinishRefused)
 }
 
-// every idle threshold is a minute or more, and each pass decodes the whole
-// event log of every idle session (a twentieth of the busiest daemon at 20s),
-// so the 2s reconcile tick runs it at most this often.
+// throttle full event-log scans across idle sessions to once per minute
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
 static LAST_PASS: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -386,7 +365,7 @@ pub(crate) fn step(
     {
         return Ok(None);
     }
-    // the pass polls every idle session; its reads must not keep their logs resident.
+    // keep polled logs out of the resident event cache
     let rows = events::with_peek_reads(|| events::read_all_shared(&record.events_path))?;
     session::enrich_delivery_state_from_rows(&mut record, &rows);
     session::enrich_live_activity(&mut record, &rows);
@@ -402,13 +381,10 @@ pub(crate) fn step(
     };
     let epoch = input_epoch(&record, &rows);
     let idle_duration_ms = now.saturating_sub(idle_since(&record));
-    // the attempt is recorded before the write so a crash cannot duplicate
-    // the command. delivery is recorded only after the wrapper accepts it.
-    // finish treats only that delivery as proof the worker saw the nudge.
+    // record attempt before injection to prevent duplicate writes on crash; finish checks delivery only
     record_maintenance(&record, action, epoch, idle_duration_ms, false, None)?;
     let cold = crate::delivery::cold_idle_ms(&record, now, now);
-    // an ambiguous transport failure spends the epoch; only a proven
-    // refusal permits another attempt without risking a duplicate command.
+    // spend the epoch on ambiguous transport failures; retry only proven refusals
     let refusal = crate::control::inject_idle_action(&record, action, epoch)?;
     if let Some(reply) = refusal {
         record_maintenance(
@@ -462,22 +438,18 @@ fn record_maintenance(
     )
 }
 
-/// standing agents and human-started sessions stay out of
-/// the ignored-nudge finish. a bare worker has no agent key and still qualifies.
 pub(crate) fn nudge_finish_guards_hold(record: &SessionRecord) -> bool {
     eligible(record)
         && session::agent_auto_reap_optin(record) != Some(false)
         && (record.parent_id.is_some() || record.spawner_id.is_some())
 }
 
-/// An ignored delivered nudge is ready for the existing finish lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IgnoredNudgeFinish {
     pub handoff: Option<String>,
     pub quiet_window_ms: u64,
 }
 
-/// Record-only guards, checked before reading a worker's event history.
 pub(crate) fn ignored_nudge_candidate(
     record: &SessionRecord,
     cfg: &SessionConfig,
@@ -528,22 +500,16 @@ pub(crate) fn ignored_nudge_finish(
     })
 }
 
-/// what an ignored-nudge finish mark means on a later grace tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdleNudgeGrace {
-    /// this finish mark is the ordinary backstop.
     Ordinary,
-    /// the ignored nudge still holds: skip ordinary auto-reap consent.
+    /// skip ordinary auto-reap consent while ignored nudge holds
     Hold,
-    /// the worker left idle or opened a turn or tool after the mark.
     Resumed,
-    /// the mark was an ignored nudge, and the session is no longer one.
     Abandoned,
 }
 
-/// `Some(true)` when an ignored-nudge finish must be withdrawn because the
-/// worker started working again. `Some(false)` for every other readable log.
-/// `None` when the log cannot be read.
+/// returns None when log cannot be read
 pub(crate) fn idle_nudge_finish_resumed(record: &SessionRecord) -> Option<bool> {
     match idle_nudge_grace(record)? {
         IdleNudgeGrace::Resumed => Some(true),
@@ -699,8 +665,6 @@ mod tests {
         }
     }
 
-    // the fleet's session defaults (config/defaults.yaml):
-    // tests opt in explicitly because fresh defaults leave everything off.
     fn fleet_cfg() -> SessionConfig {
         SessionConfig {
             idle_reap_minutes: 360,
@@ -722,7 +686,6 @@ mod tests {
             assert_eq!(cfg.idle_reap_minutes, 0);
             assert_eq!(cfg.idle_compact_minutes, 0);
             assert_eq!(cfg.idle_nudge_minutes, 0);
-            // far past any fleet window, neither branch fires.
             let now = 1_000_000 + 24 * 60 * 60_000;
             assert_eq!(choose(&record, &cfg, now, &[], false, false), None);
             assert_eq!(choose(&record, &cfg, now, &[], true, false), None);
@@ -904,8 +867,7 @@ mod tests {
             );
             router.lifecycle_managed = true;
             assert_eq!(choose(&router, &cfg, nudge_at, &[], false, false), None);
-            // a named role we cannot resolve is not a role we may assume
-            // consented, so it is a standing agent and never nudged.
+            // unresolvable roles default to standing-agent safety (never nudged)
             let mut standing = worker("claude");
             standing.agent = Some("global:opted-out-role".into());
             assert_eq!(choose(&standing, &cfg, nudge_at, &[], false, false), None);
@@ -1063,8 +1025,6 @@ mod tests {
             let cfg = fleet_cfg();
             let epoch = record.started_at_ms + 60_000;
             let started = epoch + 1_000;
-            // a context continuation opens a turn whose only rows are the
-            // continuation prompts themselves; the native request never runs.
             let rows = vec![
                 Event::Send {
                     ts_ms: epoch,
@@ -1093,7 +1053,6 @@ mod tests {
                     },
                 },
             ];
-            // below the nudge window the turn may still be starting.
             assert_eq!(
                 choose_stalled_turn(&record, &cfg, started + 29 * 60_000, &rows, false),
                 None
@@ -1103,21 +1062,17 @@ mod tests {
                 choose_stalled_turn(&record, &cfg, due, &rows, false),
                 Some(IdleAction::StalledTurn)
             );
-            // unread mail pokes through its own path, and the default config
-            // keeps idle maintenance off.
             assert_eq!(choose_stalled_turn(&record, &cfg, due, &rows, true), None);
             assert_eq!(
                 choose_stalled_turn(&record, &SessionConfig::default(), due, &rows, false),
                 None
             );
-            // any real activity after the turn opened means it is running.
             let mut worked = rows.clone();
             worked.push(assistant(started + 5_000, "on it"));
             assert_eq!(
                 choose_stalled_turn(&record, &cfg, due, &worked, false),
                 None
             );
-            // a poke after the turn opened restarts the clock.
             let mut poked = rows.clone();
             poked.push(Event::Send {
                 ts_ms: due - 60_000,
@@ -1128,7 +1083,6 @@ mod tests {
                 actor: None,
             });
             assert_eq!(choose_stalled_turn(&record, &cfg, due, &poked, false), None);
-            // a closed turn is the other choosers' business.
             let mut closed = rows.clone();
             closed.push(Event::TurnEnd {
                 ts_ms: started + 5_000,
@@ -1141,7 +1095,6 @@ mod tests {
                 choose_stalled_turn(&record, &cfg, due, &closed, false),
                 None
             );
-            // one delivered continue spends the epoch.
             let real_epoch = input_epoch(&record, &rows);
             let mut told = rows.clone();
             told.push(Event::Action {

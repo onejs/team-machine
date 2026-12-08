@@ -8,7 +8,6 @@ import {
 } from '~/features/tm/fleetEndpoints'
 import { recordDiagnosticEvent, redactUrl } from '~/features/tm/diagnostics'
 import { recordTerminalConnect } from '~/features/tm/perfProbe'
-import { IS_MACOS } from '~/features/tm/platform'
 import { DEMO_FIXTURE } from '~/features/tm/storeConfig'
 import {
   cloudConnectionMode,
@@ -579,7 +578,7 @@ function joinFrames(framesB64: readonly string[]): string {
 }
 
 // recorded in a synthetic workspace, with the script command's EOF echo removed
-const demoTerminalScreen = IS_MACOS && DEMO_FIXTURE
+const demoTerminalScreen = DEMO_FIXTURE
   ? resetThenScreen(terminalInputBase64([
       '\x1b[36mworkspace %\x1b[0m git status --short --branch',
       '## \x1b[32mmain\x1b[m',

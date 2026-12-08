@@ -1,21 +1,13 @@
 //! held mail riding a typed prompt as hook context, shared by the claude and muse bridges.
-//!
-//! The claim is the one `serve.rs` takes for every other submitted prompt
-//! ([`mailbox::claim_ride_along`]): only an entirely held queue rides, and the
-//! rows stay claimed until the harness's own log shows them recorded, then go
-//! back to the queue if it never does.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::mailbox;
 
-/// Longest context a hook passes through whole; an oversized queue stays held
-/// for the next `tm send` or idle nudge instead of riding half-read.
+// max hook context size; larger queues wait for the next send or nudge.
 const RIDE_CONTEXT_MAX_CHARS: usize = 9_000;
 
-/// How long claimed mail waits for the harness to record it before it goes back
-/// to the queue.
 pub(super) const RIDE_CONFIRM_WINDOW: Duration = Duration::from_secs(45);
 
 pub(super) struct ClaimedMail {
@@ -23,8 +15,6 @@ pub(super) struct ClaimedMail {
     pub context: String,
 }
 
-/// Claim the session's held mail for a submitted prompt, or `None` when
-/// nothing rides or the context is too large to carry.
 pub(super) fn claim_held_mail(scope: &str, session_id: &str, harness: &str) -> Option<ClaimedMail> {
     let now = crate::events::now_ms();
     // a failed claim must not hold up the person's turn.
@@ -56,18 +46,14 @@ pub(super) fn restore_claimed_mail(
 }
 
 pub(super) trait PendingRide {
-    /// Whether the harness has recorded this ride in its log.
     fn recorded(&mut self) -> bool;
     fn restore(&self);
     fn deadline(&self) -> Instant;
 }
 
-/// The rides awaiting the harness log, settled by the bridge's worker.
 pub(super) struct Rides<R> {
     pending: Mutex<Vec<R>>,
-    /// one settler at a time, so a closing settle never finds the queue
-    /// emptied by the worker's settle in progress. `add` takes only `pending`
-    /// and never waits behind log reads.
+    // serializes settle so closing does not race an in-progress settle while add stays non-blocking.
     settling: Mutex<()>,
 }
 
@@ -85,9 +71,7 @@ impl<R: PendingRide> Rides<R> {
         self.pending.lock().expect("mail rides poisoned").push(ride);
     }
 
-    /// Drop the rides the harness has recorded and restore those whose window has
-    /// passed, or all unrecorded ones when `closing`: the bridge ends with
-    /// nobody left to confirm them.
+    /// drop recorded rides; restore expired ones, or all unrecorded when closing.
     pub(super) fn settle(&self, closing: bool) {
         let _settling = self.settling.lock().expect("mail rides poisoned");
         let mut rides = std::mem::take(&mut *self.pending.lock().expect("mail rides poisoned"));

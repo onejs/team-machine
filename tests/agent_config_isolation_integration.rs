@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+mod support;
+
 use serde_json::Value;
 
 const AGENT: &str = "---
@@ -84,6 +86,12 @@ fn write(root: &Path, relative: &str, body: &str) -> PathBuf {
     path
 }
 
+fn agent_ts(runner: &str) -> String {
+    format!(
+        "import {{ defineAgent }} from 'team-machine'\nexport default defineAgent({{ model: ['{runner}'] }})\n"
+    )
+}
+
 fn warns(report: &Value, paths: &[&Path], needle: &str) -> bool {
     report["warnings"]
         .as_array()
@@ -114,6 +122,28 @@ fn config_engine_broken_global_agents_do_not_block_unrelated_configuration() {
         project: directory.path().join("project"),
     };
     fs::create_dir(&fx.project).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["-C", fx.project.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "root",
+    ]);
+    let root_commit = git(&["rev-list", "--max-parents=0", "HEAD"]);
     let config_root = fx.state.join("config");
     let state = config_root.as_path();
     let project = fx.project.as_path();
@@ -122,8 +152,8 @@ fn config_engine_broken_global_agents_do_not_block_unrelated_configuration() {
         state,
         "engine.yaml",
         &format!(
-            "schema: 1\nprojects:\n  roots: [{:?}]\n",
-            project.to_str().unwrap()
+            "schema: 1\nprojects:\n  trusted:\n    fixture: {}\n",
+            root_commit.trim()
         ),
     );
     write(
@@ -147,19 +177,17 @@ fn config_engine_broken_global_agents_do_not_block_unrelated_configuration() {
         "schema: 1\nadapter: shell\ncommand: [/bin/sh]\nmode: terminal\ncapture_provider_raw: false\npresentation:\n  label: Fixture\n",
     );
     write(state, "profiles/good/profile.md", AGENT);
-    let incomplete = state.join("profiles/incomplete/profile.md");
-    fs::create_dir_all(incomplete.parent().unwrap()).unwrap();
+    support::tree_fixture::convert(state);
+    let incomplete = write(state, "agents/incomplete/agent.ts", &agent_ts("missing"));
 
     let report = fx.check();
-    assert!(
-        warns(&report, &[&incomplete], "missing profile.md"),
-        "{report}"
-    );
+    assert!(warns(&report, &[&incomplete], "runner"), "{report}");
     write(
         state,
         "teams/dependent/team.yaml",
         "schema: 1\nplacement: project\nstartup: parallel\nmembers:\n  worker:\n    agent: global:incomplete\n    count: 1\npresentation:\n  label: Dependent\n",
     );
+    support::tree_fixture::convert(state);
     fx.check();
     let diagnostics = fx.run(&["context", "check"]);
     assert!(
@@ -176,51 +204,30 @@ fn config_engine_broken_global_agents_do_not_block_unrelated_configuration() {
         ".team-machine/workflows/dependent/workflow.js",
         "return {};\n",
     );
+    support::tree_fixture::convert(&project.join(".team-machine"));
     fx.check();
     fx.preview("good", None);
     fx.preview("incomplete", Some(&incomplete));
     fx.preview("global:incomplete", Some(&incomplete));
 
-    let semantic_body = AGENT.replace("runner: fixture", "runner: missing");
-    let cases = [
-        ("syntax", "---\nschema: [\n---\nPrompt.\n", "YAML"),
-        ("semantic", semantic_body.as_str(), "runner"),
-        ("bad id", AGENT, "id"),
-    ];
-    for (name, body, diagnostic) in cases {
-        let path = write(state, &format!("profiles/{name}/profile.md"), body);
-        let report = fx.check();
-        assert!(
-            warns(&report, &[&path, path.parent().unwrap()], diagnostic),
-            "{name}: {report}"
-        );
-        let refused = if name == "bad id" {
-            path.parent().unwrap()
-        } else {
-            &path
-        };
-        fx.preview(&format!("global:{name}"), Some(refused));
-    }
-    let unreadable = state.join("profiles/unreadable/profile.md");
-    fs::create_dir_all(unreadable.parent().unwrap()).unwrap();
-    fs::write(&unreadable, b"\xff").unwrap();
+    let path = write(state, "agents/semantic/agent.ts", &agent_ts("missing"));
     let report = fx.check();
-    assert!(warns(&report, &[&unreadable], "UTF-8"), "{report}");
-    fx.preview("unreadable", Some(&unreadable));
-    fx.preview("good", None);
+    assert!(warns(&report, &[&path], "runner"), "{report}");
+    fx.preview("global:semantic", Some(&path));
 
     // a valid project definition shadows a broken global one; broken project
     // definitions must still refuse bare-name launches rather than fall through.
-    write(project, ".team-machine/profiles/semantic/profile.md", AGENT);
-    fx.preview("semantic", None);
-    fx.preview(
-        "global:semantic",
-        Some(&state.join("profiles/semantic/profile.md")),
+    write(
+        project,
+        ".team-machine/agents/semantic/agent.ts",
+        &agent_ts("fixture"),
     );
+    fx.preview("semantic", None);
+    fx.preview("global:semantic", Some(&path));
     let broken_local = write(
         project,
-        ".team-machine/profiles/good/profile.md",
-        "---\nschema: [\n---\nPrompt.\n",
+        ".team-machine/agents/good/agent.ts",
+        &agent_ts("missing"),
     );
     fx.preview("good", Some(&broken_local));
     fx.preview("global:good", None);
@@ -228,7 +235,7 @@ fn config_engine_broken_global_agents_do_not_block_unrelated_configuration() {
 
     // the next command observes a completed delivery without a daemon restart.
     let before = fx.check()["revision"].clone();
-    fs::write(&incomplete, AGENT).unwrap();
+    fs::write(&incomplete, agent_ts("fixture")).unwrap();
     let report = fx.check();
     assert_ne!(report["revision"], before);
     assert!(!warns(&report, &[&incomplete], ""), "{report}");

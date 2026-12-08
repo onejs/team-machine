@@ -7,6 +7,7 @@ import { InboxQuestionOptions } from './mobile/InboxThreadRow'
 import { AssistantMarkdown } from './mobile/ChatMarkdown'
 import { MentionText } from './MentionText'
 import { style } from 'one'
+import { IS_MOBILE } from '~/features/tm/platform'
 import type { ShareAnswerData } from './interactiveMarkdown/types'
 import { column, textSize } from '~/interface/layout'
 
@@ -14,6 +15,7 @@ const shareDecision = style(column, {
   padding: 'var(--c-space-3)',
   gap: 'var(--c-space-2)',
   backgroundColor: 'var(--pipBg)',
+  borderRadius: IS_MOBILE ? undefined : 12,
   pointerEvents: 'none',
 })
 

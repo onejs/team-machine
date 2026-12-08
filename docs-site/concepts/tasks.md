@@ -1,6 +1,6 @@
 ---
 title: Tasks and slots
-description: Task trees with dependencies, claims, worker slots, and local, live-synced or Git storage.
+description: Tasks have dependencies and claims, worker slots start the next ready one, and the board is stored locally, synced live or kept in Git.
 order: 5
 ---
 
@@ -59,7 +59,7 @@ Use `--owner-status` to show a one-line `landed:`, `needs:` or `blocked:` summar
 tm task update <lane-id> --owner-status "needs: approve homepage copy"
 ```
 
-## Choosing a task store (local, live sync, Git or cloud)
+## Choosing a task store
 
 - **Local** (the default on a fresh install): stored on this machine. Needs no Git remote or cloud account.
 - **Live sync** (`tasks.store: zero`): the fleet coordinator keeps the board in SQLite and syncs it live to your other machines and the phone, Mac and web apps. Claims work across machines without a Git push per edit.

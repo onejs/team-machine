@@ -1,12 +1,15 @@
-import { routerStore, Split, Stack, style, useCommand, useIsFocused, useParams, usePathname, useRouter, useSafeAreaInsets, useSplit } from 'one'
+import { routerStore, Split, Stack, style, useCommand, useParams, usePathname, useRouter, useSafeAreaInsets, useSplit } from 'one'
 import { Skinned } from 'one/skin'
-import { useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCurrent, useDerive } from 'one/values'
+import { useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
 import { useRetroNavigationAppearance } from '../../useRetroUIKit'
 import { useShadowScheme } from '../../style'
 import { useSession } from '~/features/session/useSession'
 import { usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
+import { getStartupDefaultChatId, writeLastMacChatId } from '~/features/tm/macLaunchState'
+import { FIXTURE_ONLY } from '~/features/tm/storeConfig'
 import { IS_MACOS, IS_MOBILE, IS_NON_MAC_DESKTOP, IS_WEB } from '~/features/tm/platform'
 import { isTerminalOnly } from '~/features/tm/sessionView'
 import { PaneConversationProvider, useSessionActivity, useSessionConversationLoaded, useTeamMachineCommands, useTeamMachineConnection, useTeamMachineConversationLoadedReader, useTeamMachineMachineLabel, useTeamMachineRosterSession, useTeamMachineSessionsReader, useTeamMachineWorktreeBranch } from '~/features/tm/store'
@@ -29,11 +32,21 @@ import { SidebarControls } from '../SidebarControls'
 import { resolveDesktopSidebarWidth, useWebSidebarWidth } from '../sidebarState'
 import { WebTabBar } from '../SectionNavigation'
 import { WorkspaceSidebarColumn, sidebarToolbar, useWorkspaceChatHistory, useWorkspaceSectionLink, useWorkspaceShell, useWorkspaceShellState } from '../WorkspaceRoutes'
+import { useSettleWorkspaceSection } from '../sections'
 import { ChatComposerDock, ChatPane, workspaceComposerRestingHeight } from './ChatPane'
 import { ChatsSidebar } from './ChatsSidebar'
 import { TerminalPane } from './TerminalPane'
 import { WorkspaceSplitContainer } from './WorkspaceSplitContainer'
 import { NEW_CHAT_HREF, chatHref, chatIdFromPath } from './chatUrl'
+import { useWorkspaceWide } from '../../useWorkspaceWindow'
+import {
+  activeChatRouteId,
+  isChatsRootRoute,
+  isNewChatRoute,
+  requestedChatId,
+  setRequestedChatId,
+  useIsTabActive,
+} from '../workspaceSignals'
 import { WorkspaceChat } from './state'
 
 const detail = style(column, fill, tabBarClearance, { position: 'relative', minHeight: 0, minWidth: 0 })
@@ -47,21 +60,29 @@ const macComposer = style({
   pointerEvents: 'none',
 })
 
-export function ChatsLayout() {
-  const pathname = usePathname()
+function PendingChatResolver() {
   const router = useRouter()
-  const shell = useWorkspaceShellState()
-  const sidebar = shell?.sidebar
-  const storedWidth = useWebSidebarWidth()
-  const id = chatIdFromPath(pathname)
+  const id = useCurrent(activeChatRouteId)
   const resolved = useResolvedPendingSessionId(id)
-  const selectSection = useWorkspaceSectionLink()
-  const skinId = useAppSkinId()
-  const retroBars = useRetroNavigationAppearance(IS_MOBILE && skinId === 'retro')
-
   useEffect(() => {
     if (!IS_MOBILE && resolved !== id) void router.replace(chatHref(resolved), { scroll: false })
   }, [resolved, id, router])
+  return null
+}
+
+function ChatsCompactTabBar() {
+  const selectSection = useWorkspaceSectionLink()
+  const show = useCurrent(useDerive(() => !activeChatRouteId.get() && !isNewChatRoute.get(), []))
+  return show ? <WebTabBar tab="chats" onSelect={selectSection} /> : null
+}
+
+export function ChatsLayout() {
+  const shell = useWorkspaceShellState()
+  const sidebar = shell?.sidebar
+  const storedWidth = useWebSidebarWidth()
+  useSettleWorkspaceSection('chats')
+  const skinId = useAppSkinId()
+  const retroBars = useRetroNavigationAppearance(IS_MOBILE && skinId === 'retro')
 
   const split = (
     <Split
@@ -84,6 +105,7 @@ export function ChatsLayout() {
   if (IS_MOBILE) return split
   return (
     <div {...detail} style={{ backgroundColor: skinGround ?? WORKSPACE_BACKGROUND }}>
+      <PendingChatResolver />
       {skinned ? (
         <Skinned skin="app.ground" state={{ dark: scheme === 'dark' }} style={overlayAbsoluteFill} />
       ) : null}
@@ -91,7 +113,7 @@ export function ChatsLayout() {
         {split}
       </div>
       {/* an open chat covers the compact tab bar */}
-      {IS_NON_MAC_DESKTOP && !id && pathname !== NEW_CHAT_HREF && <WebTabBar tab="chats" onSelect={selectSection} />}
+      {IS_NON_MAC_DESKTOP && <ChatsCompactTabBar />}
     </div>
   )
 }
@@ -109,8 +131,9 @@ function ChatsIndexRedirect() {
   const { currentId: previousId } = useWorkspaceChatHistory()
   const { rows } = useControlRoomRows()
   const sessionsLoaded = rows.source !== 'zero' || rows.zeroSessionRowsResult?.type === 'complete'
-  useEffect(() => {
-    const card = overview.cards.find((entry) => entry.sessionId === previousId)
+  useLayoutEffect(() => {
+    const preferredId = previousId ?? getStartupDefaultChatId()
+    const card = overview.cards.find((entry) => entry.sessionId === preferredId)
       ?? overview.cards.find((entry) => !entry.pinned && !isTerminalOnly(entry.session))
       ?? overview.cards[0]
     if (card) void router.replace(chatHref(card.sessionId), { scroll: false })
@@ -119,31 +142,42 @@ function ChatsIndexRedirect() {
   return null
 }
 
+function ChatsIndexDefaultGuard({ enabled }: { enabled: boolean }) {
+  const atRoot = useCurrent(isChatsRootRoute)
+  const selectedId = useCurrent(activeChatRouteId)
+  return enabled && atRoot && !selectedId ? <ChatsIndexRedirect /> : null
+}
+
+function OpenRequestedChat({ onReady }: { onReady: (id: string) => void }) {
+  const pendingId = useCurrent(requestedChatId)
+  return pendingId ? <OpenChatWhenReady sessionId={pendingId} onReady={onReady} /> : null
+}
+
 export function ChatsIndex() {
   const router = useRouter()
-  const pathname = usePathname()
-  const focused = useIsFocused()
-  const selectedId = chatIdFromPath(pathname)
-  const { collapsed, toggleSidebar } = useSplit()
+  const wide = useWorkspaceWide(768)
+  const collapsed = !wide
+  // the tab, not the sidebar column: a hidden sidebar still redirects `/`, and kept Mac tabs go quiet
+  const active = useIsTabActive('chats')
+  const shell = useWorkspaceShellState()
   const top = useMacTopInset()
   const { setSelectedSessionId } = useTeamMachineCommands()
   const isConversationLoaded = useTeamMachineConversationLoadedReader()
   const readSessions = useTeamMachineSessionsReader()
-  const [request, setRequest] = useState<{ pathname: string; id: string }>()
-  if (request && request.pathname !== pathname) setRequest(undefined)
-  const requestedId = request?.pathname === pathname ? request.id : undefined
   const navigateSession = useStableCallback((id: string) => {
     const href = chatHref(id)
-    if (!collapsed && selectedId) void router.replace(href, { scroll: false })
+    if (!collapsed && activeChatRouteId.get()) void router.replace(href, { scroll: false })
     else void router.push(href, { scroll: false })
   })
   const openSession = useStableCallback((id: string) => {
     const focusDesktopComposer = !collapsed && (IS_MACOS || IS_WEB)
-    if (id === requestedId) return
-    if (id === selectedId) {
-      if (requestedId) {
-        setRequest(undefined)
-        setSelectedSessionId(selectedId)
+    const pendingId = requestedChatId.get()
+    const currentId = activeChatRouteId.get()
+    if (id === pendingId) return
+    if (id === currentId) {
+      if (pendingId) {
+        setRequestedChatId(undefined)
+        setSelectedSessionId(currentId)
       }
       if (focusDesktopComposer) requestComposerFocus(id)
       return
@@ -151,45 +185,41 @@ export function ChatsIndex() {
     if (focusDesktopComposer) requestComposerFocus(id)
     const session = readSessions().find((row) => row.id === id)
     const needsRead = !IS_MACOS && (!IS_WEB || !isConversationLoaded(id))
-    if (needsRead && !collapsed && selectedId && session && !isTerminalOnly(session)) {
-      setRequest({ pathname, id })
+    if (needsRead && !collapsed && currentId && session && !isTerminalOnly(session)) {
+      setRequestedChatId(id)
       setSelectedSessionId(id)
     } else {
-      setRequest(undefined)
+      setRequestedChatId(undefined)
       navigateSession(id)
     }
   })
   const openReadySession = useStableCallback((id: string) => {
-    if (id === requestedId) navigateSession(id)
+    if (id === requestedChatId.get()) navigateSession(id)
   })
   const restoreRead = useStableCallback(() => {
-    if (requestedId && routerStore.routeInfo?.pathname === pathname) setSelectedSessionId(selectedId)
+    const currentId = activeChatRouteId.get()
+    if (requestedChatId.get() && routerStore.routeInfo?.pathname === chatHref(currentId)) {
+      setSelectedSessionId(currentId)
+    }
   })
   useEffect(() => restoreRead, [restoreRead])
 
-  useCommand('workspace.sidebar', toggleSidebar, { enabled: !collapsed })
-  const needsDefaultChat = focused && pathname === '/' && !selectedId && !collapsed
+  useCommand('workspace.sidebar', () => shell?.sidebar.toggle(), { enabled: active && wide })
 
   const indexInsets = useMemo(
-    () => ({ top, wide: !collapsed, nativeSplit: IS_MACOS && !collapsed }),
-    [collapsed, top],
-  )
-  const indexChatValue = useMemo(
-    () => ({ selectedId, requestedId }),
-    [requestedId, selectedId],
+    () => ({ top, wide, nativeSplit: IS_MACOS && wide, active }),
+    [active, top, wide],
   )
 
   return (
     <WorkspaceInsets.Provider value={indexInsets}>
-      <WorkspaceChat.Provider value={indexChatValue}>
-        {needsDefaultChat && <ChatsIndexRedirect />}
-        {requestedId && <OpenChatWhenReady sessionId={requestedId} onReady={openReadySession} />}
-        <WorkspaceGround>
-          <WorkspaceSidebarColumn tab="chats" chrome={!collapsed}>
-            <ChatsSidebar onOpenSession={openSession} />
-          </WorkspaceSidebarColumn>
-        </WorkspaceGround>
-      </WorkspaceChat.Provider>
+      <ChatsIndexDefaultGuard enabled={active && wide} />
+      <OpenRequestedChat onReady={openReadySession} />
+      <WorkspaceGround>
+        <WorkspaceSidebarColumn tab="chats" chrome={wide}>
+          <ChatsSidebar onOpenSession={openSession} />
+        </WorkspaceSidebarColumn>
+      </WorkspaceGround>
     </WorkspaceInsets.Provider>
   )
 }
@@ -217,8 +247,18 @@ export function SessionLayout({ sharedDetail = false }: { sharedDetail?: boolean
   const selectSection = useWorkspaceSectionLink()
   const pending = usePendingSessionLaunch(id)
   const roster = useTeamMachineRosterSession(id || undefined)
-  const { session: historical } = useSession(roster || pending ? undefined : id)
+  const { session: historical, result: historicalResult } = useSession(roster || pending ? undefined : id)
   const session = roster ?? historical ?? pending?.session
+  const router = useRouter()
+  useEffect(() => {
+    if (!IS_MACOS || FIXTURE_ONLY || pending) return
+    if (session?.id) {
+      writeLastMacChatId(session.id)
+    } else if (id && historicalResult?.type === 'complete') {
+      writeLastMacChatId(undefined)
+      void router.replace('/', { scroll: false })
+    }
+  }, [historicalResult?.type, id, pending, router, session?.id])
   const machineLabel = useTeamMachineMachineLabel(IS_MACOS ? (session?.machine_id ?? undefined) : undefined)
   const branch = useTeamMachineWorktreeBranch(IS_MACOS ? (session?.worktree_id ?? undefined) : undefined)
   const agents = useOverviewAgentPresentations(useMachineConfigCatalogGlobals(IS_MACOS).rows)

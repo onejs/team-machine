@@ -1,12 +1,4 @@
-//! Copy-on-write hydration of gitignored paths listed in `.worktreeinclude`.
-//!
-//! After `git worktree add`, ignored content is missing. This module clones
-//! matching directories and files from the primary checkout using APFS
-//! `clonefile(2)` or Linux `FICLONE` when the donor and worktree share a
-//! volume. Dependency trees and other included paths stay skipped across
-//! volumes. Included local environment files are copied once, as a regular
-//! file, keeping the donor mode. A failed copy returns an error so setup
-//! cannot report the tree ready. File contents are never logged.
+//! copy-on-write hydration of gitignored paths listed in `.worktreeinclude`: clones matching paths from the primary checkout with APFS `clonefile(2)` or Linux `FICLONE` on the same volume; dependency trees stay skipped across volumes. included local environment files are copied once as regular files keeping the donor mode. a failed copy returns an error so setup cannot report the tree ready. file contents are never logged.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -56,14 +48,11 @@ struct HydrationObservation {
     reported_at: Instant,
 }
 
-// a phase that walks a large tree (cache publication visits hundreds of
-// thousands of entries) would otherwise log nothing between its start and end.
+// a phase that walks a large tree (hundreds of thousands of entries) would otherwise log nothing between start and end.
 const HYDRATION_PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
-// the clock is read once per this many entries, never per entry.
 const HYDRATION_PROGRESS_CHECK_ENTRIES: u64 = 1024;
 
 thread_local! {
-    // hydration is synchronous; counters stay local to this thread and phase.
     static HYDRATION_OBSERVATION: Cell<Option<HydrationObservation>> = const { Cell::new(None) };
 }
 
@@ -76,8 +65,7 @@ fn observe_hydration(update: impl FnOnce(&mut HydrationCounts)) {
     });
 }
 
-// retain nanoseconds internally so short operations do not round down per entry.
-// timers never emit records; existing stage ends report aggregate microseconds.
+// nanoseconds internally so short operations do not round down per entry; timers never emit records.
 struct HydrationOperation {
     started: Option<Instant>,
     counter: fn(&mut HydrationCounts) -> &mut u64,
@@ -134,8 +122,6 @@ fn observe_hydration_count(file_bytes: u64) {
     });
 }
 
-/// bounded records in the existing setup stderr log, including error exits.
-/// counters use existing metadata and reads, never an additional tree walk.
 pub(crate) struct HydrationTrace<'a> {
     phase: &'static str,
     stage: &'static str,
@@ -256,42 +242,26 @@ impl Drop for HydrationTrace<'_> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HydrateReport {
-    /// directory clones and implicit nested matches remain for setup.
     pub deferred: bool,
     pub cloned: Vec<String>,
     pub skipped: Vec<String>,
-    /// Entries whose copy-on-write clone errored (not volume or lockfile
-    /// skips). When nothing cloned and this is non-empty the tree is missing
-    /// every hydrated path, so the caller fails fast instead of handing back
-    /// a broken tree with exit 0.
+    /// clone errors (not volume or lockfile skips): when nothing cloned and this is non-empty, the tree is missing every hydrated path, so the caller fails fast instead of returning a broken tree with exit 0.
     pub failed: Vec<String>,
     pub warnings: Vec<String>,
-    /// Workspace symlinks removed from freshly hydrated node_modules trees
-    /// (dead links and donor-only targets missing from the worktree),
-    /// relative to the worktree root, so the package manager recreates them
-    /// on install.
+    /// workspace symlinks removed from fresh node_modules (dead or donor-only targets), relative to the worktree root, for the package manager to recreate.
     pub pruned_links: Vec<String>,
-    /// Nested package copies removed because an ancestor node_modules tree
-    /// already provides the same package at the identical version, relative
-    /// to the worktree root, so imports resolve the single coherent copy.
+    /// nested package copies removed because an ancestor node_modules provides the same package at the identical version, so imports resolve one coherent copy.
     pub pruned_duplicates: Vec<String>,
-    /// Donor-checkout links repointed at the same path inside the worktree
-    /// (relative to the worktree root), so the tree resolves its own
-    /// workspace packages without an install.
+    /// donor-checkout links repointed at the same path inside the worktree so it resolves its own workspace packages without an install.
     pub repointed_links: Vec<String>,
-    /// node_modules entries skipped by a donor/target lockfile mismatch that
-    /// also missed the shared install cache, relative to the worktree root.
-    /// The caller passes these to [`populate_install_cache`] after setup
-    /// succeeds so the next worktree with the same lockfile gets a hit.
+    /// node_modules entries skipped by a lockfile mismatch that also missed the shared install cache; passed to [`populate_install_cache`] after setup succeeds so the next worktree with that lockfile hits.
     pub cache_misses: Vec<String>,
-    /// Large tracked files replaced by a copy-on-write clone of the donor's
-    /// byte-identical file, and the bytes that clone shares instead of holding.
+    /// large tracked files replaced by a clone of the donor's byte-identical file, and the bytes shared.
     pub shared_tracked: Vec<String>,
     pub shared_tracked_bytes: u64,
 }
 
-/// Tests point the shared install cache at a tempdir through this variable;
-/// an empty value disables the cache.
+/// tests point the install cache at a tempdir through this; an empty value disables it.
 pub const INSTALL_CACHE_ENV_OVERRIDE: &str = "TM_WORKTREE_INSTALL_CACHE_DIR";
 
 use crate::process_env::{MISE_TRUSTED_CONFIG_PATHS_ENV, mise_trusted_config_paths};
@@ -303,7 +273,6 @@ struct IncludePattern {
     same_source: bool,
 }
 
-/// the donor checkout's mise config files that mise already trusts.
 fn trusted_mise_configs(donor: &Path) -> Vec<PathBuf> {
     let mut command = Command::new("mise");
     command
@@ -329,11 +298,7 @@ fn trusted_mise_configs(donor: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// make the new checkout's mise config trusted for later plain shells
-/// (`tm exec`, a terminal) when the donor's config is trusted and the new
-/// tree carries the identical bytes. a branch that edits the config stays
-/// untrusted until reviewed; setup and session children trust their own
-/// checkout through the environment either way. returns a warning on failure.
+/// trusts the new checkout's mise config for later plain shells (`tm exec`, a terminal) when the donor's is trusted and the bytes are identical; a branch that edits it stays untrusted until reviewed. setup and session children trust their own checkout through the environment either way. returns a warning on failure.
 pub fn trust_matching_mise_config(donor: &Path, target: &Path) -> Option<String> {
     let trusted = trusted_mise_configs(donor);
     for name in ["mise.toml", ".mise.toml"] {
@@ -379,10 +344,7 @@ pub(crate) enum HydrationPhase {
     Remaining,
 }
 
-/// estimate the checkout's peak writes before publishing it. tracked blobs are
-/// written by git before sharing runs; same-volume hydration shares their data
-/// blocks but still allocates metadata for every cloned entry. setup commands
-/// and concurrent writers remain subject to the runtime floor checks.
+/// estimates peak writes before publishing: tracked blobs are already written by git; same-volume hydration shares their data blocks but allocates metadata per cloned entry. setup commands and concurrent writers stay subject to the runtime floor checks.
 pub(crate) fn estimate_creation_bytes(
     repo: &Path,
     donor: &Path,
@@ -402,7 +364,6 @@ pub(crate) fn estimate_creation_bytes(
         crate::git_operations::git_budget(),
     )
     .context("cannot estimate worktree checkout")?;
-    // include the index and directory entries as well as each blob's data.
     let mut bytes = allocated(tree.len() as u64).saturating_add(block);
     let mut has_include = false;
     for row in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
@@ -424,7 +385,6 @@ pub(crate) fn estimate_creation_bytes(
     if no_hydrate || !has_include {
         return Ok(bytes);
     }
-    // the selected base owns the rules, even when the donor differs.
     let include = crate::git_operations::run_git_with_timeout(
         repo,
         &["show", &format!("{base}:.worktreeinclude")],
@@ -455,8 +415,7 @@ pub(crate) fn estimate_creation_bytes(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        // creation publishes files only; directory writers check their next
-        // allocation while hydrating, so no donor subtree scan precedes launch.
+        // creation publishes files only; directory writers check their next allocation while hydrating, so no donor subtree scan precedes launch.
         if meta.is_dir() {
             continue;
         }
@@ -469,13 +428,7 @@ pub(crate) fn estimate_creation_bytes(
     Ok(bytes)
 }
 
-/// the output of an `ls-tree -l` listing (`args`, NUL-terminated rows). `-l`
-/// reads every blob's size, and in a blobless partial clone git lazily
-/// fetched each absent blob in its own request: every worktree add
-/// wrote one promisor pack per absent blob, and the resulting 9k packs
-/// slowed every ref lookup and task fetch. absent blobs are fetched
-/// together first, the way checkout prefetches, and the listing itself
-/// never fetches.
+/// `ls-tree -l` output (NUL-terminated rows). `-l` reads every blob size, and in a blobless partial clone git lazily fetched each absent blob separately, writing one promisor pack each (9k packs slowed every ref lookup). absent blobs are fetched together first, as checkout prefetch does, and the listing never fetches.
 pub(crate) fn sized_tree_listing(repo: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let list = || -> Result<Vec<u8>> {
         let mut command = tm_machine::git::command("git");
@@ -501,10 +454,7 @@ pub(crate) fn sized_tree_listing(repo: &Path, args: &[&str], timeout: Duration) 
     let listing = match list() {
         Ok(listing) => listing,
         Err(first_error) => {
-            // a partial clone can hold a commit without its trees (e.g. from a
-            // treeless or concurrent fetch), so ls-tree under GIT_NO_LAZY_FETCH
-            // fails before blob checks run. fetch the target commit and its
-            // trees in one blobless pass when a promisor remote exists.
+            // a partial clone can hold a commit without its trees (treeless or concurrent fetch), so ls-tree under GIT_NO_LAZY_FETCH fails first: fetch the commit and its trees in one blobless pass when a promisor remote exists.
             let Some(target) = args.last().copied().filter(|arg| !arg.starts_with('-')) else {
                 return Err(first_error);
             };
@@ -514,8 +464,7 @@ pub(crate) fn sized_tree_listing(repo: &Path, args: &[&str], timeout: Duration) 
             else {
                 return Err(first_error);
             };
-            // read the tree id from the local commit header. peeling with
-            // rev-parse <commit>^{tree} can fetch the tree before this fetch.
+            // read the tree id from the local commit header: `rev-parse <commit>^{tree}` can fetch the tree before this fetch.
             let commit = crate::git_operations::run_git_with_timeout(
                 repo,
                 &["cat-file", "commit", target],
@@ -568,9 +517,7 @@ pub(crate) fn sized_tree_listing(repo: &Path, args: &[&str], timeout: Duration) 
     if absent.is_empty() {
         return Ok(listing);
     }
-    // a remote recording a partial-clone filter is the blob source even when
-    // its promisor flag was written false. prefer origin or a configured remote
-    // with a url over ad-hoc url-only promisor entries.
+    // a remote recording a partial-clone filter is the blob source even with its promisor flag false; prefer origin or a configured remote with a url over ad-hoc url-only promisor entries.
     let remote =
         crate::git_operations::select_promisor_remote(repo, true, timeout)?.with_context(|| {
             format!(
@@ -607,8 +554,6 @@ pub(crate) fn sized_tree_listing(repo: &Path, args: &[&str], timeout: Duration) 
     Ok(listing)
 }
 
-/// blobs whose size `ls-tree -l` could not read: git prints `BAD` for an
-/// object it lacks when lazy fetching is off.
 fn absent_blobs(listing: &[u8]) -> BTreeSet<&str> {
     listing
         .split(|byte| *byte == 0)
@@ -623,7 +568,6 @@ fn absent_blobs(listing: &[u8]) -> BTreeSet<&str> {
         .collect()
 }
 
-/// publish included files without waiting for directory clones.
 pub fn hydrate_for_creation(donor: &Path, target: &Path) -> Result<HydrateReport> {
     hydrate_selected(donor, target, HydrationPhase::Creation, true)
 }
@@ -647,11 +591,9 @@ fn hydrate_selected(
         HydrationPhase::Roots => "roots",
         HydrationPhase::Remaining => "remaining",
     });
-    // staging dirs are dropped before this guard, so the close runs after
-    // their fds are already shut. a later remove must not see them.
+    // staging dirs drop before this guard, so the close runs after their fds are shut.
     let _release_handles = HydrationHandleGuard { root: target };
     let mut report = HydrateReport::default();
-    // tracked files must never be replaced after a session can edit them.
     if share_tracked && same_volume(donor, target) {
         share_tracked_files(donor, target, &mut report);
     }
@@ -663,10 +605,7 @@ fn hydrate_selected(
     if patterns.is_empty() {
         return Ok(report);
     }
-    // a branch forked before the donor marked its outputs same-source has no
-    // directive of its own; the donor's marking still guards those outputs.
-    // only a missing donor file means no marking: one that exists but cannot
-    // be read could hold the marking, so it stops hydration instead.
+    // a branch forked before the donor marked its outputs same-source has no directive of its own; the donor's marking still guards them. only a missing donor file means no marking: an unreadable one could hold it, so it stops hydration.
     let donor_include = donor.join(".worktreeinclude");
     let donor_patterns = match fs::read_to_string(&donor_include) {
         Ok(text) => parse_include(&text),
@@ -690,9 +629,7 @@ fn hydrate_selected(
     observe_hydration(|counts| counts.disk_checks += 1);
     disk.check()?;
 
-    // the donor's ignore rules can include a co-tenant's uncommitted edit;
-    // only paths the new tree's own rules ignore may be copied, or it starts
-    // dirty with another session's untracked output.
+    // the donor's ignore rules can include a co-tenant's uncommitted edit: only paths the new tree's own rules ignore may be copied, or it starts dirty.
     let discovered = {
         let _timing = HydrationTrace::step("discovery", None);
         let paths = list_ignored_directories(donor, &patterns, declared_roots)?;
@@ -705,7 +642,6 @@ fn hydrate_selected(
         observe_hydration(|counts| counts.ignored += paths.len() as u64);
         paths
     };
-    // root dependencies precede independent installs even during background work.
     ignored.sort_by_key(|path| path.bytes().filter(|byte| *byte == b'/').count());
     let same_volume = same_volume(donor, target);
     if !same_volume {
@@ -724,8 +660,7 @@ fn hydrate_selected(
         if declared_roots && !declared_root_match(&relative, &pattern.raw) {
             continue;
         }
-        // background setup can already have installed these dependencies.
-        // do not compare lockfiles or record cache misses for existing output.
+        // background setup may already have installed these: do not compare lockfiles or record cache misses for existing output.
         if fs::symlink_metadata(target.join(&relative)).is_ok() {
             report.skipped.push(relative);
             continue;
@@ -740,8 +675,7 @@ fn hydrate_selected(
             || matching_include(&relative, &donor_patterns).is_some_and(|p| p.same_source);
         selected.push((relative, requires_same_source));
     }
-    // resolve source identity before copying any dependencies: discovering an
-    // unreadable head at a later same-source output wastes the earlier copies.
+    // resolve source identity before copying dependencies: an unreadable head found later wastes earlier copies.
     let same_source = if selected.iter().any(|(_, required)| *required) {
         source_trees_match(donor, target)?
     } else {
@@ -755,18 +689,14 @@ fn hydrate_selected(
             ));
             continue;
         }
-        // each entry can write (byte copies, cache hydration), so the floor is
-        // re-read before every one rather than once for the whole include set.
+        // each entry can write, so the floor is re-read before every one.
         observe_hydration(|counts| counts.disk_checks += 1);
         disk.check()?;
-        // clonefile cannot cross volumes. dependency trees stay unhydrated.
-        // an included environment file is one regular file, and a failed copy
-        // returns before the caller can report setup ready.
+        // clonefile cannot cross volumes, so dependency trees stay unhydrated; an environment file is one regular file and a failed copy returns before setup can report ready.
         if !same_volume {
             if is_dependency_path(&relative) {
                 if !try_hydrate_from_install_cache(donor, target, &relative, &mut report)? {
-                    // the install that follows fills the volume-local cache, so the
-                    // next tree with this lockfile clones it instead of installing.
+                    // the install that follows fills the volume-local cache so the next tree with this lockfile clones it.
                     report.cache_misses.push(relative.clone());
                     report.skipped.push(relative);
                 }
@@ -778,8 +708,7 @@ fn hydrate_selected(
             }
             let src = donor.join(&relative);
             let dst = target.join(&relative);
-            // any dirent blocks the exclusive publish, including a dangling
-            // link `exists` would miss; cloning anyway only wastes the copy.
+            // any dirent blocks the exclusive publish, including a dangling link `exists` misses.
             if fs::symlink_metadata(&dst).is_ok() {
                 report.skipped.push(relative);
                 continue;
@@ -832,8 +761,7 @@ fn hydrate_selected(
         }
         let src = donor.join(&relative);
         let dst = target.join(&relative);
-        // any dirent blocks the exclusive publish, including a dangling link
-        // `exists` would miss; cloning anyway only wastes the copy.
+        // any dirent blocks the exclusive publish, including a dangling link `exists` misses.
         if fs::symlink_metadata(&dst).is_ok() {
             report.skipped.push(relative);
             continue;
@@ -853,7 +781,6 @@ fn hydrate_selected(
             }
         }
     }
-    // one receipt line across all private entries, never one per package.
     if !report.pruned_duplicates.is_empty() {
         report.warnings.push(format!(
             "pruned {} redundant nested package copies already resolved from an ancestor node_modules",
@@ -873,7 +800,6 @@ impl Drop for HydrationHandleGuard<'_> {
     }
 }
 
-/// A path our hydration staging owns: `.tm-hydrate-<suffix>` or `.tm-hydrate-share`.
 pub(crate) fn path_is_hydration_staging(path: &Path) -> bool {
     path.components().any(|component| {
         component
@@ -883,19 +809,14 @@ pub(crate) fn path_is_hydration_staging(path: &Path) -> bool {
     })
 }
 
-/// Drop this process's cwd and open fds on hydration staging under `root`.
-/// Call after staging directories are dropped. Removal scans exclude this
-/// process, so this does not change our own hold report; it stops the
-/// handles surviving into a later process that does get scanned.
+/// drop this process's cwd and open fds on staging under `root`; removal scans exclude this process, so this stops handles surviving into a later scanned process.
 pub(crate) fn release_process_hydration_handles(root: &Path) {
     let root = canonical_root(root);
     leave_hydration_cwd(&root);
     close_hydration_fds(&root);
 }
 
-/// Move off a staging directory before removal. Closing fds here is unsafe:
-/// a daemon thread can still be hydrating this tree, and the holder scan
-/// excludes this whole process so those fds never caused the refusal.
+/// move off a staging directory before removal. closing fds here is unsafe: a daemon thread can still be hydrating this tree.
 pub(crate) fn leave_hydration_cwd(root: &Path) {
     let root = canonical_root(root);
     if let Ok(cwd) = std::env::current_dir() {
@@ -919,8 +840,7 @@ fn close_hydration_fds(root: &Path) {
         .filter_map(|entry| entry.file_name().into_string().ok()?.parse().ok())
         .filter(|fd| *fd > 2)
         .collect();
-    // `entries` drops with the iterator above, which closes the /dev/fd
-    // directory fd. re-check each path so a recycled number is not closed blind.
+    // `entries` drops with the iterator, closing the /dev/fd directory fd: re-check each path so a recycled number is not closed blind.
     for fd in fds {
         let Some(path) = crate::process_env::open_fd_path(fd) else {
             continue;
@@ -953,7 +873,6 @@ pub fn run_setup(target: &Path, commands: &[String]) -> Result<()> {
                     "worktree: setup `{command}` finished in {}s",
                     elapsed.as_secs()
                 );
-                // a slow success is the case nobody can diagnose afterwards.
                 if elapsed >= SETUP_SLOW_TAIL_AFTER {
                     for stream in [&output.stdout, &output.stderr] {
                         let text = String::from_utf8_lossy(stream);
@@ -976,11 +895,7 @@ pub fn run_setup(target: &Path, commands: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// how a setup shell ended, for the launch receipt and every reconcile
-/// answer that quotes it: the exit code, or the signal that killed it. the
-/// name and number both matter: sigkill is an external kill (oom, operator,
-/// another sweep) while sigsegv/sigbus is a crash in the setup tool itself,
-/// and bare "signal" made the two indistinguishable (t-mv8vtztq-1nti0).
+/// how a setup shell ended, for launch receipts and reconcile answers: the exit code or the killing signal. name and number matter: sigkill is an external kill (oom, operator, sweep), sigsegv/sigbus a crash in the setup tool.
 fn describe_setup_exit(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
@@ -993,12 +908,9 @@ fn describe_setup_exit(status: std::process::ExitStatus) -> String {
     }
 }
 
-/// a setup command at least this slow logs its output tail on success.
 const SETUP_SLOW_TAIL_AFTER: Duration = Duration::from_secs(30);
 const SETUP_SLOW_TAIL_LINES: usize = 30;
-/// How long setup output may keep draining after the setup shell exits.
 const SETUP_DRAIN_GRACE: Duration = Duration::from_secs(2);
-/// how often a running setup re-reads its volume's free space.
 const SETUP_FLOOR_EVERY: Duration = Duration::from_millis(500);
 
 fn setup_timeout() -> Duration {
@@ -1006,9 +918,7 @@ fn setup_timeout() -> Duration {
     Duration::from_secs(configured.map_or(300, |secs| u64::from(secs.get())))
 }
 
-/// Where `bun install` must read its package cache so it can `clonefile`
-/// instead of copying every file. `None` leaves the inherited cache alone:
-/// it is already on the worktree's volume, or no cache on that volume exists.
+/// where `bun install` reads its package cache so it can `clonefile`; `None` leaves the inherited cache alone (already on the worktree's volume, or none exists there).
 fn choose_bun_cache<'a>(
     tree_dev: u64,
     configured_dev: Option<u64>,
@@ -1023,10 +933,7 @@ fn choose_bun_cache<'a>(
         .map(|(path, _)| *path)
 }
 
-/// A package cache on another volume makes `bun install` copy every file
-/// into the worktree. Prefer the machine's heavy-data cache, then one beside
-/// the worktree root, then one beside the git common dir. Override a
-/// cross-volume cache when any of those shares the worktree's volume.
+/// a cache on another volume makes `bun install` copy every file. prefer the heavy-data cache, then one beside the worktree root, then one beside the git common dir; override a cross-volume cache when any shares the worktree's volume.
 pub(crate) fn same_volume_bun_cache(target: &Path) -> Option<PathBuf> {
     let tree_dev = dev_for_path(target).ok()?;
     let configured = std::env::var_os("BUN_INSTALL_CACHE_DIR")
@@ -1071,39 +978,28 @@ fn run_shell_with_timeout(
 ) -> Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
     let mut shell = Command::new("sh");
-    // each setup owns its group so a timeout also closes piped descendants
-    // holding the drains.
+    // each setup owns its group so a timeout also closes piped descendants holding the drains.
     shell.process_group(0);
     shell
         .arg("-c")
         .arg(command)
         .current_dir(dir)
         .stdin(Stdio::null())
-        // setup output never inherits the cli stdout: inherited output lands
-        // inside `--json` results, and a setup tool that marks its stdout
-        // nonblocking mutates the shared file description, so a later large
-        // json write fails with eagain (os error 35). piped streams keep the
-        // cli descriptors untouched; diagnostics forward to stderr below.
+        // setup output never inherits the cli stdout: it lands inside `--json` results, and a tool marking its stdout nonblocking mutates the shared file description, so a later large json write fails with eagain. diagnostics forward to stderr.
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // setup uses the same per-directory toolchain shims as session tools.
     let base_path = crate::headless_cli::path_with_login_tools()
         .map(|path| path.to_os_string())
         .or_else(|| std::env::var_os("PATH"));
     if let Some(path) = crate::process_env::prepend_mise_shims(base_path) {
         shell.env("PATH", path);
     }
-    // a worktree outside mise's trusted config paths (the global config
-    // trusts `~`) makes every shim fail with an untrusted-config error,
-    // failing setup with a rerun hint that reruns the same failure. trust
-    // the setup target for the setup child only, keeping any ambient
-    // trust list (t-mv9lq5up-sd10).
+    // a worktree outside mise's trusted config paths makes every shim fail with an untrusted-config error: trust the setup target for the setup child only, keeping any ambient trust list.
     shell.env(
         MISE_TRUSTED_CONFIG_PATHS_ENV,
         mise_trusted_config_paths(dir),
     );
-    // bun copies every cached file across volumes. point the install at a
-    // cache on this worktree's volume so package files are cloned.
+    // bun copies every cached file across volumes: point the install at a cache on this worktree's volume so files are cloned.
     if let Some(cache) = same_volume_bun_cache(dir) {
         eprintln!(
             "worktree: bun package cache {} (same volume as the worktree)",
@@ -1114,12 +1010,8 @@ fn run_shell_with_timeout(
     let mut child = shell
         .spawn()
         .with_context(|| format!("run worktree setup `{command}`"))?;
-    // drain while the child runs (mirrors
-    // `session_resources::run_command_with_timeout`), so output past the pipe
-    // buffer cannot deadlock; forward everything to stderr to preserve live
-    // setup diagnostics without touching stdout.
+    // drain while the child runs (as `session_resources::run_command_with_timeout`) so output past the pipe buffer cannot deadlock; forward to stderr for live diagnostics without touching stdout.
     let forwarded = Arc::new(AtomicU64::new(0));
-    // keep a bounded tail of each stream for the daemon's launch error.
     let stdout_tail = Arc::new(Mutex::new(Vec::new()));
     let stderr_tail = Arc::new(Mutex::new(Vec::new()));
     let stdout_handle = std::thread::spawn({
@@ -1134,18 +1026,11 @@ fn run_shell_with_timeout(
         let tail = Arc::clone(&stderr_tail);
         move || forward_to_stderr(stderr, &forwarded, &tail)
     });
-    // the timeout bounds a setup that stopped making progress, never its
-    // total run: an install whose postinstall compiles natively for minutes
-    // was killed at a wall-clock limit while it worked (t-muyvlgsc).
+    // the timeout bounds a setup that stopped making progress, never its total run: a postinstall compiling natively for minutes must not hit a wall-clock limit.
     let mut progress = SetupProgress::new(child.id(), timeout);
     let mut exited_at = None;
     let mut floor_checked = Instant::now();
-    // the wait completes once the shell has exited and both drains are done
-    // (mirrors `session_resources::run_command_with_timeout`). a same-group
-    // process the setup left behind can hold the pipes after the shell exits:
-    // the shell's status is the setup's result, so after a short drain grace
-    // the leftover group is stopped and that status returned, instead of the
-    // join waiting out the whole setup deadline.
+    // the wait completes once the shell has exited and both drains are done. a same-group process the setup left behind can hold the pipes after the shell exits: the shell's status is the result, so after a short drain grace the leftover group is stopped instead of waiting out the setup deadline.
     let status = loop {
         match child
             .try_wait()
@@ -1165,15 +1050,13 @@ fn run_shell_with_timeout(
                 );
                 break Ok(status);
             }
-            // the census can block past the shell's exit. only a child still
-            // running after that observation can have an idle timeout.
+            // the census can block past the shell's exit: only a child still running after that observation can have an idle timeout.
             _ if progress.stalled(&forwarded)
                 && child
                     .try_wait()
                     .with_context(|| format!("wait worktree setup `{command}`"))?
                     .is_none() =>
             {
-                // the group also owns any child still holding a drained pipe.
                 crate::session_resources::end_owned_group(&mut child);
                 break Err(anyhow::anyhow!(
                     "timed out: no output and no CPU use for {}s (raise worktree.setup_timeout_secs to wait longer)",
@@ -1181,9 +1064,7 @@ fn run_shell_with_timeout(
                 ));
             }
             _ => {
-                // an install writes far more than the one check before it
-                // measured, so the floor is re-read while the setup runs and
-                // the group stopped before it fills the volume.
+                // an install writes far more than the one check measured: re-read the floor while the setup runs and stop the group before it fills the volume.
                 if let Some(disk) = disk
                     && exited_at.is_none()
                     && floor_checked.elapsed() >= SETUP_FLOOR_EVERY
@@ -1201,8 +1082,7 @@ fn run_shell_with_timeout(
             }
         }
     };
-    // a holder that left the group (setsid) survives the kill and keeps its
-    // pipe open: its drain is left detached rather than joined without bound.
+    // a holder that left the group (setsid) survives the kill and keeps its pipe open: its drain is detached rather than joined without bound.
     let drained = Instant::now();
     while !(stdout_handle.is_finished() && stderr_handle.is_finished())
         && drained.elapsed() < SETUP_DRAIN_GRACE
@@ -1221,9 +1101,7 @@ fn run_shell_with_timeout(
     })
 }
 
-/// Whether a running setup still makes progress: it printed, or a process
-/// in its group appeared or used CPU since the last sample. A setup that
-/// does none of these for the whole timeout is stuck.
+/// whether a running setup progresses: it printed, or a process in its group appeared or used CPU since the last sample. none of these for the whole timeout is stuck.
 struct SetupProgress {
     pgid: u32,
     timeout: Duration,
@@ -1271,8 +1149,7 @@ impl SetupProgress {
             self.members = members;
             self.sampled_at = Instant::now();
         }
-        // the process census can block while the drains receive more output.
-        // sample bytes after it so the timeout never uses a stale observation.
+        // the census can block while the drains receive more output: sample bytes after it so the timeout never uses a stale observation.
         let forwarded = forwarded.load(Ordering::Relaxed);
         if forwarded != self.forwarded {
             self.forwarded = forwarded;
@@ -1282,8 +1159,7 @@ impl SetupProgress {
     }
 }
 
-/// copy a piped setup stream to stderr until eof; the join after the wait
-/// loop keeps the exit status ordered behind the last forwarded byte.
+/// copy a piped setup stream to stderr until eof; the join after the wait keeps the exit status ordered behind the last forwarded byte.
 fn forward_to_stderr(
     stream: Option<impl Read + Send + 'static>,
     forwarded: &AtomicU64,
@@ -1292,9 +1168,7 @@ fn forward_to_stderr(
     let Some(mut stream) = stream else {
         return;
     };
-    // lock stderr per write, never across reads: the two drains run on
-    // separate threads, and holding one lock while blocked in read would
-    // wedge a child filling both pipes at once.
+    // lock stderr per write, never across reads: the two drains run on separate threads and a lock held while blocked in read would wedge a child filling both pipes.
     let mut buf = [0u8; 8192];
     loop {
         match stream.read(&mut buf) {
@@ -1320,7 +1194,6 @@ fn parse_include(text: &str) -> Vec<IncludePattern> {
     let mut same_source = false;
     let mut patterns = Vec::new();
     for line in text.lines().map(str::trim) {
-        // directives apply to subsequent rules; the default keeps ordinary includes.
         match line {
             "# tm: same-source" => {
                 same_source = true;
@@ -1354,8 +1227,7 @@ fn matching_include<'a>(path: &str, patterns: &'a [IncludePattern]) -> Option<&'
         .filter(|pattern| !pattern.negated)
 }
 
-// compare working bytes, not just heads: a donor can carry uncommitted sources.
-// run once per hydration, regardless of the number of declared output paths.
+// compare working bytes, not just heads (a donor can carry uncommitted sources), once per hydration.
 fn source_trees_match(donor: &Path, target: &Path) -> Result<bool> {
     let timeout = crate::git_operations::git_budget();
     let run = |root: &Path, args: &[&str]| {
@@ -1447,8 +1319,7 @@ fn glob_match_prefix(path: &str, pattern: &str) -> bool {
         || glob_match(path, pattern)
 }
 
-/// `*` and `?` match any bytes, `/` included. `**/` also matches no
-/// directory at all, so `**/*.webp` matches a root `proof.webp`.
+/// `*` and `?` match any bytes, `/` included; `**/` also matches no directory, so `**/*.webp` matches a root `proof.webp`.
 pub(crate) fn glob_match(text: &str, pattern: &str) -> bool {
     glob_match_any_depth(text.as_bytes(), pattern.as_bytes())
 }
@@ -1499,9 +1370,7 @@ fn list_ignored_directories(
     patterns: &[IncludePattern],
     foreground: bool,
 ) -> Result<Vec<String>> {
-    // an explicit -C read must not inherit the invoker's repo routing: a
-    // stale GIT_DIR/GIT_WORK_TREE fails this with "must be run in a work
-    // tree" on a healthy donor.
+    // an explicit -C read must not inherit the invoker's repo routing: a stale GIT_DIR/GIT_WORK_TREE fails on a healthy donor.
     let mut command = tm_machine::git::command("git");
     command
         .arg("-C")
@@ -1549,8 +1418,7 @@ fn list_ignored_directories(
         .collect())
 }
 
-/// keep the paths `tree`'s ignore rules ignore. the trailing slash classifies
-/// each as a directory, so directory-only patterns match before it exists.
+/// the trailing slash classifies each path as a directory, so directory-only patterns match before it exists.
 fn ignored_in(tree: &Path, paths: Vec<String>) -> Result<Vec<String>> {
     if paths.is_empty() {
         return Ok(paths);
@@ -1576,7 +1444,6 @@ fn ignored_in(tree: &Path, paths: Vec<String>) -> Result<Vec<String>> {
         .join()
         .map_err(|_| anyhow::anyhow!("check-ignore writer panicked"))?
         .context("write check-ignore paths")?;
-    // exit 1 means none of the paths is ignored
     if !output.status.success() && output.status.code() != Some(1) {
         bail!(
             "git check-ignore failed: {}",
@@ -1602,9 +1469,7 @@ fn is_node_modules_dir(relative: &str) -> bool {
         == Some("node_modules")
 }
 
-/// paths read during private preparation use the clone for this entry and the
-/// published worktree for everything else. relative links and package lookup
-/// must use their eventual location, not the temporary staging directory.
+/// paths read during private preparation use the clone for this entry and the published worktree for everything else: relative links and package lookup need their eventual location.
 struct HydrationTree<'a> {
     worktree: &'a Path,
     entry: &'a Path,
@@ -1634,8 +1499,7 @@ impl HydrationTree<'_> {
             .collect();
         let mut resolved = PathBuf::new();
         let mut followed = 0;
-        // resolve components in order: collapsing `..` before following a
-        // symlink changes its meaning. reads inside this entry stay private.
+        // resolve components in order: collapsing `..` before following a symlink changes its meaning.
         while let Some(component) = pending.pop_front() {
             if component == "/" {
                 resolved = PathBuf::from("/");
@@ -1664,21 +1528,12 @@ impl HydrationTree<'_> {
     }
 }
 
-/// Repair workspace symlinks in the new worktree. Links whose target does
-/// not resolve are pruned for the installer to recreate. Links that resolve
-/// into the donor checkout (notably absolute links, which the copy-on-write
-/// clone copies verbatim) are repointed at the same path inside the worktree
-/// when that path exists there, so the tree resolves its own workspace
-/// packages without an install; donor-only targets are pruned. Links to other
-/// projects can be intentional, so only the top level and one `@scope` level
-/// are scanned.
+/// prunes workspace links whose target does not resolve (the installer recreates them) and repoints links into the donor checkout (absolute links the clone copies verbatim) at the same path in the worktree when it exists there; donor-only targets are pruned. links to other projects can be intentional, so only the top level and one `@scope` level are scanned.
 fn prune_stale_workspace_links(donor: &Path, tree: &HydrationTree<'_>, report: &mut HydrateReport) {
     let donor_root = fs::canonicalize(donor).ok();
     let relative = tree.relative;
     let dir = tree.entry;
-    // a cloned node_modules that is itself a link into the donor is the donor's
-    // own install: repointing entries through it rewrote the primary checkout's
-    // workspace links at this worktree (t-mv2da17n).
+    // a cloned node_modules that is itself a link into the donor is the donor's own install: repointing through it would rewrite the primary checkout's links at this worktree.
     if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         return;
     }
@@ -1691,9 +1546,7 @@ fn prune_stale_workspace_links(donor: &Path, tree: &HydrationTree<'_>, report: &
     }
 }
 
-/// Candidate workspace links: top-level entries plus one `@scope` level. Both
-/// the stale-link prune and the cache relativize passes scan exactly this set,
-/// so neither descends into package directories.
+/// the stale-link prune and cache relativize passes scan exactly this set, never descending into package directories.
 fn workspace_link_candidates(dir: &Path) -> Vec<PathBuf> {
     let Ok(top) = fs::read_dir(dir) else {
         return Vec::new();
@@ -1745,7 +1598,6 @@ fn prune_stale_link(
             Stale::Donor(format!("points into the donor checkout ({raw})"), resolved),
         ),
         Ok(_) => None,
-        // Permission failures and loops do not prove that a link is stale.
         Err(_) => None,
     };
     let Some(stale) = stale else {
@@ -1796,9 +1648,7 @@ fn prune_stale_link(
     }
 }
 
-/// Link target from `parent` (the directory holding the link) to `target`,
-/// so repointed workspace links stay relative and move with the worktree.
-/// Returns None when the two share no common prefix.
+/// relative so repointed links move with the worktree; None when the two share no common prefix.
 fn relative_link_target(parent: &Path, target: &Path) -> Option<std::path::PathBuf> {
     let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     let target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -1829,25 +1679,7 @@ fn relative_link_target(parent: &Path, target: &Path) -> Option<std::path::PathB
     Some(out)
 }
 
-/// Remove nested package copies that are provably shadow-redundant.
-///
-/// A donor checkout accumulates install history: a nested copy can be leftover
-/// hoisting output the lockfile no longer declares (a fresh lockfile install
-/// neither creates it nor removes it once present). The verbatim clone
-/// preserves it, so worktree imports resolve the stale nested physical
-/// instance instead of the coherent ancestor: a nested copy missing its own
-/// transitive children resolves them from the wrong level, and duplicated
-/// singletons load twice.
-///
-/// Same version alone never proves redundancy: a nested copy beside a
-/// divergent peer resolves its own manifest's ranges to a different instance
-/// than the ancestor would, and patched bytes run different code. A nested
-/// copy is dropped only when [`nested_copy_is_redundant`] proves removal
-/// cannot change resolution. Divergent versions, symlinks, dot entries, and
-/// unreadable manifests are preserved, and the scan recurses into every kept
-/// package, so legitimate nested contexts keep their own subtrees.
-/// Scan the children of one node_modules directory for shadowed packages,
-/// recursing into kept packages' own node_modules directories.
+/// removes nested package copies provably shadow-redundant. a donor accumulates install history: a leftover nested copy the lockfile no longer declares survives the verbatim clone, so imports resolve the stale nested instance (missing transitive children, duplicated singletons). same version alone never proves redundancy (divergent peers, patched bytes): a copy is dropped only when [`nested_copy_is_redundant`] proves resolution cannot change. divergent versions, symlinks, dot entries and unreadable manifests are kept, and the scan recurses into kept packages. scans one node_modules directory's children.
 fn scan_node_modules_level(tree: &HydrationTree<'_>, level: &Path, report: &mut HydrateReport) {
     let Ok(entries) = fs::read_dir(level) else {
         return;
@@ -1863,10 +1695,7 @@ fn scan_node_modules_level(tree: &HydrationTree<'_>, level: &Path, report: &mut 
             continue;
         }
         let path = entry.path();
-        // links (workspace links, bin shims) and files keep their layout, and
-        // the scan never follows one: through a self-referential
-        // `node_modules/node_modules` link every root package read as its own
-        // redundant nested copy, and the prune deleted the root package.
+        // links and files keep their layout and the scan never follows one: through a self-referential `node_modules/node_modules` link every root package read as its own redundant copy.
         if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_dir()) {
             continue;
         }
@@ -1882,7 +1711,6 @@ fn scan_node_modules_level(tree: &HydrationTree<'_>, level: &Path, report: &mut 
     }
 }
 
-/// Scan one `@scope` directory: its children are packages named `@scope/child`.
 fn scan_scoped_level(
     tree: &HydrationTree<'_>,
     scope: &Path,
@@ -1910,10 +1738,7 @@ fn scan_scoped_level(
     }
 }
 
-/// Drop `path` (`level`/`name`) when an ancestor node_modules directory above
-/// `level` provides the same package at the identical version and the nested
-/// copy is provably redundant; otherwise keep it and recurse into its own
-/// nested node_modules directory.
+/// drops `path` when an ancestor node_modules above `level` provides the same package at the identical version and the copy is provably redundant; otherwise keeps it and recurses into its nested node_modules.
 fn prune_shadowed_package(
     tree: &HydrationTree<'_>,
     level: &Path,
@@ -1946,10 +1771,7 @@ fn prune_shadowed_package(
     }
 }
 
-/// Nearest ancestor copy of `name` visible from `level` under node resolution,
-/// with its version: for each directory above `level` up to the worktree root,
-/// the directory itself when it is a node_modules tree, else its node_modules
-/// child. The level itself never counts. Unreadable manifests do not count.
+/// nearest ancestor copy of `name` visible from `level` with its version, for each directory above `level` up to the worktree root (itself when a node_modules tree, else its node_modules child). the level itself never counts; unreadable manifests do not count.
 fn ancestor_package_version(
     tree: &HydrationTree<'_>,
     level: &Path,
@@ -1971,8 +1793,7 @@ fn ancestor_package_version(
         {
             return Some((tree.read_path(&candidate), version));
         }
-        // a lockfile marks its own install root, which tools copy out whole, so
-        // packages above it never stand in for the ones it installed.
+        // a lockfile marks its own install root, which tools copy out whole: packages above it never stand in for the ones it installed.
         if current == tree.worktree
             || INSTALL_LOCKFILES
                 .iter()
@@ -1998,20 +1819,13 @@ fn package_version(dir: &Path) -> Option<String> {
     package_manifest(dir).and_then(|json| json.get("version")?.as_str().map(str::to_string))
 }
 
-/// Parsed manifest, or None when missing or unreadable: an unreadable manifest
-/// never proves redundancy, so the copy stays.
+/// an unreadable manifest never proves redundancy, so the copy stays.
 fn package_manifest(dir: &Path) -> Option<serde_json::Value> {
     let text = fs::read_to_string(dir.join("package.json")).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-/// A nested same-version copy is redundant only when removing it cannot change
-/// resolution: it carries no nested install children of its own, none of its
-/// declared dependencies resolves to a distinct local context its own manifest
-/// accepts, and its files are byte-identical to the ancestor's. The checks run
-/// cheap-first; only surviving candidates pay the full tree comparison. This
-/// runs per same-version pair (stale shadows are anomalies, not the whole
-/// tree), with early exit on the first difference.
+/// a nested same-version copy is redundant only when removing it cannot change resolution: no nested install children, no declared dependency resolving to a distinct local context its own manifest accepts, and files byte-identical to the ancestor's. cheap checks first, early exit on the first difference.
 fn nested_copy_is_redundant(
     tree: &HydrationTree<'_>,
     path: &Path,
@@ -2033,22 +1847,12 @@ fn nested_copy_is_redundant(
     identical
 }
 
-/// Whether `path` holds a nested node_modules tree with entries: those
-/// children are install context (locked transitive pins) the ancestor copy
-/// cannot replace, so the copy stays.
+/// nested node_modules children are install context (locked transitive pins) the ancestor cannot replace.
 fn has_nested_children(path: &Path) -> bool {
     fs::read_dir(path.join("node_modules")).is_ok_and(|mut entries| entries.any(|_| true))
 }
 
-/// Whether any declared dependency resolves from the nested copy to a
-/// distinct local instance that the nested manifest itself accepts. That is a
-/// legitimate peer/dependency context (a holder-local peer satisfying the
-/// nested copy's range while the ancestor resolves another instance), so the
-/// copy stays. A divergent resolution the nested manifest rejects while the
-/// ancestor accepts is the stale-shadow shape (a nested copy that lost its
-/// locked child and resolves an incompatible ancestor-level instance): it does
-/// not protect the copy. Anything unknowable (a prerelease instance, an
-/// unparsable range or version) keeps the copy rather than guessing.
+/// whether a declared dependency resolves from the nested copy to a distinct local instance the nested manifest accepts (a legitimate holder-local peer context): the copy stays. a divergence the nested manifest rejects while the ancestor accepts is the stale-shadow shape and does not protect it. anything unknowable (prerelease, unparsable range) keeps the copy.
 fn has_distinct_accepted_context(
     tree: &HydrationTree<'_>,
     path: &Path,
@@ -2086,9 +1890,7 @@ fn is_prerelease_version(version: &str) -> bool {
         .is_some_and(|core| core.contains('-'))
 }
 
-/// Declared install-time ranges: dependencies, peerDependencies, and
-/// optionalDependencies. Dev dependencies are never installed into the tree,
-/// so they cannot distinguish resolution contexts.
+/// dependencies, peerDependencies and optionalDependencies; dev dependencies are never installed into the tree.
 fn dependency_ranges(manifest: &serde_json::Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for field in ["dependencies", "peerDependencies", "optionalDependencies"] {
@@ -2103,10 +1905,7 @@ fn dependency_ranges(manifest: &serde_json::Value) -> Vec<(String, String)> {
     out
 }
 
-/// Nearest copy of `name` visible from `start` under node resolution, with its
-/// version (empty when unknown): `start/node_modules/name`, then each directory above `start` up to
-/// the worktree root (the directory itself when it is a node_modules tree,
-/// else its node_modules child). unknown metadata never skips the nearest copy.
+/// nearest copy of `name` visible from `start` with its version (empty when unknown): `start/node_modules/name`, then each directory above up to the worktree root. unknown metadata never skips the nearest copy.
 fn resolve_dependency_version(
     tree: &HydrationTree<'_>,
     start: &Path,
@@ -2122,7 +1921,6 @@ fn resolve_dependency_version(
         };
         let candidate = tree.read_path(&candidate);
         if candidate.exists() {
-            // node stops at the nearest package even when its version is unknown.
             let version = package_version(&candidate).unwrap_or_default();
             return Some((candidate, version));
         }
@@ -2134,11 +1932,7 @@ fn resolve_dependency_version(
     None
 }
 
-/// Byte identity of two package directories, excluding nested node_modules
-/// subtrees: those are installer-owned context judged by the rules above, not
-/// by file identity (an ancestor keeps its locked children while a stale
-/// shadow lost them, so comparing them would keep every stale copy).
-/// Symlinks compare by target, and any unreadable entry keeps the copy.
+/// byte identity of two package directories excluding nested node_modules (installer-owned context judged by the rules above: comparing them would keep every stale copy). symlinks compare by target; any unreadable entry keeps the copy.
 fn package_trees_identical(first: &Path, second: &Path) -> bool {
     let mut first_entries = Vec::new();
     let mut second_entries = Vec::new();
@@ -2200,11 +1994,7 @@ fn package_trees_identical(first: &Path, second: &Path) -> bool {
     true
 }
 
-/// Whether an installed `version` satisfies an npm `range`. Returns None when
-/// either side is outside the supported subset (prereleases, tags, aliases,
-/// urls), and the caller keeps the copy on None rather than guessing.
-/// Supported: `*`, exact/partial versions, `^`, `~`, comparison operators,
-/// space-separated AND, hyphen ranges, and `||`.
+/// None when either side is outside the supported subset (prereleases, tags, aliases, urls); the caller keeps the copy. supported: `*`, exact/partial versions, `^`, `~`, comparison operators, space-separated AND, hyphen ranges, `||`.
 fn range_satisfied(version: &str, range: &str) -> Option<bool> {
     let version = parse_version(version)?;
     let range = range.trim();
@@ -2232,7 +2022,6 @@ fn branch_satisfied(version: &[u64; 3], branch: &str) -> Option<bool> {
         }
         let high_nums = parse_partial(high)?;
         if high_nums.len() < 3 {
-            // partial upper bound is exclusive: "1.2 - 2.3" ends below 2.4.0
             let bumped = bump_partial(&high_nums)?;
             return comparator_satisfied(version, "<", &format_version(&bumped));
         }
@@ -2265,10 +2054,7 @@ fn split_comparator(token: &str) -> (&str, &str) {
     ("=", token)
 }
 
-/// Numeric prefix of a dotted version value with wildcards (`x`, `*`) and
-/// missing parts treated as partial: "1" -> [1], "1.2.x" -> [1, 2].
-/// prerelease bounds are outside this matcher and remain unknown. build metadata
-/// does not affect precedence.
+/// numeric prefix with wildcards and missing parts partial: "1" -> [1], "1.2.x" -> [1, 2]. prerelease bounds are unknown; build metadata does not affect precedence.
 fn parse_partial(value: &str) -> Option<Vec<u64>> {
     let value = value.trim().strip_prefix('v').unwrap_or(value.trim());
     let value = value.trim();
@@ -2296,8 +2082,7 @@ fn parse_partial(value: &str) -> Option<Vec<u64>> {
 }
 
 fn parse_version(version: &str) -> Option<[u64; 3]> {
-    // prerelease installs are delicate contexts; the caller keeps them before
-    // the matcher runs, so a prerelease here is outside the subset.
+    // prerelease installs are kept by the caller before the matcher runs, so one here is outside the subset.
     if is_prerelease_version(version) {
         return None;
     }
@@ -2312,7 +2097,6 @@ fn format_version(version: &[u64; 3]) -> String {
     format!("{}.{}.{}", version[0], version[1], version[2])
 }
 
-/// Exclusive upper bound for a partial prefix: [2] -> 3.0.0, [2, 3] -> 2.4.0.
 fn bump_partial(nums: &[u64]) -> Option<[u64; 3]> {
     match nums {
         [major] => Some([major.saturating_add(1), 0, 0]),
@@ -2323,14 +2107,12 @@ fn bump_partial(nums: &[u64]) -> Option<[u64; 3]> {
 
 fn comparator_satisfied(version: &[u64; 3], op: &str, value: &str) -> Option<bool> {
     let nums = parse_partial(value)?;
-    // a bare "*" already returned above; a comparator value of "*" matches all
     if nums.is_empty() {
         return Some(true);
     }
     match (op, nums.len()) {
         ("=", 3) => Some(compare_versions(version, &[nums[0], nums[1], nums[2]]) == 0),
         ("=", _) => {
-            // partial equality is a range: "1" spans 1.0.0 below 2.0.0
             let low = fill_partial(&nums)?;
             let high = bump_partial(&nums)?;
             Some(compare_versions(version, &low) >= 0 && compare_versions(version, &high) < 0)
@@ -2367,7 +2149,6 @@ fn comparator_satisfied(version: &[u64; 3], op: &str, value: &str) -> Option<boo
     }
 }
 
-/// Fill a partial prefix with zeros: [1] -> 1.0.0, [1, 2] -> 1.2.0.
 fn fill_partial(nums: &[u64]) -> Option<[u64; 3]> {
     match nums {
         [major] => Some([*major, 0, 0]),
@@ -2377,8 +2158,7 @@ fn fill_partial(nums: &[u64]) -> Option<[u64; 3]> {
     }
 }
 
-/// Caret upper bound: the left-most non-zero specified component advances.
-/// ^1.2.3 ends below 2.0.0, ^0.2.3 below 0.3.0, ^0.0.3 below 0.0.4.
+/// the left-most non-zero component advances: ^1.2.3 < 2.0.0, ^0.2.3 < 0.3.0, ^0.0.3 < 0.0.4.
 fn caret_upper(nums: &[u64]) -> Option<[u64; 3]> {
     match nums {
         [major] => Some([major.saturating_add(1), 0, 0]),
@@ -2392,7 +2172,6 @@ fn caret_upper(nums: &[u64]) -> Option<[u64; 3]> {
     }
 }
 
-/// Tilde upper bound: the minor advances when specified, else the major.
 fn tilde_upper(nums: &[u64]) -> Option<[u64; 3]> {
     match nums {
         [major] => Some([major.saturating_add(1), 0, 0]),
@@ -2421,8 +2200,7 @@ fn should_skip_node_modules_lockfile(relative: &str, donor: &Path, target: &Path
 
 fn lockfile_digest(root: &Path, parent: &Path) -> Result<String> {
     let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    // workspace installs inherit the nearest lockfile; an independent install
-    // with its own lockfile keeps that scope instead of the repository root's.
+    // workspace installs inherit the nearest lockfile; an independent install with its own lockfile keeps that scope.
     for directory in parent.ancestors() {
         let mut found = false;
         for name in LOCKFILE_NAMES {
@@ -2448,11 +2226,7 @@ fn lockfile_digest(root: &Path, parent: &Path) -> Result<String> {
     Ok(crate::crypto::hex(hasher.finish().as_ref()))
 }
 
-/// Clone node_modules from the shared content-addressed install cache when the
-/// target's lockfile matches a previous install. Returns false on any miss
-/// (no entry, unreadable entry, cross-volume cache) so the caller falls
-/// through to a skip and a from-scratch setup; a half-written entry is
-/// impossible because population renames into place.
+/// clones node_modules from the shared install cache when the lockfile matches a previous install. false on any miss (no entry, unreadable entry, cross-volume cache) so the caller skips to a from-scratch setup; a half-written entry is impossible because population renames into place.
 fn try_hydrate_from_install_cache(
     donor: &Path,
     target: &Path,
@@ -2460,8 +2234,7 @@ fn try_hydrate_from_install_cache(
     report: &mut HydrateReport,
 ) -> Result<bool> {
     let dst = target.join(relative);
-    // any dirent blocks the exclusive publish, including a dangling link
-    // `exists` would miss; cloning anyway only wastes the copy.
+    // any dirent blocks the exclusive publish, including a dangling link `exists` misses.
     if fs::symlink_metadata(&dst).is_ok() {
         return Ok(false);
     }
@@ -2503,7 +2276,6 @@ fn find_cached_install(target: &Path, relative: &str) -> Result<Option<PathBuf>>
     if !cached.is_dir() {
         return Ok(None);
     }
-    // the marker's mtime is the entry's last use, which eviction keeps by.
     let _ = File::options()
         .write(true)
         .open(entry.join(INSTALL_CACHE_MARKER))
@@ -2512,18 +2284,12 @@ fn find_cached_install(target: &Path, relative: &str) -> Result<Option<PathBuf>>
 }
 
 const INSTALL_CACHE_MARKER: &str = "tm-install-cache.json";
-/// entries kept per repository and parent. a lockfile moves several times a
-/// day, so an older digest only serves a branch cut from an older main.
+/// entries kept per repository and parent: a lockfile moves several times a day, so an older digest only serves a branch cut from an older main.
 const INSTALL_CACHE_KEEP: usize = 4;
-/// an entry used this recently may still be the source of a clone in flight.
 const INSTALL_CACHE_EVICT_IDLE: Duration = Duration::from_secs(3600);
-/// a store that died before its rename leaves its temp dir behind.
 const INSTALL_CACHE_TEMP_EXPIRY: Duration = Duration::from_secs(24 * 3600);
 
-/// Evict all but the [`INSTALL_CACHE_KEEP`] most recently used entries under
-/// one repository and parent. Each entry is renamed out of the lookup path at
-/// once and one detached low-priority deletion removes them, so a store never
-/// waits on removing whole `node_modules` trees.
+/// evicts all but the [`INSTALL_CACHE_KEEP`] most recently used entries: each is renamed out of the lookup path at once and one detached low-priority deletion removes them, so a store never waits on removing whole node_modules trees.
 fn evict_install_cache_entries(dir: &Path) {
     let Ok(read) = fs::read_dir(dir) else {
         return;
@@ -2583,10 +2349,7 @@ fn evict_install_cache_entries(dir: &Path) {
     spawn_detached_background(command);
 }
 
-/// Store just-installed node_modules trees in the shared content-addressed
-/// install cache. Best-effort: every failure is a warning, never an error, so
-/// setup success is unaffected. Concurrent writers build in unique temp dirs
-/// and rename into place; a rename that loses the race discards its temp dir.
+/// stores installed node_modules in the shared content-addressed cache. best effort: failures warn and never affect setup success. concurrent writers build in unique temp dirs and rename into place; the loser discards its temp dir.
 pub fn populate_install_cache(
     worktree: &Path,
     relatives: &[String],
@@ -2677,9 +2440,7 @@ fn move_to_temporary_path(source: &Path, parent: &Path, prefix: &str) -> Option<
     None
 }
 
-/// Copy-on-write clone `src` into `entry` via a temp sibling, renamed into
-/// place so readers never see a partial entry. Returns false when another
-/// writer published the entry first.
+/// clones `src` into `entry` via a temp sibling renamed into place so readers never see a partial entry; false when another writer published first.
 fn store_install_cache_entry(
     src: &Path,
     worktree: &Path,
@@ -2694,10 +2455,7 @@ fn store_install_cache_entry(
     if entry.join("node_modules").is_dir() {
         return Ok(false);
     }
-    // pid plus counter plus timestamp, retried on collision: two writers must
-    // never share a temp name, or the loser would discard the winner's tree.
-    // only a directory this call created is ours: after five collisions the
-    // last colliding name belongs to another writer and must never be used.
+    // pid plus counter plus timestamp, retried on collision: writers must never share a temp name. only a directory this call created is ours: after five collisions the last colliding name belongs to another writer.
     let mut temp: Option<PathBuf> = None;
     for _ in 0..5 {
         let candidate = temporary_path(parent_dir, ".tmp-");
@@ -2745,8 +2503,7 @@ fn store_install_cache_entry(
         discard_cache_temp(temp);
         return Err(error);
     }
-    // exclusive: a plain rename would replace an empty target instead of
-    // reporting the collision, deleting a directory another writer owns.
+    // exclusive: a plain rename would replace an empty target instead of reporting the collision, deleting a directory another writer owns.
     match exclusive_rename(&temp, entry).with_context(|| format!("publish {}", entry.display()))? {
         true => Ok(true),
         false => {
@@ -2756,25 +2513,13 @@ fn store_install_cache_entry(
     }
 }
 
-/// Shared install cache root and repository key for the repo holding `repo`.
-/// The root is the test override when set (an empty value disables the cache),
-/// otherwise `team-machine/worktree-installs` inside the git common directory.
-/// A worktree's `node_modules` can only be cloned from, and stored into, a
-/// cache on its own volume. When the default root is on another volume than
-/// `repo` (an external managed root), the cache moves to
-/// `.tm-worktree-installs` one level above the managed root, on the
-/// worktree's volume; a test override on another volume disables the cache.
-/// The primary checkout and its worktrees normally share a
-/// volume, while a HOME or `XDG_CACHE_HOME` root depends on the environment of
-/// whichever process hydrates: a daemon without it put a Studio worktree's
-/// cache on the internal volume and every install crossed volumes by copy.
+/// cache root and repository key. the root is the test override when set (empty disables), else `team-machine/worktree-installs` in the git common directory. a worktree's node_modules can only be cloned from and stored into a cache on its own volume: when the default root is on another volume than `repo` (an external managed root) the cache moves to `.tm-worktree-installs` one level above the managed root; a cross-volume test override disables it. HOME or `XDG_CACHE_HOME` roots depend on the hydrating process's environment, which once put a cache on the internal volume so every install crossed volumes by copy.
 fn install_cache_scope(repo: &Path) -> Result<Option<(PathBuf, String)>> {
     let override_dir = std::env::var_os(INSTALL_CACHE_ENV_OVERRIDE);
     if override_dir.as_ref().is_some_and(|dir| dir.is_empty()) {
         return Ok(None);
     }
     let common = git_common_dir(repo)?;
-    // the repository key scopes entries by the absolute common directory.
     let repo_key = sha256_hex(common.as_os_str().as_bytes());
     let explicit = override_dir.is_some();
     let root = match override_dir {
@@ -2784,12 +2529,7 @@ fn install_cache_scope(repo: &Path) -> Result<Option<(PathBuf, String)>> {
     if same_volume(&root, repo) {
         return Ok(Some((root, repo_key)));
     }
-    // a common dir on another volume than the worktree (an external managed
-    // root) would make every store and reuse a full copy. without a volume
-    // local cache each such worktree ran a from-scratch install that took
-    // tens of minutes, so keep a cache beside the managed root, on the
-    // worktree's own volume, where entries clone copy-on-write. the sweep
-    // lists the managed root itself, so the cache sits one level above it.
+    // a common dir on another volume than the worktree would make every store and reuse a full copy (from-scratch installs took tens of minutes): keep a cache beside the managed root on the worktree's volume so entries clone copy-on-write. the sweep lists the managed root itself, so the cache sits one level above it.
     if explicit {
         return Ok(None);
     }
@@ -2803,16 +2543,13 @@ fn install_cache_scope(repo: &Path) -> Result<Option<(PathBuf, String)>> {
     }
 }
 
-/// whether the volume-local cache directory can exist on the worktree's volume.
 fn above_is_writable_volume_root(local: &Path, repo: &Path) -> bool {
     local
         .parent()
         .is_some_and(|above| same_volume(above, repo) && fs::create_dir_all(local).is_ok())
 }
 
-/// staging trees live beside their destination so publication is one rename,
-/// which puts them inside the worktree. keep them out of untracked listings so
-/// a source snapshot taken during hydration never reads files that vanish.
+/// staging trees live beside their destination (inside the worktree) so publication is one rename; keep them out of untracked listings so a source snapshot during hydration never reads vanishing files.
 fn exclude_hydration_staging(worktree: &Path) -> Result<()> {
     const PATTERN: &str = ".tm-hydrate-*/";
     let info = git_common_dir(worktree)?.join("info");
@@ -2861,8 +2598,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     crate::crypto::sha256_hex(bytes)
 }
 
-/// Cache path segment for the directory holding a node_modules tree ("root"
-/// for top-level). Escapes `%` then `/` so distinct parents never collide.
+/// cache path segment for the directory holding a node_modules tree ("root" for top-level); escapes `%` then `/` so distinct parents never collide.
 fn parent_cache_key(parent: &Path) -> String {
     if parent.as_os_str().is_empty() {
         return "root".into();
@@ -2873,10 +2609,7 @@ fn parent_cache_key(parent: &Path) -> String {
         .replace('/', "%2F")
 }
 
-/// Rewrite absolute workspace links that resolve inside the source worktree as
-/// relative links, so a cache entry resolves inside whatever worktree it is
-/// cloned into. A link that cannot be rewritten is pruned for the installer to
-/// recreate; external links are kept verbatim.
+/// rewrites absolute workspace links resolving inside the source worktree as relative, so a cache entry resolves inside whatever worktree it clones into. unrewritable links are pruned for the installer; external links are kept.
 fn relativize_cached_install_links(cached: &Path, source: &Path) {
     let Ok(source_root) = fs::canonicalize(source) else {
         return;
@@ -2884,8 +2617,7 @@ fn relativize_cached_install_links(cached: &Path, source: &Path) {
     let Some(entry_root) = cached.parent() else {
         return;
     };
-    // the same rule as the stale-link pass: never rewrite through a link that
-    // leaves the cache entry.
+    // same rule as the stale-link pass: never rewrite through a link that leaves the cache entry.
     let inside = fs::canonicalize(entry_root)
         .is_ok_and(|root| fs::canonicalize(cached).is_ok_and(|real| real.starts_with(root)));
     if !inside {
@@ -2956,10 +2688,7 @@ fn is_dependency_path(relative: &str) -> bool {
         .any(|component| component.as_os_str() == "node_modules")
 }
 
-/// Copy one included environment file. The destination is created with the
-/// donor mode and renamed into place, so a partial file is never the target.
-/// Symlinks are recreated as links, so the copy does not read the target.
-/// Nothing from the file is logged.
+/// created with the donor mode and renamed into place, so a partial file is never the target. symlinks are recreated as links without reading the target. nothing from the file is logged.
 fn copy_included_environment_file(src: &Path, dst: &Path) -> Result<()> {
     let meta = hydration_source_metadata(src)?;
     observe_hydration_entry(&meta);
@@ -3027,28 +2756,14 @@ fn environment_copy_temp(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".{name}.hydrate-tmp"))
 }
 
-/// Tracked files below this size stay as git wrote them: the clone, compare
-/// and rename cost more than the blocks they would share. Measured in the
-/// large checkout, files at or above it are 431 of 33k tracked files and
-/// 558 of its 832 MiB.
+/// tracked files below this stay as git wrote them: clone, compare and rename cost more than the blocks they share. in a large checkout, files at or above it are 431 of 33k tracked files and 558 of 832 MiB.
 const SHARED_TRACKED_MIN_BYTES: u64 = 256 * 1024;
 
-/// matches the `.tm-hydrate-*/` exclude pattern.
 const SHARE_STAGE: &str = ".tm-hydrate-share";
 
-/// Git checks every tracked file out as new bytes. Replace each large one
-/// with a copy-on-write clone of the donor's file when the clone is
-/// byte-identical to what git wrote, so trees on one volume share those
-/// blocks. The clone is compared after it is taken, so a donor edit racing
-/// this pass leaves git's file in place. Mode and mtime stay git's. Any
-/// failure keeps git's file; this pass never fails hydration. Sharing is an
-/// optimization the launch waits on, so it stops at a time budget: on a loaded
-/// external drive each replace took over a second and the pass outlasted the
-/// launch ack. Files not reached keep git's copy.
+/// replaces each large tracked file with a clone of the donor's file when byte-identical to what git wrote, so same-volume trees share blocks. the clone is compared after it is taken, so a racing donor edit leaves git's file in place. mode and mtime stay git's; any failure keeps git's file and never fails hydration. sharing is an optimization the launch waits on, so it stops at a time budget (each replace took over a second on a loaded external drive). files not reached keep git's copy.
 fn share_tracked_files(donor: &Path, target: &Path, report: &mut HydrateReport) {
-    // clones are staged in one hidden directory, never beside the tracked file:
-    // a status taken mid-pass lists no temp, and no failure or kill leaves one
-    // in a source directory. the directory is excluded like the other staging.
+    // clones are staged in one hidden directory, never beside the tracked file: a status mid-pass lists no temp and no failure leaves one in a source directory.
     if exclude_hydration_staging(target).is_err() {
         return;
     }
@@ -3086,7 +2801,6 @@ fn share_tracked_into(donor: &Path, target: &Path, stage: &Path, report: &mut Hy
         let Some((meta, relative)) = entry.split_once('\t') else {
             continue;
         };
-        // regular blobs only: symlinks (120000) and submodules (160000) are not files
         if !meta.starts_with("100") {
             continue;
         }
@@ -3117,9 +2831,7 @@ fn share_tracked_into(donor: &Path, target: &Path, stage: &Path, report: &mut Hy
     if report.shared_tracked.is_empty() {
         return;
     }
-    // the clones carry new inodes and ctimes; refresh so git does not rehash
-    // them on every status
-    // the optional refresh shares the copy budget; git refreshes later if it expires.
+    // the clones carry new inodes and ctimes: refresh so git does not rehash them on every status. the optional refresh shares the copy budget.
     if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         let _ = crate::git_operations::run_git_with_timeout(
             target,
@@ -3136,8 +2848,7 @@ fn share_tracked_file(
     stage: &Path,
 ) -> Result<bool> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    // the stage is this pass's own empty directory, and a clone refuses an
-    // existing path, so nothing the project owns is replaced or removed.
+    // the stage is this pass's own empty directory and a clone refuses an existing path, so nothing the project owns is replaced.
     let temp = stage.join(NEXT_TEMP.fetch_add(1, Ordering::Relaxed).to_string());
     let shared = (|| -> Result<bool> {
         cow_clone(src, &temp, false)?;
@@ -3194,7 +2905,6 @@ fn dev_for_path(path: &Path) -> io::Result<u64> {
 }
 
 fn same_volume(a: &Path, b: &Path) -> bool {
-    // tests take the cross-volume branch on one disk. production never sets this.
     #[cfg(test)]
     if FORCE_CROSS_VOLUME.with(|forced| forced.get()) {
         return false;
@@ -3216,9 +2926,7 @@ fn is_cross_device_error(err: &anyhow::Error) -> bool {
     false
 }
 
-// a directory is never cloned as one unbounded allocation. both dependency
-// hydration and cache population share these per-entry checks, including the
-// byte-copy path when the destination is on another volume.
+// a directory is never cloned as one unbounded allocation: hydration and cache population share these per-entry checks, including the byte-copy path across volumes.
 fn hydration_disk_guard(dst: &Path) -> Result<(crate::windows::WorktreeDiskGuard, u64)> {
     let _timing = HydrationOperation::start(|c| &mut c.disk_resolve_ns);
     let existing = dst
@@ -3278,8 +2986,7 @@ fn recursive_copy_guarded(
         let _timing = HydrationOperation::start(|c| &mut c.file_copy_ns);
         let source = File::open(src)?;
         let source_meta = source.metadata()?;
-        // opening a different or growing donor must not outrun the allocation
-        // just admitted. never copy beyond that bound, even if the donor grows.
+        // opening a different or growing donor must not outrun the allocation just admitted: never copy beyond that bound.
         if !source_meta.is_file() || source_meta.len() != meta.len() {
             bail!("hydration source changed before copy: {}", src.display());
         }
@@ -3311,8 +3018,7 @@ fn clone_entry(src: &Path, dst: &Path) -> Result<()> {
     recursive_copy(src, dst)
 }
 
-/// tests simulate the concurrent installer deterministically: with the race
-/// hook armed, the destination appears after our checks, during the copy.
+/// tests simulate a concurrent installer: with the race hook armed, the destination appears after our checks, during the copy.
 #[cfg(test)]
 fn run_pre_publish_race_hook(dst: &Path) {
     if PRE_PUBLISH_RACE.with(|armed| armed.get()) {
@@ -3321,14 +3027,8 @@ fn run_pre_publish_race_hook(dst: &Path) {
     }
 }
 
-/// Run `command` detached in its own process group at background priority, so
-/// a session teardown that signals our group cannot stop it halfway and strand
-/// a half-deleted tree. The child survives our exit; a reaper thread collects
-/// it while we live. Returns false when the spawn failed, so the caller falls
-/// back to synchronous work and nothing leaks silently.
+/// runs `command` detached in its own process group at background priority, so a session teardown signalling our group cannot stop it halfway and strand a half-deleted tree. a reaper thread collects it while we live. false when the spawn failed, so the caller works synchronously and nothing leaks.
 fn spawn_detached_background(mut command: Command) -> bool {
-    // its own process group, so a session teardown that signals ours cannot
-    // stop the deletion halfway and strand evicted trees.
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     match command
         .stdin(Stdio::null())
@@ -3337,7 +3037,6 @@ fn spawn_detached_background(mut command: Command) -> bool {
         .spawn()
     {
         Ok(mut child) => {
-            // reaped here while this process lives; an exit leaves rm running.
             std::thread::spawn(move || child.wait());
             true
         }
@@ -3345,9 +3044,7 @@ fn spawn_detached_background(mut command: Command) -> bool {
     }
 }
 
-/// only our own staging prefixes are ever deleted: hydration staging, cache
-/// temps, cache evictions, and hydration disposals moved out of the worktree.
-/// anything else is caller data and is left alone.
+/// only our own staging prefixes are ever deleted (hydration staging, cache temps, evictions, disposals moved out of the worktree); anything else is caller data.
 fn owned_unpublished_staging(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -3362,14 +3059,7 @@ fn owned_unpublished_staging(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
-/// Delete an unpublished private staging tree without blocking setup. A lost
-/// publication race left a 400k-entry clone behind its TempDir drop, which
-/// held the setup lock unlinking for tens of minutes; the detached deleter
-/// owns the uniquely named path instead. Plain `rm`, like the previous
-/// synchronous removal: staging was never trash or cache. When the spawn fails
-/// the deletion runs synchronously, so nothing leaks. The caller must pass an
-/// isolated path: hydration staging is moved out of the worktree first, so a
-/// retirement rename or path reuse cannot redirect the delayed deleter.
+/// deletes an unpublished private staging tree without blocking setup: a lost publication race left a 400k-entry clone whose TempDir drop held the setup lock for tens of minutes. the detached deleter owns the uniquely named path; plain `rm` as before. if the spawn fails the deletion runs synchronously. the caller must pass an isolated path (staging moved out of the worktree first) so a retirement rename or path reuse cannot redirect the delayed deleter.
 fn discard_unpublished_staging(staging: PathBuf) {
     if !owned_unpublished_staging(&staging) {
         return;
@@ -3381,12 +3071,7 @@ fn discard_unpublished_staging(staging: PathBuf) {
     }
 }
 
-/// Move hydration staging out of the worktree to a unique disposal sibling on
-/// the same volume, so the detached deleter never targets a path inside an
-/// active worktree. The rename is synchronous while the setup lock still blocks
-/// retirement, so the original path is gone before this returns. Returns the
-/// disposal path, or None when there is nothing to delete or the move failed
-/// and the caller must fall back synchronously while still holding the lock.
+/// moves hydration staging out of the worktree to a unique disposal sibling on the same volume, so the detached deleter never targets a path inside an active worktree. synchronous while the setup lock blocks retirement. returns the disposal path, or None when nothing to delete or the move failed and the caller must fall back synchronously under the lock.
 fn move_hydration_staging_to_disposal(staging: &Path, worktree: &Path) -> Option<PathBuf> {
     if !owned_unpublished_staging(staging) {
         return None;
@@ -3404,15 +3089,7 @@ fn move_hydration_staging_to_disposal(staging: &Path, worktree: &Path) -> Option
     move_to_temporary_path(staging, parent, ".tm-discard-")
 }
 
-/// Discard hydration staging safely: the staging moves out of the worktree
-/// first, then deletes in the background. When the move fails the staging is
-/// still inside the worktree while the setup lock blocks retirement, so a
-/// synchronous removal is safe; when it is already gone (retired with the
-/// tree) the trash drain owns it and there is nothing to do. Only the
-/// disposal path this call moved is ever deleted: the parent directory is
-/// caller-controlled, so no sweep over `.tm-discard-*` siblings can prove
-/// ownership, and a crash between the move and the deleter leaves its
-/// uniquely named directory behind rather than risking caller data.
+/// moves staging out of the worktree, then deletes in the background. when the move fails the staging is still inside the worktree under the setup lock, so synchronous removal is safe; when already gone (retired with the tree) the trash drain owns it. only the disposal path this call moved is deleted: the parent is caller-controlled, so no sweep over `.tm-discard-*` can prove ownership, and a crash between move and deleter leaves its directory rather than risking caller data.
 fn discard_hydration_staging(staging: PathBuf, worktree: &Path) {
     if !owned_unpublished_staging(&staging) {
         return;
@@ -3424,8 +3101,7 @@ fn discard_hydration_staging(staging: PathBuf, worktree: &Path) {
     }
 }
 
-/// Cache temps are already outside every worktree. Moving to `.evict-*` makes
-/// them eligible for immediate cleanup if this process dies before deletion.
+/// cache temps are outside every worktree: `.evict-*` makes them eligible for immediate cleanup if this process dies before deletion.
 fn discard_cache_temp(temp: PathBuf) {
     if !owned_unpublished_staging(&temp) {
         return;
@@ -3440,8 +3116,7 @@ fn discard_cache_temp(temp: PathBuf) {
     }
 }
 
-/// What blocks publication, for the lost-race trace line. Kinds only, never
-/// names beyond the entry's own relative path, and never file contents.
+/// what blocks publication, for the lost-race trace line: kinds only, never names beyond the entry's own relative path, never contents.
 fn describe_publish_blocker(dst: &Path) -> String {
     match fs::symlink_metadata(dst) {
         Ok(meta) if meta.file_type().is_symlink() => "symlink".into(),
@@ -3459,10 +3134,7 @@ fn log_lost_publish_race(relative: &str, dst: &Path) {
     );
 }
 
-/// a caller can install while deferred hydration runs. publish a complete entry
-/// without replacing its output, and clean up only our private staging tree.
-/// an unpublished staging tree deletes in the background: synchronously
-/// dropping a lost race's full clone held setup for tens of minutes.
+/// a caller can install while deferred hydration runs: publish a complete entry without replacing its output and clean up only our private staging. an unpublished tree deletes in the background (a lost race's full clone held setup for tens of minutes).
 fn clone_hydration_entry(
     donor: &Path,
     worktree: &Path,
@@ -3490,14 +3162,11 @@ fn clone_hydration_entry(
             }
             #[cfg(test)]
             run_pre_publish_race_hook(&dst);
-            // the copy took minutes; a concurrent install may have published
-            // since our checks. repair walks the whole staged tree again, so
-            // skip it and the publish when the destination is already present.
+            // the copy took minutes and a concurrent install may have published since our checks: repair walks the whole staged tree again, so skip it and the publish when the destination is present.
             if fs::symlink_metadata(&dst).is_ok() {
                 return Ok(None);
             }
-            // all destructive preparation ends before the entry becomes caller-owned.
-            // never follow a root link into an existing install while preparing it.
+            // all destructive preparation ends before the entry becomes caller-owned; never follow a root link into an existing install.
             if fs::symlink_metadata(&entry).is_ok_and(|meta| meta.file_type().is_dir()) {
                 let tree = HydrationTree {
                     worktree: &worktree,
@@ -3559,11 +3228,7 @@ fn publish_hydration_entry(entry: &Path, dst: &Path) -> Result<bool> {
     exclusive_rename(entry, dst).context("publish hydrated entry without replacing caller output")
 }
 
-/// Rename `src` onto `dst`, refusing when anything already owns `dst`.
-/// A plain `rename(2)` replaces an empty target directory instead of failing,
-/// so collision retries on its error alone can delete another owner's tree.
-/// Returns false when the target exists, so the caller retries under a fresh
-/// name or treats the race as lost without touching the winner.
+/// refuses when anything already owns `dst`: plain `rename(2)` replaces an empty target directory, so collision retries on its error alone can delete another owner's tree. false when the target exists, so the caller retries under a fresh name or treats the race as lost.
 pub(crate) fn exclusive_rename(src: &Path, dst: &Path) -> Result<bool> {
     let source = std::ffi::CString::new(src.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
@@ -3593,20 +3258,12 @@ pub(crate) fn exclusive_rename(src: &Path, dst: &Path) -> Result<bool> {
     Err(error.into())
 }
 
-/// Immediate children of a hydrated node_modules tree that are pure build
-/// caches. Measured in one donor: node_modules/.cache is 2.3G
-/// (bundler, worklets, typecheck) and node_modules/.vite* is
-/// recreated on demand; the other dot entries (.bin, .mf, .vxrn, .on-zero,
-/// .rnx-baseline) are kilobytes. A fresh install and build recreates the
-/// skipped entries without a manual step, while package dist output stays
-/// cloned.
+/// immediate node_modules children that are pure build caches: in one donor `.cache` is 2.3G (bundler, worklets, typecheck) and `.vite*` is recreated on demand, while other dot entries (.bin, .mf, .vxrn, .on-zero, .rnx-baseline) are kilobytes. a fresh install and build recreates the skipped entries; package dist output stays cloned.
 fn is_skipped_cache_entry(name: &str) -> bool {
     name == ".cache" || name.starts_with(".vite")
 }
 
-/// Clone a node_modules directory child by child, leaving build caches
-/// behind. A single directory clone would carry gigabytes of cache that
-/// diverges on first write; per-entry clones still share every other block.
+/// clones child by child, leaving build caches behind: a single directory clone would carry gigabytes of cache that diverges on first write.
 fn clone_node_modules_without_caches(
     src: &Path,
     dst: &Path,
@@ -3656,16 +3313,13 @@ fn clone_node_modules_without_caches(
             recursive_copy(&child_src, &child_dst)
         };
         if let Err(error) = res {
-            // the partial tree stays for the caller, which discards its whole
-            // staging temp in the background; removing it here would block
-            // setup on the same unlinking the TempDir drop used to do.
+            // the partial tree stays for the caller, which discards its staging in the background; removing it here would block setup.
             return Err(error).with_context(|| {
                 format!("clone {} -> {}", child_src.display(), child_dst.display())
             });
         }
     }
-    // after the children, so a read-only source directory is still writable
-    // while we fill it.
+    // after the children, so a read-only source directory is writable while we fill it.
     let _timing = HydrationOperation::start(|c| &mut c.directory_metadata_ns);
     fs::set_permissions(dst, meta.permissions())
         .with_context(|| format!("chmod {}", dst.display()))?;
@@ -3733,8 +3387,7 @@ fn cow_clone_guarded(
                         )
                     }) =>
             {
-                // unsupported reflinks still need complete bytes. the copy path
-                // admits their full allocation and refuses changed donors.
+                // unsupported reflinks still need complete bytes: the copy path admits their full allocation and refuses changed donors.
                 recursive_copy_guarded(src, dst, disk, block)
             }
             result => result,
@@ -3746,8 +3399,7 @@ fn cow_clone_guarded(
     }
 }
 
-// linux has no directory reflink, so the traversal restores the directory
-// permissions and times that a recursive clone would have carried.
+// linux has no directory reflink, so the traversal restores permissions and times a recursive clone would carry.
 #[cfg(not(target_os = "macos"))]
 fn finish_directory_clone(_src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<()> {
     let _timing = HydrationOperation::start(|c| &mut c.directory_metadata_ns);
@@ -3781,14 +3433,7 @@ fn macos_clonefile(src: &Path, dst: &Path) -> Result<()> {
     )))
 }
 
-// clonefile(2) clones a whole directory in one call. a traversal clones each
-// file separately and measured 6-10x slower on a 50k-entry node_modules slice
-// (the guard's per-entry free-space sampling added more on top). the subtree is
-// still admitted before it is written: one block per entry, the same bound the
-// per-entry checks applied, counted by a walk that reads only directory entry
-// types. stat on every entry made that walk 4-8x slower on a 500k-entry
-// node_modules, so file_bytes leaves these subtrees out. a second sample after the clone catches a competing
-// writer, and every caller discards the private destination on error.
+// clonefile(2) clones a whole directory in one call; a per-file traversal measured 6-10x slower on a 50k-entry node_modules slice. the subtree is still admitted before it is written: one block per entry, counted by a walk reading only directory entry types (stat per entry made it 4-8x slower on 500k entries), so file_bytes leaves these subtrees out. a second sample after the clone catches a competing writer, and every caller discards the private destination on error.
 #[cfg(target_os = "macos")]
 fn clone_directory_tree(
     src: &Path,
@@ -3830,8 +3475,7 @@ fn macos_clonefile_tree(src: &Path, dst: &Path) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("clone source path contains NUL"))?;
     let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
         .map_err(|_| anyhow::anyhow!("clone dest path contains NUL"))?;
-    // CLONE_NOFOLLOW from <sys/clonefile.h>, which libc does not export: a
-    // source swapped for a link between the walk and the clone is refused.
+    // CLONE_NOFOLLOW from <sys/clonefile.h>, which libc does not export: a source swapped for a link between walk and clone is refused.
     const CLONE_NOFOLLOW: u32 = 0x0001;
     let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
     if rc == 0 {
@@ -3850,7 +3494,6 @@ fn macos_clonefile_tree(src: &Path, dst: &Path) -> Result<()> {
 fn linux_clone(src: &Path, dst: &Path) -> Result<()> {
     let _timing = HydrationOperation::start(|c| &mut c.file_clone_ns);
     let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
-    // a clone never truncates a file it did not create
     File::options()
         .write(true)
         .create_new(true)
@@ -3861,13 +3504,10 @@ fn linux_clone(src: &Path, dst: &Path) -> Result<()> {
     use std::os::fd::AsRawFd;
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
     if rc == 0 {
-        // FICLONE copies data, not metadata, and `File::create` made this 0666
-        // masked by the umask. Without this every `node_modules/.bin/*` lands
-        // non-executable. macOS `clonefile` carries the mode itself.
+        // FICLONE copies data, not metadata, and `File::create` made this 0666 masked by the umask: without this every `node_modules/.bin/*` is non-executable. macOS `clonefile` carries the mode itself.
         fs::set_permissions(dst, meta.permissions())
             .with_context(|| format!("chmod {}", dst.display()))?;
-        // nor times: a fresh mtime makes a stale donor build look newer than
-        // its sources to every freshness guard. macOS `clonefile` keeps them.
+        // nor times: a fresh mtime makes a stale donor build look newer than its sources to every freshness guard.
         dst_file.set_times(donor_times(&meta)?)?;
         return Ok(());
     }
@@ -3906,8 +3546,6 @@ mod tests {
         }
 
         {
-            // (version, range, expected); None means outside the subset, which the
-            // caller treats as keep-the-copy.
             let cases: &[(&str, &str, Option<bool>)] = &[
                 ("1.0.0", "^1 || ^2", Some(true)),
                 ("2.0.0", "^1 || ^2", Some(true)),
@@ -4021,16 +3659,14 @@ mod tests {
             let before = unsafe { libc::fcntl(stdout_fd, libc::F_GETFL) };
             assert!(before >= 0, "read cli stdout flags");
             let root = tempfile::tempdir().unwrap();
-            // some runners already give cargo nonblocking stdout. set the child
-            // flag opposite to the parent's so inheritance would change it either way.
+            // some runners already give cargo nonblocking stdout: set the child flag opposite to the parent's so inheritance would change it either way.
             let child_nonblocking = (before ^ libc::O_NONBLOCK) & libc::O_NONBLOCK;
             run_setup(root.path(), &[format!(
             "python3 -c 'import fcntl, os; flags = fcntl.fcntl(1, fcntl.F_GETFL); fcntl.fcntl(1, fcntl.F_SETFL, (flags & ~os.O_NONBLOCK) | {child_nonblocking})'"
         )])
         .unwrap();
             let after = unsafe { libc::fcntl(stdout_fd, libc::F_GETFL) };
-            // restore before asserting so a failure cannot poison sibling tests
-            // sharing this process's stdout.
+            // restore before asserting so a failure cannot poison sibling tests sharing this stdout.
             if before != after {
                 unsafe { libc::fcntl(stdout_fd, libc::F_SETFL, before) };
             }
@@ -4204,12 +3840,7 @@ mod tests {
         }
     }
 
-    /// worktree writes hold their volume to the machine policy's disk floor,
-    /// which the runtime engine reads from the state home. a fixture that kept
-    /// the host's state home would inherit its installed floor and stop at the
-    /// host's real free space instead of the behavior under test, so these
-    /// checks run under a state home with no policy. the floor itself is
-    /// exercised in git_operations against an injected volume sample.
+    /// worktree writes hold their volume to the machine policy's disk floor, read from the state home: these checks run under a state home with no policy so a fixture does not inherit the host's floor. the floor itself is exercised in git_operations against an injected volume sample.
     fn neutral_policy() -> crate::test_env::EnvGuard {
         crate::test_env::EnvGuard::temp_state_home().0
     }
@@ -4370,9 +4001,7 @@ mod tests {
         }
 
         {
-            // a worktree outside mise's trusted config paths (the global config
-            // trusts `~`) made every shim fail with an untrusted-config error,
-            // failing setup with a rerun hint that reran the same failure.
+            // a worktree outside mise's trusted config paths made every shim fail with an untrusted-config error.
             let mut env = crate::test_env::EnvGuard::new();
             env.set_temp_state_home();
             env.remove_var(MISE_TRUSTED_CONFIG_PATHS_ENV);
@@ -4386,7 +4015,6 @@ mod tests {
             let covered: Vec<_> = std::env::split_paths(trusted.trim()).collect();
             assert_eq!(covered, vec![root.path().to_path_buf()], "{trusted:?}");
 
-            // an existing trust list survives, with the worktree appended.
             env.set_var(MISE_TRUSTED_CONFIG_PATHS_ENV, "/already-trusted");
             run_setup(
                 root.path(),
@@ -4451,7 +4079,6 @@ mod tests {
             fs::read(donor.join("tracked.txt")).unwrap(),
             fs::read(target.join("tracked.txt")).unwrap()
         );
-        // an older donor's rules cannot disable the new tree's source guard.
         fs::write(donor.join(".worktreeinclude"), "dist\n.env\n").unwrap();
         let changed = hydrate(&donor, &target).unwrap();
         assert!(
@@ -4495,8 +4122,7 @@ mod tests {
     #[test]
     fn hydrate_skips_a_path_only_the_donors_uncommitted_ignore_covers() {
         let _policy = neutral_policy();
-        // a co-tenant's uncommitted .gitignore line on the donor made its
-        // untracked output look ignored; the new tree started dirty with it.
+        // a co-tenant's uncommitted .gitignore line on the donor made its untracked output look ignored and the new tree started dirty.
         let root = tempfile::tempdir().expect("root");
         let repo = root.path().join("repo");
         fs::create_dir(&repo).unwrap();
@@ -4529,7 +4155,6 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let donor = root.path().join("donor");
         init_repo(&donor);
-        // tracked workspace package: present in every fresh checkout
         fs::create_dir_all(donor.join("packages/foo")).unwrap();
         fs::write(donor.join("packages/foo/index.js"), "ok\n").unwrap();
         fs::create_dir_all(donor.join("packages/donor-only")).unwrap();
@@ -4539,32 +4164,25 @@ mod tests {
         git(&donor, &["add", "."]);
         git(&donor, &["commit", "-qm", "init"]);
 
-        // donor node_modules as a package manager would lay it out
         let nm = donor.join("node_modules");
         fs::create_dir_all(nm.join("@scope")).unwrap();
-        // live relative workspace links (top level and scoped)
         symlink("../packages/foo", nm.join("live-top")).unwrap();
         symlink("../../packages/foo", nm.join("@scope/live")).unwrap();
-        // dead links: package renamed away, target resolves nowhere
         symlink("../packages/gone", nm.join("dead-top")).unwrap();
         symlink("../../packages/gone", nm.join("@scope/dead")).unwrap();
-        // absolute link into the donor checkout: copied verbatim by the clone
         symlink(donor.join("packages/foo"), nm.join("@scope/abs")).unwrap();
-        // absolute link whose target exists only in the donor checkout
         symlink(donor.join("packages/donor-only"), nm.join("donor-only")).unwrap();
-        // An intentional link to a separate checkout must survive hydration.
+        // an intentional link to a separate checkout must survive hydration.
         let unrelated = root.path().join("unrelated/package");
         fs::create_dir_all(&unrelated).unwrap();
         fs::write(unrelated.join("index.js"), "external\n").unwrap();
         symlink(&unrelated, nm.join("@scope/external")).unwrap();
-        // Scanning past a scope's direct children would remove this link.
+        // scanning past a scope's direct children would remove this link.
         fs::create_dir(nm.join("@scope/real-package")).unwrap();
         symlink("missing", nm.join("@scope/real-package/nested-dead")).unwrap();
 
-        // fresh worktree: tracked files present, node_modules absent
         let target = root.path().join("target");
         add_worktree(&donor, &target, "branch-target");
-        // a branch without the donor's extra package
         fs::remove_dir_all(target.join("packages/donor-only")).unwrap();
 
         let report = hydrate(&donor, &target).expect("hydrate");
@@ -4577,7 +4195,6 @@ mod tests {
         );
 
         let target_nm = target.join("node_modules");
-        // live relative links are kept and still resolve inside the worktree
         for kept in ["live-top", "@scope/live"] {
             let link = target_nm.join(kept).join("index.js");
             assert_eq!(
@@ -4601,7 +4218,6 @@ mod tests {
             fs::symlink_metadata(target_nm.join("@scope/real-package/nested-dead")).is_ok(),
             "the scan must not descend into package directories"
         );
-        // dead and donor-only links are gone so the install recreates them
         for gone in ["dead-top", "@scope/dead", "donor-only"] {
             let link = target_nm.join(gone);
             assert!(
@@ -4609,8 +4225,6 @@ mod tests {
                 "{gone} should have been pruned from the hydrated tree"
             );
         }
-        // the donor-absolute link is repointed at the worktree copy, so the
-        // package resolves with no install
         let repointed = target_nm.join("@scope/abs");
         assert_eq!(
             fs::read(repointed.join("index.js")).unwrap(),
@@ -4681,12 +4295,9 @@ mod tests {
         fs::write(dir.join("index.js"), index_js).unwrap();
     }
 
-    /// Load a hydrated package directory through real node resolution, so the
-    /// test proves which physical peer instance the copy resolves instead of
-    /// asserting file layout alone.
+    /// loads a hydrated package through real node resolution, proving which physical peer instance the copy resolves rather than asserting layout.
     fn node_require(pkg: &Path) -> String {
-        // node is usually a mise shim that reads HOME; hold the environment lock
-        // so a concurrent test's temporary HOME cannot send it to install node.
+        // node is usually a mise shim reading HOME: hold the environment lock so a concurrent test's temporary HOME cannot send it to install node.
         let _env = crate::test_env::EnvGuard::new();
         let output = std::process::Command::new("node")
             .args(["-e", "console.log(require(process.env.PKG_PATH))"])
@@ -4708,10 +4319,7 @@ mod tests {
     #[test]
     fn hydrate_preserves_nested_copy_with_distinct_peer_context() {
         let _policy = neutral_policy();
-        // the proven e1 regression: byte-identical nested and root copies of
-        // context-plugin@1.0.0, but the holder-local copy resolves its
-        // peer range (^1 || ^2) to another instance while the root copy resolves
-        // root-peer-1. equal peer versions still carry distinct instance context.
+        // byte-identical nested and root copies of context-plugin@1.0.0, but the holder-local copy resolves its peer range (^1 || ^2) to another instance than the root's root-peer-1: equal peer versions still carry distinct instance context.
         for (root_version, peer_version, peer_range) in [
             ("1.0.0", Some("1.0.0"), "^1 || ^2"),
             ("1.0.0", Some("2.0.0"), "^1 || ^2"),
@@ -4758,7 +4366,6 @@ mod tests {
                 "module.exports = 'holder-peer-local';\n",
             );
 
-            // before: the two physical instances resolve different peers
             assert_eq!(
                 node_require(&donor.join("node_modules/context-plugin")),
                 "root-peer-1"
@@ -4782,7 +4389,6 @@ mod tests {
                 "pruned_duplicates={:?}",
                 report.pruned_duplicates
             );
-            // after: hydration preserved both resolutions
             assert_eq!(
                 node_require(&target.join("node_modules/context-plugin")),
                 "root-peer-1"
@@ -4794,8 +4400,7 @@ mod tests {
     #[test]
     fn hydrate_preserves_patched_nested_copy() {
         let _policy = neutral_policy();
-        // same name and version, but the nested copy carries different bytes
-        // (a local patch). pruning it would silently unpatch the holder.
+        // same name and version but different bytes (a local patch): pruning it would unpatch the holder.
         let root = tempfile::tempdir().expect("root");
         let donor = root.path().join("donor");
         init_repo(&donor);
@@ -4834,8 +4439,7 @@ mod tests {
     fn hydration_never_edits_donor_or_unowned_dependency_trees() {
         {
             let _policy = neutral_policy();
-            // a directory with its own lockfile installs alone and is copied out
-            // whole, so the root's same-version copy cannot stand in for it.
+            // a directory with its own lockfile installs alone and is copied out whole, so the root's same-version copy cannot stand in.
             let root = tempfile::tempdir().expect("root");
             let donor = root.path().join("donor");
             init_repo(&donor);
@@ -4871,7 +4475,6 @@ mod tests {
             symlink("../packages/pkga", donor.join("node_modules/pkga")).unwrap();
             fs::create_dir_all(worktree.join("packages/pkga")).unwrap();
             fs::create_dir_all(worktree.join("tools")).unwrap();
-            // a build dir borrowing the donor's install, cloned verbatim.
             symlink(
                 donor.join("node_modules"),
                 worktree.join("tools/node_modules"),
@@ -4931,8 +4534,6 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
-    /// The device offset of a file's first extent: two paths with the same
-    /// offset share their blocks.
     #[cfg(target_os = "macos")]
     fn first_extent(path: &Path) -> i64 {
         use std::os::fd::AsRawFd;
@@ -4947,9 +4548,7 @@ mod tests {
         extent.l2p_devoffset
     }
 
-    /// A large tracked file identical in the donor shares the donor's blocks;
-    /// one the donor has edited without committing keeps git's bytes; small
-    /// files are left alone; the tree stays clean.
+    /// a large tracked file identical in the donor shares its blocks; one the donor edited uncommitted keeps git's bytes; small files are left alone; the tree stays clean.
     #[cfg(target_os = "macos")]
     #[test]
     fn large_tracked_files_share_the_donors_blocks_only_when_identical() {
@@ -5062,9 +4661,7 @@ mod tests {
         let bare = tempfile::tempdir().unwrap();
         git(bare.path(), &["init", "-q", "--bare"]);
         let missing = repo.path().join("no-such-worktree");
-        // poison after the fixtures exist: a stale GIT_DIR/GIT_WORK_TREE
-        // from the invoker must not move an explicit -C read onto a bare
-        // repo or fail it with "must be run in a work tree".
+        // poison after the fixtures exist: a stale GIT_DIR/GIT_WORK_TREE must not move an explicit -C read onto a bare repo.
         let mut env = crate::test_env::EnvGuard::new();
         env.set_var("GIT_DIR", bare.path())
             .set_var("GIT_WORK_TREE", &missing);
@@ -5118,8 +4715,7 @@ mod tests {
         .trim()
         .to_string();
 
-        // fetch only the commit (via tree:0 clone config) into a temp ref and drop it,
-        // matching fetch_branch_base_or_reason: the commit is local, its tree is absent.
+        // fetch only the commit (tree:0 clone config) into a temp ref and drop it, as fetch_branch_base_or_reason: the commit is local, its tree absent.
         git(
             &clone,
             &[

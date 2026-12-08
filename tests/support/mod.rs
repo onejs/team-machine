@@ -2,11 +2,12 @@
 // only some of them call is not dead.
 #![allow(dead_code)]
 
+pub mod tree_fixture;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// install the fixture executable and its macOS agent sibling.
 pub fn install_fixture_executables(tm_exe: &Path, home: &Path) {
     let bin = home.join("bin");
     fs::create_dir_all(&bin).expect("fixture executable directory");
@@ -42,12 +43,8 @@ pub fn copy_fixture_executable(source: &Path, path: &Path) {
     assert!(output.status.success(), "{output:?}");
 }
 
-/// Every action a permission set may grant.
-///
-/// Route authorization is enforced per action, so a test driving the whole REST
-/// surface would otherwise carry a grant list that has to be edited each time a
-/// route is added. A missing action surfaces as a 403 in that test, which is a
-/// loud enough failure that keeping this list exhaustive is worth the drift.
+/// every action a permission set may grant. a missing action surfaces as a 403 in a test driving the
+/// whole REST surface, so keeping this list exhaustive is worth the drift.
 const ALL_ACTIONS: &[&str] = &[
     "fleet.observe",
     "account.read",
@@ -78,11 +75,8 @@ const ALL_ACTIONS: &[&str] = &[
     "policy.write",
 ];
 
-/// Seed an isolated home with the permission set its sessions run under and a
-/// local CLI principal holding `actions` at network scope.
-///
-/// Nothing is granted by default, so an unseeded home cannot launch a session
-/// or answer a product route.
+/// seed an isolated home with the permission set its sessions run under and a local CLI principal
+/// holding `actions` at network scope. nothing is granted by default.
 fn install_local_authority(home: &Path, session_permissions: &str, actions: &[&str]) {
     fs::create_dir_all(home.join("config/permissions")).expect("Team Machine permissions");
     fs::create_dir_all(home.join("config/principals")).expect("Team Machine principals");
@@ -102,29 +96,25 @@ fn install_local_authority(home: &Path, session_permissions: &str, actions: &[&s
         "schema: 1\nkind: local_cli\npermissions: global:launcher\n",
     )
     .expect("local CLI principal");
+    tree_fixture::convert(&home.join("config"));
 }
 
-/// The narrow authority a test needs to launch a session and nothing else.
 pub fn install_local_spawn_authority(home: &Path, session_permissions: &str) {
     install_local_authority(home, session_permissions, &["session.spawn"]);
 }
 
-/// Full local authority, for tests that drive the daemon the way a human at the
-/// machine does rather than exercising a narrowed grant.
 pub fn install_local_operator_authority(home: &Path, session_permissions: &str) {
     install_local_authority(home, session_permissions, ALL_ACTIONS);
 }
 
-// strip the caller's launch context before setting fixture-specific variables.
 pub fn clear_tm_environment(command: &mut Command) {
     for key in tm_machine::machine::tm_environment_keys() {
         command.env_remove(key);
     }
 }
 
-/// Build a `tm` command rooted in an isolated home, with none of the outer
-/// launch context leaking in. Only for fixture setup (`context apply`);
-/// each test binary keeps its own driver command for the behavior it exercises.
+/// build a `tm` command rooted in an isolated home with none of the outer launch context. only for
+/// fixture setup (`context apply`).
 fn fixture_tm_command(tm_exe: &Path, home: &Path) -> Command {
     let mut command = Command::new(tm_exe);
     clear_tm_environment(&mut command);
@@ -147,10 +137,8 @@ fn fixture_tm_command(tm_exe: &Path, home: &Path) -> Command {
     command
 }
 
-/// Apply a disposable global contract to an isolated home so `_session`
-/// launches under a conversational harness pass the startup gate. Context
-/// remains the writer: this builds a fixture repo and runs the real apply.
-/// Idempotent: a restart test reuses its home, and the fixture survives.
+/// apply a disposable global contract to an isolated home so `_session` launches under a
+/// conversational harness pass the startup gate. idempotent: a restart test reuses its home.
 pub fn install_fixture_contract(tm_exe: &Path, home: &Path) {
     if fs::read_to_string(home.join(".pi/agent/AGENTS.md"))
         .is_ok_and(|bytes| bytes == "# fixture global contract\n")

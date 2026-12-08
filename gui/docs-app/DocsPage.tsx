@@ -3,7 +3,7 @@ import { Link, usePathname } from 'one'
 import { Markdown } from 'one/markdown'
 import { useEffect, useRef, useState } from 'react'
 import logo from '../assets/ios.xcassets/TeamMachineLogo.imageset/logo-tm.png?url'
-import heroLogo from '../assets/splash-icon.png?url'
+import heroLogo from './hero/tm-logo.webp?url'
 import {
   CLAUDE_PATH,
   GEMINI_PATH,
@@ -143,6 +143,8 @@ const HARNESSES: readonly { name: string; path: string }[] = [
 const INSTALL_CMD = 'curl -fsSL https://teammachine.sh | sh'
 const APP_STORE_URL = 'https://apps.apple.com/app/team-machine/id6778793243'
 const MAC_DOWNLOAD_URL = '/downloads/TeamMachine.dmg'
+const HOME_DESCRIPTION =
+  'The ADE designed for speed and scale. Native apps, local first sync, easy self-hosting, 100% private and open-source.'
 
 export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }) {
   const [menuOpen, setMenuOpen] = useMenu()
@@ -186,24 +188,25 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
   return (
     <div className="docs-root docs-home" data-menu-open={menuOpen || undefined}>
-      <title>Team Machine - The native ADE built for scale</title>
-      <meta
-        name="description"
-        content="The native ADE built for scale. Smooth operator for coding agents. Native, fast, local-first, multi-account and multi-machine across Mac, Linux, iPhone and web."
-      />
+      <div className="home-grain" aria-hidden="true" />
+      <title>Team Machine - The ADE designed for speed and scale.</title>
+      <meta name="description" content={HOME_DESCRIPTION} />
+      <meta property="og:title" content="Team Machine - The ADE designed for speed and scale." />
+      <meta property="og:description" content={HOME_DESCRIPTION} />
       <Header shell={shell} current="/" home menuOpen={menuOpen} setMenuOpen={setMenuOpen} />
       <aside id="docs-sidebar" className="docs-sidebar">
         <Nav nav={shell.nav} current="/" />
       </aside>
       <main className="home-main">
-        <div className="home-grain" aria-hidden="true" />
         <section className="docs-hero ade-hero">
           <div className="home-hero-inner">
-            <img src={heroLogo} alt="Team Machine" className="docs-hero-logo" />
-            <h1 className="ade-hero-title">The native ADE built for scale.</h1>
+            <div className="ade-hero-logo-wrap">
+              <img src={heroLogo} alt="Team Machine" className="docs-hero-logo" />
+              <span className="ade-beta-badge">Beta</span>
+            </div>
             <p className="docs-hero-tagline">
-              <strong>Smooth operator for coding agents.</strong>{' '}
-              Native, fast and local-first. Run all your agents across every account and machine you have, from Mac, iPhone, Linux and web apps. Nothing hosted.
+              <strong>The ADE designed for speed and scale.</strong>{' '}
+              Native apps, local first sync, easy self-hosting, 100% private and open-source.
             </p>
             <div className="ade-hero-actions">
               <button
@@ -274,7 +277,7 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             <div className="home-tile-columns">
               <div className="home-tile-copy home-tile-copy-spread">
                 <div>
-                  <h2>Built for speed, not Electron</h2>
+                  <h2>Native apps that stay fast</h2>
                   <p>
                     Switch between dozens of live chats without a stutter. Transcripts, diffs and
                     terminals render natively, so the laptop you type on stays fast.
@@ -286,16 +289,16 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
               </div>
               <dl className="home-specs">
                 <div>
-                  <dt>Eight coding agents, your own logins</dt>
-                  <dd>Wraps all eight coding CLIs with native terminals, hooks and subscriptions intact.</dd>
+                  <dt>Works with eight coding agents</dt>
+                  <dd>Team Machine runs each agent's own CLI, so its terminal, hooks and subscription work as usual.</dd>
                 </div>
                 <div>
-                  <dt>Live diffs with Commit, Push and PR</dt>
-                  <dd>Inspect uncommitted edits, a whole branch or a single turn beside the chat, ask the agent about a hunk, and commit or open a PR in one click.</dd>
+                  <dt>Review and commit from the diff</dt>
+                  <dd>See uncommitted edits, a whole branch or a single turn beside the chat. Ask the agent about a hunk, then commit, push or open a PR in one click.</dd>
                 </div>
                 <div>
-                  <dt>Split View, Ghostty and Command Palette</dt>
-                  <dd>Pair two chats side by side or open a docked Ghostty or VTE terminal, live diff or local dev preview from <kbd className="home-kbd">Cmd+K</kbd>.</dd>
+                  <dt>Split View and built-in terminals</dt>
+                  <dd>Put two chats side by side, or dock a Ghostty or VTE terminal, a live diff or a local dev preview. <kbd className="home-kbd">Cmd+K</kbd> opens the Command Palette.</dd>
                 </div>
               </dl>
             </div>
@@ -306,7 +309,7 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
               <h2>Use all your subscriptions</h2>
               <p>
                 Pool Claude, Codex, Gemini and Grok logins across your machines. Automatic launches
-                pick the account with the most 5-hour and weekly headroom, while a session you start
+                pick the account with the most 5-hour and weekly headroom. A session you start
                 yourself is never blocked.
               </p>
             </div>
@@ -336,11 +339,11 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
           <article className="home-tile home-tile-6">
             <div className="home-tile-copy">
-              <h2>Start on one laptop, scale to a fleet</h2>
+              <h2>Runs on one laptop or a whole fleet</h2>
               <p>
-                Run two chats on your MacBook or spread work across spare Macs and Linux builders by
-                live CPU, memory and disk. Heavy windows keep builds from freezing your laptop, and
-                remote shells let a Mac session execute on Linux.
+                Run two chats on your MacBook, or spread dozens across spare Macs and Linux builders
+                by live CPU, memory and disk. Offline machines catch up on queued events and mail
+                when they reconnect.
               </p>
             </div>
             <div className="home-tile-art" aria-hidden="true">
@@ -352,9 +355,9 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             <div className="home-tile-copy">
               <h2>Switch models or machines mid-task</h2>
               <p>
-                Start a plan on Claude, hand a fix to Codex, and switch back without losing context.
-                Returning to an earlier provider resumes its native thread with only the turns in
-                between, or moves the live session to another host.
+                Move an idle session (and its child workers) to another machine with its Git
+                worktree, uncommitted edits and warm prompt cache intact. Or hand a task to another
+                model and resume the earlier provider's native thread when you switch back.
               </p>
             </div>
             <div className="home-tile-art" aria-hidden="true">
@@ -364,11 +367,89 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
           <article className="home-tile home-tile-4">
             <div className="home-tile-copy">
-              <h2>Isolated worktrees that land cleanly</h2>
+              <h2>Remote shell execution</h2>
               <p>
-                Give background agents isolated Git worktrees with hydrated <code>.env</code>{' '}
-                files. Checked commits land onto <code>main</code> cleanly while recovery snapshots
-                save uncommitted work before cleanup.
+                Keep an agent, its login and your editor context on your Mac while compiles and
+                tests run on a fast Linux builder against a synced worktree. Switch a live session's
+                shell host mid-run with <code>tm session shell</code>.
+              </p>
+            </div>
+            <div className="home-ex" aria-hidden="true">
+              <div className="home-ex-card home-ex-term">
+                <div className="home-ex-dots"><i /><i /><i /></div>
+                <pre>
+                  <span className="tok-p">$ </span><span className="tok-cmd">tm run</span> <span className="tok-sub">--execution-target</span> linux{'\n'}
+                  <span className="tok-dim">agent  </span><span className="tok-accent">macbook-pro</span> <span className="tok-dim">(local)</span>{'\n'}
+                  <span className="tok-dim">shell  </span><span className="tok-ok">linux-builder</span> <span className="tok-dim">(synced)</span>{'\n'}
+                  <span className="tok-p">$ </span><span className="tok-cmd">tm session shell</span> <span className="tok-sub">local</span>
+                </pre>
+              </div>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-4">
+            <div className="home-tile-copy">
+              <h2>Heavy builds and quiet profiling</h2>
+              <p>
+                Heavy windows queue parallel compiles so your laptop stays responsive. Quiet windows
+                drain builds and pause background noise when you need a clean machine for benchmarks
+                or frame captures.
+              </p>
+            </div>
+            <div className="home-ex home-ex-stack" aria-hidden="true">
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-warm" />
+                <span className="home-ex-label">quiet · bench</span>
+                <span className="home-ex-badge">Exclusive, 42s</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-cool" />
+                <span className="home-ex-label">heavy · cargo test</span>
+                <span className="tok-sub">Queued</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-muted" />
+                <span className="home-ex-label">maintenance</span>
+                <span className="tok-dim">Paused</span>
+              </div>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-4">
+            <div className="home-tile-copy">
+              <h2>Stay in your chat on iPhone</h2>
+              <p>
+                Another session's update or terminal pops up in a floating PiP card while the docked
+                bottom sheet stays under your chat. Check another chat, machine load or account
+                headroom, reply, and jump right back in a few taps.
+              </p>
+            </div>
+            <div className="home-ex home-ex-stack" aria-hidden="true">
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-warm" />
+                <span className="home-ex-label">PiP · api-sync</span>
+                <span className="home-ex-badge">Needs reply</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-cool" />
+                <span className="home-ex-label">Sheet · studio-64</span>
+                <span className="tok-sub">68% idle</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-muted" />
+                <span className="home-ex-label">Chat · ios-feed</span>
+                <span className="tok-ok">Draft kept</span>
+              </div>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-4">
+            <div className="home-tile-copy">
+              <h2>A worktree for every agent</h2>
+              <p>
+                Each background agent works in its own Git worktree, with your <code>.env</code>{' '}
+                files copied in. Checked commits land cleanly on <code>main</code>, and a recovery
+                snapshot saves uncommitted work before a worktree is cleaned up.
               </p>
             </div>
             <div className="home-tile-art" aria-hidden="true">
@@ -380,8 +461,8 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             <div className="home-tile-copy">
               <h2>Trace any line to its session</h2>
               <p>
-                Trace any commit or line of code back to the exact session, model, prompt and task
-                that wrote it, and search across every transcript in milliseconds.
+                Find the exact session, model, prompt and task that wrote any commit or line of
+                code. Searching every transcript takes milliseconds.
               </p>
             </div>
             <div className="home-ex home-ex-overlap" aria-hidden="true">
@@ -399,11 +480,12 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
           <article className="home-tile home-tile-4">
             <div className="home-tile-copy">
-              <h2>Guardrails in one config folder</h2>
+              <h2>Drop-in config in one folder</h2>
               <p>
-                Models, agents, schedules and shell guardrails live as small TypeScript files in{' '}
-                <code>~/.team-machine/config/</code>, synced by Git. Block force pushes or dangerous
-                deletes before any agent runs them.
+                Everything lives in <code>~/.team-machine/config/</code> with nothing to register.
+                Drop a TypeScript file in <code>rules/</code>, <code>schedules/</code>,{' '}
+                <code>events/</code> or <code>scripts/</code> to customize placement, guardrails or
+                automations, synced across machines by Git.
               </p>
             </div>
             <div className="home-ex" aria-hidden="true">
@@ -428,11 +510,11 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
           <article className="home-tile home-tile-5">
             <div className="home-tile-copy">
-              <h2>Lead, workers and quiet task slots</h2>
+              <h2>Run a team of agents on one project</h2>
               <p>
                 Split a project into dependent tasks and set a slot limit. Workers claim ready work
-                without stepping on each other, record progress on the task instead of chatting, and{' '}
-                <code>tm wait</code> wakes the lead at zero token cost when work settles.
+                without stepping on each other and record progress on the task instead of chatting.{' '}
+                <code>tm wait</code> wakes the lead when work settles, at zero token cost.
               </p>
             </div>
             <div className="home-ex home-ex-branch" aria-hidden="true">
@@ -457,11 +539,10 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             <div className="home-tile-columns">
               <div className="home-tile-copy home-tile-copy-spread">
                 <div>
-                  <h2>Local-first, with your phone in the loop</h2>
+                  <h2>It all runs on your machines</h2>
                   <p>
-                    One <code>tm</code> binary runs the daemon, SQLite sync engine and web app on
-                    your own machines. No hosted server and no sign-up. Reach your fleet away from
-                    home over your own Cloudflare account, end-to-end encrypted.
+                    One <code>tm</code> binary runs the daemon, SQLite sync engine and web app on your own machines. There is no hosted server and no sign-up. Away from home
+                    you reach your fleet over your own Cloudflare account, end-to-end encrypted.
                   </p>
                 </div>
                 <div className="home-tile-art" aria-hidden="true">
@@ -470,16 +551,16 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
               </div>
               <dl className="home-specs">
                 <div>
-                  <dt>One binary, nothing hosted</dt>
-                  <dd>Daemon, live SQLite sync and web app ship inside <code>tm</code>, bound to localhost until you turn on remote access.</dd>
+                  <dt>One binary runs it all</dt>
+                  <dd>The daemon, live SQLite sync and web app ship inside <code>tm</code>. It is bound to localhost until you turn on remote access.</dd>
                 </div>
                 <div>
-                  <dt>Encrypted on your Cloudflare</dt>
-                  <dd>History and commands encrypt with XChaCha20-Poly1305 before leaving your disks, so Cloudflare cannot read them.</dd>
+                  <dt>Encrypted remote access</dt>
+                  <dd>History and commands are encrypted end-to-end before leaving your disks, so Cloudflare cannot read them.</dd>
                 </div>
                 <div>
-                  <dt>Native iPhone companion</dt>
-                  <dd>Review screenshots, proxied localhost previews and approval cards in one tap, with voice dictation, Face ID secrets and Slack or Telegram bridges.</dd>
+                  <dt>Interactive shares and approvals</dt>
+                  <dd>Review screenshots, proxied localhost previews and one-tap approval cards on Mac, web or iPhone, plus voice dictation, Face ID secrets and Slack or Telegram bridges.</dd>
                 </div>
               </dl>
             </div>
@@ -488,7 +569,7 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
         <section className="ade-platforms" aria-label="Platforms">
           <div className="ade-platforms-head">
-            <h2>Runs everywhere</h2>
+            <h2>Where it runs</h2>
           </div>
           <div className="ade-platform-grid">
             <div className="ade-platform-card">
@@ -522,6 +603,9 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
                 <Link href="/getting-started/install" className="home-link-primary">
                   Install guide
                 </Link>
+                <a href="https://github.com/onejs/team-machine" className="home-link-muted">
+                  GitHub
+                </a>
               </div>
             </div>
             <div className="ade-support-col ade-support-col-right">
@@ -551,6 +635,7 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
               <Link href="/concepts/sessions">Concepts</Link>
               <Link href="/reference/cli">CLI</Link>
               <Link href="/privacy">Privacy</Link>
+              <a href="https://github.com/onejs/team-machine">GitHub</a>
             </nav>
           </div>
         </footer>
@@ -575,7 +660,13 @@ export function DocsPage({ page }: { page: DocPage | null }) {
   return (
     <div className="docs-root" data-menu-open={menuOpen || undefined}>
       <title>{`${page.title} - Team Machine`}</title>
-      {page.description ? <meta name="description" content={page.description} /> : null}
+      <meta property="og:title" content={`${page.title} - Team Machine`} />
+      {page.description ? (
+        <>
+          <meta name="description" content={page.description} />
+          <meta property="og:description" content={page.description} />
+        </>
+      ) : null}
       <Header shell={page} current={page.href} menuOpen={menuOpen} setMenuOpen={setMenuOpen} />
       <div className="docs-body">
         <aside id="docs-sidebar" className="docs-sidebar">

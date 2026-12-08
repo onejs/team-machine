@@ -1,6 +1,6 @@
 ---
 title: Worktrees and landing
-description: Give every agent an isolated, fast-hydrated checkout with automatic cleanup, drift detection and safe landing to main.
+description: Give every agent its own checkout that is set up quickly, cleaned up automatically, checked for drift and landed safely on main.
 order: 2
 ---
 

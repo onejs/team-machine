@@ -1,13 +1,5 @@
-//! The one load admission. Session placement, heavy placement (`tm window
-//! place`, which `tm window run heavy` routing and CI ask) and the local
-//! window grant all ask it whether a machine's load keeps new work off. Each
-//! passes the idle floor its work uses from machine policy; memory pressure
-//! (darwin's kernel level, or the one derived from linux PSI) and free disk
-//! are judged the same way everywhere. Demand is the sampled busy CPU and the
-//! cores held by running windows. The load average counts uninterruptible
-//! waits and thread states, so on macOS it reads far above real CPU demand
-//! and never refuses work here; the configured decision command can gate it
-//! separately in placement and in the local window grant.
+//! the one load admission for session placement, heavy placement and the local window grant. each passes its idle floor from machine policy; memory pressure and free disk are judged identically everywhere. demand is sampled busy CPU plus cores held by running windows.
+//! load average is ignored here: it counts uninterruptible waits, so on macOS it reads far above real CPU demand. the configured decision command can gate it separately.
 
 use std::path::Path;
 
@@ -15,7 +7,6 @@ use crate::machine::{MachineLoad, MemoryPressureLevel};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// what one machine's load looks like to admission.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Reading<'a> {
     pub cpu_idle_percent: Option<f64>,
@@ -44,7 +35,6 @@ impl Reading<'_> {
     }
 }
 
-/// the floors one kind of work holds a machine to.
 #[derive(Debug, Clone, Copy)]
 pub struct Floors {
     /// names the idle floor in a refusal, such as "heavy-work".
@@ -55,10 +45,7 @@ pub struct Floors {
     pub available_memory_mib: u64,
 }
 
-/// Why the load keeps this work off the machine, or `None` when it admits
-/// it. A reading that is missing is unknown and does not refuse; a caller
-/// that needs a sample checks for one first. An enabled HOME floor requires
-/// its own sample so an older peer cannot bypass it.
+/// a missing reading is unknown and does not refuse; callers needing a sample check first. an enabled HOME floor requires its own sample so an older peer cannot bypass it.
 pub fn blocker(reading: Reading<'_>, floors: Floors) -> Option<String> {
     blocker_with_pressure(reading, floors, MemoryPressureLevel::Warning)
 }
@@ -106,8 +93,6 @@ pub fn blocker_with_pressure(
     None
 }
 
-/// known disk shortfalls make a host ineligible for this admission attempt.
-/// missing samples remain for the caller's normal admission checks.
 pub fn disk_blocker(reading: Reading<'_>, floors: Floors) -> Option<String> {
     if let Some(free) = reading.free_disk_gib
         && free < floors.free_disk_gib
@@ -137,10 +122,7 @@ pub fn disk_blocker(reading: Reading<'_>, floors: Floors) -> Option<String> {
     None
 }
 
-/// a free-disk sample and its floor as GiB text, with the fewest decimals
-/// (up to three) that keep the two apart, so a sample just under a floor never
-/// prints as equal to it. a gap finer than that prints both in full, the
-/// shortest text that reads back as the same number. whole numbers stay whole.
+/// prints the sample and floor with the fewest decimals (up to three) that keep them apart, so a sample just under a floor never reads as equal; whole numbers stay whole.
 pub fn gib_pair(sample: f64, floor: f64) -> (String, String) {
     let Some(places) =
         (0..=3).find(|places| format!("{sample:.places$}") != format!("{floor:.places$}"))
@@ -158,15 +140,9 @@ pub fn gib_pair(sample: f64, floor: f64) -> (String, String) {
     (trimmed(sample), trimmed(floor))
 }
 
-/// share of the schedulable core budget that ambient load may occupy while a
-/// request for the whole budget still admits.
 const WHOLE_BUDGET_NOISE: f64 = 0.1;
 
-/// cores a new session could use: the machine's cores minus the larger of the
-/// sampled busy CPU and the cores held by heavy windows. reservations and
-/// observed usage overlap, so charge the maximum, as heavy admission does; a
-/// machine whose windows hold most of its cores reads busy to a launch even
-/// while their jobs have not yet used them.
+/// cores the machine has minus the larger of sampled busy CPU and cores held by heavy windows: reservations and observed use overlap, so charge the maximum.
 pub fn free_cores(load: &MachineLoad, idle_percent: f64) -> f64 {
     let total = load.cores as f64;
     let held = load.windows.map_or(0, |windows| {
@@ -178,14 +154,11 @@ pub fn free_cores(load: &MachineLoad, idle_percent: f64) -> f64 {
     (total - used).max(0.0)
 }
 
-/// the largest core request that can ever fit: the schedulable budget (cores
-/// above the idle floor) rounded up, matching what `heavy_blocker` admits. a
-/// larger request waits forever however idle the host is.
+/// the schedulable budget rounded up, matching `heavy_blocker`; a larger request waits forever however idle the host is.
 pub fn max_request_cores(total_cores: u64, idle_percent: f64) -> u64 {
     (total_cores as f64 * (1.0 - idle_percent / 100.0)).ceil() as u64
 }
 
-/// capacity promised to running windows and needed by the next command.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Capacity {
     pub total_cores: u64,
@@ -193,17 +166,13 @@ pub struct Capacity {
     pub requested_cores: u32,
 }
 
-/// cores a heavy request can still take: the schedulable budget less the larger
-/// of observed use and held reservations.
 pub fn available_cores(idle_percent: f64, floors: Floors, capacity: Capacity) -> f64 {
     let total = capacity.total_cores as f64;
     let used = ((100.0 - idle_percent) / 100.0 * total).max(capacity.held_cores as f64);
     (total * (1.0 - floors.idle_percent / 100.0) - used).max(0.0)
 }
 
-/// one heavy decision, including consumers outside resource windows in the
-/// host CPU sample. reservations and observed usage overlap, so charge their
-/// maximum rather than charging running commands twice.
+/// reservations and observed use overlap, so charge the maximum rather than charging running commands twice.
 pub fn heavy_blocker(reading: Reading<'_>, floors: Floors, capacity: Capacity) -> Option<String> {
     if let Some(reason) = blocker(reading, floors) {
         return Some(reason);
@@ -220,7 +189,6 @@ pub fn heavy_blocker(reading: Reading<'_>, floors: Floors, capacity: Capacity) -
     let total = capacity.total_cores as f64;
     let used = ((100.0 - idle) / 100.0 * total).max(capacity.held_cores as f64);
     let available = available_cores(idle, floors, capacity);
-    // placement without a size still needs headroom to start work.
     if used >= total && capacity.requested_cores == 0 {
         return Some(format!(
             "CPU {:.0}% busy on {} cores leaves none free for work without a size",

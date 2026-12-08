@@ -1,3 +1,5 @@
+mod support;
+
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -13,6 +15,7 @@ fn contrast_execution_commands_reach_their_original_routes() {
         "schema: 1\nexecution:\n  dispatcher: capture-request\n",
     )
     .unwrap();
+    support::tree_fixture::convert(&state.join("config"));
     let dispatcher = home.path().join("capture-request");
     fs::write(
         &dispatcher,

@@ -8,7 +8,7 @@ Team Machine runs the coding agents you already use, so install one first, such 
 
 Nothing leaves your machine by default. The daemon listens only on `127.0.0.1:7777`, and transcripts stay on your disks.
 
-## Fastest path: let your current agent set it up
+## Let your current agent set it up
 
 If you already have Claude Code, Codex, OpenCode or Pi open, paste it this prompt. The **Agent setup** button on the homepage copies the same text.
 
@@ -16,7 +16,7 @@ If you already have Claude Code, Codex, OpenCode or Pi open, paste it this promp
 Set up Team Machine on this machine.
 
 1. Install it if missing:
-   curl -fsSL https://teammachine.sh/install.sh | sh
+   curl -fsSL https://teammachine.sh | sh
 2. Run setup in a terminal so I can answer its questions.
    ~/.local/bin/tm setup
    Let me complete the provider's own sign-in if setup asks. Leave optional choices at their defaults and verify readiness with ~/.local/bin/tm setup check.
@@ -26,7 +26,7 @@ Set up Team Machine on this machine.
 ## Manual install (macOS Apple silicon and Linux)
 
 ```sh
-curl -fsSL https://teammachine.sh/install.sh | sh && ~/.local/bin/tm setup
+curl -fsSL https://teammachine.sh | sh && ~/.local/bin/tm setup
 ~/.local/bin/tm setup check
 ```
 
@@ -43,22 +43,22 @@ Setup asks questions, so run it in a terminal. In a script, use `tm setup --yes`
 
 `tm setup --yes` takes every default without asking. It uses a daemon that is already running or installs the background service. Finish any provider login it asks for, then run `tm setup check`.
 
-Next: [your first session](/getting-started/first-session).
-
 ### What you get by default
 
 Team Machine ships a default [tree](/concepts/the-tree) of model choices and tool-call guards. You can ignore it to start. To change a default, add a file at the same path under `~/.team-machine/config/`.
+
+Next: [your first session](/getting-started/first-session).
 
 ## Verify your installation
 
 `tm setup check` lists provider sign-in and daemon status first, then config, tool versions and optional features. Every problem row includes the command that fixes it. A daemon running in the foreground is fine for local chats.
 
-## Desktop, web, iOS, Cloudflare and Docker
+## Apps and remote access
 
 - **macOS app:** Download [TeamMachine.dmg](/downloads/TeamMachine.dmg) (Apple silicon, macOS 27 or later). After `tm setup` it connects to your local daemon on its own.
 - **Web app:** Built into `tm`. Run `tm app open` to open it already signed in.
 - **iOS app:** Install from the [App Store](https://apps.apple.com/app/team-machine/id6778793243) (iOS 17+), then run `tm app connect --setup` on your Mac or Linux host and scan the QR code.
-- **Self-hosted remote access on Cloudflare:** Set up a named Cloudflare tunnel on your own domain (`tm daemon tunnel setup cloudflare --cf-type named --domain example.com`) or deploy the end-to-end encrypted Cloudflare Workers sync relay. See [Reach your phone away from home](/guides/reach-your-phone-away-from-home).
+- **Self-hosted remote access on Cloudflare:** Set up a named Cloudflare tunnel on your own domain (`tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname tm.example.com`) or deploy the end-to-end encrypted Cloudflare Workers sync relay. See [Reach your phone away from home](/guides/reach-your-phone-away-from-home).
 - **Linux native app:** See [Desktop, web and phone](/getting-started/phone-and-web) for workspace shortcuts and native app details.
 - **Docker (Linux servers and CI):** See [Run with Docker](/getting-started/docker).
 

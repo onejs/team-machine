@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, type ReactNode, type RefObject } from 'react'
 import type { PipPressEvent } from '../floatingPipStack'
-import { useSafeAreaInsets, useScrollOffset, type Value, style } from 'one'
+import { useSafeAreaInsets, type Value, style } from 'one'
+import { useScrollOffset } from 'one/values'
 import * as UI from 'one/ui'
 import { ChevronLeft, ChevronRight, Clipboard, ExternalLink, Ellipsis, RefreshCw, Webhook } from '~/interface/icons/lucide'
 import type { Site } from '~/features/tm/types'

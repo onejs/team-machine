@@ -15,6 +15,7 @@ fn tm_exe() -> PathBuf {
 }
 
 fn isolated_tm_command(home: &Path) -> Command {
+    support::tree_fixture::convert_if_legacy(&home.join("config"));
     let mut command = Command::new(tm_exe());
     support::clear_tm_environment(&mut command);
     command

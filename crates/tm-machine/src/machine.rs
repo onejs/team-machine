@@ -1,13 +1,4 @@
-//! Stable per-machine identity.
-//!
-//! Every host running Team Machine gets one identity, stored at
-//! `~/.team-machine/machine.json`. It is generated lazily the first time
-//! anything needs it (first `tm run`, first daemon start, first
-//! `tm machine show`). Its id and keys are immutable; its user-editable
-//! label may change, while its session prefix may only accept a coordinator
-//! assignment before the first compact id is minted. The ed25519 keypair is the
-//! federation trust root (`plans/remote.md` §7, §8) — the file is written mode 0600 so
-//! the private key never leaks via group/other read.
+//! stable per-machine identity persisted at `~/.team-machine/machine.json` (mode 0600).
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -36,17 +27,13 @@ unsafe extern "C" {
     ) -> libc::kern_return_t;
 }
 
-/// An ed25519 keypair, both halves base64-encoded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Keypair {
-    /// base64 of the 32-byte ed25519 public key.
     pub public: String,
-    /// base64 of the 32-byte ed25519 signing (private) key.
     pub private: String,
 }
 
 impl Keypair {
-    /// Generate a fresh ed25519 keypair from the OS CSPRNG.
     fn generate() -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
         OsRng
@@ -60,8 +47,6 @@ impl Keypair {
         }
     }
 
-    /// Reconstruct the ed25519 signing key from the stored base64 private
-    /// half.
     fn signing_key(&self) -> Result<Ed25519KeyPair> {
         let bytes = Zeroizing::new(
             BASE64
@@ -75,8 +60,6 @@ impl Keypair {
             .map_err(|e| anyhow!("invalid ed25519 private key: {e}"))
     }
 
-    /// Sign `message` with this keypair's private key. The signature is
-    /// returned base64-encoded — the wire form used in federation `hello`.
     pub fn sign(&self, message: &[u8]) -> Result<String> {
         let signing = self.signing_key()?;
         let sig = signing.sign(message);
@@ -86,28 +69,22 @@ impl Keypair {
 
 pub const ENCRYPTION_KEYPAIR_VERSION: u8 = 1;
 
-/// The encryption key algorithm persisted in [`EncryptionKeypair`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub enum EncryptionKeyAlgorithm {
     #[serde(rename = "X25519")]
     X25519,
 }
 
-/// This machine's device-encryption keypair. It is deliberately independent
-/// from [`Keypair`], which remains the Ed25519 federation identity.
+/// independent X25519 device-encryption keypair (distinct from Ed25519 federation identity)
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncryptionKeypair {
     pub version: u8,
     pub algorithm: EncryptionKeyAlgorithm,
-    /// Unpadded base64url of the 32-byte X25519 public key.
     pub public_key: String,
-    /// Unpadded base64url of the 32-byte X25519 private key.
     pub private_key: String,
 }
 
 impl EncryptionKeypair {
-    /// Generate a dedicated X25519 keypair directly from the operating-system
-    /// CSPRNG. The Ed25519 identity is never an input to this operation.
     fn generate() -> Result<Self> {
         let mut private = [0u8; 32];
         OsRng
@@ -147,13 +124,7 @@ impl EncryptionKeypair {
 }
 
 impl Machine {
-    /// The 32-byte X25519 private half of this machine's enrollment key, when it
-    /// has one. `None` means the machine has never enrolled, which is different
-    /// from an unreadable key and must not be collapsed into one answer.
-    ///
-    /// This is a decode of already-persisted material and never generates: only
-    /// `begin_encryption_enrollment` may install a keypair, so no read path can
-    /// rotate the key a paired phone has pinned.
+    /// returns None when unenrolled; read-only and never generates or rotates keys
     pub fn encryption_private_key(&self) -> Result<Option<[u8; 32]>> {
         let Some(keypair) = self.encryption_keypair.as_ref() else {
             return Ok(None);
@@ -180,10 +151,6 @@ impl std::fmt::Debug for EncryptionKeypair {
     }
 }
 
-/// Verify that `signature_b64` is a valid ed25519 signature of `message`
-/// under the base64-encoded `pubkey_b64`. Used coordinator-side to prove a
-/// federation `hello` really came from the machine that owns that pubkey
-/// (`plans/remote.md` §8, phase R6).
 pub fn verify_signature(pubkey_b64: &str, message: &[u8], signature_b64: &str) -> Result<()> {
     let pub_bytes = BASE64
         .decode(pubkey_b64)
@@ -205,31 +172,23 @@ pub fn verify_signature(pubkey_b64: &str, message: &[u8], signature_b64: &str) -
         .map_err(|e| anyhow!("ed25519 signature verification failed: {e}"))
 }
 
-/// This machine's stable identity. Serialized verbatim to
-/// `~/.team-machine/machine.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Machine {
-    /// Stable id, `mc-<base36-rand>`. Generated once, never regenerated.
     pub id: String,
-    /// User-editable label; defaults to the hostname at first init.
     pub label: String,
-    /// immutable human session-id namespace assigned to this stable machine.
-    /// lowercase letters only; the decimal serial begins at the first digit.
+    /// immutable lowercase session-id namespace assigned to this machine
     #[serde(default)]
     pub session_prefix: String,
-    /// Hostname resolved at write time — a hint, not authoritative.
+    /// hostname resolved at write time; hint only
     pub hostname: String,
-    /// Unix-ms timestamp of first init.
     pub created_at_ms: u64,
-    /// ed25519 keypair for federation auth.
     pub keypair: Keypair,
-    /// Dedicated X25519 keypair, created only when encryption enrollment
-    /// starts. Existing machine records deserialize with no keypair.
+    /// created only on encryption enrollment
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_keypair: Option<EncryptionKeypair>,
 }
 
-/// Lightweight machine load signal for federation and `/api/machines`.
+/// Machine load and reachability snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct MachineLoad {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,9 +227,7 @@ pub struct MachineLoad {
     /// free bytes on HOME, where provider state, logs and simulator data live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_disk_free_bytes: Option<u64>,
-    /// whether the console user owns a live Aqua session that can draw.
-    /// `false` after WindowServer falls back to the login window while a
-    /// detached gui session still has Dock and Finder. linux omits it.
+    /// Console Aqua availability (`false` on macOS login window; omitted on Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_aqua: Option<bool>,
     /// Screen Recording approval for the installed tm-agent executable.
@@ -285,9 +242,7 @@ pub struct MachineLoad {
     /// when all answer; an older binary omits it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stalled_volumes: Vec<crate::storage::StalledVolume>,
-    /// processes stuck in uninterruptible wait (ps `U` on macOS, `D` on
-    /// linux), almost always blocked on a saturated disk. cpu idle reads high
-    /// while a checkout volume stalls, so placement weighs this beside it.
+    /// Processes in uninterruptible wait (`U` on macOS, `D` on Linux) indicating stalled storage I/O.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_stalled_processes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,9 +251,7 @@ pub struct MachineLoad {
     pub live_remote_sessions: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulator_claims: Option<u32>,
-    /// Live agent sessions that are working or changed state in the last ten
-    /// minutes; shells and hours-idle agents are left out. Placement weighs
-    /// these, since an idle session costs no CPU. `None` is an older binary.
+    /// Active working sessions (excludes shells and hours-idle agents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_sessions: Option<u32>,
     /// The part of `active_sessions` launched with an execution target, whose
@@ -350,8 +303,7 @@ pub struct RouteReport {
 }
 
 impl RouteReport {
-    /// What is wrong while the machine is still connected, for a reader that
-    /// must not call a half-reachable machine healthy.
+    /// non-fatal connectivity warning when tailnet is not up
     pub fn degraded(&self) -> Option<&'static str> {
         match self.tailnet {
             TailnetState::Stopped => Some("tailnet stopped"),
@@ -360,8 +312,6 @@ impl RouteReport {
         }
     }
 
-    /// A machine whose tailnet is installed but down is reachable only over
-    /// the LAN, which is not what the rest of the fleet dials.
     pub fn tailnet_lost(&self) -> bool {
         matches!(
             self.tailnet,
@@ -369,9 +319,7 @@ impl RouteReport {
         )
     }
 
-    /// Whether two addresses on the same /24 exist in both reports. Two Macs
-    /// can hold the identical address on a VM bridge; identical addresses do
-    /// not make a shared network.
+    /// checks for same /24 LAN subnet (excluding identical VM bridge IPs)
     fn shares_lan(&self, other: &RouteReport) -> bool {
         let subnet = |ip: &str| ip.rsplit_once('.').map(|(net, _)| net.to_string());
         self.lan.iter().any(|mine| {
@@ -382,10 +330,7 @@ impl RouteReport {
         })
     }
 
-    /// The reason `from` cannot reach `to` directly, or `None` when a route
-    /// exists or the reports prove nothing. Only a proven loss refuses: one
-    /// side holds a live tailnet, the other's tailnet is down, and they share
-    /// no LAN.
+    /// returns reason only when one side has live tailnet, the other's tailnet is down, and no LAN is shared
     pub fn route_loss(from: &RouteReport, to: &RouteReport) -> Option<String> {
         let (up, down, which) = match (from.tailnet, to.tailnet) {
             (TailnetState::Up, _) if to.tailnet_lost() => (from, to, "target"),
@@ -414,9 +359,7 @@ pub struct HeavyAdmissionCounts {
     pub held_jobs: u32,
 }
 
-/// Resource windows on a machine (plans/fleet-policy.md §3), carried in its
-/// load sample so placement and fleet status see them. Absent means unknown
-/// (an older binary), never "no windows held".
+/// Machine resource windows for placement (`None` fields indicate an older binary).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct WindowSummary {
     /// jobs whose governor pause intent has not yet been recovered.
@@ -475,8 +418,7 @@ impl WindowSummary {
         })
     }
 
-    /// a proven overlong quiet hold: the grant's own age, not its queue age,
-    /// is past the lease stored when it was admitted.
+    /// true if grant age exceeds its admitted lease duration
     pub fn quiet_defect_at(&self, now_ms: u64) -> Option<String> {
         if !self.quiet {
             return None;
@@ -521,13 +463,7 @@ impl WindowSummary {
         }
     }
 
-    /// why a heavy request made here now would not be granted, in the order
-    /// `windows::decide` checks; `None` admits it. the CPU floor is left to
-    /// placement, which reads the idle sample itself. waiting heavy requests
-    /// are not a blocker: the caller judges core capacity from the same
-    /// sample with `heavy_waiting_cores` charged, and local admission grants a
-    /// later request when the idle host fits it beside the waiter, so a queue
-    /// alone must not hold idle cores out of the pool.
+    /// why a heavy request would wait in `windows::decide` order; waiting heavy jobs do not block admission
     pub fn heavy_blocker(&self) -> Option<String> {
         if let Some(reason) = Self::recovery_blocker(self.governor_paused_jobs) {
             return Some(reason);
@@ -538,8 +474,7 @@ impl WindowSummary {
         if self.quiet_blocks_heavy.unwrap_or(self.quiet_waiting) {
             return Some("an earlier quiet request goes first".into());
         }
-        // positive legacy slot counts enable heavy work; capacity is checked
-        // against the load sample and reserved cores by the caller.
+        // positive legacy slots allow heavy work; caller checks CPU idle and reserved cores
         if self.heavy_slots == Some(0) {
             return Some("this machine takes no heavy windows".into());
         }
@@ -575,20 +510,13 @@ pub fn current_load() -> Option<MachineLoad> {
     Some(load)
 }
 
-/// online cpus of the whole host. `available_parallelism` shrinks to the cpu
-/// quota or affinity of the caller's cgroup scope, so a nested check inside a
-/// 6-core build scope paired the host-wide idle sample and host-wide window
-/// reservations with 6 cores and read a 128-core host as full.
+/// uses `sysconf` instead of `available_parallelism` so cgroup scopes do not mask host cores
 pub fn host_cores() -> u64 {
     // safety: sysconf only reads a system constant.
     let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
     if online > 0 { online as u64 } else { 0 }
 }
 
-/// the load a one-shot admission or placement check reads: everything but the
-/// disk-wait census, whose two `ps` reads a second apart held every short
-/// `tm window run` for a second it never consulted.
-/// Parse a dot-separated numeric OS version such as `27.0` or `27.2.1`.
 pub fn parse_os_version(raw: &str) -> Option<Vec<u32>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -681,10 +609,7 @@ pub fn current_admission_load() -> Option<MachineLoad> {
     })
 }
 
-/// processes that stayed in uninterruptible wait across two samples. one
-/// snapshot counted every git status or file read that happened to be on the
-/// disk at that instant, so a busy but healthy volume read as stalled and
-/// refused launches. `None` when `ps` will not answer: unknown, never zero.
+/// requires uninterruptible wait across two samples (`IO_STALL_REUSE` avoids repeated `ps` forks)
 fn current_io_stalled_processes() -> Option<u32> {
     struct Sample {
         at: Instant,
@@ -693,9 +618,6 @@ fn current_io_stalled_processes() -> Option<u32> {
     }
     static PREVIOUS: OnceLock<Mutex<Option<Sample>>> = OnceLock::new();
     let mut previous = PREVIOUS.get_or_init(|| Mutex::new(None)).lock().ok()?;
-    // a pair closer than the interval would count a short read as a stall, and
-    // each `ps` costs about 20ms of cpu, so the daemon's two-second load samples
-    // reuse one pair for `IO_STALL_REUSE`.
     if let Some(sample) = previous
         .as_ref()
         .filter(|sample| sample.at.elapsed() < IO_STALL_REUSE)
@@ -736,8 +658,7 @@ fn read_io_stalled_pids() -> Option<Vec<u32>> {
     Some(io_stalled_pids(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// a niced process (`N`) runs at background io priority, which the kernel
-/// throttles on purpose, so its long waits say nothing about the disk.
+/// ignores background-niced (`N`) processes since the kernel throttles them intentionally
 fn io_stalled_pids(ps_pid_stat: &str) -> Vec<u32> {
     let stalled = if cfg!(target_os = "macos") { 'U' } else { 'D' };
     ps_pid_stat
@@ -861,29 +782,17 @@ pub struct CachedProject {
     pub root_commit: Option<String>,
 }
 
-/// minimum gap between kernel tick readings. faster callers reuse the last
-/// value instead of dividing sub-tick noise (or a zero-length interval,
-/// which the kernel occasionally hands back as an unchanged snapshot) into
-/// a 0% or 100% spike that would fail or skew a placement decision.
+/// minimum gap between kernel tick reads to prevent sub-tick zero-interval spikes
 const CPU_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
-/// seed re-reads are this far apart, up to this many of them: the kernel
-/// holds host tick counters still for hundreds of ms at a time, and a fixed
-/// two-read seed landed in a still window a quarter of its calls, failing
-/// heavy admission with no sample at all.
+/// polls up to 20x100ms in case kernel counters hold still briefly
 const CPU_SEED_INTERVAL: Duration = Duration::from_millis(100);
 const CPU_SEED_READS: u32 = 20;
 
-/// the seed's second reading lands at least this far after the first. the
-/// first advancing counters (~100ms) are a burst sample, the way top's first
-/// row is a since-boot average: neither describes the machine. a full window
-/// later matches top's second sample.
+/// minimum window for initial seed so the sample is not a startup burst
 const CPU_SEED_MIN_WINDOW: Duration = Duration::from_secs(1);
 
-/// the longest gap a previous reading may span. a long-lived daemon called
-/// sparsely would otherwise divide minutes of old load into "current" idle, so
-/// a host that just went busy read healthy (and the reverse). an older
-/// reading is discarded and the sample re-seeds over a fresh window.
+/// discard older readings and re-seed instead of averaging stale load
 const CPU_SAMPLE_MAX_AGE: Duration = Duration::from_secs(10);
 
 const CPU_IDLE_WINDOW: Duration = Duration::from_secs(300);
@@ -932,9 +841,7 @@ impl CpuIdleState {
     }
 }
 
-/// one reading of the kernel's per-state cpu tick counters. macOS keeps each
-/// state in a u32 that wraps (a mostly idle 16-core Mac's idle counter passes
-/// 2^32 in about a month); linux counters are u64.
+/// per-state kernel ticks; diffs per state in native width (`bits`) to handle u32 wraparound on macOS
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CpuTicks {
     states: [u64; 8],
@@ -943,9 +850,6 @@ struct CpuTicks {
 }
 
 impl CpuTicks {
-    /// total and idle ticks from `before` to this reading. each state is
-    /// differenced in its own width before summing, so a wrapped counter
-    /// reads as the ticks it advanced, never as a near-2^64 jump.
     fn since(self, before: CpuTicks) -> (u64, u64) {
         let mask = u64::MAX >> (64 - self.bits);
         let delta = |state: usize| self.states[state].wrapping_sub(before.states[state]) & mask;
@@ -970,11 +874,7 @@ fn read_cpu_ticks() -> Option<CpuTicks> {
     None
 }
 
-/// re-read until the total counters advance past `first` and `elapsed`
-/// covers `min_window`, or `attempts` runs out. an early advance is a burst
-/// sample, not a reading: the returned counters always span the window. `None`
-/// is a kernel that will not answer or whose counters never moved: unknown,
-/// never a fabricated interval.
+/// polls until total counters advance across `min_window`, or `None` if stuck/unreadable
 fn await_advancing_ticks<T: Copy + PartialEq>(
     first: T,
     attempts: u32,
@@ -993,12 +893,7 @@ fn await_advancing_ticks<T: Copy + PartialEq>(
     None
 }
 
-/// idle cpu share over the interval since the previous sample. transient
-/// kernel-read failures are retried, the first-ever call seeds from readings
-/// at least a second apart (up to ~2s) so a burst never stands as the sample
-/// and a still-counters window measures instead of failing, and a zero-tick
-/// interval reuses the last good value instead of reporting the machine as
-/// sample-less and failing its placement decision.
+/// idle cpu percentage since the previous sample (or seeded over ~1-2s on cold start)
 pub fn sampled_cpu_idle_percent() -> Option<f64> {
     sampled_cpu_idle()?.0
 }
@@ -1013,8 +908,7 @@ fn sampled_cpu_idle() -> Option<(Option<f64>, Option<f64>)> {
         return Some(state.idle());
     }
     let current = read_cpu_ticks()?;
-    // the first pair stays unpublished until the seed window completes, so a
-    // failed seed read restarts the full window instead of using a burst pair.
+    // defer publishing initial pair until the full seed window completes
     let (latest, before) = match state
         .latest
         .filter(|(at, _)| at.elapsed() <= CPU_SAMPLE_MAX_AGE)
@@ -1039,9 +933,7 @@ fn sampled_cpu_idle() -> Option<(Option<f64>, Option<f64>)> {
     Some(state.idle())
 }
 
-/// idle cpu share across `window`, read from two kernel tick readings that
-/// far apart. a point sample can land in a short burst; a refusal that rests
-/// on cpu idle confirms it over this window first.
+/// confirms cpu idle across `window` rather than a single burst sample
 pub fn cpu_idle_percent_over(window: Duration) -> Option<f64> {
     let before = read_cpu_ticks()?;
     std::thread::sleep(window);
@@ -1291,10 +1183,7 @@ fn current_gpu_busy_percent() -> Option<f64> {
     None
 }
 
-/// The internal battery charge, probed on its own thread at most once a
-/// minute. powerd can stop answering for hours, and a probe on the caller's
-/// thread then parked every load reader, daemon requests included, behind it.
-/// Only a first read waits, briefly, for an answer.
+/// polled on its own background thread so a hung `powerd` cannot stall callers
 #[cfg(target_os = "macos")]
 fn current_battery_percent() -> Option<u8> {
     use std::sync::Mutex;
@@ -1442,9 +1331,7 @@ pub fn current_vm_memory_pressure() -> Option<MemoryPressureLevel> {
 
 const LOW_MEMORY_PANEL_MAX_AGE_SECS: u64 = 600;
 
-// loginwindow keeps LowMemoryPanel open on modal layer 8 after kernel pressure
-// drops back to 1 while apps stay suspended; checking memory.tsv first avoids
-// WindowServer calls when healthy and distinguishes LowMemoryPanel from Cmd+Opt+Esc.
+// check memory.tsv before calling WindowServer; modal stays on layer 8 briefly after kernel pressure drops
 #[cfg(target_os = "macos")]
 fn low_memory_panel_active() -> bool {
     const REUSE: Duration = Duration::from_secs(2);
@@ -1575,16 +1462,7 @@ pub fn current_memory_pressure() -> Option<MemoryPressureLevel> {
     None
 }
 
-/// linux has no kernel pressure level like darwin's, so one is derived from
-/// the stall the kernel measures (PSI `full`: every task waited on memory)
-/// and the headroom left. full swap alone is not pressure: cold pages can sit
-/// there for days beside plenty of free RAM. full swap with little RAM left
-/// is, because the next allocation has nowhere to go but the OOM killer.
-/// exhausted swap with measured stalls is also critical: reclaim can report
-/// available RAM while tasks are still waiting for pages to be swapped in.
-/// host psi also counts a cgroup stalling on its own memory.max as a host
-/// shortage, so the host stall alone refuses only at the 20% backstop
-/// linux-build-capacity.sh uses; that script judges the units themselves.
+/// derives pressure on linux from PSI `full` stalls and remaining RAM/swap headroom (matches linux-build-capacity.sh 20% backstop)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn linux_memory_pressure(meminfo: &str, psi: Option<&str>) -> Option<MemoryPressureLevel> {
     let kib = |field: &str| {
@@ -1612,8 +1490,7 @@ fn linux_memory_pressure(meminfo: &str, psi: Option<&str>) -> Option<MemoryPress
                 .ok()
         })
         .unwrap_or(0.0);
-    // root psi also counts reclaim inside capped cgroups; with half the host
-    // free those stalls are one job's limit, not host pressure.
+    // ignore cgroup stalls as host pressure when >=50% RAM is free
     let host_stall = if available < 0.5 { full_stall } else { 0.0 };
     Some(
         if host_stall >= 20.0
@@ -1645,25 +1522,13 @@ fn current_loadavg() -> Option<[f64; 3]> {
     None
 }
 
-/// `machine.json` reads, validated by path and mtime. Policy checks call
-/// `Machine::load_or_init` plus `current_label` — two full file reads — per
-/// account per agent per runner on every catalog build and every launch, so
-/// an uncached identity is thousands of redundant reads a minute. Writes
-/// rename, which moves the mtime; in-process writes also evict directly, so
-/// a rename never answers stale even if the clock did not advance.
+/// path+mtime cache of `machine.json`; paired with `MACHINE_CACHE_EVICTIONS` to prevent stale same-mtime publishes
 static MACHINE_CACHE: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, (SystemTime, Machine)>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
-/// Bumped under the cache write lock by every eviction. A load publishes only
-/// if the value it saw before reading is still current, so an invalidation
-/// that completes while an older read is in flight is never undone, even when
-/// the replacement kept the same mtime.
 static MACHINE_CACHE_EVICTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The cached identity when the file at `path` has not moved since it was
-/// read. A poisoned or unreadable cache is a miss, never an error: the
-/// caller falls through to the disk read below.
 fn cached_machine_if_fresh(path: &Path) -> Option<Machine> {
     let mtime = fs::metadata(path).ok()?.modified().unwrap_or(UNIX_EPOCH);
     MACHINE_CACHE
@@ -1674,11 +1539,7 @@ fn cached_machine_if_fresh(path: &Path) -> Option<Machine> {
         .map(|(_, machine)| machine.clone())
 }
 
-/// Publish `machine` under the mtime observed *before* its bytes were read,
-/// so a rename landing between read and publish leaves the entry keyed to the
-/// old version and the next lookup misses instead of serving old bytes. An
-/// eviction since `evictions` was sampled drops the publication instead: the
-/// mtime cannot tell two same-time versions apart, the eviction can.
+/// records `machine` under pre-read `mtime` if no eviction occurred since `evictions`
 fn store_cached_machine(path: &Path, mtime: SystemTime, evictions: u64, machine: &Machine) {
     if let Ok(mut guard) = MACHINE_CACHE.write()
         && MACHINE_CACHE_EVICTIONS.load(std::sync::atomic::Ordering::SeqCst) == evictions
@@ -1720,32 +1581,20 @@ fn reading_context(path: &Path, error: anyhow::Error) -> anyhow::Error {
 }
 
 impl Machine {
-    /// Load the machine identity, creating it on first access. Idempotent:
-    /// if `machine.json` already exists it is loaded and returned
-    /// unchanged — the id and keypair are never regenerated.
+    /// loads existing machine identity or mints one on first run; refuses to clobber on read/missing-state-dir errors
     pub fn load_or_init() -> Result<Machine> {
         let path = paths::machine_path()?;
         match load_cached(&path) {
-            Ok(machine) => return Self::migrate_session_prefix(machine),
-            // Genuinely first run — fall through and mint a new identity.
+            Ok(machine) => return Self::require_session_prefix(machine),
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
-            // A transient/permission read error must NOT silently regenerate
-            // the identity. Overwriting `machine.json` here would orphan every
-            // machine-keyed record at once — project ids (hashed on machine id)
-            // churn, sessions split across two machine groups, and federation
-            // trust resets. Surface the error so the caller falls back to
-            // "this machine" rather than destroying a recoverable identity.
+            // never overwrite a potentially recoverable identity on transient/permission errors
             Err(error) => return Err(reading_context(&path, error)),
         }
 
-        // minting is a first-run bootstrap, and a first run has a state
-        // directory: `create_state_dir` made it. Reaching this with no state
-        // directory means the machine's state moved or was deleted underneath a
-        // running system, and inventing an identity there is what splits a
-        // machine in two.
+        // require an initialized state dir so vanishing state cannot split a machine's identity
         paths::require_state_dir()?;
 
         let host = resolve_hostname();
@@ -1759,44 +1608,22 @@ impl Machine {
             keypair: Keypair::generate(),
             encryption_keypair: None,
         };
-        // create-exclusive: when machine.json disappears on a busy machine,
-        // MANY concurrent processes hit first-init together. Each minting and
-        // overwriting produced id churn plus a torn file (real incident
-        // 2026-07-09: interleaved writes left trailing `}}` and the daemon
-        // crash-looped). Exactly one process may win; the rest adopt the
-        // winner's identity.
+        // create-exclusive via hard_link so concurrent processes adopt one winner without tearing JSON
         if machine.persist_new()? {
             Ok(machine)
         } else {
-            Self::load_existing().and_then(Self::migrate_session_prefix)
+            Self::load_existing().and_then(Self::require_session_prefix)
         }
     }
 
-    fn migrate_session_prefix(machine: Machine) -> Result<Machine> {
-        if crate::session_id::valid_machine_prefix(&machine.session_prefix) {
-            return Ok(machine);
-        }
-        if !machine.session_prefix.is_empty() {
+    fn require_session_prefix(machine: Machine) -> Result<Machine> {
+        if !crate::session_id::valid_machine_prefix(&machine.session_prefix) {
             bail!(
                 "machine session_prefix `{}` must contain only lowercase ASCII letters",
                 machine.session_prefix
             );
         }
-        let _lock = MachineUpdateLock::acquire()?;
-        let mut current = Self::load_existing()?;
-        if current.id != machine.id || current.keypair != machine.keypair {
-            bail!("machine identity changed while assigning its session prefix");
-        }
-        if current.session_prefix.is_empty() {
-            current.session_prefix = crate::session_id::mnemonic_prefix(&current.label);
-            current.persist()?;
-        } else if !crate::session_id::valid_machine_prefix(&current.session_prefix) {
-            bail!(
-                "machine session_prefix `{}` must contain only lowercase ASCII letters",
-                current.session_prefix
-            );
-        }
-        Ok(current)
+        Ok(machine)
     }
 
     /// Load the persisted machine identity without initializing or migrating it.
@@ -1819,10 +1646,7 @@ impl Machine {
         &self.session_prefix
     }
 
-    /// mint under the latest persisted prefix while holding the same lock used
-    /// by pairing to adopt an assignment. Pairing and spawning therefore have
-    /// one order: either this allocation starts the old prefix permanently, or
-    /// the assignment lands first and this allocation reloads it.
+    /// allocates under the machine update lock so pairing prefix assignment and minting stay strictly ordered
     pub fn allocate_session_id(&self) -> Result<String> {
         self.allocate_session_id_with_progress(&|_| {})
     }
@@ -1879,9 +1703,7 @@ impl Machine {
         Ok(())
     }
 
-    /// adopt the coordinator's permanent prefix assignment while this machine
-    /// has no compact-id history. Once a serial has been allocated, changing
-    /// the prefix would make existing references lie and is rejected.
+    /// adopts permanent session prefix while no compact serial has been allocated
     pub fn set_session_prefix(&mut self, prefix: &str) -> Result<()> {
         if !crate::session_id::valid_machine_prefix(prefix) {
             bail!("session prefix must contain only lowercase ASCII letters");
@@ -1905,12 +1727,7 @@ impl Machine {
         Ok(())
     }
 
-    /// Start encryption enrollment, creating and atomically persisting this
-    /// machine's independent X25519 keypair if it does not already exist.
-    ///
-    /// The stable lock file serializes separate `tm machine network join`
-    /// processes. After taking it, reload `machine.json` so a losing process
-    /// adopts the keypair already persisted by the winner.
+    /// enrolls or loads an independent X25519 keypair under the machine update lock
     pub fn begin_encryption_enrollment(&mut self) -> Result<&EncryptionKeypair> {
         if let Some(keypair) = self.encryption_keypair.as_ref() {
             keypair.validate()?;
@@ -1935,11 +1752,7 @@ impl Machine {
             .expect("enrollment always installs a keypair"))
     }
 
-    /// Replace this machine's X25519 keypair with a fresh one. The fleet never
-    /// reactivates a revoked key, so a machine the coordinator kicked rejoins
-    /// only under a new key, which the signed membership records as a
-    /// rotation. Paired phones and the cloud writer pinned the old key and
-    /// must re-enroll; only `tm machine network join --new-key` calls this.
+    /// rotates X25519 keypair on explicit `--new-key` rejoin; old keys stay retired
     pub fn rotate_encryption_keypair(&mut self) -> Result<&EncryptionKeypair> {
         let _lock = MachineUpdateLock::acquire()?;
         let mut current = Self::load_existing()?;
@@ -1955,10 +1768,7 @@ impl Machine {
             .expect("rotation always installs a keypair"))
     }
 
-    /// Write the record to `~/.team-machine/machine.json` with mode 0600 —
-    /// the private key must never be group/other readable. Atomic
-    /// (temp + rename): a torn or interleaved write of this file takes the
-    /// whole daemon down and risks identity churn.
+    /// atomic mode-0600 write to `machine.json`
     fn persist(&self) -> Result<()> {
         let path = paths::machine_path()?;
         let temp = self.write_temp(&path)?;
@@ -2003,14 +1813,9 @@ impl Machine {
         result
     }
 
-    /// Serialize into an attempt-unique temp file (mode 0600) next to
-    /// `path`. Unique per write, not just per process — threads share a pid
-    /// and must never clobber each other's temp mid-link.
+    /// per-write unique temp file (mode 0600); never creates missing parent state dirs
     fn write_temp(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
         static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        // deliberately does NOT create the parent: `machine.json` lives directly
-        // in the state directory, so creating it here would rebuild a state
-        // directory that moved away and write a fresh identity into it.
         paths::require_state_dir()?;
         let temp = path.with_extension(format!(
             "json.tmp-{}-{}",
@@ -2087,9 +1892,7 @@ pub fn this_machine_id() -> Option<String> {
     match Machine::load_or_init() {
         Ok(machine) => Some(machine.id),
         Err(error) => {
-            // Identity is best-effort for record stamping — a failure
-            // here must never abort a session. `None` cleanly means
-            // "this machine" for consumers (back-compat with old rows).
+            // None represents local identity on legacy/degraded hosts
             eprintln!("[team-machine] machine identity unavailable: {error:#}");
             None
         }
@@ -2118,7 +1921,7 @@ pub fn hostname() -> std::io::Result<std::ffi::OsString> {
     // sysconf may report an indeterminate limit; POSIX hostnames fit in 255 bytes.
     let limit = unsafe { libc::sysconf(libc::_SC_HOST_NAME_MAX) }.max(255) as usize;
     let mut bytes = vec![0; limit + 1];
-    // reserve a terminating byte even if the kernel returns a full buffer.
+    // reserve space for trailing NUL if kernel fills buffer
     if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -2187,15 +1990,7 @@ impl Default for TempStateHome {
 
 #[cfg(any(test, feature = "test-support"))]
 impl TempStateHome {
-    /// A disposable `TM_HOME` and `HOME`, both restored when this drops.
-    ///
-    /// `HOME` is part of the isolation because paths derive from it: managed
-    /// worktrees land in `~/.worktrees`, so a test that leaves the real `HOME`
-    /// in place creates trees in the developer's home. It is also why the
-    /// restore is not optional. A `HOME` left pointing at a deleted temp
-    /// directory breaks every later PTY spawn in the same process, because
-    /// `portable-pty` uses `HOME` as the child's working directory and the
-    /// spawn then fails with `ENOENT` on a shell that plainly exists.
+    /// disposable `TM_HOME` and `HOME`, restored on drop (`HOME` must revert so deleted dirs do not break `portable-pty`)
     pub fn new() -> Self {
         let _guard = ENV_LOCK
             .lock()
@@ -2322,31 +2117,6 @@ mod tests {
 
         {
             with_temp_home(|| {
-                let machine = Machine::load_or_init().expect("init");
-                let path = paths::machine_path().expect("path");
-                let mut stored: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&path).expect("read")).expect("parse");
-                stored
-                    .as_object_mut()
-                    .expect("machine object")
-                    .remove("session_prefix");
-                fs::write(&path, serde_json::to_vec_pretty(&stored).unwrap()).expect("downgrade");
-
-                let mut migrated = Machine::load_or_init().expect("migrate");
-                let prefix = migrated.session_prefix.clone();
-                assert!(crate::session_id::valid_machine_prefix(&prefix));
-                migrated.set_label("renamed-machine").expect("rename");
-                assert_eq!(migrated.session_prefix, prefix, "labels do not own ids");
-                assert_eq!(
-                    Machine::load_or_init().expect("reload").session_prefix,
-                    prefix
-                );
-                assert_eq!(migrated.id, machine.id);
-            });
-        }
-
-        {
-            with_temp_home(|| {
                 let mut machine = Machine::load_or_init().expect("init");
                 machine.set_session_prefix("z").expect("assign prefix");
                 assert_eq!(machine.allocate_session_id().expect("allocate"), "z000");
@@ -2457,13 +2227,6 @@ mod tests {
         });
     }
 
-    // real incident 2026-07-09: machine.json was removed during a manual
-    // recovery, and the storm of concurrent Team Machine processes hitting
-    // first-init together minted several different ids while their racing
-    // whole-file writes interleaved into invalid JSON (trailing `}}`) — the
-    // daemon then crash-looped and machine-keyed projects orphaned. First
-    // init must be create-exclusive: one winner, everyone else adopts it,
-    // and the file is always valid JSON.
     #[test]
     fn machine_identity_survives_updates_and_rejects_unreadable_state() {
         {
@@ -2805,15 +2568,12 @@ mod tests {
                 .set_times(times)
                 .unwrap();
 
-            // Reading root_a returns mc-a
             let read_a = read_fresh_placement_cache_from_path(&cache_a, 1_010_000).expect("read a");
             assert_eq!(read_a.candidates[0].machine_id, "mc-a");
 
-            // Reading root_b with identical mtime must return mc-b, not the cached mc-a from root_a
             let read_b = read_fresh_placement_cache_from_path(&cache_b, 1_010_000).expect("read b");
             assert_eq!(read_b.candidates[0].machine_id, "mc-b");
 
-            // Test cache invalidation: rewrite cache_a with new mtime and updated machine
             let mut ranking_a2 = ranking_a.clone();
             ranking_a2.candidates[0].machine_id = "mc-a-updated".into();
             std::fs::write(&cache_a, serde_json::to_vec(&ranking_a2).unwrap()).unwrap();
@@ -2830,7 +2590,6 @@ mod tests {
                 read_fresh_placement_cache_from_path(&cache_a, 1_010_000).expect("read a2");
             assert_eq!(read_a2.candidates[0].machine_id, "mc-a-updated");
 
-            // Stale check
             let stale = read_fresh_placement_cache_from_path(
                 &cache_a,
                 1_000_000 + PLACEMENT_CACHE_FRESH_MS + 1,

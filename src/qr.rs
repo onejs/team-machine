@@ -3,18 +3,7 @@
 
 use anyhow::{Context, Result};
 
-/// Render `text` as a terminal QR code using half-block characters so it
-/// stays compact and scannable.
-///
-/// Half-block is what makes the modules square: a terminal cell is about twice
-/// as tall as it is wide, so packing two vertical modules per cell cancels that
-/// out. Rendered size is `width + 8` columns by `ceil((width + 8) / 2)` rows,
-/// which is why payload bytes are the main lever on how much screen this eats.
-///
-/// `EcLevel::M` keeps the compact authenticated bootstrap large and
-/// camera-friendly without returning to the oversized full-profile symbol.
-/// Screen capture, terminal scaling, and camera focus can all obscure a few
-/// modules even when the glyphs themselves are exact.
+/// render `text` as a compact terminal QR code (half-blocks square 2:1 cells; `EcLevel::M` keeps scan margin).
 pub fn render_qr(text: &str) -> Result<String> {
     use qrcode::{EcLevel, QrCode};
     let code =
@@ -27,7 +16,7 @@ pub fn render_qr(text: &str) -> Result<String> {
         }
         modules[y as usize * width + x as usize] == qrcode::Color::Dark
     };
-    // QR readers expect a four-module quiet zone around the symbol.
+    // qr readers expect a four-module quiet zone.
     let quiet = 4i32;
     let mut out = String::new();
     let lo = -quiet;
@@ -37,7 +26,6 @@ pub fn render_qr(text: &str) -> Result<String> {
         for x in lo..hi {
             let top = dark(x, y);
             let bot = dark(x, y + 1);
-            // Inverted: a "dark" QR module renders as a foreground block.
             out.push(match (top, bot) {
                 (true, true) => '█',
                 (true, false) => '▀',

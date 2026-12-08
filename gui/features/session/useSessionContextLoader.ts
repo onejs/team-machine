@@ -13,6 +13,7 @@ import type { SessionRow, SummaryChunkRow } from "../tm/zeroSchema";
 import { stablePayload, summarySessionFromRow } from "../tm/storeModel";
 import { summaryMessages } from "./timelineModel";
 import { isStopping } from "../tm/sessionView";
+import { FIXTURE_ONLY } from "../tm/storeConfig";
 import {
   normalizeSelectedSessionId,
   removeActiveSession,
@@ -136,6 +137,28 @@ export function useSessionContextLoader({
         !sessionId || connectionStatus !== "live" ||
         requests.has(sessionId) || stopRequested(sessionByIdRef, sessionId)
       ) return;
+      if (FIXTURE_ONLY) {
+        setModel((previous) => {
+          const existing = previous.sessionGitActivityBySession[sessionId];
+          if (existing?.status === "ready") return previous;
+          return {
+            ...previous,
+            sessionGitActivityBySession: {
+              ...previous.sessionGitActivityBySession,
+              [sessionId]: {
+                status: "ready",
+                activity: existing?.activity ?? {
+                  root_session_id: sessionId,
+                  file_count: 0,
+                  sessions: [],
+                  commits: [],
+                },
+              },
+            },
+          };
+        });
+        return;
+      }
       const controller = new AbortController();
       requests.set(sessionId, controller);
       setModel((previous) => ({

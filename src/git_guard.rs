@@ -1,16 +1,10 @@
-//! The shared-checkout git guard: a `git` shim first on every agent session's
-//! PATH that refuses commands which would throw away uncommitted work in a
-//! primary checkout (`git_guard.sh` holds the rules).
-//!
-//! Command-text policy cannot do this: it never knows which directory git will
-//! really run in, and a chain like `cd <gone-worktree> && git fetch; git
-//! checkout -f --detach origin/main` lands in the shared checkout. The shim runs
-//! as git itself, so it sees the real cwd and arguments.
-//!
-//! The shim cannot recurse: the outer invocation exports its resolved git
-//! (`TM_GIT_GUARD_REAL_GIT`) for nested invocations (hooks, helpers, aliases)
-//! to use directly, the PATH scan skips its own pathname by string as well as
-//! inode, and a depth cap fails closed past legitimate nesting.
+//! a `git` shim first on every agent session's PATH that refuses commands which
+//! would throw away uncommitted work in a primary checkout (`git_guard.sh` holds
+//! the rules). it runs as git itself, so it sees the real cwd; command-text policy
+//! cannot know which directory git will run in.
+//! the shim cannot recurse: the outer invocation exports its resolved git
+//! (`TM_GIT_GUARD_REAL_GIT`) for nested invocations, the PATH scan skips its own
+//! pathname by string as well as inode, and a depth cap fails closed.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -27,14 +21,12 @@ fn dir() -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("git-guard"))
 }
 
-/// The snippet that puts the guard back first after shell startup reorders
-/// PATH. `tm setup shell` sources it from the tail of `~/.zshenv` and
-/// `~/.zlogin`; `_session` writes it.
+/// put the guard back first after shell startup reorders PATH; sourced from the tail of `~/.zshenv`
+/// and `~/.zlogin`.
 pub(crate) fn front_script() -> Result<PathBuf> {
     Ok(dir()?.join("front.sh"))
 }
 
-/// install the guards before a shell startup file can source their PATH snippet.
 pub(crate) fn install_shims() -> Result<PathBuf> {
     let dir = dir()?;
     let disk_dir = crate::paths::state_dir()?.join("disk-guard");
@@ -59,8 +51,7 @@ pub(crate) fn install_shims() -> Result<PathBuf> {
     ] {
         install(&dir.join(name), include_str!("command_guard.sh"), 0o755)?;
     }
-    // the same first-on-PATH dir carries the `open` shim that records pages a
-    // session opens in a browser (src/agent_tabs.rs).
+    // the same dir carries the `open` shim (src/agent_tabs.rs).
     install(&dir.join("open"), &crate::agent_tabs::open_shim()?, 0o755)?;
     install(
         &front_script()?,
@@ -74,7 +65,6 @@ pub(crate) fn install_shims() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// return the guards shared by the agent PTY and harness tool shells.
 pub(crate) fn session_env(base: Option<&OsStr>) -> Result<[(String, OsString); 2]> {
     let dir = install_shims()?;
     let rest = base
@@ -98,9 +88,8 @@ fn install(path: &Path, content: &str, mode: u32) -> Result<()> {
     }
     let parent = path.parent().context("guard file has no directory")?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    // sessions launch concurrently, and a half-written or non-executable shim
-    // would make PATH lookup skip to the unguarded git: stage a complete copy,
-    // then rename it into place.
+    // stage a complete copy, then rename: a half-written shim would make PATH lookup skip to the
+    // unguarded git.
     let staged = parent.join(format!(".guard.{}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -120,8 +109,6 @@ mod tests {
 
     use super::*;
 
-    /// Runs the shim as `git` in scratch repos. Each case gets fresh dirt:
-    /// f1/f2 carry uncommitted edits and u.txt is untracked.
     struct Scratch {
         _temp: tempfile::TempDir,
         root: PathBuf,
@@ -163,9 +150,8 @@ mod tests {
         }
     }
 
-    /// The scratch setup's own git. Inside an agent session the live guard is
-    /// first on PATH and would refuse `dirty`'s forced reset of the scratch
-    /// primary, so skip guard dirs the way the shim does.
+    /// skip guard dirs the way the shim does, or the live guard would refuse the scratch primary's
+    /// forced reset.
     fn real_git(dir: &Path, args: &[&str]) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let unguarded = std::env::join_paths(
@@ -183,10 +169,8 @@ mod tests {
 
     #[test]
     fn a_depth_fetch_into_a_repository_with_history_reads_no_object() {
-        // a partial clone whose borrowed object store is gone fetches every
-        // object it reads from the promisor remote: the guard's own history
-        // check once spent 399s doing that (t-mw4mvswp-1w460) and left the
-        // pulled history in the checkout. refs and HEAD answer it unread.
+        // a partial clone with a missing object store would fetch every object it reads from the
+        // promisor remote; refs and HEAD answer it unread.
         let scratch = Scratch::new();
         let root = &scratch.root;
         real_git(
@@ -239,8 +223,8 @@ mod tests {
             "the check fetched objects into the checkout"
         );
 
-        // a detached HEAD with no ref is history too (init, fetch a sha,
-        // check it out); a fresh init has none, so its first fetch may be shallow.
+        // a detached HEAD with no ref is history too; a fresh init has none, so its first fetch may
+        // be shallow.
         let detached = root.join("detached");
         real_git(root, &["init", "-q", "detached"]);
         real_git(&detached, &["fetch", "-q", "../primary", "main"]);
@@ -256,7 +240,6 @@ mod tests {
         assert!(ran, "{stderr}");
     }
 
-    /// A PATH holding only this guard copy: nothing for a scan to find.
     fn guard_only_path(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let bin = temp.path().join("git-guard");
         fs::create_dir(&bin).unwrap();
@@ -266,7 +249,6 @@ mod tests {
         (bin, shim)
     }
 
-    /// A fake real git: logs its argv, answers nothing, exits 0.
     fn logging_git(temp: &tempfile::TempDir, name: &str) -> (PathBuf, PathBuf) {
         let log = temp.path().join(format!("{name}.log"));
         let fake = temp.path().join(name);
@@ -285,9 +267,8 @@ mod tests {
     #[test]
     fn git_guard_checks_the_real_binary_without_recursive_resolution() {
         {
-            // the nested invocation still enforces policy, but every inspection
-            // child is the exported real git by absolute path — never another
-            // PATH lookup that could fork a guard again.
+            // every inspection child is the exported real git by absolute path, never another PATH
+            // lookup.
             let temp = tempfile::tempdir().unwrap();
             let (bin, shim) = guard_only_path(&temp);
             let (fake, log) = logging_git(&temp, "real-git");
@@ -313,10 +294,8 @@ mod tests {
         }
 
         {
-            // two guard copies outside any `git-guard` dir: distinct inodes the
-            // `-ef` self-skip cannot tell apart, on a PATH with no real git. the
-            // string skip does not stop these (different paths); only the depth
-            // cap fails them closed instead of exec-looping forever.
+            // two guard copies with distinct inodes the `-ef` skip cannot tell apart, on a PATH
+            // with no real git: only the depth cap stops the exec loop.
             let temp = tempfile::tempdir().unwrap();
             let mut path = Vec::new();
             for name in ["guard-a", "guard-b"] {

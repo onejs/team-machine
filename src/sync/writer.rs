@@ -1,37 +1,12 @@
 //! The daemon's write surface over the embedded sync engine.
 //!
-//! ## What the seam dictates
+//! - one executed statement per dispatch: rusqlite runs only the first statement of a query string, so [`SyncEngine::sql`] refuses an embedded separator and nothing here builds one.
+//! - prunes are set-based: the keep set rides as one JSON array through `json_each`, so a reconcile over thousands of rows is one dispatch and never reaches SQLite's bound-parameter ceiling.
+//! - heterogeneous work shares one `transactionId`: a timeline tick's upserts and retention deletes land together or not at all.
 //!
-//! - **One executed statement per dispatch.** rusqlite runs only the first
-//!   statement of a query string and `extra_check` is off, so `UPDATE a;
-//!   UPDATE b` would run `a` and drop `b` silently. [`SyncEngine::sql`]
-//!   refuses an embedded separator; nothing here builds one.
-//! - **Set-based over looping.** Every prune is one statement, and its keep set
-//!   rides as a single JSON array through `json_each` rather than one
-//!   placeholder per id, so a reconcile over thousands of rows is still one
-//!   dispatch and can never reach SQLite's bound-parameter ceiling.
-//! - **Heterogeneous work uses the transaction seam.** A timeline tick upserts
-//!   rows and then deletes the ones that fell out of the retention window;
-//!   those must land together or not at all, so they share one `transactionId`.
+//! not ported: `write_mail_insert` (its table exists in neither the schema nor the Zero publication, per `plans/orez-lite-migration.md`), the stale-activity sweep (the SQLite store is built fresh, so those rows cannot exist) and the `VACUUM FULL` of churn tables (a PGlite dead-tuple workaround).
 //!
-//! ## What is deliberately not ported
-//!
-//! - `write_mail_insert` — it wrote to a `mail` table that exists in neither
-//!   the schema nor the Zero publication. `plans/orez-lite-migration.md` says
-//!   do not port it.
-//! - `cleanup_stale_activity_rows` — a one-time sweep of `kind = 'tool_call'`
-//!   and `:activity:` group ids left by a projection two shapes ago. The
-//!   SQLite store is built fresh by this migration and the current projection
-//!   emits only `message`/`question`/`activity_group`, so those rows cannot
-//!   exist here.
-//! - `VACUUM FULL` of the churn tables — a PGlite dead-tuple workaround whose
-//!   symptom (zero-cache's change-streamer timing out) evaporates with the
-//!   engine.
-//!
-//! Every upsert below builds one logical row. SQLite and the cloud outbox render
-//! that same row, while [`CloudAuthority`] remains non-rendered metadata. A
-//! cloud failure stops the SQLite write so the caller's shared cursor cannot
-//! advance until both durable lanes agree.
+//! Every upsert builds one logical row that SQLite and the cloud outbox both render, while [`CloudAuthority`] stays non-rendered metadata. A cloud failure stops the SQLite write so the caller's shared cursor cannot advance until both durable lanes agree.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -52,36 +27,21 @@ use crate::projection::{
     mirror_should_scan, prune_plan, trim_federated_timeline,
 };
 
-/// Rows per `INSERT ... VALUES (…),(…)`. The widest batched row is a message
-/// at nine columns, so 100 rows is 900 bound parameters — comfortably inside
-/// SQLite's floor of 999.
+/// rows per batched insert. the widest row (a message, nine columns) at 100 rows is 900 bound parameters, inside SQLite's floor of 999.
 const UPSERT_BATCH_ROWS: usize = 100;
 const TASK_BODY_SYNC_BYTES: usize = 4_000;
 /// the range form the state index answers; `<>` falls back to a table scan.
 const NOT_EXITED: &str = "\"state\" < 'exited' OR \"state\" > 'exited'";
 
-/// Bound payload per `INSERT ... VALUES (…),(…)`.
-///
-/// the parameter ceiling above says nothing about how big a row is. message
-/// bodies, activity details, summary chunks, and other JSON fields vary in
-/// size, so batching on both bounds keeps a single dispatched statement the
-/// same size whatever its rows hold.
+/// bound payload per batched insert. row width varies (message bodies, JSON fields), so batching on bytes as well as rows keeps each statement the same size.
 pub(super) const UPSERT_BATCH_BYTES: usize = 512 * 1024;
 
-/// Federation delivers one event at a time, so the coordinator keeps a bounded
-/// folded window per session to update the same activity burst row the local
-/// event-log mirror would.
+/// federation delivers one event at a time, so the coordinator keeps a bounded folded window per session to update the same activity burst row.
 const FEDERATED_TIMELINE_MAX: usize = 2_000;
 
-/// Condensed context is deliberately small enough to replicate. Keeping the
-/// same 50-chunk window the former REST reader requested bounds every session.
 const SUMMARY_CHUNK_MIRROR_WINDOW: usize = 50;
 
-/// open session views receive new events through the live WebSocket. The Zero
-/// mirror is the bounded persistence and offline-read path, so coalesce a busy
-/// transcript instead of rebuilding its message window every two seconds. the
-/// first fold and failed retries remain immediate, and session exit always
-/// performs an ungated final fold.
+/// open session views get events over the live WebSocket; the Zero mirror is bounded persistence and offline reads, so coalesce a busy transcript. the first fold and failed retries stay immediate, and session exit always folds ungated.
 const LIVE_TIMELINE_MIRROR_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Presence timestamps are bucketed before projection so a machine or dev
@@ -89,64 +49,26 @@ const LIVE_TIMELINE_MIRROR_INTERVAL: Duration = Duration::from_secs(10);
 /// millisecond jitter.
 const PRESENCE_TICK_MS: u64 = 30_000;
 
-/// A dev server's `last_seen_ms` is coarser than a machine's because nothing
-/// compares it against the clock: a server that goes away is removed by the
-/// reconcile prune, not by aging out. The machine tick stays at
-/// [`PRESENCE_TICK_MS`] because machine liveness does read presence.
+/// a dev server's `last_seen_ms` is coarser because nothing compares it against the clock: a gone server is removed by the reconcile prune. the machine tick stays at [`PRESENCE_TICK_MS`] because machine liveness reads presence.
 const LOCAL_SERVER_PRESENCE_TICK_MS: u64 = 5 * 60_000;
 
-/// The roster row's activity times (last action, and the lifecycle time) move
-/// with every tool call, and the phone list is their only reader. Bucketing them
-/// to two minutes rewrites a working row once per bucket instead of once per
-/// presence tick. The agent message time stays exact: unread compares it with
-/// the viewed cursor, and a coarse one would hide a message inside the bucket.
+/// roster activity times (last action, lifecycle) move with every tool call and only the phone list reads them, so a two-minute bucket rewrites a working row once per bucket. the agent message time stays exact: unread compares it with the viewed cursor.
 const ROSTER_ACTIVITY_TICK_MS: u64 = 2 * 60_000;
 
-/// Load is quantized in the space its reader actually sees, which is normalized
-/// by core count, not raw load.
-///
-/// Rounding raw load to half units was still republishing the machine row in
-/// 199 of 246 consecutive ticks measured from this machine's outbox, because
-/// half a load unit is a thirty-second of a normalized unit on sixteen cores —
-/// far finer than anything downstream resolves. The consumer divides by `cores`
-/// and then either rounds to a whole number for display or compares against 0.5
-/// and 1.5 (`normalizedMachineLoad` / `machineLoadStatus` in
-/// gui/interface/tm/overviewModel.ts). The narrowest band a reader can see is
-/// the 0.5 gray/yellow gap, so the grid is half of that: threshold error stays
-/// within 0.125 normalized, and the rounded badge digit cannot move at all.
-///
-/// Finer grids were measured and do not work. At 0.05 the same busy machine
-/// still straddled buckets on ordinary wander (12.83 to 14.0 raw inside one
-/// minute), which is the whole failure being fixed — load never repeats a
-/// value, so any grid it can cross on jitter republishes the row forever.
+/// load is quantized in the space its reader sees, normalized by core count. the consumer rounds to a whole number or compares against 0.5 and 1.5 (`normalizedMachineLoad`/`machineLoadStatus` in gui/interface/tm/overviewModel.ts); the grid is half the narrowest band, so threshold error stays within 0.125 normalized and the badge digit cannot move.
+/// finer grids straddle buckets on ordinary wander, and load never repeats a value, so any grid it can cross on jitter republishes the row forever.
 const NORMALIZED_LOAD_TICK: f64 = 0.25;
 
-/// How many published rows [`CloudSent`] remembers before it starts over.
-///
-/// suppression only ever helps a row that repeats, and most rows never do.
-/// remembering one-shot rows costs memory forever, so the bound keeps that
-/// flat. tripping it republishes the few dozen rows that do repeat exactly
-/// once, which is far cheaper than the timer this replaced.
+/// how many published rows [`CloudSent`] remembers before it starts over. suppression only helps rows that repeat; the bound keeps memory flat at the cost of republishing the few that do repeat, once.
 const CLOUD_SENT_MAX: usize = 20_000;
 
-/// How many share rows go into one upsert statement.
-///
-/// Twelve bound values per row, so 75 rows use the same 900-parameter budget as
-/// the other batched upserts and remain inside SQLite's floor of 999.
+/// twelve bound values per row, so 75 rows keep the 900-parameter budget of the other batched upserts.
 const SHARE_UPSERT_CHUNK_ROWS: usize = 75;
 
-/// drop message rows for sessions that exited more than this long ago.
-/// Exited sessions fall out of the client's 24h session window, so their
-/// timeline rows are unreadable weight. Search and attribution retain their own history.
+/// drop message rows for sessions that exited more than this long ago; they fall out of the client's 24h session window. search and attribution keep their own history.
 pub const EXITED_HISTORY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Local and cloud `session` rows for sessions that exited more than this long ago are
-/// deleted: the cloud copy is a cache of durable local records. The GUI lists
-/// exited sessions for 24h back from the start of the current hour
-/// (`RECENT_EXITED_WINDOW_MS` in `gui/features/tm/data/session/queries.ts`),
-/// so a row is readable for up to 25h after exit; this is that bound. Without
-/// it the outbox projection kept every session this machine ever ran (18.7k
-/// rows, most of the daemon's cloud memory).
+/// exited `session` rows older than this are deleted locally and in the cloud, which only caches durable local records. the GUI lists exited sessions 24h back from the start of the current hour (`RECENT_EXITED_WINDOW_MS` in gui/features/tm/data/session/queries.ts), so a row is readable up to 25h after exit.
 pub const EXITED_SESSION_ROW_RETENTION_MS: u64 = EXITED_HISTORY_RETENTION_MS + 60 * 60 * 1000;
 const EXITED_HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -162,30 +84,14 @@ fn coarse_roster_activity_ms(ms: u64) -> u64 {
     coarse_ms(ms, ROSTER_ACTIVITY_TICK_MS)
 }
 
-/// Order sessions most-recently-active first, before anything enters the cloud
-/// lane.
-///
-/// Position in the outbox is latency. It drains in enqueue order at 32 rows a
-/// batch, so on alpha-24 the live session's rows sat behind 113,100 queued
-/// records — about 3,500 sequential round trips, of which twelve minutes of
-/// draining had acked 1.2%. Filtering the archive out shrinks that queue but
-/// says nothing about who is at the front of what remains, and the session
-/// someone is watching must never be at the back. Durable enumeration order is
-/// directory order, which carries no recency at all.
-///
-/// The key is [`crate::session`]'s existing definition of recency, so "newest"
-/// means here what it means in the overview the user is reading.
+/// order sessions most-recently-active first before anything enters the cloud lane: outbox position is latency, and the session someone is watching must not queue behind the archive. the key is [`crate::session`]'s definition of recency, so "newest" matches the overview.
 pub fn order_newest_first(records: &mut [crate::session::SessionRecord]) {
     records.sort_by_key(|record| {
         std::cmp::Reverse(record.last_state_change_ms.max(record.started_at_ms))
     });
 }
 
-/// The daemon's writer: the engine, plus the small amount of per-session
-/// bookkeeping a projection tick needs.
-///
-/// Keeping cursor state on the writer means a test can stand up an isolated
-/// store without inheriting another test's cursors.
+/// the daemon's writer: the engine plus the per-session bookkeeping a projection tick needs. cursor state lives here so a test gets an isolated store.
 pub struct SyncWriter {
     engine: Arc<SyncEngine>,
     search_index: Option<crate::search_index::SearchIndex>,
@@ -197,9 +103,7 @@ pub struct SyncWriter {
     /// Set once a reconcile has repaired exited rows that still claim live or
     /// lack an exit time, so later passes read only the unexited rows.
     exited_flags_repaired: std::sync::atomic::AtomicBool,
-    /// Per-session high-water mark for what the store durably holds. The rule
-    /// that it may only advance past a landed write lives in
-    /// [`MirrorSeq::advanced`], with the production incident that produced it.
+    /// per-session high-water mark for what the store durably holds. it may only advance past a landed write, see [`MirrorSeq::advanced`].
     mirror: Mutex<HashMap<String, LocalTimelineState>>,
     summary_mirror: Mutex<HashMap<String, Option<crate::projection::EventFileFingerprint>>>,
     /// Per-session discovered skills plus the fingerprint they were read at,
@@ -216,31 +120,15 @@ pub struct SyncWriter {
     retirement: tokio::sync::RwLock<()>,
 }
 
-/// The last cloud row published per `(table, key)`, as a content hash.
+/// the last cloud row published per `(table, key)`, as a content hash. the reconcile tick rewrites every machine, local_server and worktree row on a timer and the cloud lane charges one write unit per row, so one idle machine can exhaust the fleet's daily budget and close writes for everyone. callers coarsen jittering fields so an unchanged row is byte-identical; this memo is what acts on that.
 ///
-/// The reconcile tick rewrites every machine, local_server and worktree row on a
-/// timer whether or not anything changed, and the cloud lane charges one write
-/// unit per ROW. On this machine that was 116,160 rows/day against a fleet-wide
-/// cap of 100,000/day, so one machine's idle churn exceeded the whole fleet's
-/// budget and the edge closed writes for everyone — which also takes out
-/// cross-machine `send`, because a closed circuit stops the sidecar that serves
-/// it. Callers already coarsen the fields that jitter (`coarse_presence_ms`, and
-/// `load_1m` rounded to two decimals) precisely so an unchanged row is
-/// byte-identical; nothing was acting on that.
-///
-/// This lives here rather than in each caller so a new writer inherits it: the
-/// rule is that a row is published when its content changes, and the one thing
-/// that carries liveness on a timer is the machine route heartbeat, which is a
-/// dedicated single-unit mutator and does not pass through here.
+/// it lives here so a new writer inherits it: a row is published when its content changes. the machine route heartbeat is the one timer-driven liveness signal and bypasses this.
 #[derive(Default)]
 struct CloudSent {
     /// Bumped by the outbox when this machine's numbering restarts. The edge
     /// drops its cursor then, so everything must be republished.
     generation: u64,
-    /// Bumped when the cloud writer starts, stops, or transitions configuration.
     lifecycle_generation: u64,
-    /// Keyed by [`crate::cloud_row::CloudRowOp::identity`], which is
-    /// `table:key`.
     hashes: HashMap<String, u64>,
 }
 
@@ -376,17 +264,8 @@ struct LocalTimelineState {
     cursor: MirrorSeq,
     initialized: bool,
     next_live_mirror_at: Option<Instant>,
-    /// Whether the fold that advanced [`Self::cursor`] also reached the cloud.
-    ///
-    /// The cursor is shared by both durable lanes, so a fold that ran while the
-    /// cloud lane was not recording still marks the session done and every
-    /// later tick runs incrementally against an empty cloud. The session then
-    /// never reaches the cloud at all: locally complete, remotely absent, with
-    /// nothing anywhere reporting an error. Measured on alpha-24, where the one
-    /// live session stayed unreadable from another machine across a restart
-    /// with the writer healthy and the outbox quiet.
+    /// whether the fold that advanced [`Self::cursor`] also reached the cloud. the cursor is shared by both lanes, so a fold that ran while the cloud lane was not recording would leave the session locally complete and remotely absent with nothing reporting an error.
     cloud_folded: bool,
-    /// A rebuild advanced the projection cursor without settling owner updates.
     owner_updates_pending: bool,
     event_offset: u64,
     event_seq: u64,
@@ -459,13 +338,7 @@ impl SyncWriter {
         self.search_index.as_ref()
     }
 
-    /// Whether the persistent derived store already has its session floor.
-    ///
-    /// Cold bootstrap is a recovery path for a new or replaced store. Running
-    /// it over an existing store turns every ordinary daemon restart into a
-    /// full replay of durable history, even though every write is an upsert.
-    /// Keep the emptiness decision on the same engine seam as the rebuild so a
-    /// read failure stops startup instead of being mistaken for an empty store.
+    /// whether the persistent derived store already has its session floor. cold bootstrap is a recovery path for a new or replaced store, so an existing one must not be replayed on every restart. the emptiness decision stays on the engine seam so a read failure stops startup rather than reading as an empty store.
     pub(crate) async fn local_store_has_sessions(&self) -> Result<bool, super::SyncError> {
         self.engine
             .sql(
@@ -599,15 +472,7 @@ impl SyncWriter {
         Ok(repaired)
     }
 
-    /// empty the retired projections without touching their durable source.
-    ///
-    /// `turn` and `transcript_part` stay in the published schema during the
-    /// compatibility window, but no reader consumes them and no current tick
-    /// writes them. this startup operation is deliberately idempotent: it
-    /// clears local cache rows and drains turn rows queued by older cloud
-    /// writers, while session records and event logs remain the sole authority
-    /// for every turn and transcript consumer. transcript parts were store-only,
-    /// so the cloud never held any.
+    /// empty the retired projections without touching their durable source. `turn` and `transcript_part` stay in the published schema during the compatibility window but nothing reads or writes them; this idempotent startup step clears local rows and drains turn rows queued by older cloud writers. transcript parts were store-only, so the cloud never held any.
     pub(crate) async fn retire_projection_caches(&self) -> Result<(), super::SyncError> {
         match self.cloud_reconcile_table("turn", &[]).await {
             Ok(()) => self.forget_cloud_rows_outside("turn", "id", &[]).await,
@@ -662,10 +527,7 @@ impl SyncWriter {
         }
     }
 
-    // ── the seam ────────────────────────────────────────────────────────────
-
-    /// Run one statement, reporting whether it landed. The engine is
-    /// in-process, so a failure here is logged loudly.
+    /// run one statement, reporting whether it landed; a failure is logged loudly.
     async fn run(&self, statement: &str, params: &[SqlValue], label: &str) -> bool {
         match self.engine.sql(NAMESPACE, statement, params).await {
             Ok(_) => true,
@@ -700,10 +562,7 @@ impl SyncWriter {
         self.run(&statement, &params, label).await
     }
 
-    /// Upsert locally while preserving whether the matching cloud enqueue
-    /// landed. Most projections only need the local result; bounded mirrors
-    /// also use the cloud result to decide whether an unchanged file may be
-    /// memoized or still needs a retry on the next reconcile tick.
+    /// upsert locally while preserving whether the matching cloud enqueue landed, so a bounded mirror can tell a file it may memoize from one that must retry next tick.
     async fn upsert_with_cloud_status(&self, mut rows: Upsert<'_>, label: &str) -> (bool, bool) {
         let _retirement = self.retirement.read().await;
         if upsert_session_retired(&rows) {
@@ -722,11 +581,7 @@ impl SyncWriter {
         (local_landed, cloud_folded)
     }
 
-    /// Delete every row of `table` outside `keep`, in one statement.
-    ///
-    /// An empty `keep` deletes the whole table. Callers that must not do that
-    /// consult [`prune_plan`] first. See the reconcile-authority contract in
-    /// `src/projection.rs`.
+    /// an empty `keep` deletes the whole table; callers that must not do that consult [`prune_plan`] first (reconcile-authority contract in `src/projection.rs`).
     async fn prune_to(
         &self,
         table: &str,
@@ -771,10 +626,7 @@ impl SyncWriter {
         .await
     }
 
-    /// Drop memoized rows of `table` that a reconcile just deleted at the edge.
-    ///
-    /// Over-forgetting is safe (it republishes), under-forgetting is not, so a
-    /// key this cannot reconstruct is dropped from the memo rather than kept.
+    /// over-forgetting is safe (it republishes), under-forgetting is not, so a key this cannot reconstruct is dropped from the memo.
     async fn forget_cloud_rows_outside(&self, table: &str, key_column: &str, keep: &[String]) {
         let retained: std::collections::HashSet<String> = keep
             .iter()
@@ -792,21 +644,9 @@ impl SyncWriter {
             .retain(|identity, _| !identity.starts_with(&prefix) || retained.contains(identity));
     }
 
-    /// Stop the cloud lane recording until the returned guard drops.
+    /// stop the cloud lane recording until the returned guard drops. a cold boot refolds every durable session, which would flood the outbox and put the live session someone is reading behind all of it. the local store still gets the complete history; the reconcile tick becomes the first cloud producer and seeds from the live set.
     ///
-    /// A cold boot refolds every durable session — 2929 of them on the largest
-    /// machine in the fleet — and each one enqueued its metadata plus up to a
-    /// 500-message and 500-turn window under the old projection. that produced
-    /// a 159 MB outbox in one boot, and the single live session the user was
-    /// actually trying to read
-    /// on their phone sat behind all of it. The local store still wants that
-    /// complete history, so the pause covers the cloud lane only: the reconcile
-    /// tick becomes the first cloud producer and seeds from the live set.
-    ///
-    /// It is a guard rather than a set/clear pair because leaving the lane
-    /// paused would silently stop cloud replication for the whole daemon
-    /// incarnation, with a healthy-looking daemon and a quiet outbox — the
-    /// failure mode this module keeps relearning.
+    /// a guard rather than a set/clear pair, because a lane left paused silently stops cloud replication for the daemon's whole incarnation with a healthy-looking daemon.
     pub(crate) fn pause_cloud_lane(&self) -> CloudLanePause<'_> {
         self.cloud_paused
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1005,9 +845,6 @@ impl SyncWriter {
         }
     }
 
-    // ── sessions ────────────────────────────────────────────────────────────
-
-    /// Local worker descendants, including links kept after a session ages out.
     pub async fn session_descendant_depths(
         &self,
         root_id: &str,
@@ -1017,9 +854,7 @@ impl SyncWriter {
             .engine
             .sql(
                 NAMESPACE,
-                // walk archived links through their parent index: building every
-                // edge first scanned all archived workers per call, holding the
-                // serial sync worker for 40 ms warm and seconds cold.
+                // walk archived links through their parent index; building every edge first scanned all archived workers per call and held the serial sync worker.
                 "WITH RECURSIVE live(id, parent_id, started_at_ms) AS MATERIALIZED (
                 SELECT id, parent_id, started_at_ms FROM session
                 WHERE kind = 'worker' AND parent_id IS NOT NULL
@@ -1057,9 +892,7 @@ impl SyncWriter {
         Ok(crate::session::descendant_depths(root_id, &edges))
     }
 
-    /// Skills this session's harness exposes, re-read only when the skill
-    /// dirs change. Discovery stats a bounded dir list per tick; the file
-    /// reads happen only on a fingerprint miss.
+    /// skills this session's harness exposes, re-read only when the skill dirs change; file reads happen only on a fingerprint miss.
     pub(crate) async fn session_skills_for(
         &self,
         session: &crate::session::SessionRecord,
@@ -1098,12 +931,8 @@ impl SyncWriter {
         skills
     }
 
-    /// Upsert a session row.
-    ///
-    /// The record's `latest_summary` must already be enriched or the structured
-    /// summary columns write NULL.
+    /// upsert a session row. the record's `latest_summary` must already be enriched or the structured summary columns write NULL.
     pub async fn write_session_upsert(&self, session: &crate::session::SessionRecord) -> bool {
-        // does the pending question carry selectable options?
         let pending_question = session.pending_question.as_ref();
         let awaiting_answer_has_options = pending_question
             .and_then(|question| question.options.as_ref())
@@ -1273,12 +1102,7 @@ impl SyncWriter {
         if let Some(hidden) = session.roster_hidden {
             row.push(("roster_hidden", flag(hidden)));
         }
-        // The owner is stated only when the durable record knows it, and it is
-        // no longer insert-only, so a row branded with the wrong machine is
-        // corrected by the next ordinary write while a record that has not
-        // learned its owner yet never erases one already stored. Both halves
-        // matter: the cloud projection used to stamp a null owner in place and
-        // that brand, being insert-only, outlived the bug that wrote it.
+        // the owner is stated only when the durable record knows it, and is not insert-only: a row branded with the wrong machine is corrected by the next write, while a record that has not learned its owner never erases one already stored.
         if let Some(machine_id) = session.machine_id.as_deref() {
             row.push(("machine_id", text(machine_id)));
         }
@@ -1309,7 +1133,15 @@ impl SyncWriter {
                 serde_json::json!({
                     "throttle_ms": session.chat_controls.throttle_ms
                         .or(inbox.as_ref().map(|inbox| inbox.interval))
-                        .or(session.throttle_interval_ms)
+                        .or_else(|| {
+                            if owns_cause {
+                                crate::delivery::policy_throttle_interval_ms(session)
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                session.throttle_interval_ms
+                            }
+                        })
                         .unwrap_or(0),
                     "next_wake": next_wake,
                     "restart_policy": session.chat_controls.restart_policy,
@@ -1319,18 +1151,7 @@ impl SyncWriter {
                 }),
             ));
         }
-        // the roster derives from this same row vec, so every upsert caller —
-        // live ticks, exited passes, peer mirrors, fleet mirrors, bootstrap —
-        // projects both tables from one canonical producer. the roster goes
-        // first and the canonical session row closes the batch: a dismissed
-        // session's relaunch must land its session put last in the cloud lane.
-        // same authority, same freeze: the roster never publishes what the
-        // session withholds, and a tick cannot repaint a stopping roster row.
-        // the change-aware upsert keeps detail-only churn (activity, actions,
-        // receipts) from rewriting this row at all. a fleet utility session
-        // gets no roster row: the phone list never shows it. a session whose
-        // flag is unknown neither gains nor loses one; a row it already has
-        // keeps tracking it.
+        // the roster derives from this same row vec, so every upsert caller projects both tables from one producer. the roster goes first and the canonical session row closes the batch, so a dismissed session's relaunch lands its session put last in the cloud lane. same authority, same freeze: the roster never publishes what the session withholds. a fleet utility session gets no roster row; a session whose flag is unknown neither gains nor loses one.
         let roster_landed = match session.roster_hidden {
             Some(true) => self.drop_hidden_session_roster(&session.id).await,
             None if !self.session_roster_present(&session.id).await => true,
@@ -1355,11 +1176,7 @@ impl SyncWriter {
                     table: "session",
                     key: "id",
                     cloud_authority: CloudAuthority::SourceOwned,
-                    // Sessions with fixed or reused IDs (e.g. the coordinator,
-                    // adopted sessions, or relaunched workers) update their
-                    // runner, harness, pid, command, and launch receipts on
-                    // subsequent launches. Unchanged columns perform no-op writes
-                    // via `WHERE <col> IS NOT excluded.<col>`.
+                    // sessions with fixed or reused ids (coordinator, adopted, relaunched workers) update runner, harness, pid, command and launch receipts on later launches; unchanged columns no-op via `WHERE <col> IS NOT excluded.<col>`.
                     insert_only: &[],
                     // a stop the user asked for holds the row at `stopping`
                     // (`sync::mutation::seed_rows`) until the stop dismisses
@@ -1392,12 +1209,8 @@ impl SyncWriter {
         landed && index_landed
     }
 
-    /// Mark a session exited.
     pub async fn write_session_stopped(&self, session_id: &str, exited_at_ms: u64) -> bool {
-        // the session's own exit, which its record upsert already published,
-        // is its one exit time. restamping it from the caller's clock moved
-        // the row, the next boot's exited pass moved it back, and each move
-        // made every fleet reader recompute its recent-exited window.
+        // the session's own exit, already published by its record upsert, is its one exit time; restamping it from the caller's clock moves the row and makes every fleet reader recompute its recent-exited window.
         if self.session_exit_published(session_id).await {
             return true;
         }
@@ -1527,26 +1340,11 @@ impl SyncWriter {
         session_stopped && roster_stopped
     }
 
-    /// reconcile the `session` table (and its projected children) to reality.
+    /// reconcile the `session` table (and its projected children) to reality. the upsert never deletes, so stale rows accumulate two ways:
+    /// 1. sessions for machine ids the daemon no longer knows (dead ephemeral serves): deleted with their message and summary rows.
+    /// 2. sessions on this machine that are not live because their agent died during downtime: flagged exited and kept as history, so they stop showing as phantom rows.
     ///
-    /// Stale rows accumulate two ways, because the upsert never deletes and a
-    /// session is only marked exited when this daemon was actively fanning it
-    /// out as it left the live set:
-    ///  1. sessions for machine ids the daemon no longer knows — dead ephemeral
-    ///     test serves that minted a fresh machine id. Pure garbage, deleted
-    ///     with their message and summary rows.
-    ///  2. sessions on this machine that are not live — written by a previous
-    ///     daemon incarnation, whose agent then died during downtime so they
-    ///     were never marked exited. Flagged exited (kept as history) so they
-    ///     drop out of the live overview instead of showing forever as phantom
-    ///     "warming up" rows.
-    ///
-    /// `keep_machines` is self + connected peers; `live_ids` is this machine's
-    /// currently-live session ids. An empty machine set means the scan failed,
-    /// not that the fleet is empty, so it skips rather than wiping the store.
-    /// All four statements share one transaction: a partial reconcile that
-    /// deleted a session's timeline but not the session would leave a row the
-    /// client renders as an empty conversation.
+    /// `keep_machines` is self + connected peers; `live_ids` is this machine's live session ids. an empty machine set means the scan failed, so it skips rather than wiping the store. all four statements share one transaction: a partial reconcile would leave a session the client renders as an empty conversation.
     pub async fn write_sessions_reconcile(
         &self,
         self_machine: &str,
@@ -1612,18 +1410,8 @@ impl SyncWriter {
         ) {
             return false;
         }
-        // Only machines with fresh data may mark rows exited. A paired peer
-        // whose link is down contributes no live ids; letting it mark would
-        // flip its whole last-known lane to exited on every flap, which is
-        // what flattened the phone's session trees. Its rows stay as-is until
-        // it reconnects (authoritative prune) or is unpaired (deleted above).
-        // older exited rows may still claim live; the first pass after start
-        // repairs that flag across every row, and later passes read only the
-        // unexited rows through the state index. the flag scans read every
-        // row of the machine on each live-set change (about 1.3s of CPU on a
-        // 640k-row store). the id probe keeps the machine test off the machine
-        // index (unary plus) so that scan cannot return. a marked row keeps
-        // its original exit and last-change timestamps.
+        // only machines with fresh data may mark rows exited: a paired peer whose link is down contributes no live ids, and letting it mark would flip its whole last-known lane on every flap. its rows stay until it reconnects (authoritative prune) or is unpaired (deleted above).
+        // older exited rows may still claim live; the first pass after start repairs that flag across every row, later passes read only unexited rows through the state index. the id probe keeps the machine test off the machine index (unary plus) so the full scan cannot return. a marked row keeps its original exit and last-change timestamps.
         let candidates = if self
             .exited_flags_repaired
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1720,7 +1508,6 @@ impl SyncWriter {
         .await
     }
 
-    /// Remove a queued app send the person took back out of the mailbox.
     pub async fn write_message_withdrawn(&self, session_id: &str, message_id: &str) -> bool {
         self.run(
             "DELETE FROM \"message\" WHERE \"session_id\" = ? AND \"id\" = ? \
@@ -2031,8 +1818,6 @@ impl SyncWriter {
         cloud_error.map_or(Ok(committed), Err)
     }
 
-    // ── the timeline mirror ─────────────────────────────────────────────────
-
     /// fold a live session when its persistence window is due. Live delivery
     /// does not wait for this path; subscribers consume event deltas directly.
     pub async fn mirror_live_session_if_due(&self, record: &crate::session::SessionRecord) {
@@ -2075,7 +1860,6 @@ impl SyncWriter {
         else {
             return self.mirror_session_timeline(record, false).await;
         };
-        // bump the version when the projected timeline or its retention changes.
         let fingerprint = format!(
             "3:{device}:{inode}:{len}:{modified}:{}:{}:{}:{:?}",
             record.harness.as_str(),
@@ -2141,20 +1925,9 @@ impl SyncWriter {
         }
     }
 
-    /// mirror a session's new chat rows.
+    /// mirror a session's new chat rows. the first pass folds the complete durable log and retains the event horizon needed to rebuild the newest message window; later passes decode only the appended suffix. bootstrap refolds the whole log and defers owner update delivery to the first live reconcile.
     ///
-    /// the first pass folds the complete durable log and retains the event
-    /// horizon needed to reconstruct exactly the newest message window. Later
-    /// passes decode only the appended suffix and refold that bounded horizon.
-    /// bootstrap refolds the whole log to restore older rows and defers owner
-    /// update delivery to the first live reconcile.
-    ///
-    /// reports whether the store now holds everything the durable log has for
-    /// this session. `false` is either a durable read that failed or a
-    /// projection write that did not commit; both leave the cursor where it was
-    /// so the next tick still owes the fold. The cold bootstrap in
-    /// [`super::bootstrap`] is the caller that must not claim a rebuild it did
-    /// not achieve.
+    /// reports whether the store now holds everything the durable log has. `false` is a failed durable read or an uncommitted projection write; both leave the cursor where it was so the next tick still owes the fold.
     pub async fn mirror_session_timeline(
         &self,
         record: &crate::session::SessionRecord,
@@ -2221,7 +1994,6 @@ impl SyncWriter {
                             && previous.text == item.text
                     })
             {
-                // a Markdown capture changes the share file but adds no timeline item.
                 state.item_sources = item_sources;
                 None
             } else {
@@ -2231,10 +2003,7 @@ impl SyncWriter {
             None
         };
         let items_changed = refreshed_items.is_some();
-        // The cloud owes this session everything the local store already has:
-        // its cursor was advanced by a fold the cloud lane did not record. Only
-        // a complete refold can repay that, and it has to beat the
-        // nothing-changed skip below, which reads the cursor alone.
+        // the cloud owes this session everything the local store has when its cursor was advanced by a fold the cloud lane did not record. only a complete refold repays that, and it must beat the nothing-changed skip below, which reads the cursor alone.
         let cloud_gap = initialized && !cloud_folded && self.cloud_configured();
         let summary_landed = self
             .mirror_session_summary_chunks(record, rebuild || cloud_gap)
@@ -2534,9 +2303,7 @@ impl SyncWriter {
         // timeline bodies stay on their owner. this drains rows from older builds.
         let cloud_folded = landed && self.reconcile_legacy_cloud_messages(&record.id).await;
 
-        // The watermark rule lives in `projection`, engine-neutral, with the
-        // incident that produced it: a cursor that advances past a dropped
-        // write is permanent history loss.
+        // the watermark rule lives in `projection`: a cursor that advances past a dropped write is permanent history loss.
         candidate.cursor = fold_from.advanced(MirrorWrite {
             max_message_seq,
             messages_landed: landed,
@@ -2572,9 +2339,7 @@ impl SyncWriter {
         };
         if landed && index_landed {
             candidate.initialized = true;
-            // Records which lanes this cursor is paid up with, so a later tick
-            // can tell "already folded" from "already folded, but only
-            // locally".
+            // records which lanes this cursor is paid up with: folded locally, or also to the cloud.
             candidate.cloud_folded = cloud_folded;
             trim_local_fold_state(&mut candidate, &entries);
             #[cfg(test)]
@@ -2796,17 +2561,9 @@ impl SyncWriter {
         (local_landed, cloud_folded)
     }
 
-    /// One tick's writes, as one transaction.
+    /// one tick's writes, as one transaction. the upserts and the retention prune share it because the prune deletes rows the same fold must have written; rolling back the inserts but not the delete would raise the history floor with nothing to refill it. this makes "never prune behind a failed write" structural.
     ///
-    /// The upserts and the retention prune share a transaction because the
-    /// prune deletes rows the same fold is responsible for having written. If
-    /// the inserts were rolled back and the delete were not, the session's
-    /// history floor would climb with nothing to refill it — the shape of the
-    /// `313f95d8` incident. Sharing the transaction makes "never prune behind a
-    /// failed write" structural instead of a rule the caller has to remember.
-    ///
-    /// The transaction reaches the engine as one request and runs as one
-    /// worker job, so it holds the namespace only while its statements execute.
+    /// the transaction reaches the engine as one request and holds the namespace only while its statements execute.
     async fn write_timeline_tick(&self, tick: TimelineTick<'_>) -> bool {
         let TimelineTick {
             session_id,
@@ -3311,8 +3068,6 @@ impl SyncWriter {
         ok
     }
 
-    // ── projects, worktrees, machines ───────────────────────────────────────
-
     pub async fn write_project_upsert(&self, project: ProjectUpsert<'_>) -> bool {
         self.upsert(
             Upsert {
@@ -3341,10 +3096,7 @@ impl SyncWriter {
         .await
     }
 
-    /// Reconcile the `project` table to the current combined set (this daemon's
-    /// projects plus its peers'). Stale ids accumulate whenever a project's
-    /// derived id changes — a machine re-init, a dead test machine, a
-    /// derivation change across versions — because the upsert never deletes.
+    /// reconcile the `project` table to the current combined set (this daemon's projects plus its peers'); stale ids accumulate because the upsert never deletes and a project's derived id can change.
     pub async fn write_projects_prune(&self, keep: &[String], preserved: &[String]) -> bool {
         let PrunePlan::PruneTo(keep) = prune_plan(keep) else {
             return false;
@@ -3494,18 +3246,7 @@ impl SyncWriter {
                     ("worktree_deleted", flag(worktree.worktree_deleted)),
                     ("created_at_ms", int(worktree.created_at_ms as i64)),
                     (
-                        // Bucketed like every other presence timestamp. Left raw
-                        // it moved on 522 of 525 consecutive republishes of the
-                        // same worktree measured from this machine's outbox, so
-                        // it alone rewrote the row on essentially every tick.
-                        //
-                        // This keeps the machine presence tick rather than the
-                        // much coarser local_server one, because unlike a dev
-                        // server's this column IS compared across rows: mobile
-                        // Projects sorts on it directly (ProjectsScreen.native
-                        // .tsx) and workspaceModel falls back to it for tree
-                        // recency. Half a minute cannot reorder trees a user can
-                        // tell apart; five minutes could.
+                        // bucketed like every other presence timestamp, or it rewrites the row on essentially every tick. this keeps the machine presence tick rather than the coarser local_server one, because this column is compared across rows: mobile Projects sorts on it (ProjectsScreen.native.tsx) and workspaceModel falls back to it for tree recency. half a minute cannot reorder trees a user can tell apart; five minutes could.
                         "last_active_ms",
                         int(coarse_roster_activity_ms(worktree.last_active_ms.unwrap_or(0)) as i64),
                     ),
@@ -3566,17 +3307,8 @@ impl SyncWriter {
                         ),
                         ("role", text(machine.role)),
                         (
-                            // Load moves continuously, and quantizing it in raw
-                            // units does not stop it: half a load unit is far finer
-                            // than the normalized value any reader resolves, so the
-                            // row still rewrote nearly every tick and `machine`
-                            // stayed among the largest consumers of the cloud write
-                            // budget. Quantize in normalized space instead — see
-                            // [`NORMALIZED_LOAD_TICK`].
-                            //
-                            // The result is rounded to three decimals so the same
-                            // bucket always serializes to the same bytes; the hash
-                            // that suppresses a republish compares the encoded op.
+                            // load moves continuously and raw-unit quantization does not stop it, so quantize in normalized space (see [`NORMALIZED_LOAD_TICK`]).
+                            // round to three decimals so one bucket always serializes to the same bytes; the republish-suppression hash compares the encoded op.
                             "load_1m",
                             match machine.load.as_ref() {
                                 Some(load) => {
@@ -3867,7 +3599,6 @@ impl SyncWriter {
         .1
     }
 
-    /// The provider accounts and installed harness versions for this machine.
     pub async fn write_machine_accounts(
         &self,
         machine_id: &str,
@@ -3965,11 +3696,7 @@ impl SyncWriter {
         projected && pruned
     }
 
-    /// Reconcile the `machine` table to what the daemon currently knows (self
-    /// plus known peers, flap-down ones kept as offline rows). Without it,
-    /// every ephemeral process that ever wrote here leaves a dead "online"
-    /// machine row forever, and one per stale
-    /// machine id multiplies every project in the trees picker.
+    /// reconcile the `machine` table to what the daemon knows (self plus known peers, flap-down ones kept as offline rows), so ephemeral processes do not leave dead "online" machine rows that multiply every project in the trees picker.
     pub async fn write_machines_prune(&self, keep: &[String]) -> bool {
         let PrunePlan::PruneTo(keep) = prune_plan(keep) else {
             return false;
@@ -4125,8 +3852,6 @@ impl SyncWriter {
         .await
     }
 
-    // ── sites, shares, dev servers, tasks ───────────────────────────────────
-
     pub async fn write_site_upsert(&self, site: SiteUpsert<'_>) -> bool {
         self.upsert(
             Upsert {
@@ -4166,20 +3891,11 @@ impl SyncWriter {
         .await
     }
 
-    /// Upsert explicit share metadata. File and folder bodies stay on-demand
-    /// via `/api/share/item/{id}/…`; this store carries only the list index.
+    /// upsert explicit share metadata. bodies stay on-demand via `/api/share/item/{id}/…`; this store carries only the list index.
     ///
-    /// Each pair carries the row's durable owner when it is known. The local
-    /// store retains peer ownership for routing, while the cloud projection
-    /// emits the row only when this writer is that owner — a pair with no
-    /// owner is published nowhere, which is what `project_cloud_rows` already
-    /// does with a null `machine_id`.
+    /// each pair carries the row's durable owner when known. the local store retains peer ownership for routing, while the cloud projection emits the row only when this writer is that owner; a pair with no owner is published nowhere.
     ///
-    /// Batched deliberately. This machine holds 1540 shares, and one statement
-    /// per row meant a single new share paid for every share already on the
-    /// machine: 1548 dispatches serialized behind every other writer on the
-    /// namespace worker, measured at 22.6s and 29.8s before the new row
-    /// reached the daemon's own replica.
+    /// batched deliberately: one statement per row made a single new share pay for every share already on the machine, serialized behind every other writer on the namespace worker.
     pub async fn write_share_items_upsert(
         &self,
         items: &[(crate::share::ShareItem, Option<String>)],
@@ -4271,13 +3987,7 @@ impl SyncWriter {
         .await
     }
 
-    /// Reconcile the local inbox mirror to the files on disk. The keep set
-    /// comes from the local store, which holds federated replicas as files
-    /// too, so the delete is intentionally not scoped by machine: scoping it
-    /// left every evicted replica behind as a ghost row the app kept syncing
-    /// (588 fileless share rows after one cap eviction). Empty keep is a real
-    /// empty inbox and wipes the mirror. The cloud lane stays source-scoped:
-    /// this outbox only unpublishes what it published.
+    /// reconcile the local inbox mirror to the files on disk. the keep set comes from the local store, which holds federated replicas as files too, so the delete is intentionally not scoped by machine: scoping it left evicted replicas behind as ghost rows the app kept syncing. empty keep is a real empty inbox and wipes the mirror. the cloud lane stays source-scoped: this outbox only unpublishes what it published.
     pub async fn write_inbox_items_prune(&self, keep: &[String]) -> bool {
         if let Err(error) = self.cloud_reconcile_table("inbox_item", keep).await {
             tracing::error!("sync writer: cloud inbox_item prune failed: {error:#}");
@@ -4304,11 +4014,7 @@ impl SyncWriter {
         .await
     }
 
-    /// Every `share_item` row in the local Zero store: this machine's rows
-    /// plus whatever the cloud sync and federated pushes filed from other
-    /// machines. The share list serves the fleet view from these rows (plus
-    /// local explicit shares) so the CLI never needs a coordinator
-    /// connection. Undecodable rows are skipped, never fatal.
+    /// every `share_item` row in the local Zero store: this machine's plus rows from other machines via cloud sync and federated pushes, so the share list serves the fleet view without a coordinator connection. undecodable rows are skipped, never fatal.
     pub async fn read_share_items(&self) -> Vec<crate::share::ShareItem> {
         let rows = self
             .engine
@@ -4379,12 +4085,7 @@ impl SyncWriter {
                     ("bundle_url", opt_text(server.bundle_url.as_deref())),
                     ("hmr_url", opt_text(server.hmr_url.as_deref())),
                     (
-                        // A dev server's liveness comes from the prune below,
-                        // which drops any server missing from the scan set, so
-                        // nothing reads this against the clock. At the shared
-                        // 30s presence tick it was the ONLY field that changed
-                        // between consecutive rows, republishing every server
-                        // twice a minute for a timestamp no consumer looks at.
+                        // a dev server's liveness comes from the prune below, which drops any server missing from the scan, so nothing reads this against the clock; at the shared 30s tick it was the only field changing between rows and republished every server twice a minute.
                         "last_seen_ms",
                         int(coarse_ms(server.last_seen_ms, LOCAL_SERVER_PRESENCE_TICK_MS) as i64),
                     ),
@@ -4560,15 +4261,7 @@ impl SyncWriter {
         assignment_written && (!authoritative || (detail_cloud && assignment_cloud))
     }
 
-    /// Drop task rows no longer present in the live scan, so a deleted task
-    /// file reactively disappears.
-    ///
-    /// OPEN QUESTION, escalated and not settled here: this has no empty-keep
-    /// guard, so an empty scan deletes every task row — unlike machines,
-    /// projects and worktrees, where an empty scan is read as a failed scan. A
-    /// repo that genuinely has no tasks *should* prune to empty, and a task
-    /// scan that failed looks identical. Today's behaviour is mirrored
-    /// deliberately; changing it is a product decision, not this slice's.
+    /// drop task rows no longer present in the live scan. unlike machines, projects and worktrees there is no empty-keep guard, so an empty scan deletes every task row; a repo with no tasks should prune to empty and a failed scan looks identical. changing that is a product decision.
     pub async fn write_tasks_prune(&self, keep: &[String], cloud_keep: &[String]) -> bool {
         if !crate::task_store::cloud_projection_allowed() {
             let details = self
@@ -4607,8 +4300,6 @@ impl SyncWriter {
         details_pruned && assignments_pruned
     }
 
-    // ── transaction plumbing ────────────────────────────────────────────────
-
     async fn commit(&self, transaction: Transaction) -> bool {
         if transaction.batch.is_empty() {
             return true;
@@ -4643,7 +4334,6 @@ impl SyncWriter {
     }
 }
 
-/// One mirror tick's projected rows and the watermarks they claim.
 struct TimelineTick<'a> {
     session_id: &'a str,
     message_rows: &'a [MessageInsertRow],
@@ -4784,7 +4474,6 @@ fn message_upsert<'a>(rows: &[MessageInsertRow]) -> Upsert<'a> {
     }
 }
 
-/// One transaction's statements, committed together in one engine request.
 #[derive(Default)]
 struct Transaction {
     batch: super::SyncBatch,
@@ -4814,13 +4503,7 @@ fn upsert_in(transaction: &mut Transaction, rows: Upsert<'_>, label: &str) -> bo
     run_in(transaction, &statement, &params, label)
 }
 
-// ── row construction ────────────────────────────────────────────────────────
-
-/// Split rows into batches bounded by both [`UPSERT_BATCH_ROWS`] and
-/// [`UPSERT_BATCH_BYTES`].
-///
-/// A row wider than the byte budget gets a batch of its own. Splitting one row
-/// is not something an upsert can do, and the row still has to land.
+/// split rows into batches bounded by both [`UPSERT_BATCH_ROWS`] and [`UPSERT_BATCH_BYTES`]. a row wider than the byte budget gets its own batch, since an upsert cannot split one row.
 pub(super) fn upsert_batches<'r, 'a>(
     rows: &'r [Vec<(&'a str, Value)>],
 ) -> Vec<&'r [Vec<(&'a str, Value)>]> {
@@ -4844,9 +4527,7 @@ pub(super) fn upsert_batches<'r, 'a>(
     batches
 }
 
-/// What one bound value costs on the engine's JSON wire, closely enough to
-/// batch on. Walking the value is far cheaper than serializing it, and the
-/// dispatch that sends the batch serializes it once more anyway.
+/// what one bound value costs on the engine's JSON wire, closely enough to batch on; walking the value is far cheaper than serializing it.
 fn wire_bytes(value: &Value) -> usize {
     match value {
         Value::Null => 4,
@@ -4914,14 +4595,7 @@ fn session_roster_row(session_row: &[(&str, Value)]) -> Vec<(&'static str, Value
     if !metadata.contains_key("lifecycle_cause") {
         metadata.insert("lifecycle_cause".to_string(), Value::Null);
     }
-    // the roster feeds only the phone, which reads running and thinking as one
-    // working state and shows activity age in whole minutes ("now" under 45s).
-    // carried exactly, a working session's flips and per-tool action stamps
-    // rewrote its row several times a minute; across a busy fleet that re-synced
-    // the roster to every phone and re-rendered its overview about twice a
-    // second. collapse the state and bucket the activity times to two minutes, so
-    // a working row rewrites at most once a bucket. idle and exited keep
-    // their exact transition time: idle age and the recent-exited window read it.
+    // the roster feeds only the phone, which reads running and thinking as one working state and shows activity age in whole minutes. carried exactly, a working session's flips and per-tool action stamps rewrote its row several times a minute across a busy fleet. collapse the state and bucket activity times to two minutes; idle and exited keep their exact transition time, which idle age and the recent-exited window read.
     if metadata.get("state").and_then(Value::as_str) == Some("thinking") {
         metadata.insert("state".to_string(), Value::String("running".to_string()));
     }
@@ -5012,7 +4686,6 @@ struct Upsert<'a> {
     /// the table's primary key. Every table the Zero schema declares has a
     /// single-column key.
     key: &'a str,
-    /// columns written on insert but never overwritten on conflict.
     insert_only: &'a [&'a str],
     /// `(column, mark)`: a stored row whose `column` holds `mark` is frozen
     /// against this upsert. The mark is set and cleared by explicit lifecycle
@@ -5176,24 +4849,9 @@ impl SyncWriter {
                     tracing::debug!("sync writer: cloud {label} states no owner; not published");
                     continue;
                 };
-                // Publish only what this machine can prove it owns.
+                // publish only what this machine can prove it owns. stamping a null `machine_id` with the source id in place leaked into the authoritative local store (`machine_id` is `insert_only`) and permanently branded the row as this machine's; the edge then refuses a row held under another machine and wedges the cloud lane.
                 //
-                // This used to take the row by `&mut` and stamp a null
-                // `machine_id` with the source id in place. That mutation was
-                // not confined to the cloud projection: `upsert` compiles the
-                // SAME row into the authoritative local store afterwards, and
-                // `machine_id` is `insert_only`, so a row that happened to
-                // reach the writer before its owner was known got branded as
-                // this machine's permanently. Three sessions that belong to
-                // mc-demo00000014 and one with no owner at all were branded
-                // that way here, and because the edge refuses a row it already
-                // holds under another machine, and the writer treats a refused
-                // batch as fatal, they wedged the whole cloud lane.
-                //
-                // A row whose owner is not yet known is skipped rather than
-                // claimed. Every write re-upserts, and 34,194 of 34,208 durable
-                // session records already carry an owner, so a row that really
-                // is this machine's publishes on its next write instead.
+                // a row whose owner is not yet known is skipped, not claimed; it publishes on its next write once it carries an owner.
                 if owner.is_null() {
                     tracing::debug!("sync writer: cloud {label} skipped a row with no owner yet");
                     continue;
@@ -5202,49 +4860,15 @@ impl SyncWriter {
                     continue;
                 }
             }
-            // The projected op is built from a CLONE of the stored row, so this
-            // is the one place a value can be coarser in the cloud than in the
-            // store. Two lifecycle signals need it, and they only work
-            // together, on the session row and on the roster row that mirrors
-            // it: without the roster half, every flap republishes the roster
-            // put and the 44.8% below evaporates for the second row.
+            // the projected op is built from a clone of the stored row, so this is the one place a value can be coarser in the cloud than in the store. two lifecycle signals need it, on the session row and on the roster row that mirrors it, and they only work together: collapsing the state alone suppresses nothing because every state change also moves `last_state_change_ms`, and bucketing the timestamp alone is not enough; the row has to be stable in both to be byte-identical.
             //
-            // `running` and `thinking` alternate constantly — 1,694 of 2,064
-            // measured state changes on this machine were that one pair — and
-            // three of the four readers already map both to a single "working"
-            // (`sessionView.ts:126`, `timelineModel.ts:31`,
-            // `mobileChatStatus.ts:20`). The fourth,
-            // `sessionListItemText.ts:37`, prints the literal word, so a remote
-            // row that read "thinking" now reads "running". That is a deliberate
-            // trade, not an oversight.
+            // `running` and `thinking` alternate constantly, and three of the four readers already map both to one working state (`sessionView.ts`, `timelineModel.ts`, `mobileChatStatus.ts`). `sessionListItemText.ts` prints the literal word, so a remote row that read thinking now reads running; that trade is deliberate.
             //
-            // Collapsing the state ALONE saves nothing, which is worth knowing
-            // before anyone "simplifies" this: replayed against a real outbox it
-            // suppressed 0 of 3,959 republishes, because every state change also
-            // moves `last_state_change_ms`, so the row differs anyway. Bucketing
-            // that timestamp alone only reached 7.2%. Together they reach 44.8%,
-            // because the row has to be stable in both to be byte-identical.
+            // the session bucket is the machine and worktree presence tick; half a minute cannot reorder sessions a user can tell apart. the roster copy takes the wider activity bucket the phone list shows.
             //
-            // The session bucket is the same presence tick the machine and
-            // worktree rows use. It orders the session list, and half a minute
-            // cannot reorder sessions a user can tell apart. The roster copy
-            // takes the wider activity bucket the phone list shows.
+            // local state is untouched: this does not modify `row`, so the store, `tm list` and every local view keep the full distinction. the roster's cloud copy also buckets idle transitions, because the metered lane suppresses byte-identical puts and an uncoarsened blob would republish on every flip.
             //
-            // Local state is untouched: this does not modify `row`, so the
-            // store, `tm list` and every local view keep the full distinction
-            // and the exact timestamp. The phone-only roster already collapses
-            // a working row locally; its cloud copy also buckets idle
-            // transitions, because the metered lane suppresses byte-identical
-            // puts and an uncoarsened blob would republish on every flip.
-            //
-            // A fleet utility session (`roster_hidden`: a `tm exec` shell or a
-            // deploy canary) stays in the cloud only so a remote `tm exec` can
-            // resolve its owner and read that it exited. Nobody shows it, yet
-            // its terminal summary, idle flaps and a final
-            // `summarizer_status` rewrite republished it about five times per
-            // command. Its cloud copy keeps identity and lifecycle: live reads
-            // `running` since it started, and only the exit moves it again.
-            // Replayed against primary-64's outbox this cut its puts from 768 to 385.
+            // a fleet utility session (`roster_hidden`: a `tm exec` shell or deploy canary) stays in the cloud only so a remote `tm exec` can resolve its owner and read that it exited; its cloud copy keeps identity and lifecycle (live reads `running`, only the exit moves it).
             let hidden = rows.table == "session"
                 && row.iter().any(|(column, value)| {
                     *column == "roster_hidden" && value == &Value::Bool(true)
@@ -5407,9 +5031,7 @@ fn sqlite_value(value: Value) -> SqlValue {
     }
 }
 
-// the keep test runs over the key's covering index and deletes by rowid: a plain
-// `DELETE ... WHERE key NOT IN` scans every table page (40 MB of tasks) each
-// tick, and a cold scan stalls every pull queued behind it for about a second.
+// the keep test runs over the key's covering index and deletes by rowid; a plain `DELETE ... WHERE key NOT IN` scans every table page each tick and a cold scan stalls every pull queued behind it.
 fn prune_statement(table: &str, key: &str) -> String {
     format!(
         "DELETE FROM {0} WHERE rowid IN \
@@ -5637,8 +5259,6 @@ fn opt_json<T: Serialize>(value: Option<&T>) -> Value {
         None => Value::Null,
     }
 }
-
-// ── caller-supplied rows that have no record type of their own ──────────────
 
 pub struct ProjectUpsert<'a> {
     pub project_id: &'a str,

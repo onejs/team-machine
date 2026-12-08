@@ -10,9 +10,6 @@ use crate::activity::Activity;
 use crate::events::Event;
 use crate::session::SessionRecord;
 
-// 3: user turns take their sender from the linked send event.
-// 5: new files use incremental auto_vacuum so retention pruning returns disk.
-// 6: identified sends retain attribution across incremental event folds.
 const SCHEMA_VERSION: i64 = 6;
 const EXTERNAL_INDEX_TAIL_BYTES: u64 = 512 * 1024;
 const EXTERNAL_INDEX_ENTRY_LIMIT: usize = 128;
@@ -37,7 +34,6 @@ pub(crate) struct SearchIndex {
     /// Conversation events older than this are neither indexed nor kept.
     /// Headers, titles and summaries are not aged. None keeps everything.
     retention_ms: Option<u64>,
-    _layout: Option<Arc<crate::home_layout::LivePaths>>,
 }
 
 #[derive(Default)]
@@ -104,25 +100,13 @@ pub(crate) struct SearchQueryResult {
     pub timed_out: bool,
 }
 
-/// The outcome of one [`SearchIndex::rebuild_team_machine`] pass: the pass
-/// always finishes over every readable source, so `complete` is true unless
-/// the durable listing itself failed or a transient index-write contention
-/// deferred part of the pass. Individual file failures land in
-/// `quarantined`, which persists in `search_meta` until the live writer heals
-/// each session. Transient SQLite writer contention (another process holds
-/// the index) is never quarantined: those sessions are deferred, the pass
-/// reports incomplete, and the previously persisted quarantine list is left
-/// untouched so a busy moment cannot durably quarantine readable history or
-/// falsely settle the rebuild.
+/// the outcome of one [`SearchIndex::rebuild_team_machine`] pass: it finishes over every readable source, so `complete` is true unless the durable listing failed or transient index-write contention deferred part of it. file failures land in `quarantined`, which persists in `search_meta` until the live writer heals each session. transient SQLite contention is never quarantined: those sessions are deferred, the pass reports incomplete, and the persisted quarantine list is left untouched so a busy moment cannot quarantine readable history.
 pub(crate) struct RebuildReport {
     pub complete: bool,
     pub quarantined: Vec<QuarantinedSource>,
 }
 
-/// True when `error` is transient SQLite writer contention (SQLITE_BUSY or
-/// SQLITE_LOCKED anywhere in the chain), as opposed to a genuinely
-/// unreadable or corrupt source. A lock the busy handler could not ride out
-/// says nothing about the session's files.
+/// true when `error` is transient SQLite writer contention (SQLITE_BUSY or SQLITE_LOCKED anywhere in the chain) rather than an unreadable or corrupt source.
 fn is_transient_index_contention(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -139,9 +123,7 @@ fn is_transient_index_contention(error: &anyhow::Error) -> bool {
         })
 }
 
-/// Sort one repair-pass index failure into a genuine quarantine or a
-/// transient deferral. Callers pass the live counters, never a retry loop:
-/// deferred sessions are simply left for the next pass or live writer.
+/// sorts one repair-pass index failure into a genuine quarantine or a transient deferral; deferred sessions are left for the next pass or live writer.
 fn note_repair_failure(
     quarantined: &mut Vec<QuarantinedSource>,
     deferred: &mut usize,
@@ -165,9 +147,7 @@ fn note_repair_failure(
     }
 }
 
-/// One session file a repair pass could not read. The `error` is the
-/// read/parse failure, kept so the coverage report can name the file AND the
-/// reason without depending on a daemon log the reader may never see.
+/// one session file a repair pass could not read, with the failure kept so the coverage report can name file and reason without a daemon log.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QuarantinedSource {
     pub session_id: String,
@@ -218,12 +198,8 @@ impl SearchIndex {
         let retention_days = crate::config_engine::runtime_global_engine()?
             .search
             .retention_days();
-        let layout = crate::home_layout::LivePaths::acquire()?;
-        let path = layout.path(crate::home_layout::SEARCH_INDEX)?;
-        let mut index =
-            Self::open_with_retention(&path, Some(retention_days.saturating_mul(DAY_MS)))?;
-        index._layout = Some(Arc::new(layout));
-        Ok(index)
+        let path = crate::home_layout::SEARCH_INDEX.prepare()?;
+        Self::open_with_retention(&path, Some(retention_days.saturating_mul(DAY_MS)))
     }
 
     #[cfg(test)]
@@ -282,9 +258,7 @@ impl SearchIndex {
              ON search_source(source_id, corpus, fingerprint)
              WHERE corpus IN ('external', 'external_claimed');",
         )?;
-        // pre-contention-repair coverage can be complete with readable history
-        // quarantined. invalidate only that coverage once, retaining documents
-        // and quarantine until an uncontended repair settles their new state.
+        // pre-contention-repair coverage can be complete with readable history quarantined: invalidate only that coverage once, keeping documents and quarantine until an uncontended repair settles them.
         if !meta_is_true(&connection, "team_machine_repair_current")? {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -295,9 +269,7 @@ impl SearchIndex {
             }
             transaction.commit()?;
         }
-        // Revisit only event sources with app sends plus native archives whose
-        // injected messages used to be marked human. Keep the existing index
-        // available and report incomplete until the normal repair walk settles.
+        // revisit event sources with app sends plus native archives whose injected messages used to be marked human; keep the index available and report incomplete until the repair walk settles.
         if !meta_is_true(&connection, "human_search_attribution_current")? {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -318,11 +290,7 @@ impl SearchIndex {
             }
             transaction.commit()?;
         }
-        // Revisit event sources whose daemon-client sends used to read human
-        // on the actor alone: wait completion wakes and other daemon-minted
-        // ids are machine output, not a person's words. Only sources holding
-        // such a send reopen; app and terminal sends (local: ids) keep their
-        // attribution and their coverage.
+        // revisit event sources whose daemon-client sends used to read human on the actor alone: wait completion wakes and other daemon-minted ids are machine output. only sources holding such a send reopen; app and terminal sends (local: ids) keep their attribution.
         if !meta_is_true(&connection, "human_search_attribution_v2_current")? {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -343,13 +311,7 @@ impl SearchIndex {
             }
             transaction.commit()?;
         }
-        // Heal v2 indexes whose racing rebuild already marked complete with
-        // stale wait-wake rows: the complete-fold stale guard only runs during
-        // a rebuild, but CLI and daemon repair skip the rebuild when complete
-        // is true. Only sources still holding a daemon-minted daemon-client
-        // send that reads human reopen (current attribution cannot write such
-        // a row); already-healed indexes keep their coverage with no extra
-        // rebuild. App and terminal sends (local: ids) never match.
+        // heal v2 indexes whose racing rebuild marked complete with stale wait-wake rows: CLI and daemon repair skip the rebuild when complete, so only sources still holding a daemon-minted daemon-client send that reads human reopen; app and terminal sends (local: ids) never match.
         if !meta_is_true(&connection, "human_search_attribution_v3_current")? {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -372,15 +334,7 @@ impl SearchIndex {
             }
             transaction.commit()?;
         }
-        // Heal indexes whose unlinked codex harness context turns still read
-        // human: the environment snapshot and internal goal continuations are
-        // injected user turns nobody typed. Only sources still holding such a
-        // row reopen (current attribution cannot write an unlinked one);
-        // already-healed indexes keep their coverage with no extra rebuild. A
-        // user turn linked to a send (its `:user:` id has a matching `:send:`
-        // row) takes attribution from the send, so a linked owner quote of a
-        // harness tag stays human and never reopens; relayed mail (origin
-        // set) never matches either.
+        // heal indexes whose unlinked codex harness context turns still read human (environment snapshot and goal continuations nobody typed). only sources still holding such a row reopen. a user turn linked to a send takes attribution from the send, so a linked owner quote of a harness tag stays human; relayed mail (origin set) never matches.
         if !meta_is_true(&connection, "human_search_attribution_v4_current")? {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -428,10 +382,7 @@ impl SearchIndex {
             }
             transaction.commit()?;
         }
-        // Heal indexes holding codex poll and sleep steers read as human: the
-        // tailer delivers them as user turns nobody typed. Only sources still
-        // holding such a row reopen (current attribution cannot write one);
-        // a user turn linked to a send takes attribution from the send.
+        // heal indexes holding codex poll and sleep steers read as human: the tailer delivers them as user turns nobody typed. a user turn linked to a send takes attribution from the send.
         if !meta_is_true(&connection, "human_search_attribution_v5_current")? {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -482,7 +433,6 @@ impl SearchIndex {
             external_inventory: Arc::new(Mutex::new(ExternalInventory::default())),
             quarantine_nonempty: Arc::new(std::sync::atomic::AtomicBool::new(quarantine_nonempty)),
             retention_ms,
-            _layout: None,
         })
     }
 
@@ -491,10 +441,7 @@ impl SearchIndex {
             .map(|retention| crate::session::now_ms().saturating_sub(retention))
     }
 
-    /// Delete conversation events past the retention window, at most once an
-    /// hour, in short batches until `deadline`, then hand freed pages back to
-    /// the filesystem. Ended sessions are never refolded, so without this
-    /// their expired events would stay indexed forever.
+    /// deletes conversation events past the retention window, at most once an hour, in short batches until `deadline`, then returns freed pages to the filesystem. ended sessions are never refolded, so their expired events would otherwise stay indexed.
     fn prune_expired(&self, deadline: Instant) -> Result<()> {
         let Some(retention) = self.retention_ms else {
             return Ok(());
@@ -593,11 +540,7 @@ impl SearchIndex {
         if source_is_current(&connection, &source_id, &fingerprint)? {
             return Ok(());
         }
-        // immediate, not deferred: these transactions always write, and a
-        // deferred read-then-write upgrade fails with database-is-locked
-        // while another index connection reads, even when the busy handler
-        // could have serialized two immediate begins. take the write lock
-        // up front so contention waits at begin instead of failing mid-pass.
+        // immediate, not deferred: these transactions always write, and a deferred read-then-write upgrade fails with database-is-locked while another connection reads. taking the write lock up front makes contention wait at begin.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         transaction.execute(
@@ -876,29 +819,15 @@ impl SearchIndex {
         meta_is_true(&connection, "external_complete").map_err(Into::into)
     }
 
-    /// fill the Team Machine corpus directly from durable session files.
-    ///
-    /// search was added after the persistent Zero store, so those installs
-    /// legitimately have a populated projection and an incomplete search
-    /// index. replaying through SyncWriter would rewrite the whole Zero store
-    /// and compete with live phone sync. this path touches only search.sqlite.
-    ///
-    /// a finished pass marks the index complete even when individual files
-    /// fail: those are quarantined (counted, sampled, and surfaced as one
-    /// coverage line) instead of holding the whole index "still rebuilding"
-    /// forever. two zero-byte crash-debris files once did exactly that on
-    /// every search. quarantined sessions heal through [`Self::index_session_header`]
-    /// and friends, which clear a session's entries once its files index.
+    /// fills the Team Machine corpus directly from durable session files. installs with a populated Zero projection but an incomplete search index must not replay through SyncWriter, which would rewrite the Zero store and compete with phone sync; this touches only search.sqlite.
+    /// a finished pass marks the index complete even when individual files fail: those are quarantined (counted, sampled, surfaced as one coverage line) instead of holding the index "still rebuilding". quarantined sessions heal through [`Self::index_session_header`] and friends once their files index.
     pub(crate) fn rebuild_team_machine(&self, deadline: Option<Instant>) -> Result<RebuildReport> {
         let crate::session::DurableRecords {
             mut records,
             moved,
             unreadable,
         } = crate::session::list_records_durable()?;
-        // moved sessions are searchable on their source from the relocated
-        // tree; they stay out of the cloud projection (see
-        // `DurableRecords::moved`), but the local index is exactly where a
-        // recovery search looks for them.
+        // moved sessions are searchable from the relocated tree; they stay out of the cloud projection (see `DurableRecords::moved`) but the local index is where a recovery search looks.
         records.extend(moved);
         let mut quarantined = Vec::new();
         let mut deferred = 0usize;
@@ -915,13 +844,7 @@ impl SearchIndex {
             });
         }
 
-        // a caller with a time budget (the local CLI search) stops between
-        // sessions and leaves the index incomplete. enriching and reading a
-        // session costs time even when its index rows are current, so a pass
-        // that restarted at the oldest session could exhaust every budget
-        // before reaching newer ones. a persisted cursor makes each budgeted
-        // pass resume after the last session it finished; the daemon's
-        // unbounded pass always covers everything.
+        // a caller with a time budget (the local CLI search) stops between sessions and leaves the index incomplete. restarting at the oldest session each pass could exhaust every budget before reaching newer ones, so a persisted cursor resumes each budgeted pass after the last finished session; the daemon's unbounded pass covers everything.
         let mut out_of_time = false;
         let mut resume_from = 0usize;
         if deadline.is_some() {
@@ -1042,12 +965,7 @@ impl SearchIndex {
                 finished_through = Some(position);
             }
         }
-        // the pass finished over every readable source: the index is complete
-        // with quarantined gaps, not stuck rebuilding — unless transient
-        // writer contention deferred part of the pass. a deferred pass
-        // settles nothing: the previously persisted quarantine list stays so
-        // a busy moment cannot rewrite coverage, and complete stays false so
-        // the next pass or live writer retries the deferred sessions.
+        // the pass finished over every readable source: complete with quarantined gaps, unless transient contention deferred part of it. a deferred pass settles nothing: the persisted quarantine list stays and complete stays false so the next pass retries.
         let complete = self.settle_rebuild(&quarantined, deferred + usize::from(out_of_time))?;
         if out_of_time {
             tracing::warn!("search index: repair pass hit its time budget; index stays incomplete");
@@ -1084,13 +1002,7 @@ impl SearchIndex {
         })
     }
 
-    /// Persist one repair pass's outcome. Returns the pass's `complete`
-    /// value: false when any write was deferred by transient contention, in
-    /// which case nothing is persisted. Quarantine lands before the complete
-    /// flag so a pass that fails to persist either one still reads back as
-    /// rebuilding, never as complete with gaps. A transient persist failure
-    /// also settles nothing (no retry loop, just a later pass); any other
-    /// persist failure is genuine and propagates.
+    /// persists one repair pass's outcome and returns the pass's `complete`: false when any write was deferred by transient contention, in which case nothing is persisted. quarantine lands before the complete flag so a failed persist reads back as rebuilding, never complete with gaps. any other persist failure propagates.
     fn settle_rebuild(&self, quarantined: &[QuarantinedSource], deferred: usize) -> Result<bool> {
         if deferred > 0 {
             return Ok(false);
@@ -1340,9 +1252,7 @@ impl SearchIndex {
         fingerprint: &str,
     ) -> Result<()> {
         let mut connection = self.connection.lock().expect("search index lock poisoned");
-        // immediate: this transaction reads (the owning session) before it
-        // writes, the exact deferred upgrade that deadlocks against a
-        // concurrent reader holding shared.
+        // immediate: this transaction reads the owning session before it writes, the deferred upgrade that deadlocks against a concurrent reader.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let session_id = transaction
             .query_row(
@@ -1978,12 +1888,7 @@ fn event_documents(
         .collect()
 }
 
-// make `source_id`'s documents exactly `documents`. unchanged documents are
-// left in place (the upsert in insert_documents writes nothing for them) and
-// only ids the source no longer produces are deleted. deleting everything and
-// re-inserting it rewrote a session's whole history and its fts entries on
-// every refold: after a reboot every resumed session refolds, which dirtied
-// 2 GB of search.sqlite in 76 s on primary-64.
+// make `source_id`'s documents exactly `documents`: unchanged ones stay (the upsert writes nothing for them) and only ids the source no longer produces are deleted. deleting and reinserting everything rewrote a session's whole history and fts entries on every refold, which dirtied 2 GB of search.sqlite after a reboot.
 fn replace_documents(
     transaction: &Transaction<'_>,
     session_id: &str,
@@ -2121,13 +2026,7 @@ fn stale_attribution_marker(fingerprint: &str) -> &str {
     &fingerprint[..end]
 }
 
-/// whether an event source still holds a row current attribution can never
-/// write: a daemon-minted daemon-client send that reads human (only a
-/// `local:` id proves a person behind that shared actor), or an unlinked
-/// codex harness context turn that reads human (injected user turns nobody
-/// typed). a user turn linked to a send takes attribution from the send, so
-/// a linked owner quote of a harness tag is current output, never stale.
-/// any match is pre-migration output an incremental fold cannot rewrite.
+/// whether an event source still holds a row current attribution can never write: a daemon-minted daemon-client send that reads human (only a `local:` id proves a person), or an unlinked codex harness context turn that reads human. a user turn linked to a send takes attribution from the send. any match is pre-migration output an incremental fold cannot rewrite.
 fn event_source_has_stale_attribution(connection: &Connection, source_id: &str) -> Result<bool> {
     Ok(connection
         .query_row(

@@ -38,6 +38,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({
   bottomInset = 0,
   transparent,
   fitContent,
+  inset,
   renderBlock,
   scroll,
 }: MarkdownPreviewProps) {
@@ -60,7 +61,9 @@ export const MarkdownPreview = memo(function MarkdownPreview({
   const body = (
     <div
       {...previewBody}
-      style={{ backgroundColor, paddingTop: TOP_INSET + topInset, paddingBottom: 24 + bottomInset }}
+      style={inset == null
+        ? { backgroundColor, paddingTop: TOP_INSET + topInset, paddingBottom: 24 + bottomInset }
+        : { backgroundColor, padding: inset }}
     >
       <SharedAttachmentMarkdown source={source} renderText={renderText} />
     </div>

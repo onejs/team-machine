@@ -1,14 +1,6 @@
-//! durable session slugs — the human-friendly, addressable ref for a session
-//! id. A slug is either derived from a session's first prompt
-//! (`testflight-ci-signing-fix`) or set explicitly at spawn via `--slug`, and
-//! is the session's title + handle. It maps `<slug>` → session id in
-//! `~/.team-machine/slugs.json` and is durable: archived sessions stay addressable
-//! by the same slug. `session::resolve_id` consults it, so every command that
-//! takes a session arg (`attach`, `send`, `tail`, …) understands the slug.
-//!
-//! the registry distinguishes current handles from historical aliases. Current
-//! handles win an exact collision; every shadowed historical owner receives a
-//! deterministic suffixed alias and remains addressable.
+//! durable session slugs: the addressable handle for a session id, stored in
+//! `~/.team-machine/slugs.json`. current handles win an exact collision; every shadowed
+//! historical owner gets a deterministic suffixed alias and stays addressable.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -20,8 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
-/// Register a generated slug for `session_id`, returning the collision-free
-/// slug that should be surfaced on the session record. Unlike explicit names,
 /// generated slugs are durable: they keep exited sessions addressable.
 pub fn register_slug(base_slug: &str, session_id: &str) -> Result<String> {
     paths::validate_session_id(session_id)?;
@@ -29,9 +19,8 @@ pub fn register_slug(base_slug: &str, session_id: &str) -> Result<String> {
     register_canonical_slug(&base, session_id, false, false)
 }
 
-/// register a user-chosen current slug and retain any previous slug as a
-/// historical alias. Explicit names are strict: reserved query names and
-/// canonical-id-like values are rejected instead of silently rewritten.
+/// explicit names are strict: reserved query names and canonical-id-like values are
+/// rejected instead of rewritten.
 pub fn register_explicit_slug(slug: &str, session_id: &str) -> Result<String> {
     paths::validate_session_id(session_id)?;
     validate_explicit_slug(slug)?;
@@ -69,7 +58,7 @@ pub(crate) fn launch_slug_is_reserved(slug: &str) -> Result<bool> {
 
 pub(crate) fn refuse_held_launch_slug(slug: &str) -> Result<()> {
     let path = slugs_path()?;
-    if let Some(holder) = read_registry_cached(&path, false)?.current.get(slug)
+    if let Some(holder) = read_registry_shared(&path)?.current.get(slug)
         && !holder_has_ended(holder)
     {
         bail!(
@@ -79,9 +68,8 @@ pub(crate) fn refuse_held_launch_slug(slug: &str) -> Result<()> {
     Ok(())
 }
 
-/// Explicit user-chosen slugs allow a single character (`--slug x` names an
-/// identity); generated slugs keep the 2-character floor so prompt noise
-/// (`a`, `I`) never becomes an address.
+/// explicit slugs allow one character; generated slugs keep a 2-character floor so
+/// prompt noise never becomes an address.
 pub fn validate_explicit_slug(slug: &str) -> Result<()> {
     validate_slug_with_min(slug, 1)
 }
@@ -94,10 +82,8 @@ fn register_canonical_slug(
 ) -> Result<String> {
     let path = slugs_path()?;
     let _lock = NamesLock::acquire(&path.with_extension("lock"))?;
-    // explicit claims run once per launch under the spawn silence watchdog.
-    // each note follows completed work, so a stalled claim's last line names
-    // the operation that did not finish (lock, read, holder checks, or one
-    // step of the durable write).
+    // each note follows completed work, so a stalled claim's last line names the operation
+    // that did not finish (the spawn silence watchdog reads it).
     if explicit {
         crate::note!("names lock_held");
     }
@@ -111,7 +97,6 @@ fn register_canonical_slug(
     loop {
         match registry.current.get(&candidate).map(String::as_str) {
             Some(existing) if existing == session_id => break,
-            // a live holder keeps its name until succession commits.
             Some(existing) if explicit && holder_has_ended(existing) => {
                 let existing = existing.to_string();
                 registry.current.remove(&candidate);
@@ -142,8 +127,6 @@ fn register_canonical_slug(
         add_historical_claim(&mut registry, &slug, session_id);
     }
 
-    // a current handle deliberately shadows historical use of the same word.
-    // preserve every displaced owner under a deterministic suffixed alias.
     if let Some(owners) = registry.historical.get(&candidate).cloned() {
         for owner in owners {
             ensure_suffixed_historical_alias(&mut registry, &candidate, &owner);
@@ -155,31 +138,21 @@ fn register_canonical_slug(
     if explicit {
         crate::note!("names claim_selected");
     }
-    // re-registering a slug a session already holds is the common case (every
-    // list of a record with unpersisted identity); rewriting the whole
-    // registry for it made each `tm list` write gigabytes.
+    // re-registering an already-held slug is the common case; skip rewriting the whole registry.
     if registry != *shared {
         write_registry_traced(&path, &registry, explicit)?;
     }
     Ok(candidate)
 }
 
-/// A holder whose record loads and whose control socket is gone. An unknown
-/// record is treated as live, so a name is never taken on a guess.
+/// an unknown record counts as live, so a name is never taken on a guess.
 fn holder_has_ended(session_id: &str) -> bool {
     crate::session::load_record(session_id)
         .is_ok_and(|record| !crate::session::is_record_live(&record))
 }
 
-/// Move `slug` from `predecessor` to its committed `successor`, so the agent
-/// keeps the exact name it had before the handoff instead of picking up a
-/// collision suffix while both runs were briefly live.
-///
-/// Only the proven pair moves: the registry must currently name the
-/// predecessor (or already the successor, on replay). Any other holder keeps
-/// the name, and the successor keeps the suffixed alias it claimed at launch.
-/// Returns the exact slug when it moved, `None` when the predecessor held no
-/// such slug to begin with.
+/// move `slug` from `predecessor` to its committed `successor`. only the proven pair moves
+/// (the registry must name the predecessor, or already the successor on replay).
 pub fn transfer_slug_to_successor(
     slug: &str,
     predecessor: &str,
@@ -199,8 +172,6 @@ pub fn transfer_slug_to_successor(
     registry.current.remove(slug);
     add_historical_claim(&mut registry, slug, predecessor);
     ensure_suffixed_historical_alias(&mut registry, slug, predecessor);
-    // the successor holds at most one current handle; retire the alias it
-    // claimed while its predecessor was still live.
     let prior = registry
         .current
         .iter()
@@ -225,9 +196,7 @@ pub fn transfer_slug_to_successor(
     Ok(Some(slug.to_string()))
 }
 
-/// Unregister any current or historical slug claims held by `session_id`.
-/// Used when a session fails to start, so its slug is immediately freed
-/// for reuse rather than burned by a failed startup.
+/// frees slugs of a session that failed to start.
 pub fn unregister_session_slugs(session_id: &str) -> Result<()> {
     paths::validate_session_id(session_id)?;
     let path = slugs_path()?;
@@ -242,28 +211,17 @@ pub fn unregister_session_slugs(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The alias `session_id` already holds for `base_slug`, claiming nothing.
-///
-/// The read-only counterpart of [`register_slug`]. `register_slug` answers
-/// `base_slug` when it is free and a deterministic `<base>-<suffix>` when
-/// another session already holds it, *and writes that answer down*. This
-/// returns whichever of the two the registry already records, `None` when the
-/// pair was never registered, and never creates or moves an entry.
-///
-/// That is what lets a rebuild of a derived read model project the same slug a
-/// live read would while leaving the durable registry byte-identical. A
-/// registry file that does not exist yet resolves to `None` without being
-/// created, because acquiring the lock would itself write.
+/// the alias `session_id` already holds for `base_slug`, claiming nothing. unlike
+/// [`register_slug`] it never creates or moves an entry, so rebuilding a derived read
+/// model leaves the registry byte-identical; a missing registry file resolves to `None`
+/// without creating it, because taking the lock would write.
 pub fn claimed_alias_for(session_id: &str, base_slug: &str) -> Option<String> {
     let base = safe_generated_slug(base_slug).ok()?;
     let path = paths::state_dir().ok()?.join("slugs.json");
     if !path.exists() {
         return None;
     }
-    let registry = read_registry_cached(&path, false).ok()?;
-    // a session holds at most one current handle — `register_canonical_slug`
-    // retires the rest into historical aliases — so the only question is
-    // whether the one it holds belongs to this base.
+    let registry = read_registry_shared(&path).ok()?;
     let current = registry
         .current
         .iter()
@@ -278,14 +236,8 @@ pub struct SlugResolution {
     pub historical: bool,
 }
 
-/// Current slugs starting with `prefix`, as `(slug, session_id)` pairs ordered
-/// by slug.
-///
-/// This registry IS the slug index, so a prefix lookup reads it directly. The
-/// caller used to answer the same question by reading and parsing every durable
-/// session record instead, which on a coordinator meant 44k files and made
-/// `attach <slug>` cost seconds while `attach <id>` cost milliseconds — and the
-/// gap widened with every session the machine had ever run.
+/// current slugs starting with `prefix`, ordered by slug. reads the registry directly
+/// instead of parsing every durable session record.
 pub fn resolve_slug_prefix(prefix: &str) -> Result<Vec<(String, String)>> {
     let path = slugs_path()?;
     let _lock = NamesLock::acquire(&path.with_extension("lock"))?;
@@ -298,9 +250,8 @@ pub fn resolve_slug_prefix(prefix: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// resolve a slug with current-handle precedence. A historical collision with
-/// no current owner is reported as ambiguous and names the stable suffixed
-/// aliases rather than silently choosing whichever record happened to load.
+/// resolve with current-handle precedence; a historical collision with no current owner is
+/// ambiguous and names the suffixed aliases.
 pub fn resolve_slug(slug: &str) -> Result<Option<SlugResolution>> {
     if validate_generated_slug(slug).is_err() {
         return Ok(None);
@@ -467,28 +418,10 @@ fn ensure_suffixed_historical_alias(registry: &mut SlugRegistry, base: &str, ses
     }
 }
 
-/// The parsed registry for read-only lookups, reused while the file is
-/// unchanged.
-///
-/// Every session reference that is not a canonical id resolves through here,
-/// and the registry holds every slug the machine ever issued (over a megabyte
-/// on a busy coordinator), so reparsing it per call made a client polling a
-/// slug cost a full JSON parse per request. The key includes the inode:
-/// [`write_registry`] always renames a fresh file into place, so any write is a
-/// miss even inside one mtime tick. Writers still read fresh under the lock.
+/// parsed registry for read-only lookups, reused while the file is unchanged. the cache
+/// key includes the inode: [`write_registry`] always renames a fresh file into place, so
+/// any write is a miss even inside one mtime tick.
 fn read_registry_shared(path: &std::path::Path) -> Result<std::sync::Arc<SlugRegistry>> {
-    read_registry_cached(path, true)
-}
-
-/// The shared cache behind [`read_registry_shared`]. `persist_migration` is
-/// false for read-only callers (a list rebuild derives an alias per exited
-/// session and must never write); they hold no lock, so they key the entry on
-/// the pre-read fingerprint: a write racing the read changes the file's inode
-/// and can only cost a miss, never pin stale rows under the new fingerprint.
-fn read_registry_cached(
-    path: &std::path::Path,
-    persist_migration: bool,
-) -> Result<std::sync::Arc<SlugRegistry>> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -509,18 +442,8 @@ fn read_registry_cached(
     {
         return Ok(Arc::clone(registry));
     }
-    let registry = Arc::new(read_registry_with_migration(path, persist_migration)?);
-    // a migration rewrites the file, so re-stat rather than keying on the
-    // pre-read fingerprint. Those callers hold `NamesLock`, which every writer
-    // also takes, so nothing else can replace the file between the read and
-    // here.
-    let fingerprint = if persist_migration {
-        fs::metadata(path)
-            .ok()
-            .map(|meta| (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
-    } else {
-        fingerprint
-    };
+    // keyed on the pre-read fingerprint: a racing write changes the inode and costs only a miss.
+    let registry = Arc::new(read_registry(path)?);
     if let Some(fingerprint) = fingerprint {
         *cache.lock().expect("slug registry cache poisoned") =
             Some((path.to_path_buf(), fingerprint, Arc::clone(&registry)));
@@ -529,44 +452,10 @@ fn read_registry_cached(
 }
 
 fn read_registry(path: &std::path::Path) -> Result<SlugRegistry> {
-    read_registry_with_migration(path, true)
-}
-
-fn read_registry_with_migration(
-    path: &std::path::Path,
-    persist_migration: bool,
-) -> Result<SlugRegistry> {
     match fs::read(path) {
         Ok(bytes) if bytes.trim_ascii().is_empty() => Ok(SlugRegistry::default()),
-        Ok(bytes) => {
-            if let Ok(registry) = serde_json::from_slice::<SlugRegistry>(&bytes) {
-                return Ok(registry);
-            }
-            // v1 was a flat slug -> session map. a promoted summary slug was
-            // persisted on the record, so use that direct lookup to distinguish
-            // its prior alias without scanning the session archive. Records
-            // without a persisted slug keep their sole v1 claim as current.
-            let legacy = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
-                .with_context(|| format!("parse names registry {}", path.display()))?;
-            let mut registry = SlugRegistry::default();
-            for (slug, session_id) in legacy {
-                match crate::session::load_record(&session_id)
-                    .ok()
-                    .and_then(|record| record.slug)
-                {
-                    Some(current) if current != slug => {
-                        add_historical_claim(&mut registry, &slug, &session_id);
-                    }
-                    _ => {
-                        registry.current.insert(slug, session_id);
-                    }
-                }
-            }
-            if persist_migration {
-                write_registry(path, &registry)?;
-            }
-            Ok(registry)
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse names registry {}", path.display())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SlugRegistry::default()),
         Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
     }
@@ -576,7 +465,6 @@ fn write_registry(path: &std::path::Path, registry: &SlugRegistry) -> Result<()>
     write_registry_traced(path, registry, false)
 }
 
-/// `trace` reports each completed durable step (see `register_canonical_slug`).
 fn write_registry_traced(
     path: &std::path::Path,
     registry: &SlugRegistry,
@@ -691,21 +579,19 @@ mod tests {
                     .expect("record");
                     record.agent = agent.map(str::to_string);
                     crate::session::write_record(&record).expect("write record");
-                    // load_record answers this canonical path; binding it before
-                    // any load keeps a cached probe miss from outliving the bind.
                     crate::paths::socket_path(id).unwrap()
                 };
                 let old = record("ab-old-11111", Some("global:rsi"));
                 record("ab-new-22222", Some("global:rsi"));
                 let other = record("ab-other-33333", None);
-                // answer every liveness probe the way a session wrapper does.
                 for socket in [&old, &other] {
                     let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind");
                     std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader, Write};
                         for mut stream in listener.incoming().flatten() {
-                            let mut probe = [0u8; 256];
-                            let _ = std::io::Read::read(&mut stream, &mut probe);
-                            let _ = std::io::Write::write_all(&mut stream, b"ok\n");
+                            let mut probe = String::new();
+                            let _ = BufReader::new(&stream).read_line(&mut probe);
+                            let _ = stream.write_all(b"ok\n");
                         }
                     });
                 }
@@ -717,7 +603,6 @@ mod tests {
                     "rsi"
                 );
 
-                // an unrelated session asking for the name stays suffixed.
                 assert_eq!(
                     register_explicit_slug("rsi", "ab-other-33333").unwrap(),
                     "rsi-33333"

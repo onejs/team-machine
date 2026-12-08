@@ -1,9 +1,5 @@
-//! `tm machine artifacts <show|destinations|status|sync|narrow|backfill>`
-//! — the inspection and manual-sync surface over [`crate::artifacts`].
-//!
-//! The read-only commands (`show`, `destinations`, `status`) touch manifests
-//! and config only. `sync` and `backfill` shell out to rclone. `narrow` writes only the session's
-//! sync narrowing.
+//! `tm machine artifacts <show|destinations|status|sync|narrow|backfill>`: inspection and manual sync over [`crate::artifacts`].
+//! `show`, `destinations` and `status` read manifests and config only; `sync` and `backfill` shell out to rclone; `narrow` writes only the session's sync narrowing.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
@@ -47,19 +43,13 @@ pub fn run(request: ArtifactsRequest) -> Result<i32> {
             dry_run,
             scope,
             history,
-            legacy_source,
-            delete_legacy,
-        } => match (history, legacy_source) {
-            (true, Some(source)) => super::artifacts_history::migrate_legacy(
-                &source,
-                scope,
-                concurrency,
-                dry_run,
-                delete_legacy,
-            ),
-            (true, None) => super::artifacts_history::local(scope, dry_run),
-            (false, _) => backfill(destination, kinds, concurrency, force, dry_run, scope),
-        },
+        } => {
+            if history {
+                super::artifacts_history::local(scope, dry_run)
+            } else {
+                backfill(destination, kinds, concurrency, force, dry_run, scope)
+            }
+        }
         ArtifactsRequest::IndexHistory {
             concurrency,
             rebuild,
@@ -225,8 +215,7 @@ struct StatusReport {
     artifacts: Vec<ArtifactStatusRow>,
 }
 
-/// Join each registered artifact to its last sync attempt (by relative path)
-/// and local existence. Pure so the join is unit-testable without rclone.
+/// Join each registered artifact to its last sync attempt (by relative path) and local existence.
 pub fn status_rows(manifest: &ArtifactManifest) -> Vec<ArtifactStatusRow> {
     manifest
         .files
@@ -296,8 +285,7 @@ fn status(session: String, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Render an age as a coarse "Ns/Nm/Nh/Nd ago" — there is no date crate in the
-/// tree and an approximate age is enough for status output.
+/// A coarse "Ns/Nm/Nh/Nd ago"; the tree has no date crate.
 fn humanize_age_ms(now_ms: u64, then_ms: u64) -> String {
     let secs = now_ms.saturating_sub(then_ms) / 1000;
     if secs < 60 {
@@ -330,9 +318,7 @@ struct DestinationsReport {
     destinations: Vec<DestinationView>,
 }
 
-/// Build the per-destination view from a layered sync config. Pure so the
-/// projection (including the `default` marker) is unit-testable without a
-/// filesystem.
+/// Build the per-destination view from a layered sync config, marking the `default`.
 pub fn destination_views(sync: &ArtifactSyncConfig) -> Vec<DestinationView> {
     sync.destinations
         .iter()
@@ -398,9 +384,7 @@ fn sync(
 ) -> Result<i32> {
     let session_id = crate::session::resolve_id(&session)?;
     let (record, mut manifest) = crate::artifacts::manifest_for_session(&session_id)?;
-    // Resolve destinations from the *current* layered config (for the session's
-    // cwd), not the manifest's frozen effective_config, so a recovery sync can
-    // target destinations added after the session ran.
+    // the current layered config, not the manifest's frozen one, so a recovery sync reaches destinations added after the session ran
     let sync_config = Config::load_for_cwd(crate::session::config_resolution_cwd(&record))?
         .artifacts
         .sync;
@@ -490,7 +474,6 @@ fn sync(
         }
     }
 
-    // Persist the sync bookkeeping so `artifacts status` can report it.
     let manifest_path = crate::paths::artifact_manifest_path(&record.scope, &record.id)?;
     if let Err(error) = manifest.write(&manifest_path) {
         writeln!(

@@ -1,23 +1,6 @@
-//! The loaded positive control for the guarded deploy's readiness gate.
-//!
-//! A daemon's durable rehydration runs before it binds a listener, and it
-//! scales with how much history the machine holds. a machine with a large history needed ~75s while
-//! rebuilding thousands of sessions and timelines; the deploy script's fixed
-//! 45s post-promotion wait called that healthy daemon dead and rolled it back.
-//! a small machine passed the same gate only because its bootstrap was much lighter, so
-//! the defect was invisible on the machine anyone would have tested on.
-//!
-//! This test therefore refuses to run against a light bootstrap. It seeds a
-//! disposable state directory with enough durable history that readiness lands
-//! well past the old fixed deadline, then asserts two things about the real
-//! daemon: that the boot really is slower than the gate that used to fail it,
-//! and that it publishes progress the whole way through so a wait keyed on
-//! observed work stays patient. A run whose boot came in under the old deadline
-//! fails the test rather than passing it — an environment that cannot contain
-//! the failure is not evidence about the fix.
-//!
-//! Ignored by default: it writes a few hundred MB and takes minutes.
-//!
+//! positive control for the guarded deploy's readiness gate: durable rehydration runs before the listener binds and scales with history, so a fixed post-promotion wait fails a healthy loaded daemon.
+//! refuses to run against a light bootstrap: it seeds enough history that readiness lands past the old fixed deadline, then asserts boot is slower than that gate and publishes progress throughout.
+//! ignored by default (writes a few hundred MB, takes minutes):
 //! ```sh
 //! cargo test --test daemon_readiness_integration -- --ignored --nocapture
 //! ```
@@ -29,12 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// The fixed post-promotion deadline this fix replaced. The seeded boot must
-/// beat it, or the run proves nothing.
+/// the seeded boot must beat the old fixed deadline, or the run proves nothing.
 const OLD_FIXED_GATE: Duration = Duration::from_secs(45);
-/// The silence budget `scripts/deploy-daemon.sh` passes to
-/// `tm daemon wait --idle-timeout`. No gap between published steps may
-/// approach it, or a healthy boot would still be failed.
+/// the `tm daemon wait --idle-timeout` budget `scripts/deploy-daemon.sh` passes; no gap between published steps may approach it.
 const IDLE_BUDGET: Duration = Duration::from_secs(45);
 
 const SESSIONS: usize = 2000;
@@ -45,8 +25,6 @@ fn tm_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tm"))
 }
 
-/// Write a durable session archive: the exact shape `list_records_durable` +
-/// `mirror_session_timeline` walk on a cold boot.
 fn seed_loaded_home(home: &Path) {
     let sessions = home.join("scopes").join(SCOPE).join("sessions");
     let logs = home.join("scopes").join(SCOPE).join("logs");

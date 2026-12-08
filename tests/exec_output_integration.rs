@@ -141,10 +141,7 @@ fn local_machine_id(home: &Path) -> String {
 
 #[test]
 fn exec_output_is_byte_exact_over_30mb_with_binary_and_secrets() {
-    // t-mv8o8s6w-21ut0: `tm exec` lost bytes on a 34MB cat (text-lens
-    // carriage-return/escape loss, secret redaction, and pty ONLCR
-    // duplication under load). a deterministic 32MB payload covering every
-    // mechanism must round-trip with an identical sha256.
+    // a deterministic 32MB payload covering text-lens CR/escape loss, secret redaction and pty ONLCR duplication must round-trip with an identical sha256.
     let home = command_home();
     support::install_fixture_executables(env!("CARGO_BIN_EXE_tm").as_ref(), home.path());
     support::install_local_operator_authority(home.path(), "worker");
@@ -219,9 +216,7 @@ fn exec_output_is_byte_exact_over_30mb_with_binary_and_secrets() {
 
 #[test]
 fn local_short_command_preserves_success_and_failure_receipts() {
-    // the defect's falsifier: a marker on stdout proves nothing, so the wait
-    // must return the process's own 0 and its deliberate 1, and the archived
-    // receipt must carry the same code.
+    // a stdout marker proves nothing: the wait must return the process's own 0 and its deliberate 1, and the receipt must carry the same code.
     let home = command_home();
     support::install_fixture_executables(env!("CARGO_BIN_EXE_tm").as_ref(), home.path());
     support::install_local_operator_authority(home.path(), "worker");
@@ -458,8 +453,6 @@ impl Owner {
                 } else if path == "/api/sessions/p901030/stop"
                     || path == "/api/sessions/p901030/stop?preserve_children=true"
                 {
-                    // the close form drops an exited one-shot from live
-                    // listings; the owner answers it like a stop.
                     if matches!(mode, Mode::StopFailure) {
                         (502, json!({"error": "fixture: stop unavailable"}))
                     } else {
@@ -566,9 +559,7 @@ impl Owner {
                         while !text.is_char_boundary(end) {
                             end -= 1;
                         }
-                        // a live owner that rides out a daemon restart: the first
-                        // pages stay live (the watched condition is still
-                        // false), and only later reads record the verdict.
+                        // a live owner riding out a daemon restart: first pages stay live, only later reads record the verdict.
                         let published_code_pending = if matches!(mode, Mode::ExitCodePublished) {
                             exit_code_published_reads += 1;
                             exit_code_published_reads == 1
@@ -628,8 +619,6 @@ impl Owner {
                     }
                 });
                 if let Err(error) = delivered {
-                    // the client's command deadline may close an in-flight read;
-                    // the owner still accepts its subsequent stop request.
                     assert!(
                         client_disconnected(&error),
                         "owner response failed: {error}"
@@ -640,8 +629,6 @@ impl Owner {
                     && !interrupted
                     && path.contains("/transcript?since=0&")
                 {
-                    // a deploy restarts the owner daemon: its port refuses
-                    // connections for a moment, then serves the same session.
                     interrupted = true;
                     drop(socket);
                     listener = {
@@ -741,11 +728,7 @@ impl Drop for Owner {
     }
 }
 
-/// a drained remote exit closes its one-shot owner session exactly once with
-/// `POST .../stop?preserve_children=true`: the record drops from live
-/// listings while anything the command spawned keeps running. a plain
-/// `POST .../stop` would cascade into those descendants, so a successful
-/// wait must never send one.
+/// a drained remote exit closes its one-shot owner exactly once with `POST .../stop?preserve_children=true`; a plain stop would cascade into spawned descendants, so a successful wait must never send one.
 fn assert_remote_close_once(requests: &[String]) {
     assert_eq!(
         requests
@@ -847,10 +830,7 @@ fn remote_command_interrupted_body_reads_the_same_cursor_without_reexecuting() {
 
 #[test]
 fn remote_live_owner_restart_never_reports_success_before_its_verdict() {
-    // the owner stays live
-    // with the watched condition false while the daemon restarts, then
-    // records exit 7. returning 0 while live was the defect; the only
-    // success allowed is the owner's own verdict, drained to the final byte.
+    // the owner stays live with the condition false while the daemon restarts, then records exit 7; the only allowed success is the owner's own verdict, drained to the final byte.
     let home = command_home();
     let owner = Owner::start(Mode::LiveRestarting, "12345678901234567final".into());
     let result = owner.run_with_timeout(home.path(), "20s");
@@ -954,8 +934,7 @@ fn remote_command_sustained_body_failure_is_bounded_and_reports_the_unread_exit(
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("exited with code 7"), "{stderr}");
     assert!(stderr.contains("output was not read"), "{stderr}");
-    // bounded means never parked in one 35s transcript attempt; a loaded host
-    // can spend seconds starting the 1s-deadline process itself.
+    // bounded means never parked in one 35s transcript attempt.
     assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(result.stdout, b"12345678901234567");
     let requests = owner.requests.lock().unwrap();
@@ -1046,7 +1025,6 @@ fn a_signalled_remote_wait_stops_the_command_it_started() {
         );
         thread::sleep(Duration::from_millis(20));
     }
-    // tm wait --cancel ends a watcher with SIGTERM.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let status = child.wait().unwrap();
     let mut stderr = String::new();
@@ -1097,10 +1075,7 @@ fn remote_incomplete_or_wrong_owner_output_cannot_claim_success() {
 
 #[test]
 fn command_deadline_ends_the_commands_whole_process_group() {
-    // the leak: a deploy script's canary drops TM_SESSION, so the env sweep
-    // never owns it, and it outlived the exec deadline with ppid 1. this
-    // grandchild does the same and also ignores the pty hangup, so only an
-    // end of the command's process group can reach it.
+    // a deploy canary drops TM_SESSION so the env sweep never owns it; this grandchild also ignores pty hangup, so only ending the command's process group reaches it.
     let home = command_home();
     support::install_fixture_executables(env!("CARGO_BIN_EXE_tm").as_ref(), home.path());
     support::install_local_operator_authority(home.path(), "worker");
@@ -1135,8 +1110,6 @@ fn command_deadline_ends_the_commands_whole_process_group() {
         .unwrap()
         .parse::<i32>()
         .unwrap();
-    // the stop returns once the session is down; the grandchild must already
-    // be gone, never left for a later sweep.
     let probe = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])
         .output()

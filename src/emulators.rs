@@ -6,16 +6,12 @@ use std::process::Command;
 use crate::config_engine::MachinePolicy;
 use crate::session_resources::SimClaim;
 
-/// the console ports adb scans for emulators: emulator-5554..emulator-5682,
-/// each with its adb port one above.
+/// adb scans console ports 5554..5682; the adb port is one above each.
 const FIRST_CONSOLE_PORT: u16 = 5554;
 const LAST_CONSOLE_PORT: u16 = 5682;
 
-/// (local port, remote endpoint) -> bytes in plus out, for one process's
-/// connections on an emulator's console and adb ports.
 pub type Traffic = BTreeMap<(u16, String), u64>;
 
-/// one `nettop` sample of a process's tcp sockets.
 #[derive(Debug, Default, PartialEq)]
 pub struct Sockets {
     pub listening: BTreeSet<u16>,
@@ -58,8 +54,6 @@ pub fn parse_nettop(text: &str) -> Sockets {
     sockets
 }
 
-/// the serial a process serves: the lowest console port in adb's range that
-/// it listens on together with the adb port above it.
 pub fn serial_of(sockets: &Sockets) -> Option<String> {
     (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT)
         .step_by(2)
@@ -75,7 +69,6 @@ fn console_port(serial: &str) -> Option<u16> {
         .ok()
 }
 
-/// the connections on this serial's console and adb ports.
 pub fn serial_traffic(sockets: &Sockets, serial: &str) -> Traffic {
     let Some(console) = console_port(serial) else {
         return Traffic::new();
@@ -88,7 +81,6 @@ pub fn serial_traffic(sockets: &Sockets, serial: &str) -> Traffic {
         .collect()
 }
 
-/// one running emulator process as sampled this tick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub serial: String,
@@ -198,7 +190,6 @@ pub fn claim_owner(serial: &str, claims: &[SimClaim]) -> Option<(String, u64)> {
     Some((owner.to_string(), claimed_at))
 }
 
-/// sample one emulator process's sockets; `None` when nettop fails.
 pub fn sample_sockets(pid: u32) -> Option<Sockets> {
     let output = Command::new("/usr/bin/nettop")
         .args(["-L", "1", "-m", "tcp", "-n", "-J", "bytes_in,bytes_out"])
@@ -228,8 +219,6 @@ pub fn occupancy(claimed_running: u32, policy: &MachinePolicy) -> u32 {
         .min(policy.heavy_windows.saturating_sub(1))
 }
 
-/// [`occupancy`] measured here: android claim rows whose holder is not proven
-/// ended and whose console port has a listener.
 pub fn heavy_occupants(policy: &MachinePolicy) -> u32 {
     if occupancy(u32::MAX, policy) == 0 {
         return 0;
@@ -281,7 +270,6 @@ tcp4 127.0.0.1:8554<->127.0.0.1:61010,300,0,
         {
             let sockets = parse_nettop(NETTOP);
             assert_eq!(serial_of(&sockets).as_deref(), Some("emulator-5554"));
-            // the grpc port's bytes are not adb or console traffic.
             assert_eq!(
                 serial_traffic(&sockets, "emulator-5554"),
                 [((5555, "127.0.0.1:61000".to_string()), 9000)].into()

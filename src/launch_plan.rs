@@ -34,12 +34,10 @@ pub(crate) struct LaunchPlan {
     pub config_revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<LaunchAccountMetadata>,
-    /// the selected recipe's `sidecars:` policy (`Some(false)` sets `sidecars_off`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidecars: Option<bool>,
-    /// the selected agent's `throttle:` policy, in ms: coalesce inbound agent
-    /// messages into one delivery per window. Only an agent sets it; a bare
-    /// runner has no inbox shape of its own.
+    /// the selected agent's `throttle:` policy, in ms: coalesce inbound agent messages into one delivery
+    /// per window. only an agent sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,11 +58,9 @@ impl LaunchPlan {
     }
 }
 
-/// How a launch resolution may use its environment. A `Preview` (a dry-run or a
-/// federated preview) is read-only: a configured `!command` indirection runs a
-/// command and can write, so it is refused rather than executed. `Launch` runs
-/// the same resolution with those commands allowed. One resolver, one mode
-/// switch — never a second plan path.
+/// how a launch resolution may use its environment. a `Preview` (dry-run or federated preview) is
+/// read-only: a configured `!command` indirection can write, so it is refused rather than executed.
+/// `Launch` runs the same resolution with those commands allowed. one resolver, one mode switch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum LaunchResolutionMode {
     #[default]
@@ -77,33 +73,25 @@ pub(crate) struct LaunchOverrides<'a> {
     pub explicit_machine: bool,
     pub compact_at: Option<u64>,
     pub options: Option<&'a BTreeMap<String, OptionValue>>,
-    /// General effort level (`light`, `standard`, `hard`, `max`), mapped per model.
     pub effort_level: Option<&'a str>,
-    /// legacy captured effort has no caller provenance and only follows its runner.
     pub inherited_effort: Option<(&'a str, &'a OptionValue)>,
     pub inline_mode: Option<RunnerMode>,
     pub inline_capture_provider_raw: Option<bool>,
     pub model_policy: Option<LaunchModelPolicy<'a>>,
     pub resolution_mode: LaunchResolutionMode,
     pub selection: Option<&'a crate::model_selection::SelectionHints>,
-    /// the authenticated person verdict stays set on the strict account pass.
     pub person: bool,
-    /// a person launch (mobile/desktop app, human CLI) bypasses account
-    /// sign-in, pauses and predictive quota refusals. agents stay refused. this reuses
-    /// the account routing `allow_paused` gate, which also covers the
-    /// every-account-out-until-reset bail. no new flag.
+    /// a person launch (mobile/desktop app, human CLI) bypasses account sign-in, pauses and predictive
+    /// quota refusals; agents stay refused. reuses the account routing `allow_paused` gate, which also
+    /// covers the every-account-out-until-reset bail.
     pub allow_paused: bool,
-    /// the catalog shows what a launch most likely runs. a random draw there
-    /// rewrote the synced catalog on every rebuild.
+    /// the catalog shows what a launch most likely runs: a random draw there rewrote the synced catalog on
+    /// every rebuild.
     pub likeliest: bool,
-    /// execution targets only attach to a harness with a shell hook, so
-    /// runner draws skip other harnesses. named launches validate at preparation.
     pub execution_target: bool,
     pub required_harness: Option<Harness>,
     pub runner_admission: Option<&'a crate::launch_policy::RunnerAdmission>,
     pub runner_group: bool,
-    /// skip harness prepareHome scripts when scanning routing candidates or when
-    /// the caller runs prepareHome once on the winning launch plan.
     pub skip_prepare_home: bool,
 }
 
@@ -111,17 +99,13 @@ pub(crate) struct LaunchOverrides<'a> {
 pub(crate) struct LaunchModelPolicy<'a> {
     pub rules: &'a [crate::policy::BlockedModelRule],
     pub tier_rules: &'a [crate::policy::TierRule],
-    /// configured size ladder and the caller agent session's rung, for tier
-    /// rules that cap documented authority relative to the caller.
     pub tier_sizes: &'a [crate::policy::ModelSize],
     pub tier_caller_size: Option<usize>,
     pub human: bool,
-    /// tier-only operator choice; does not widen blocked-model authority.
     pub tier_operator: bool,
     pub tier_authority: Option<&'a str>,
-    /// true when launching through `tm run --agent` whose definition
-    /// explicitly names the runner (not via `group:`) with no caller
-    /// model/effort overrides. Tier rules with `allow_named_agent` bypass.
+    /// true when launching through `tm run --agent` whose definition explicitly names the runner (not via
+    /// `group:`) with no caller model/effort overrides. tier rules with `allow_named_agent` bypass.
     pub via_named_agent: bool,
 }
 
@@ -163,7 +147,6 @@ pub(crate) fn compile_from_config_with_context(
         {
             bail!("an inline command does not expose structured runner options");
         }
-        // direct conversation harnesses obey the same exclusion in either inline mode.
         if Harness::detect(&client_command).has_conversation_turns()
             && let Some(reason) = snapshot.machine_refuses_runners()
         {
@@ -277,7 +260,6 @@ pub(crate) fn compile_from_config_with_context(
         )?;
     }
     let harness = configured.value.resolve_harness(&options)?;
-    // a named recipe authorizes its own options, not caller argv overrides.
     if let Some(policy) = overrides
         .model_policy
         .as_mut()
@@ -301,9 +283,8 @@ pub(crate) fn compile_from_config_with_context(
     {
         bail!("the selected harness does not support read-only agent isolation");
     }
-    // grok's root positional seeds its own TUI and `agent stdio` drops it, so a
-    // brief in the raw argv would boot an empty session (t-mvhi4m05-1b5j0).
-    // the brief is the typed prompt; raw flags take the `--flag=value` form.
+    // grok's root positional seeds its own TUI and `agent stdio` drops it, so a brief in the raw argv
+    // would boot an empty session. the brief is the typed prompt; raw flags take the `--flag=value` form.
     if harness.adapter == "grok"
         && let Some(arg) = client_command.iter().find(|arg| !arg.starts_with('-'))
     {
@@ -396,8 +377,6 @@ pub(crate) fn compile_from_config_with_context(
     if !compatibility.is_empty() {
         bail!("runner `{runner_id}`: {}", compatibility.join("; "));
     }
-    // a contributor model's provider may train on what it sees, so it runs only
-    // in a cleared repo. groups, `--runner` and agents all pass through here.
     if selected_model_choice(&configured.value.options, &options)
         .is_some_and(|choice| choice.contributor)
     {
@@ -459,14 +438,6 @@ pub(crate) fn compile_from_config_with_context(
         .compact_at
         .or_else(|| configured.value.compaction.as_ref().map(|c| c.compact_at));
     let compact_at = if supported {
-        let global = if [overrides.compact_at, agent_compact_at, runner_compact_at]
-            .iter()
-            .all(Option::is_none)
-        {
-            crate::global_context::global_compact_at()?
-        } else {
-            None
-        };
         let model_cap = configured
             .value
             .options
@@ -474,10 +445,19 @@ pub(crate) fn compile_from_config_with_context(
             .zip(options.get("model"))
             .and_then(|(schema, model)| schema.values.iter().find(|choice| &choice.value == model))
             .and_then(|choice| choice.compact_at);
+        // a model's own limit replaces the shared default; it only caps an agent or runner limit.
+        let global = if [overrides.compact_at, agent_compact_at, runner_compact_at]
+            .iter()
+            .all(Option::is_none)
+        {
+            model_cap.map_or_else(crate::global_context::global_compact_at, |cap| {
+                Ok(Some(cap))
+            })?
+        } else {
+            None
+        };
         let configured_limit =
             resolve_compact_at(None, agent_compact_at, runner_compact_at, global)?;
-        // the model's cap bounds every configured threshold; an explicit
-        // flag is the caller's own call and wins.
         let configured_limit = match (configured_limit, model_cap) {
             (Some(limit), Some(cap)) => Some(limit.min(cap)),
             (limit, cap) => limit.or(cap),
@@ -539,14 +519,10 @@ pub(crate) fn compile_from_config_with_context(
     }
 
     let mut resolved_account_request = account_request.clone();
-    // the model the launch runs keys a per-model provider's refusals; a bare
-    // launch runs the default model and carries none.
     resolved_account_request.model = model_from_command(&command);
     resolved_account_request.agent = agent
         .map(|record| record.id.clone())
         .or(resolved_account_request.agent);
-    // a resume that already pinned its home is that account. the agent's pool
-    // would name a different one while the rollout stays in the pinned home.
     if resolved_account_request.pinned_home.is_none()
         && let Some(definition) = agent_runner_defaults
     {
@@ -714,13 +690,6 @@ pub(crate) fn compile_from_config_with_context(
     })
 }
 
-/// resolve a home-relative executable in a runner definition on the machine
-/// that launches it. arguments deliberately stay literal because they belong
-/// to the configured CLI, not the local filesystem.
-/// The configured runner a runner spec names, plus the options the spec
-/// itself carries. A record keeps the spec it launched with (`agy-high`,
-/// `opus-high`), so every later reader of that spec (launch, move) resolves it
-/// here rather than by exact id.
 fn insert_validated_option(
     schemas: &BTreeMap<String, crate::config_engine::RunnerOptionSchema>,
     runner_id: &str,
@@ -817,9 +786,8 @@ fn resolve_configured_program_path(command: &mut [String]) {
     }
 }
 
-/// Make runner-owned compaction explicit in the selected native harness.
-/// Claude maps its threshold through environment variables. Codex accepts a
-/// direct token limit, so the configured threshold stays exact.
+/// make runner-owned compaction explicit in the selected native harness. Claude maps its threshold
+/// through environment variables; Codex accepts a direct token limit, so the threshold stays exact.
 pub(crate) fn resolve_compact_at(
     flag: Option<u64>,
     agent: Option<u64>,
@@ -881,10 +849,9 @@ fn apply_compact_at(
     Ok(support)
 }
 
-/// Claude Code takes one number here: the auto-compact window in tokens. It
-/// holds back a fixed buffer at the top of that window, so compaction fires
-/// shortly before `compact_at` fills. Pinning the window keeps the runner
-/// independent from the per-machine `autoCompactWindow` setting.
+/// Claude Code takes one number here: the auto-compact window in tokens. it holds back a fixed buffer
+/// at the top of that window, so compaction fires shortly before `compact_at` fills. pinning the window
+/// keeps the runner independent from the per-machine `autoCompactWindow` setting.
 fn apply_claude_compaction_env(
     env: &mut BTreeMap<String, String>,
     compaction: &crate::config_engine::RunnerCompactionSetting,
@@ -908,8 +875,8 @@ pub(crate) fn resolve_launch_env(
 ) -> Result<BTreeMap<String, String>> {
     env.iter()
         .map(|(key, value)| {
-            // a read-only preview never runs the command, so selection can
-            // still weigh a runner whose key comes from one
+            // a read-only preview never runs the command, so selection can still weigh a runner whose key comes
+            // from one.
             if mode == LaunchResolutionMode::Preview && value.starts_with('!') {
                 return Ok((key.clone(), "<resolved at launch>".to_string()));
             }
@@ -964,10 +931,9 @@ fn ensure_runner_sign_in(
             account.and_then(|a| a.home.as_deref()),
         )?;
     }
-    // a harness without account routing runs on the machine's one login, so
-    // its quota refusal is the only thing that can keep a launch off a login
-    // that will refuse the first turn. a person launch tries anyway and lets
-    // the provider decide; a missing sign-in above still refuses.
+    // a harness without account routing runs on the machine's one login, so its quota refusal is the
+    // only thing keeping a launch off a login that will refuse the first turn. a person launch tries anyway;
+    // a missing sign-in above still refuses.
     if !allow_paused
         && account.is_none()
         && !snapshot.runner_brings_credential(runner_id)
@@ -1023,8 +989,6 @@ fn check_sign_in_declaration(
             if let Some(home) = account_home {
                 Path::new(home).join(&path)
             } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-                // without an account there is no home to anchor to; credential
-                // files live under the user's home, never the daemon's cwd.
                 home.join(&path)
             } else {
                 PathBuf::from(crate::paths::expand_home(&raw_str))
@@ -1049,10 +1013,8 @@ fn check_sign_in_declaration(
     Ok(())
 }
 
-/// One candidate [`select_available_runner`] passed over, with the resolved
-/// account (when compilation got that far) and the reason it was skipped. A
-/// launch refusal renders these so the operator sees every candidate and why
-/// it lost, instead of a bare "no available runner".
+/// one candidate [`select_available_runner`] passed over, with the resolved account (when compilation
+/// got that far) and the reason it was skipped, so a launch refusal shows every candidate and why it lost.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RunnerSkip {
     pub runner: String,
@@ -1077,7 +1039,6 @@ pub(crate) struct RunnerSelection {
     pub report: Option<crate::model_selection::SelectionReport>,
 }
 
-/// What a resolved launch records about how its runner was chosen.
 #[derive(Default)]
 pub(crate) struct SelectionTrace {
     pub skipped: Vec<RunnerSkip>,
@@ -1093,7 +1054,6 @@ impl RunnerSelection {
     }
 }
 
-/// The preference tiers a launch draws from, with the group's name for the report.
 #[derive(Clone, Copy)]
 pub(crate) struct RunnerTiers<'a> {
     pub name: Option<&'a str>,
@@ -1102,7 +1062,6 @@ pub(crate) struct RunnerTiers<'a> {
 }
 
 impl<'a> RunnerTiers<'a> {
-    /// candidates with no preference among them, for availability checks.
     pub(crate) fn one_tier(runners: &'a Vec<String>) -> Self {
         Self {
             name: None,
@@ -1112,7 +1071,6 @@ impl<'a> RunnerTiers<'a> {
     }
 }
 
-/// The catalog entry of the `model` option's selected value.
 fn selected_model_choice<'a>(
     schemas: &'a BTreeMap<String, crate::config_engine::RunnerOptionSchema>,
     options: &BTreeMap<String, OptionValue>,
@@ -1125,10 +1083,8 @@ fn selected_model_choice<'a>(
         .find(|choice| &choice.value == model)
 }
 
-/// Renders `skipped` as the tail of a launch refusal:
-/// `: runner: reason; …`, or an explanatory line when there were no
-/// candidates at all (a group that names no runners must say so, not fail
-/// with a bare "no available runner").
+/// renders `skipped` as the tail of a launch refusal (`: runner: reason; …`), or an explanatory line
+/// when there were no candidates at all.
 pub(crate) fn format_runner_skips(skipped: &[RunnerSkip]) -> String {
     if skipped.is_empty() {
         return ": no candidate runners were configured for this group".to_string();
@@ -1166,7 +1122,6 @@ fn skip_account_cell(account: &LaunchAccountMetadata) -> String {
     }
 }
 
-/// One compiled candidate in one mode, and why it cannot take the launch.
 struct Evaluated {
     runner: String,
     tier: usize,
@@ -1175,7 +1130,6 @@ struct Evaluated {
     refusal: Option<RunnerSkip>,
 }
 
-/// The candidates of one group in one account mode.
 struct Stage<'a> {
     group: RunnerTiers<'a>,
     fallback: bool,
@@ -1183,8 +1137,6 @@ struct Stage<'a> {
     evaluated: Vec<Evaluated>,
 }
 
-/// The selection a decide command answers. A person launch carries both modes;
-/// every other launch only its usable-account mode.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerSelectDecision {
@@ -1207,12 +1159,10 @@ pub(crate) fn agent_group_name(definition: &crate::config_engine::AgentDefinitio
         .flatten()
 }
 
-/// Compile the preferred tiers and the operator's fallback group, with usable
-/// accounts and, for a person launch, with paused accounts too, then pick one
-/// runner. The launch decide command picks when there is a choice; without one
-/// the first available candidate wins, usable accounts and the preferred
-/// tiers first. A paused or signed-out account never refuses a person launch
-/// whose runner otherwise compiles.
+/// compile the preferred tiers and the operator's fallback group, with usable accounts and, for a
+/// person launch, with paused accounts too, then pick one runner. the launch decide command picks when
+/// there is a choice; otherwise the first available candidate wins. a paused or signed-out account never
+/// refuses a person launch whose runner otherwise compiles.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_runner_with_fallback(
     snapshot: &EffectiveConfigSnapshot,
@@ -1270,7 +1220,6 @@ pub(crate) fn select_runner_with_fallback(
     choose_runner(snapshot, &stages, agent, overrides, cwd)
 }
 
-/// One group in the caller's own account mode, for availability answers.
 pub(crate) fn select_available_runner(
     snapshot: &EffectiveConfigSnapshot,
     group: RunnerTiers<'_>,
@@ -1279,7 +1228,6 @@ pub(crate) fn select_available_runner(
     cwd: Option<&Path>,
     account_request: &LaunchAccountRequest,
 ) -> Result<RunnerSelection> {
-    // the caller's own mode is the only one, so it is no paused fallback stage.
     let stage = Stage {
         group,
         fallback: false,
@@ -1343,7 +1291,6 @@ fn choose_runner(
         }),
     };
     let Some((index, runner, tier, odds_percent, odds)) = chosen else {
-        // the widest mode's refusals explain why nothing could run.
         let paused = stages.last().is_some_and(|stage| stage.paused);
         return Ok(RunnerSelection {
             runner: None,
@@ -1479,8 +1426,6 @@ fn decide_runner(
         .context("runner selection")
 }
 
-/// Compile every runner of `group` in this account mode and record why each
-/// one cannot take the launch.
 fn evaluate_runners(
     snapshot: &EffectiveConfigSnapshot,
     group: RunnerTiers<'_>,
@@ -1543,7 +1488,6 @@ fn evaluate_runners(
         }
         compiled.push((tier_index, runner, result));
     }
-    // one harness call per provider answers every candidate's sign-in check
     for (provider, homes) in &homes {
         let refs: Vec<&Path> = homes.iter().map(PathBuf::as_path).collect();
         let _ = crate::scripts::harness_signed_in_batch(provider, &refs, None);
@@ -1604,7 +1548,6 @@ fn evaluate_runners(
     Ok(evaluated)
 }
 
-/// Why a compiled candidate cannot take this launch, or `None` when it can.
 #[allow(clippy::too_many_arguments)]
 fn plan_refusal(
     snapshot: &EffectiveConfigSnapshot,
@@ -1632,7 +1575,6 @@ fn plan_refusal(
             reason: "execution targets require a runner with a shell hook".to_string(),
         });
     }
-    // unit fixtures name runner commands no test host installs
     if let Some(reason) = plan
         .runner
         .as_deref()
@@ -1693,11 +1635,9 @@ fn plan_refusal(
             reason,
         });
     }
-    // the account's harness says whether its home can launch: a launch without
-    // a login there dies before its first turn (grok's ACP, agy onboarding,
-    // a muse profile whose credential moved to the shared keychain).
-    // when no account is configured yet, check the provider's default home so
-    // catalog ranking prefers signed-in providers over signed-out ones.
+    // the account's harness says whether its home can launch: a launch without a login there dies before
+    // its first turn. when no account is configured yet, check the provider's default home so catalog
+    // ranking prefers signed-in providers.
     if !overrides.allow_paused {
         let sign_in_check = if let Some(account) = plan.account.as_ref() {
             account
@@ -1742,11 +1682,9 @@ fn plan_refusal(
     })
 }
 
-/// Why `plan` cannot serve a launch, or `None` when it has capacity. The
-/// refusal text joins the skip list a "no available runner" error renders, so
-/// it states the cause (unusable account, spent model week) without repeating
-/// the runner/account cell it hangs under. A person launch leaves
-/// account and quota/week-window refusals out of admission and lets the
+/// why `plan` cannot serve a launch, or `None` when it has capacity. the refusal text joins the skip
+/// list of a "no available runner" error, so it states the cause without repeating the runner/account
+/// cell it hangs under. a person launch leaves account and quota refusals out of admission and lets the
 /// harness show its own sign-in or quota state.
 pub(crate) fn plan_capacity_refusal(plan: &LaunchPlan, allow_paused: bool) -> Option<String> {
     let account = plan.account.as_ref()?;
@@ -1983,8 +1921,6 @@ pub(crate) fn effective_serving_models(
             .context("embedded runner has no effective `model` option")?;
         return Ok(vec![model.to_string()]);
     }
-    // `env [-i] [-u NAME] [NAME=VALUE]... cmd` runs `cmd` with those
-    // assignments, so the wrapped command decides the harness and model.
     if command
         .first()
         .is_some_and(|head| Path::new(head).file_name().and_then(|n| n.to_str()) == Some("env"))
@@ -2021,8 +1957,6 @@ pub(crate) fn effective_serving_models(
         bail!("cannot resolve the effective model for an empty command");
     }
     let harness = Harness::detect(command);
-    // shells and other raw commands that are not agent harnesses invoke no
-    // model, so model policy has nothing to match.
     if matches!(harness, Harness::Shell | Harness::Other) {
         return Ok(Vec::new());
     }
@@ -2116,7 +2050,6 @@ pub(crate) fn enforce_blocked_models_with_extra(
     extra: &[String],
     human: bool,
 ) -> Result<()> {
-    // policy rules govern agents, never a person's own launch.
     if rules.is_empty() || human {
         return Ok(());
     }
@@ -2178,7 +2111,6 @@ pub(crate) fn enforce_blocked_models_with_extra(
     Ok(())
 }
 
-/// The model named by the launch's own typed options, or nothing.
 fn option_launch_model(env: &BTreeMap<String, String>) -> Option<String> {
     let raw = env.get("TM_RUNNER_OPTIONS")?;
     let options = serde_json::from_str::<BTreeMap<String, OptionValue>>(raw).ok()?;
@@ -2190,10 +2122,8 @@ fn option_launch_model(env: &BTreeMap<String, String>) -> Option<String> {
     }
 }
 
-/// Runner ids and the `TM_RUNNER` transport name (`codex`) identify how a
-/// launch is configured, not which model serves it. They stand in for the
-/// model only when no actual model resolved, so a transport name never
-/// matches a model rule beside the real model it carries.
+/// runner ids and the `TM_RUNNER` transport name (`codex`) identify how a launch is configured, not
+/// which model serves it. they stand in for the model only when no actual model resolved.
 fn launch_identity_candidates(env: &BTreeMap<String, String>, extra: &[String]) -> Vec<String> {
     let runner = env
         .get("TM_RUNNER")
@@ -2208,11 +2138,9 @@ fn launch_identity_candidates(env: &BTreeMap<String, String>, extra: &[String]) 
         .collect()
 }
 
-/// Enforce xl/xxl tier admission for one effective launch. Extracts the model
-/// candidates exactly like blocked-model enforcement (so aliases and runner
-/// ids match) plus the effective `effort` option (so overrides match), then
-/// delegates matching to the generic tier module. Fails closed on an unknown
-/// model while tier rules apply, like blocked models do.
+/// enforce xl/xxl tier admission for one effective launch: extract model candidates like blocked-model
+/// enforcement (so aliases and runner ids match) plus the effective `effort`, then delegate to the
+/// tier module. fails closed on an unknown model while tier rules apply.
 fn enforce_tier_policy(
     policy: LaunchModelPolicy<'_>,
     command: &[String],
@@ -2220,7 +2148,6 @@ fn enforce_tier_policy(
     options: &BTreeMap<String, OptionValue>,
     extra: &[String],
 ) -> Result<()> {
-    // tier policy rules govern agents, never a person's own launch.
     if policy.tier_rules.is_empty() || policy.human {
         return Ok(());
     }
@@ -2241,8 +2168,6 @@ fn enforce_tier_policy(
         return Ok(());
     }
     let identities = launch_identity_candidates(env, extra);
-    // options carry the effective model too when the runner exposes it (an
-    // alias like `luna-max` resolves to the base runner plus these values).
     let mut extras = Vec::new();
     extras.extend(option_launch_model(env));
     if let Some(OptionValue::String(model)) = options.get("model") {
@@ -2314,8 +2239,8 @@ fn enforce_tier_policy(
     Ok(())
 }
 
-/// Enforce tier rules for an already-resolved federated launch, where the
-/// effective options ride in `TM_RUNNER_OPTIONS` rather than a typed map.
+/// enforce tier rules for an already-resolved federated launch, where the effective options ride in
+/// `TM_RUNNER_OPTIONS` rather than a typed map.
 pub(crate) fn enforce_tier_rules_for_resolved(
     rules: &[crate::policy::TierRule],
     caller: crate::tier_admission::TierCaller<'_>,
@@ -2329,8 +2254,6 @@ pub(crate) fn enforce_tier_rules_for_resolved(
         .get("TM_RUNNER_OPTIONS")
         .and_then(|raw| serde_json::from_str::<BTreeMap<String, OptionValue>>(raw).ok())
         .unwrap_or_default();
-    // `via_named_agent` is the target's own verdict: it resolved the agent
-    // definition from its config, so the claim is not the source's say-so.
     enforce_tier_policy(
         LaunchModelPolicy {
             rules: &[],
@@ -2358,9 +2281,8 @@ fn raw_effort_rank(value: &str) -> Option<usize> {
         .position(|candidate| *candidate == normalized)
 }
 
-/// Validate a legacy raw effort (`low`, `medium`, `high`, `xhigh`, `max`) against
-/// the selected runner and model, keeping the exact value when supported and
-/// falling back to the nearest supported raw effort when the model refuses it.
+/// validate a legacy raw effort (`low`, `medium`, `high`, `xhigh`, `max`) against the selected runner and
+/// model, keeping the exact value when supported and otherwise the nearest supported one.
 fn resolve_nearest_supported_raw_effort(
     runner: &crate::config_engine::RunnerDefinition,
     base_options: &BTreeMap<String, OptionValue>,
@@ -2425,7 +2347,6 @@ fn resolve_nearest_supported_raw_effort(
     pool.into_iter()
         .min_by_key(|(_, rank, _)| {
             let dist = rank.abs_diff(target_rank);
-            // On an exact tie, prefer the higher effort over silently degrading.
             (dist, *rank < target_rank)
         })
         .map(|(candidate, _, _)| candidate.clone())
@@ -2520,24 +2441,16 @@ fn apply_muse_runner_options(
         )
         && !has_prefixed_arg(command, "--approval-mode=")
     {
-        // bypass opens both gates: --approval-mode never leaves the OS
-        // sandbox on while prompts are off, so any unsandboxed command dies
-        // with "requires human approval, but approval prompts are disabled"
-        // and a detached session wedges with no way to ask. --yolo disables
-        // approval AND the sandbox and trusts the workspace.
+        // bypass opens both gates: `--approval-mode never` leaves the OS sandbox on while prompts are off, so
+        // an unsandboxed command dies with "requires human approval" and a detached session wedges.
+        // `--yolo` disables approval and the sandbox and trusts the workspace.
         command.push("--yolo".to_string());
     }
-    // workspace trust is a SEPARATE gate from the approval policy, so it has to
-    // close whatever the approval option says. muse asks "Do you trust this
-    // workspace?" the first time it sees a directory, and a detached launch has
-    // nobody to answer: the first-prompt paste lands in that modal instead of
-    // the composer, its first newline picks "Trust and continue", and the rest
-    // of the brief is discarded, so the spawn dies at the startup gate with the
-    // session sitting at an empty prompt. Every `tm run --worktree` makes a
-    // never-before-seen directory, which is why it hit worktrees and not the
-    // repos muse had already been run in by hand. RAN: a pty probe in a fresh
-    // dir shows the modal under `--approval-mode never` and the composer under
-    // either `--yolo` or `--trust-workspace`.
+    // workspace trust is a separate gate from the approval policy, so it must close whatever the approval
+    // option says. muse asks "Do you trust this workspace?" on a new directory, and a detached launch has
+    // nobody to answer: the first-prompt paste lands in that modal and the brief is discarded. every `tm run
+    // --worktree` makes a new directory. a pty probe shows the modal under `--approval-mode never` and the
+    // composer under either `--yolo` or `--trust-workspace`.
     if !has_any_arg(command, &["--yolo", "--trust-workspace"]) {
         command.push("--trust-workspace".to_string());
     }
@@ -2590,8 +2503,6 @@ fn apply_grok_runner_options(
 
 fn apply_fx_runner_options(options: &BTreeMap<String, OptionValue>) -> Result<()> {
     reject_unknown_options("fx", options, &["model", "effort"])?;
-    // Embedded engines receive the typed option map directly. Validate the
-    // standard string options here without encoding them into a fake argv.
     for id in ["model", "effort"] {
         let _ = option_string(options, id)?;
     }
@@ -3377,7 +3288,6 @@ mod tests {
         }
 
         {
-            // the shipped tree grants workers by default
             assert_eq!(
                 resolve_launch_permissions(&snapshot(&[]), None, None).as_deref(),
                 Some("global:worker")
@@ -3392,7 +3302,6 @@ mod tests {
                 ("permissions/custom.yaml", test_permission()),
             ]);
 
-            // Explicit permission always wins, even if group is configured
             assert_eq!(
                 resolve_launch_permissions(&snapshot, Some("sm"), Some("global:custom")),
                 Some("global:custom")
@@ -3402,7 +3311,6 @@ mod tests {
                 Some("global:custom")
             );
 
-            // Group permissions map lookup
             assert_eq!(
                 group_permission(&snapshot, Some("sm")),
                 Some("global:worker-small")
@@ -3418,7 +3326,6 @@ mod tests {
             assert_eq!(group_permission(&snapshot, Some("lg")), None);
             assert_eq!(group_permission(&snapshot, None), None);
 
-            // Resolve without explicit permissions: group mapping applied
             assert_eq!(
                 resolve_launch_permissions(&snapshot, Some("sm"), None),
                 Some("global:worker-small")
@@ -3439,9 +3346,8 @@ mod tests {
         }
     }
 
-    /// compiles inside an empty state home. the compaction default is read
-    /// from the state directory, so a compile outside this helper can see the
-    /// `autoCompactWindow` fixture of a test that is running at the same time.
+    /// compiles inside an empty state home: the compaction default is read from the state directory, so a
+    /// compile outside this helper can see another running test's `autoCompactWindow` fixture.
     fn compile_isolated(
         snapshot: &EffectiveConfigSnapshot,
         request: LaunchCompileRequest<'_>,
@@ -3472,8 +3378,6 @@ mod tests {
     }
 
     fn snapshot(files: &[(&str, &str)]) -> std::sync::Arc<EffectiveConfigSnapshot> {
-        // hold the environment lock while deciding, so no other test can
-        // restore TM_HOME away mid-load
         let mut guard = crate::test_env::EnvGuard::new();
         let _home = std::env::var_os("TM_HOME")
             .is_none()
@@ -3646,8 +3550,6 @@ mod tests {
             }
         }
 
-        // a configured decide command answers runner_select over the evaluated
-        // candidates; this drives the shipped policy/decide.ts end to end.
         {
             with_temp_team_machine_home(|root| {
                 let config = root.join("config");
@@ -3681,7 +3583,6 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(selection.runner.as_deref(), Some("a"));
-                // the neutral default reports only its pick; the decision reports every member
                 let report = selection.report.expect("a selection report");
                 assert_eq!(
                     report.odds,
@@ -3698,8 +3599,6 @@ mod tests {
                 let mut env = crate::test_env::EnvGuard::new();
                 let home = tempfile::tempdir().expect("fake home");
                 env.set_var("HOME", home.path());
-                // the credential exists only under HOME, not under the test
-                // process cwd, so success proves HOME anchoring, not cwd.
                 std::fs::write(home.path().join("rel-credential-token"), b"{}")
                     .expect("write credential");
                 let plan = compile_from_config_with_context(
@@ -3993,9 +3892,8 @@ mod tests {
     fn launch_adapters_enforce_trust_and_effective_model() {
         let (_home_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
         {
-            // trust is a separate gate from approval. left open, a detached launch
-            // pastes its first prompt into the "Do you trust this workspace?" modal
-            // and loses the brief, which is what killed every `--worktree` spawn.
+            // trust is a separate gate from approval: left open, a detached launch pastes its first prompt into the
+            // "Do you trust this workspace?" modal and loses the brief.
             let definition = runner("muse", &["muse"]);
             let mut command = vec!["muse".to_string()];
             apply_runner_options(
@@ -4011,7 +3909,6 @@ mod tests {
                 vec!["muse".to_string(), "--trust-workspace".to_string()]
             );
 
-            // --yolo already trusts the workspace, so it is not doubled up.
             let options = BTreeMap::from([(
                 "approval".to_string(),
                 OptionValue::String("bypass".to_string()),
@@ -4027,7 +3924,6 @@ mod tests {
             .expect("bypass is a valid muse approval");
             assert_eq!(command, ["muse", "--yolo"]);
 
-            // an explicit --trust-workspace in the runner command is left alone.
             let mut command = vec!["muse".to_string(), "--trust-workspace".to_string()];
             apply_runner_options(
                 &mut command,
@@ -4043,10 +3939,9 @@ mod tests {
             );
         }
 
-        // Builds a snapshot rooted at a temp TM_HOME holding one claude account
-        // and a `fable-low` runner naming `--model fable`, with the account's
-        // per-model weekly window recorded under `model_week_key`. Returns whether
-        // `runner_has_capacity` accepts that runner.
+        // builds a snapshot rooted at a temp TM_HOME holding one claude account and a `fable-low` runner naming
+        // `--model fable`, with the account's per-model weekly window recorded under `model_week_key`.
+        // returns whether `runner_has_capacity` accepts that runner.
         {
             let mut claude = vec!["claude".to_string(), "--permission-mode=plan".to_string()];
             apply_runner_options(
@@ -4142,7 +4037,6 @@ mod tests {
                 OptionValue::String("opencode-go/deepseek-v4.1-flash".to_string()),
             )]);
 
-            // Malformed JSON fails closed with clear error and does not leak raw secret content.
             let secret = "sk-opencode-secret-key-987654321";
             let mut malformed_env = BTreeMap::from([(
                 "OPENCODE_CONFIG_CONTENT".to_string(),
@@ -4195,7 +4089,6 @@ mod tests {
         }
 
         {
-            // global compaction settings are outside this fixture's option precedence.
             with_temp_team_machine_home(|_| {
                 let agent = reviewer_agent("runner: codex\n", "options:\n  effort: high\n");
                 let snapshot = snapshot(&[
@@ -4276,8 +4169,6 @@ mod tests {
             }
         }
 
-        // an excluded machine (a CI and builder host) refuses every runner, even
-        // a pinned launch, and says why; shell commands still plan there.
         {
             with_temp_team_machine_home(|_state| {
                 let machine = crate::machine::Machine::load_or_init().expect("machine");
@@ -4414,9 +4305,8 @@ mod tests {
     #[test]
     fn runner_selection_skips_ineligible_candidates_and_honors_options() {
         let (_home_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
-        // A group never hands out an opencode Go runner on a machine without Go
-        // auth: it falls through to the next runner, and takes the Go runner
-        // again once the machine has a key.
+        // a group never hands out an opencode Go runner on a machine without Go auth: it falls through to the
+        // next runner, and takes the Go runner again once the machine has a key.
         {
             let opencode = "schema: 1\nadapter: opencode\ncommand: [opencode]\nmode: control\ncapture_provider_raw: true\noptions:\n  model:\n    type: enum\n    label: Model\n    values:\n    - { value: opencode-go/deepseek-v4.1-flash, label: deepseek }\ndefaults:\n  model: opencode-go/deepseek-v4.1-flash\npresentation:\n  label: opencode-deepseek\n";
             let sol = runner_yaml("codex", "codex-sol");
@@ -4623,9 +4513,8 @@ mod tests {
             });
         }
 
-        // A group never hands out an agy runner on a machine where agy is not
-        // onboarded or not signed in: it falls through to the next runner, and
-        // takes the agy runner again once onboarding completes and a token exists.
+        // a group never hands out an agy runner on a machine where agy is not onboarded or signed in: it falls
+        // through to the next runner, and takes it again once onboarding completes and a token exists.
         {
             crate::test_env::with_temp_team_machine_home(|home| {
                 let config = home.join("config");
@@ -4670,7 +4559,6 @@ mod tests {
                     .snapshot
                     .expect("valid snapshot");
 
-                // lg group filters out codex-scoped and picks codex-sol
                 let selected = select_available_runner(
                     &snapshot,
                     RunnerTiers {
@@ -4690,7 +4578,6 @@ mod tests {
                 .runner;
                 assert_eq!(selected, Some("codex-sol".to_string()));
 
-                // lg group also filters out generic runner whose command names scoped
                 let selected_generic = select_available_runner(
                     &snapshot,
                     RunnerTiers {
@@ -4710,7 +4597,6 @@ mod tests {
                 .runner;
                 assert_eq!(selected_generic, Some("codex-sol".to_string()));
 
-                // xl group allows codex-scoped
                 let selected_xl = select_available_runner(
                     &snapshot,
                     RunnerTiers {
@@ -4730,7 +4616,6 @@ mod tests {
                 .runner;
                 assert_eq!(selected_xl, Some("codex-scoped".to_string()));
 
-                // excluded is filtered out from any group (both excluded-high and claude-excluded-high)
                 let selected_excluded = select_available_runner(
                     &snapshot,
                     RunnerTiers {
@@ -4751,7 +4636,6 @@ mod tests {
                 .runner;
                 assert_eq!(selected_excluded, Some("codex-sol".to_string()));
 
-                // direct agent launch with excluded-high (no group configured on agent) is allowed
                 let excluded_agent_record =
                     snapshot.resolve_agent("excluded-worker").expect("agent");
                 let selected_direct_excluded = select_available_runner(
@@ -4770,8 +4654,6 @@ mod tests {
                 .runner;
                 assert_eq!(selected_direct_excluded, Some("excluded-high".to_string()));
 
-                // agent configured with group: sm filters out Scoped and selects Sol
-                // when expanding its configured group.
                 let sm_agent_record = snapshot.resolve_agent("sm-worker").expect("agent");
                 let selected_sm_agent = select_available_runner(
                     &snapshot,
@@ -4792,9 +4674,8 @@ mod tests {
                 .runner;
                 assert_eq!(selected_sm_agent, Some("codex-sol".to_string()));
 
-                // explicit model selection (e.g. respawn --who model:fable on a group-backed
-                // lead) passes name: None and is not a group launch, so group exclusions do
-                // not fire even though the profile defines group: sm.
+                // explicit model selection (e.g. respawn --who model:fable on a group-backed lead) passes name: None
+                // and is not a group launch, so group exclusions do not fire.
                 let selected_explicit_override = select_available_runner(
                     &snapshot,
                     RunnerTiers {
@@ -4843,8 +4724,7 @@ mod tests {
         }
 
         {
-            // primary-128's `personal` Muse profile had no auth.json; lg-private handed
-            // it p52700, which parked at Muse's login picker.
+            // a Muse profile with no auth.json must not be handed a launch: it parks at Muse's login picker.
             with_temp_team_machine_home(|root| {
                 let muse_home = root.join("muse-personal");
                 std::fs::create_dir_all(&muse_home).expect("muse account home");
@@ -4911,7 +4791,6 @@ mod tests {
 
             let candidates = vec![vec!["opus".to_string()], vec!["sol".to_string()]];
 
-            // No overrides: picks first candidate ("opus")
             let pick_default = select_available_runner(
                 &snapshot,
                 RunnerTiers {
@@ -4928,7 +4807,6 @@ mod tests {
             .runner;
             assert_eq!(pick_default.as_deref(), Some("opus"));
 
-            // Requested model: sol -> skips opus (doesn't accept sol) and picks sol
             let mut sol_opts = BTreeMap::new();
             sol_opts.insert(
                 "model".to_string(),
@@ -4963,7 +4841,6 @@ mod tests {
             .runner;
             assert_eq!(pick_sol.as_deref(), Some("sol"));
 
-            // Requested model: opus -> picks opus
             let mut opus_opts = BTreeMap::new();
             opus_opts.insert(
                 "model".to_string(),
@@ -5004,8 +4881,8 @@ mod tests {
     fn runner_selection_keeps_authorized_candidates_available() {
         let (_home_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
         {
-            // stowe-64's grok home had no auth.json; md-private handed it s156,
-            // which died at "Grok ACP did not advertise cached_token authentication"
+            // a grok home with no auth.json must not be handed a launch: it dies at "Grok ACP did not advertise
+            // cached_token authentication".
             with_temp_team_machine_home(|root| {
                 let grok_home = root.join("grok-personal");
                 std::fs::create_dir_all(&grok_home).expect("grok account home");
@@ -5209,7 +5086,6 @@ mod tests {
             assert!(!remote_capable.requires_local_shell(&snapshot));
             with_temp_team_machine_home(|_| {
                 let mut env = crate::test_env::EnvGuard::new();
-                // the tree compiler still needs bun once PATH holds only the fixture CLIs
                 let bun = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                     .map(|dir| dir.join("bun"))
                     .find(|path| path.is_file())
@@ -5304,10 +5180,7 @@ mod tests {
                 )
             };
             write_status("paused", "paused");
-            // agents stay refused when every account is paused.
             compile(false).expect_err("an agent launch refuses an all-paused pool");
-            // a person launch (mobile/desktop app, human CLI) goes through on
-            // the paused account instead of refusing.
             let plan = compile(true).expect("a person launch bypasses an account pause");
             let account = plan.account.expect("resolved account");
             assert_eq!(
@@ -5315,7 +5188,6 @@ mod tests {
                 crate::accounts::AccountStatus::Paused,
                 "a person launch keeps the paused account instead of rerouting"
             );
-            // prefer a signed-in paused account when a person can choose one.
             for (personal_status, work_status, expected_account) in [
                 ("paused", "signed_out", "personal"),
                 ("signed_out", "paused", "work"),
@@ -5341,9 +5213,8 @@ mod tests {
         });
     }
 
-    /// the contract of specs/model-selection.md: a contributor model never runs
-    /// in a repo that is not cleared for it, and a group with nothing eligible
-    /// says when capacity returns. the odds are runner_select's (runner-select.test.ts).
+    /// the contract of specs/model-selection.md: a contributor model never runs in a repo not cleared for it,
+    /// and a group with nothing eligible says when capacity returns.
     #[test]
     fn contributor_models_stay_out_of_private_repos() {
         let (_home_guard, _home) = crate::test_env::EnvGuard::temp_state_home();
@@ -5397,8 +5268,8 @@ mod tests {
                 &model_runner("opencode", "", ""),
             );
             write(&config, "permissions/test.yaml", test_permission());
-            // half the week used a quarter of the way in: the pool burns three
-            // times too fast to last until its reset, so its headroom is 1/3.
+            // half the week used a quarter of the way in: the pool burns three times too fast to last until its
+            // reset, so its headroom is 1/3.
             let now = crate::events::now_ms();
             let week = 7 * 24 * 3600 * 1000u64;
             write(
@@ -5494,7 +5365,6 @@ mod tests {
             let error = compile(&private).unwrap_err().to_string();
             assert!(error.contains("contributor, repo not cleared"), "{error}");
 
-            // a spent pool with a known reset leaves the group empty and says when
             let reset = now + 3 * 3600 * 1000;
             crate::accounts::store_quota_refusal(
                 &AccountProvider::parse("claude").expect("configured provider"),
@@ -5528,8 +5398,8 @@ mod tests {
                 "{message}"
             );
 
-            // a paid API runner has no pool: its empty balance holds the runner
-            // out of groups until a call on it succeeds
+            // a paid API runner has no pool: its empty balance holds the runner out of groups until a call on it
+            // succeeds.
             let paid = || {
                 select_available_runner(
                     &snapshot,
@@ -5672,7 +5542,6 @@ mod tests {
             )
             .expect("a person can launch with a missing credential");
 
-            // Once credential is created, compilation succeeds
             std::fs::write(&cred_path, b"{}").expect("write credential");
             let plan = compile_isolated(&snapshot, compile_request(Some("custom"), &request))
                 .expect("present credential must launch");
@@ -5719,7 +5588,6 @@ mod tests {
                 "{err_msg}"
             );
 
-            // Once credential is created in account home, launch succeeds
             std::fs::write(&cred_path, b"{}").expect("write credential");
             let plan = compile_isolated(&snapshot, compile_request(Some("testrunner"), &request))
                 .expect("present account credential must succeed");

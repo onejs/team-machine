@@ -17,9 +17,7 @@ pub(crate) fn notes_tracking_ref(remote: &str) -> String {
     format!("{TASK_REMOTE_REF_PREFIX}{remote}/{NOTES_TRACKING_SUFFIX}")
 }
 
-/// The notes ref only this machine pushes. One shared ref took a push from
-/// every host, and a loaded host lost its lease on it pass after pass; each
-/// host now publishes the union it holds to its own ref and merges the rest.
+/// the notes ref only this machine pushes: one shared ref took a push from every host and a loaded host lost its lease on it pass after pass, so each host publishes the union it holds to its own ref and merges the rest.
 pub(super) fn notes_shard(remote: &str) -> Result<(String, String)> {
     let machine =
         crate::machine::this_machine_id().context("notes sync needs this machine's identity")?;
@@ -43,12 +41,7 @@ pub(crate) fn notes_fetch_refspec(remote: &str) -> String {
     format!("{NOTES_REF}*:{TASK_REMOTE_REF_PREFIX}{remote}/{NOTES_TRACKING_SUFFIX}*")
 }
 
-/// A direct notes mapping into a writable notes ref — the managed
-/// refspec an older setup installed in ordinary fetch. Both the current
-/// [`NOTES_REF`] and the pre-rename [`LEGACY_NOTES_REF`] count: the legacy
-/// mapping fails every fetch once the remote ref is gone. Tracking mappings
-/// (dest under [`TASK_REMOTE_REF_PREFIX`]) and foreign notes refs are not
-/// managed and are left alone.
+/// a direct notes mapping into a writable notes ref, the managed refspec an older setup installed in ordinary fetch. both [`NOTES_REF`] and the pre-rename [`LEGACY_NOTES_REF`] count: the legacy mapping fails every fetch once the remote ref is gone. tracking mappings (dest under [`TASK_REMOTE_REF_PREFIX`]) and foreign notes refs are left alone.
 pub(crate) fn is_notes_fetch_refspec(value: &str) -> bool {
     let bare = value.strip_prefix('+').unwrap_or(value);
     matches!(bare.split_once(':'), Some((_, dst)) if dst == NOTES_REF || dst == LEGACY_NOTES_REF)
@@ -144,12 +137,7 @@ pub(super) fn archive_listing(
     type Listings =
         Mutex<std::collections::HashMap<PathBuf, (String, Arc<BTreeMap<String, String>>)>>;
     static LISTINGS: std::sync::LazyLock<Listings> = std::sync::LazyLock::new(Default::default);
-    // an archive commit names an immutable tree and a large archive costs a
-    // second to list, so the listing is kept beside the read index per
-    // archive ref and trusted only while the ref still points at its oid. a
-    // caller naming an archive commit directly shares one slot: a file per
-    // commit grew by hundreds of megabytes per repository and was never read
-    // again once the archive moved.
+    // an archive commit names an immutable tree and a large archive costs a second to list, so the listing is cached beside the read index per archive ref and trusted only while the ref points at its oid. a caller naming an archive commit directly shares one slot: a file per commit grew by hundreds of megabytes per repository.
     let slot = if archive_ref.starts_with("refs/") {
         archive_ref.replace('/', "_")
     } else {
@@ -226,15 +214,9 @@ pub(super) fn archive_listing(
     Ok(remember(entries))
 }
 
-/// Move terminal records into the archive tree. Lock-free: cache files are
-/// atomic whole-file reads, blobs are content-addressed, and the install is
-/// one guarded transaction — a concurrent writer fails it instead of being
-/// overwritten, and the error asks the rare compaction caller to retry.
+/// moves terminal records into the archive tree. lock-free: cache files are atomic whole-file reads, blobs are content-addressed, and the install is one guarded transaction, so a concurrent writer fails it (the caller retries) instead of being overwritten.
 pub(super) fn compact_task_storage(dir: &Path, lane: &GitTaskLane) -> Result<()> {
-    // only a record with an individual ref, or whose terminal state disagrees
-    // with the archive, can change the archive. the rest already sit at their
-    // fixed point, and rereading the archive tree for each of thousands of
-    // them made every compaction pass cost minutes.
+    // only a record with an individual ref, or whose terminal state disagrees with the archive, can change it; the rest sit at their fixed point, and rereading the archive tree for thousands of them made every compaction cost minutes.
     let with_ref = task_ref_oids(lane)?;
     let archived = archive_entries(lane, lane.archive_ref())?;
     let mut records: Vec<_> = scan_files(dir)
@@ -281,10 +263,7 @@ pub(super) fn compact_task_storage(dir: &Path, lane: &GitTaskLane) -> Result<()>
     Ok(())
 }
 
-/// serialize task ref writers in the common git directory, including worktrees
-/// and both task scopes. never acquire a cache/task lock while holding this
-/// lock. network/tracking writers use a separate lock so fetch cannot block a
-/// foreground local publication. the existing write deadline bounds admission.
+/// serializes task ref writers in the common git directory, across worktrees and both task scopes. never acquire a cache/task lock while holding it. network/tracking writers use a separate lock so fetch cannot block a foreground local publication.
 pub(super) fn lock_task_refs(lane: &GitTaskLane, kind: &str) -> Result<TaskFileLock> {
     #[cfg(test)]
     if kind == "local-refs"
@@ -309,10 +288,7 @@ pub(super) fn lock_task_refs(lane: &GitTaskLane, kind: &str) -> Result<TaskFileL
     })
 }
 
-/// ordinary writes change only individual refs; explicit compaction moves
-/// records and the archive together in one transaction. serialize local
-/// writers before reading the snapshot, without holding any cache/task lock.
-/// expected-old checks and bounded rebuilds handle independent git writers.
+/// ordinary writes change only individual refs; explicit compaction moves records and the archive together in one transaction. serialize local writers before reading the snapshot, without a cache/task lock; expected-old checks and bounded rebuilds handle independent git writers.
 pub(super) fn update_task_storage(
     lane: &GitTaskLane,
     updates: &[TaskRecord],
@@ -513,9 +489,7 @@ pub(super) fn update_task_storage_once(
     Ok(())
 }
 
-/// Fast lane setup for commands: marker, local merge, detached sync trigger.
-/// Returns after local IO only — fetching and pushing run in the detached
-/// worker, so a stalled remote cannot slow a command.
+/// fast lane setup for commands: marker, local merge, detached sync trigger. fetching and pushing run in the detached worker, so a stalled remote cannot slow a command.
 pub(super) fn prepare_git_lane(dir: &Path, lane: &GitTaskLane) -> Result<()> {
     prepare_git_lane_checked(dir, lane, |_| Ok(()))
 }
@@ -532,13 +506,7 @@ pub(super) fn prepare_git_lane_checked(
         refresh_cloud_lane(dir, &key, false);
         return Ok(());
     }
-    // only the mirror records convergence, so after the lane moves every reader
-    // used to redo the same merge until the next mirror pass: two stops landing
-    // together each spent seconds of cpu on one lane (dev-128, 2026-11-10). one
-    // reader at a time per lane merges, and the next starts from the inputs that
-    // merge began with, so it revisits only what the merge or a concurrent write
-    // touched. a post-merge fingerprint cannot stand in for that baseline: a write
-    // landing between the merge's reads and the fingerprint would look merged.
+    // only the mirror records convergence, so after the lane moves every reader redid the same merge until the next mirror pass (two stops landing together each spent seconds of cpu). one reader at a time per lane merges, and the next starts from the inputs that merge began with. a post-merge fingerprint cannot stand in for that baseline: a write landing between the merge's reads and the fingerprint would look merged.
     let gate = reader_gate(dir);
     let _turn = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let snapshot = lane_inputs(dir, lane);
@@ -633,9 +601,7 @@ pub(super) fn cloud_records_for_read(
     filter: &TaskFilter,
 ) -> Result<Vec<TaskRecord>> {
     refresh_cloud_lane(dir, key, false);
-    // a one-shot command parses no cache file twice only through the index:
-    // a cloud lane holds tens of thousands of files and a cold full scan
-    // outlasted finish's lane-read bound.
+    // a one-shot command parses no cache file twice only through the index: a cloud lane holds tens of thousands of files and a cold full scan outlasted finish's lane-read bound.
     let mut records = indexed_read(
         lane,
         "cloud",
@@ -726,10 +692,7 @@ pub(super) fn refresh_cloud_lane(dir: &Path, key: &str, wait: bool) {
     }
 }
 
-/// reconcile locally-open cloud cache files that were absent from a full open-set
-/// scan of `key`: a task that moved to another lane is evicted from `dir` (and
-/// cached in its destination lane if configured); a task closed outside the
-/// incremental window is updated in place.
+/// reconciles locally-open cloud cache files absent from a full open-set scan of `key`: a task that moved to another lane is evicted from `dir` (and cached in its destination lane if configured); a task closed outside the incremental window is updated in place.
 pub(super) fn reconcile_stale_cloud_cache(
     dir: &Path,
     key: &str,
@@ -820,9 +783,7 @@ fn evict_moved_cloud_copies(dir: &Path, key: &str, updated: &[(String, u64)]) {
     }
 }
 
-/// missing metadata in a Git cache is not permission to write a file-only task.
-/// callers with a repository initialize it through project_dir_for_write; raw
-/// cache callers must refuse before saving a candidate or reporting a receipt.
+/// missing metadata in a Git cache is not permission to write a file-only task: callers with a repository initialize it through project_dir_for_write, and raw cache callers must refuse before saving a candidate.
 pub(super) fn git_lane_for_write(dir: &Path) -> Result<Option<GitTaskLane>> {
     let marker = dir.join(GIT_LANE_MARKER);
     match fs::read(&marker) {
@@ -830,9 +791,7 @@ pub(super) fn git_lane_for_write(dir: &Path) -> Result<Option<GitTaskLane>> {
             .with_context(|| format!("parse task lane marker {}", marker.display()))
             .map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // the fixed cache layout and Git common directory identify storage
-            // independently of a task's editable backend field. a plain-file
-            // lane may have the same suffix, including a custom TM_HOME.
+            // the fixed cache layout and Git common directory identify storage independently of a task's editable backend field; a plain-file lane may share the suffix, including a custom TM_HOME.
             if (dir.ends_with("team-machine/tasks") || dir.ends_with("team-machine/global-tasks"))
                 && let Some(git_dir) = dir.parent().and_then(Path::parent)
                 && git_dir.join("HEAD").try_exists()?
@@ -944,12 +903,7 @@ pub(super) fn listed_task_refs_with_live(
     Ok(TaskRefListing { refs, live })
 }
 
-/// `gaps` is set when a soft (`complete == false`) read skipped an input it
-/// could not read this time: the caller gets the readable records, and must
-/// not call the pass clean. unreadable-for-good content (a blob that does not
-/// parse, a ref outside the task layout) is not a gap: the same ref object
-/// reads the same way next time, and the object id is part of the lane's
-/// inputs, so it is revisited when it changes.
+/// `gaps` is set when a soft (`complete == false`) read skipped an input it could not read this time: the caller gets the readable records and must not call the pass clean. unreadable-for-good content (an unparsable blob, a ref outside the task layout) is not a gap: it reads the same next time and its object id is part of the lane's inputs.
 pub(super) fn ref_records_with(
     lane: &GitTaskLane,
     prefix: &str,
@@ -1002,9 +956,7 @@ pub(super) fn shared_records_for_refs(
     complete: bool,
     gaps: &Cell<bool>,
 ) -> Result<Vec<SharedRefRecord>> {
-    // a blob id names its exact content, so a task object parsed once never
-    // needs cat-file or yaml again. the daemon's lane sync rereads every task
-    // ref each pass, and nearly all of them are unchanged.
+    // a blob id names its exact content, so a task object parsed once never needs cat-file or yaml again; the daemon's lane sync rereads every task ref each pass and nearly all are unchanged.
     let mut records = Vec::with_capacity(refs.len());
     if let Ok(cache) = task_object_cache().lock() {
         refs.retain(|(id, oid)| match cache.get(oid) {
@@ -1016,9 +968,7 @@ pub(super) fn shared_records_for_refs(
         });
     }
     if !refs.is_empty() {
-        // an exact copy proves the ref's blob without looking through packs.
-        // do this before cat-file: a stalled object lookup cannot improve that
-        // proof, and used to prevent safe finish/stop even with all bytes here.
+        // an exact copy proves the ref's blob without looking through packs; do it before cat-file, since a stalled object lookup cannot improve that proof.
         let dir = lane_cache_dir(lane);
         let mut missing = Vec::new();
         for (id, oid) in refs {
@@ -1125,9 +1075,7 @@ pub(super) fn shared_records_for_refs(
         }
     }
     let timeout = locked_read_budget(TASK_GIT_LOCAL_TIMEOUT)?;
-    // the batch protocol has no other bound: a wedged git stalls the reads
-    // below, so the watchdog kills its group and the reads fail. the kill is
-    // detected after the wait and always propagates, even on the soft path.
+    // the batch protocol has no other bound: a wedged git stalls the reads, so the watchdog kills its group and the reads fail. the kill is detected after the wait and always propagates, even on the soft path.
     let (mut child, deadline) = match crate::session_resources::spawn_with_kill_deadline(
         crate::git::command()
             .arg(format!("--git-dir={}", lane.git_dir.display()))
@@ -1291,16 +1239,10 @@ pub(super) fn shared_records_for_refs(
     Ok(records)
 }
 
-/// the cap must hold every blob the lanes' ref scans read: archive entries plus
-/// each cache file whose bytes differ from its blob (86% of one repository's archived
-/// tasks). two lanes already hold ~43k, so the shared file-cache cap dropped the
-/// whole map on dev-128 and every sync pass reread every task file cold.
+/// the cap must hold every blob the lanes' ref scans read: archive entries plus each cache file whose bytes differ from its blob (86% of one repository's archived tasks). two lanes already hold ~43k, and a smaller cap dropped the whole map so every sync pass reread every task file cold.
 pub(super) const TASK_OBJECT_CACHE_MAX: usize = 196_608;
 
-/// parsed task objects by blob id; see [`ref_records_with`]. bounded like the
-/// other parse caches: past the cap the map is dropped whole. a cache file
-/// whose bytes match its published blob shares this record, so the lanes are
-/// held in memory once rather than once per cache.
+/// parsed task objects by blob id; see [`ref_records_with`]. past the cap the map is dropped whole. a cache file whose bytes match its published blob shares this record, so lanes are held in memory once.
 pub(super) type TaskObjectCache = Mutex<std::collections::HashMap<String, Arc<TaskRecord>>>;
 
 pub(super) fn task_object_cache() -> &'static TaskObjectCache {
@@ -1371,11 +1313,7 @@ pub(super) fn scan_files(dir: &Path) -> Vec<TaskRecord> {
     scan_files_with(dir, false, None, &Cell::new(false), &|_| true).unwrap_or_default()
 }
 
-/// `gaps` is set when a soft read could not read a file this time (see
-/// [`ref_records_with`]); a file that reads but does not parse is skipped
-/// without one, since it reads the same until its size or mtime moves.
-/// only records `keep` accepts are returned, so a census that wants a few
-/// open tasks does not clone every closed one out of the parse cache.
+/// `gaps` is set when a soft read could not read a file this time (see [`ref_records_with`]); a file that reads but does not parse is skipped without one. only records `keep` accepts are returned, so a census wanting a few open tasks does not clone every closed one.
 pub(super) fn scan_files_with(
     dir: &Path,
     complete: bool,
@@ -1386,9 +1324,7 @@ pub(super) fn scan_files_with(
     scan_files_listed(dir, complete, only, gaps, keep)
 }
 
-/// the complete read a session stop makes of a task directory. it reuses the
-/// last listing and fingerprints while the directory itself has not changed
-/// ([`DirStamp`]), so a stop does not stat every task file again.
+/// the complete read a session stop makes of a task directory: it reuses the last listing and fingerprints while the directory itself has not changed ([`DirStamp`]).
 pub(super) fn scan_files_stamped(
     dir: &Path,
     keep: &dyn Fn(&TaskRecord) -> bool,
@@ -1396,9 +1332,7 @@ pub(super) fn scan_files_stamped(
     scan_files_listed(dir, true, None, &Cell::new(false), keep)
 }
 
-/// what a directory looks like from its own inode: task writes land by
-/// rename, which moves the directory's mtime and ctime, so an unchanged stamp
-/// means no task file was added, replaced or removed.
+/// what a directory looks like from its own inode: task writes land by rename, which moves the directory's mtime and ctime, so an unchanged stamp means no task file was added, replaced or removed.
 pub(super) type DirStamp = (u64, i64, i64, i64, i64);
 
 /// a stamp this recent may still be shared by a write landing in the same
@@ -1544,12 +1478,7 @@ pub(super) fn save_persisted_listing(dir: &Path, cached: &CachedListing) {
 /// ext4 reuses freed inodes, so a deleted and recreated task could match.
 pub(super) const DIRENT_INODE_NAMES_VERSION: bool = cfg!(target_vendor = "apple");
 
-/// every `.md` file in `dir` with its fingerprint, from the cached listing
-/// while the directory's [`DirStamp`] is unchanged. the stamp is read before
-/// the listing, so a write during it leaves the stored stamp behind the
-/// directory and the next read relists. a relist stats only entries whose
-/// inode moved: lane bookkeeping renames in the same directory every few
-/// seconds, which kept a busy lane from ever reading as quiet.
+/// every `.md` file in `dir` with its fingerprint, from the cached listing while the directory's [`DirStamp`] is unchanged. the stamp is read before the listing, so a write during it leaves the stored stamp behind and the next read relists. a relist stats only entries whose inode moved: lane bookkeeping renames in the same directory every few seconds, which kept a busy lane from reading as quiet.
 pub(super) fn md_listing_stamped(dir: &Path) -> std::io::Result<Arc<CachedListing>> {
     md_listing(dir, false)
 }
@@ -1839,17 +1768,11 @@ pub(super) fn task_metadata_fingerprint(meta: &fs::Metadata) -> Option<(u64, u12
     Some((hash.finish(), modified))
 }
 
-/// parsed task files keyed by path and live file identity. the daemon's task
-/// mirror rescans every task file each tick and almost none change between
-/// ticks, so the yaml parse (most of the scan) runs once per file version.
-/// a write lands by rename, which moves the mtime. bounded like the session
-/// caches: past the cap the map is dropped whole.
+/// parsed task files keyed by path and live file identity: the daemon's task mirror rescans every file each tick and almost none change, so the yaml parse runs once per file version. past the cap the map is dropped whole.
 pub(super) type ParsedTaskCache =
     Mutex<std::collections::HashMap<PathBuf, ((u64, u128), Arc<TaskRecord>)>>;
 
-// the cap must hold every task file the daemon rescans each tick: past it the
-// map drops whole and every scan reparses the yaml again (the lanes held about
-// 20k files against the old 16_384 cap, so the cache never stayed warm).
+// the cap must hold every task file the daemon rescans each tick: past it the map drops whole and every scan reparses the yaml (the lanes held about 20k files against the old 16_384 cap).
 pub(super) const PARSED_TASK_CACHE_MAX: usize = 131_072;
 
 pub(super) fn parsed_task_cache() -> &'static ParsedTaskCache {

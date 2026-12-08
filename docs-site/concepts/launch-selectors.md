@@ -1,6 +1,6 @@
 ---
 title: Launch selectors
-description: Express ordered fallback chains across profiles, models, efforts and size groups so launches stay resilient when quotas shift.
+description: A launch selector lists profiles, models, efforts and size groups in order, so a launch keeps working when quotas shift.
 order: 7
 ---
 

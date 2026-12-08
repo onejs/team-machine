@@ -1,32 +1,14 @@
-//! Pre-trust a codex working directory before launch.
-//!
-//! Codex gates a freshly-seen working directory behind an interactive
-//! "Do you trust this folder?" prompt that is a SEPARATE gate from the
-//! approvals/sandbox policy — `--dangerously-bypass-approvals-and-sandbox`
-//! (a.k.a. `--yolo`) does NOT skip it. When Team Machine launches codex in a
-//! detached PTY (no human at the keyboard), that prompt auto-resolves to
-//! "No, quit" and codex exits before doing any work.
-//!
-//! Codex persists per-directory trust in `~/.codex/config.toml` as:
-//!
-//! ```toml
-//! [projects."/abs/path/to/dir"]
-//! trust_level = "trusted"
-//! ```
-//!
-//! So the robust, non-fragile fix is to ensure that entry exists for the
-//! session's cwd before we spawn codex — exactly what a user does by hand.
-//! We parse the existing TOML, add the project entry only if missing, and
-//! write it back, so we never clobber unrelated config.
+//! pre-trust a codex working directory before launch. codex gates a fresh directory behind a
+//! "trust this folder?" prompt separate from the approvals policy (`--yolo` does not skip it);
+//! in a detached PTY it auto-resolves to "No, quit". trust lives in `~/.codex/config.toml`
+//! under `[projects."<dir>"] trust_level = "trusted"`; add the entry only if missing.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use toml::Value;
 
-/// Ensure codex trusts `cwd` in the selected `CODEX_HOME` so the launch skips
-/// the workspace-trust prompt, and pin the notice defaults agent sessions
-/// need. Idempotent: a no-op when everything is already set.
+/// also pins the notice defaults agent sessions need; idempotent.
 pub fn ensure_trusted_with_home(cwd: &Path, codex_home: Option<&Path>) -> Result<()> {
     let key = trust_key(cwd);
     let config_path = codex_config_path(codex_home);
@@ -53,10 +35,7 @@ pub fn ensure_trusted_with_home(cwd: &Path, codex_home: Option<&Path>) -> Result
     Ok(())
 }
 
-/// The project key codex stores under `[projects."<key>"]`. Codex resolves
-/// the working dir to an absolute path; canonicalize to follow symlinks the
-/// way codex does, falling back to the raw absolute path when the dir can't
-/// be canonicalized yet.
+/// canonicalize to follow symlinks the way codex does, falling back to the raw absolute path.
 fn trust_key(cwd: &Path) -> String {
     cwd.canonicalize()
         .unwrap_or_else(|_| cwd.to_path_buf())
@@ -64,8 +43,6 @@ fn trust_key(cwd: &Path) -> String {
         .to_string()
 }
 
-/// Insert `[projects."<key>"] trust_level = "trusted"` into the parsed doc
-/// when it isn't already trusted. Returns `true` when the doc was modified.
 fn set_trusted(doc: &mut Value, key: &str) -> bool {
     let Value::Table(root) = doc else {
         // a non-table top level is malformed; refuse to mangle it.
@@ -93,14 +70,9 @@ fn set_trusted(doc: &mut Value, key: &str) -> bool {
     true
 }
 
-/// Set `notice.hide_rate_limit_model_nudge = true` when unset. Codex's
-/// "Approaching rate limits — switch to <mini>?" TUI dialog defaults its
-/// selection to the downgrade; any injected Enter (a tm send, a mail
-/// nudge) accepts it and silently swaps a tiny model into important work
-/// (real incident 2026-07-09). Agent sessions must never see that dialog —
-/// account routing handles rate limits by rotating accounts instead. Respects
-/// an explicit user value (only inserts when the key is absent). Returns
-/// `true` when the doc was modified.
+/// codex's "approaching rate limits, switch to <mini>?" dialog defaults to the downgrade, so
+/// an injected Enter would silently swap in a tiny model. account routing rotates accounts
+/// instead. respects an explicit user value.
 fn set_hide_rate_limit_model_nudge(doc: &mut Value) -> bool {
     let Value::Table(root) = doc else {
         return false;
@@ -121,8 +93,7 @@ fn set_hide_rate_limit_model_nudge(doc: &mut Value) -> bool {
     true
 }
 
-/// `$CODEX_HOME/config.toml`, defaulting to `~/.codex/config.toml`. Mirrors
-/// the codex-home resolution in `activity/codex_transport.rs`.
+/// mirrors the codex-home resolution in `activity/codex_transport.rs`.
 fn codex_config_path(codex_home: Option<&Path>) -> PathBuf {
     let home = if let Some(home) = codex_home {
         home.to_path_buf()

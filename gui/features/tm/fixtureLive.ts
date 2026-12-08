@@ -19,7 +19,7 @@ import {
 } from '../session/timelineModel'
 import type { ApiTimelineEntry, ApiWsEvent } from './api'
 import { DEMO_ACTIVITY_LIMIT, DEMO_STREAM_SESSIONS, DEMO_STREAM_TEXTS } from './demoFixture'
-import { envValue } from './env'
+import { envValue, MAC_SHOWCASE } from './env'
 import { frozenDemo } from './frozenDemo'
 import { DEMO_FIXTURE, FIXTURE_ONLY, getFixtureRows, WS_FRAME_FLUSH_MS } from './storeConfig'
 import type { FixtureRows } from './fixtureRows'
@@ -38,7 +38,7 @@ export const FIXTURE_LIVE = (() => {
 
 // a model streams roughly 300 characters a second; the daemon sends a frame per
 // delta and the store flushes them every WS_FRAME_FLUSH_MS
-const STREAM_CHARS_PER_FLUSH = 10
+const STREAM_CHARS_PER_FLUSH = MAC_SHOWCASE ? 28 : 10
 // sidebar rows change about once a second across a busy fleet
 const ROW_CHURN_MS = 1000
 const ROW_CHURN_SESSIONS = 6
@@ -257,6 +257,7 @@ type Stream = {
   streamed: number
   startFlush: number
   oneShot: boolean
+  completed?: boolean
   running: Array<{ tool: string; args: string; doneAt: number }>
 }
 
@@ -314,14 +315,18 @@ export function useFixtureLiveFeed({
       const ambient = FIXTURE_LIVE && DEMO_FIXTURE ? DEMO_STREAM_SESSIONS : []
       const active = new Set<string>(ambient)
       for (const sessionId of frozenReplies) active.add(sessionId)
-      if (FIXTURE_LIVE && !DEMO_FIXTURE && !frozenDemo && selected.current && modelRef.current.activityBySession[selected.current]) {
+      const primaryShowcaseId = MAC_SHOWCASE ? selected.current : undefined
+      if (primaryShowcaseId && modelRef.current.activityBySession[primaryShowcaseId]) {
+        active.add(primaryShowcaseId)
+      } else if (FIXTURE_LIVE && !DEMO_FIXTURE && !frozenDemo && selected.current && modelRef.current.activityBySession[selected.current]) {
         active.add(selected.current)
       }
       for (const sessionId of active) {
         if (streams.has(sessionId)) continue
         const seeded = seedTimeline(modelRef.current, sessionId)
         setModel((previous) => seedTimeline(previous, sessionId))
-        const oneShot = Boolean(frozenDemo || !ambient.includes(sessionId))
+        const isShowcase = sessionId === primaryShowcaseId
+        const oneShot = Boolean(frozenDemo || !ambient.includes(sessionId) || isShowcase)
         const texts = DEMO_FIXTURE
           ? DEMO_STREAM_TEXTS
           : frozenDemo
@@ -330,9 +335,9 @@ export function useFixtureLiveFeed({
         streams.set(sessionId, {
           texts,
           seq: Math.max(seeded.timelineNextSeqBySession[sessionId] ?? 0, seeded.timelineBySession[sessionId]?.at(-1)?.seq ?? 0) + 1,
-          turn: oneShot ? frozenReplyCount++ % texts.length : streams.size % texts.length,
+          turn: isShowcase ? streams.size % texts.length : oneShot ? frozenReplyCount++ % texts.length : streams.size % texts.length,
           streamed: 0,
-          startFlush: flush + FROZEN_REPLY_DELAY_FLUSHES,
+          startFlush: isShowcase ? flush + 10 : flush + FROZEN_REPLY_DELAY_FLUSHES,
           oneShot,
           running: [],
         })
@@ -362,6 +367,7 @@ export function useFixtureLiveFeed({
           if (call.doneAt <= flush) frames.push(tool(call.tool, call.args, 'done'))
         }
         stream.running = stream.running.filter((call) => call.doneAt > flush)
+        if (stream.completed) continue
         if (stream.oneShot && flush < stream.startFlush) continue
         if (stream.running.length) continue
         if (!active.has(sessionId) && !stream.streamed) {
@@ -380,6 +386,10 @@ export function useFixtureLiveFeed({
         }
         frames.push(assistant)
         if (streaming) continue
+        if (sessionId === primaryShowcaseId) {
+          stream.completed = true
+          continue
+        }
         if (stream.oneShot) {
           frozenReplies.delete(sessionId)
           streams.delete(sessionId)

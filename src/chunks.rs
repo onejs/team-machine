@@ -9,15 +9,10 @@ use crate::harness::Harness;
 use crate::paths;
 
 pub mod tags {
-    //! Durable, searchable session topic tags a summary carries — the
-    //! axis a human filters on ("show me all mobile work", "all design
-    //! sessions"). Grounded in 3000 commits across the user's repos: work-TYPE
-    //! is a poor filter axis (44% of commits are `fix`), so the vocab is
-    //! domain/surface-first plus a few high-signal work-natures, and
-    //! deliberately excludes generic fix/feat/chore (they would tag ~everything
-    //! and filter nothing).
+    //! durable, searchable session topic tags a summary carries. the vocab is domain/surface-first
+    //! plus a few high-signal work-natures; generic fix/feat/chore are excluded because they would
+    //! tag everything and filter nothing.
 
-    // Domain / surface — where the work lives.
     pub const MOBILE: &str = "mobile";
     pub const DESKTOP: &str = "desktop";
     pub const WEB: &str = "web";
@@ -26,7 +21,6 @@ pub mod tags {
     pub const DESIGN: &str = "design";
     pub const AUTH: &str = "auth";
     pub const TERMINAL: &str = "terminal";
-    // Nature of the work — only the high-signal ones worth filtering on.
     pub const PERF: &str = "perf";
     pub const REFACTOR: &str = "refactor";
     pub const TEST: &str = "test";
@@ -34,10 +28,8 @@ pub mod tags {
     pub const RELEASE: &str = "release";
     pub const BUILD: &str = "build";
 
-    /// Fold one model-emitted tag to a canonical vocab value, or "" when it
-    /// matches nothing. Small models phrase a topic many ways
-    /// ("ios"/"iphone"→mobile, "zero"/"sync"→data) — map the synonyms so search
-    /// stays consistent instead of fragmenting across spellings.
+    /// small models phrase a topic many ways ("ios"/"iphone"→mobile), so map synonyms to keep
+    /// search consistent.
     pub fn normalize(raw: &str) -> String {
         let key: String = raw
             .trim()
@@ -85,9 +77,7 @@ pub mod tags {
         }
     }
 
-    /// Normalize a model-emitted tag list to canonical vocab: fold each, drop
-    /// non-matches and duplicates, preserve order, cap at 3 (a session is about
-    /// a few things, not everything).
+    /// cap at 3: a session is about a few things.
     pub fn normalize_list<I, S>(raw: I) -> Vec<String>
     where
         I: IntoIterator<Item = S>,
@@ -109,18 +99,13 @@ pub mod tags {
 }
 
 pub mod waiting {
-    //! What a session is waiting on, when its `status` is `watching` or
-    //! `blocked` — the qualifier that turns "why isn't this moving?" into an
-    //! answer at a glance ("watching · ci", "blocked · user"). Momentary, not
-    //! durable: only meaningful paired with a fresh status, so it travels with
-    //! `status` and is never carried forward on its own.
+    //! what a session is waiting on when its `status` is `watching` or `blocked`. momentary: it
+    //! travels with `status` and is never carried forward alone.
     pub const USER: &str = "user";
     pub const CI: &str = "ci";
     pub const AGENT: &str = "agent";
     pub const EXTERNAL: &str = "external";
 
-    /// Fold a model-emitted waiting-on value to a canonical value, or "" when
-    /// it matches nothing / the session is not actually waiting.
     pub fn normalize(raw: &str) -> String {
         let key: String = raw
             .trim()
@@ -143,10 +128,8 @@ pub mod waiting {
     }
 }
 
-/// Fold a caller's requested `--tag` values to the canonical vocab so `--tag
-/// ios` matches a session tagged `mobile`. An unrecognized tag is kept
-/// lowercased (so it matches nothing rather than silently disabling the
-/// filter), deduped, order preserved. Shared by `list` and `search`.
+/// an unrecognized tag is kept lowercased so it matches nothing rather than silently disabling the
+/// filter.
 pub fn normalize_tag_filter(raw: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for value in raw {
@@ -163,8 +146,6 @@ pub fn normalize_tag_filter(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// Fold a requested `--waiting-on` value to the canonical vocab, keeping an
-/// unrecognized value lowercased so it matches nothing. Shared by `list`/`search`.
 pub fn normalize_waiting_filter(raw: Option<&str>) -> Option<String> {
     let value = raw?.trim();
     if value.is_empty() {
@@ -178,10 +159,7 @@ pub fn normalize_waiting_filter(raw: Option<&str>) -> Option<String> {
     })
 }
 
-/// Whether a summary preview satisfies the (already-normalized) tag /
-/// waiting-on filters. Tags are ANY-match (a session tagged `mobile` OR
-/// `design` matches `--tag mobile --tag data`); waiting-on is exact. An absent
-/// preview matches only the empty filter.
+/// tags are ANY-match, waiting-on is exact; an absent preview matches only the empty filter.
 pub fn preview_matches_filter(
     preview: Option<&SummaryPreview>,
     want_tags: &[String],
@@ -233,8 +211,6 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// The flat-markdown join of an ordered segment list — the value
-    /// that backs `SummaryChunk::body`.
     pub fn join_body(segments: &[Segment]) -> String {
         segments
             .iter()
@@ -245,10 +221,8 @@ impl Segment {
     }
 }
 
-/// Render a raw PTY byte slice into clean, filtered, deduped lines — the
-/// one canonical transcript-cleaning pipeline, shared by the summarizer
-/// and the `/api/sessions/<id>/source` expansion endpoint so a chunk's
-/// line numbers resolve identically wherever they are read.
+/// the one transcript-cleaning pipeline, shared by the summarizer and the `/source` endpoint so
+/// line numbers resolve identically.
 pub fn clean_transcript(bytes: &[u8], harness: Harness) -> Vec<String> {
     let rendered = crate::terminal_engine::render_inferred(bytes);
     let rows = rendered.all_rows();
@@ -419,10 +393,7 @@ fn preview_slug(chunk: &SummaryChunk, headline: &str) -> String {
     crate::title::session_slug_from_title(headline).unwrap_or_default()
 }
 
-/// A bounded, header-stripped preview of a chunk's rendered content — the first
-/// few meaningful lines of the rolling summary, for an overview card. Capped by
-/// both line count and total length so a 40-session `/api/sessions` response
-/// can't balloon.
+/// capped by line count and total length so a 40-session `/api/sessions` response cannot balloon.
 fn preview_body(chunk: &SummaryChunk) -> String {
     const MAX_LINES: usize = 8;
     const MAX_CHARS: usize = 600;
@@ -431,8 +402,6 @@ fn preview_body(chunk: &SummaryChunk) -> String {
     let mut lines = 0;
     for line in rendered.lines() {
         let trimmed = line.trim();
-        // skip blanks and markdown section headers ("## current state") — keep
-        // only the substantive content lines.
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -453,9 +422,6 @@ fn default_source() -> String {
 }
 
 impl SummaryChunk {
-    /// Render this chunk for the `tm show summary` view. Prefers the
-    /// new markdown `body` field; falls back to the legacy bullet
-    /// shape for older chunks that don't have one.
     pub fn render_markdown(&self) -> String {
         if !self.body.trim().is_empty() {
             let mut s = self.body.trim_end().to_string();
@@ -490,18 +456,13 @@ impl SummaryChunk {
     }
 }
 
-/// Normalize a chunk body for heartbeat-repeat detection: lowercase, drop
-/// digits (counters, elapsed seconds, percentages), collapse all runs of
-/// non-alphanumerics to a single space. Two monitor-loop posts that differ
-/// only by an advancing counter ("waited 12s" vs "waited 47s") normalize to
-/// the same string.
+/// lowercase, drop digits, collapse non-alphanumerics: posts differing only by an advancing counter
+/// normalize equal.
 fn normalize_for_repeat(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut prev_space = false;
     for ch in body.chars() {
         if ch.is_ascii_digit() {
-            // a digit is counter/timestamp noise — treat as a separator so
-            // "12s" and "47s" both collapse to "s".
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
@@ -517,10 +478,7 @@ fn normalize_for_repeat(body: &str) -> String {
     out.trim().to_string()
 }
 
-/// True when `new_body` is a monitor-loop repeat of `prev_body` — the same
-/// recurring status that only advanced a counter/timestamp. Conservative:
-/// requires a non-trivial normalized body (so two empties don't coalesce) and
-/// exact normalized equality (a new fact changes words, not just digits).
+/// conservative: requires a non-trivial normalized body and exact normalized equality.
 pub fn is_heartbeat_repeat(prev_body: &str, new_body: &str) -> bool {
     let a = normalize_for_repeat(prev_body);
     if a.is_empty() {
@@ -529,12 +487,8 @@ pub fn is_heartbeat_repeat(prev_body: &str, new_body: &str) -> bool {
     a == normalize_for_repeat(new_body)
 }
 
-/// Append `chunk` to the log, OR — when it's a monitor-loop heartbeat repeat
-/// of the immediately-preceding chunk — bump that previous chunk in place
-/// (advance its cursors/ts, increment `repeat_count`) instead of writing a
-/// near-identical new post. The single append path shared by both summarizer
-/// implementations. Returns the chunk that now sits at the tail (the appended
-/// one, or the bumped previous one) so the caller can emit the right event.
+/// bump a heartbeat repeat of the previous chunk in place instead of appending a near-duplicate;
+/// shared by both summarizer implementations. returns the chunk now at the tail.
 pub fn append_or_coalesce(log: &ChunkLog, chunk: &SummaryChunk) -> Result<SummaryChunk> {
     let prev = log.read_tail(1)?.pop();
     if let Some(prev) = prev
@@ -545,17 +499,13 @@ pub fn append_or_coalesce(log: &ChunkLog, chunk: &SummaryChunk) -> Result<Summar
         merged.until_pty_offset = chunk.until_pty_offset.max(prev.until_pty_offset);
         merged.until_event_seq = chunk.until_event_seq.max(prev.until_event_seq);
         merged.repeat_count = prev.repeat_count.saturating_add(1);
-        // Keep the freshest quick replies: the newest post reflects the current
-        // fork the user is looking at, even when the body coalesced as a repeat.
+        // the newest post reflects the fork the user is looking at, even when the body coalesced.
         merged.suggested_replies = chunk.suggested_replies.clone();
-        // Same for posture — a coalesced heartbeat should report the latest
-        // status (e.g. a monitor loop that flips watching→done), not the stale
-        // one from the first post in the run. waiting_on travels with status.
+        // a coalesced heartbeat reports the latest status; waiting_on travels with it.
         merged.status = chunk.status.clone();
         merged.status_confidence = chunk.status_confidence;
         merged.waiting_on = chunk.waiting_on.clone();
-        // Tags are durable — refresh from the newest post, but never blank them
-        // (a coalesced repaint that emitted no tags should keep the prior set).
+        // tags are durable: refresh from the newest post but never blank them.
         if !chunk.tags.is_empty() {
             merged.tags = chunk.tags.clone();
         }
@@ -600,8 +550,6 @@ pub struct SessionNotesWritten {
 
 const HEADLINE_MAX_CHARS: usize = 120;
 
-/// Write a sidecar's title and summary into the stores `tm list`, `tm show
-/// summary`, search and the app already read.
 pub fn write_session_notes(
     record: &crate::session::SessionRecord,
     write: SessionNotesWrite,
@@ -733,14 +681,9 @@ fn latest_preview_at(path: &Path) -> Result<Option<SummaryPreview>> {
     let mut end = len;
     let mut suffix = Vec::new();
     const CHUNK: u64 = 64 * 1024;
-    // The preview is the newest chunk with a real headline. Its posture
-    // (`status` + `waiting_on`) and `tags`, though, may be empty on a
-    // passthrough/interim chunk — the summarizer only judges them at a turn
-    // boundary. So we CARRY the most recent real values forward instead of
-    // blanking the overview every time a short line scrolls by. Posture and
-    // waiting_on travel together (waiting_on only qualifies a fresh status);
-    // tags are durable and carried independently. `base` is the headline
-    // chunk; keep scanning older chunks only until both are filled.
+    // the preview is the newest chunk with a real headline, but posture and tags may be empty on a
+    // passthrough chunk (judged only at a turn boundary), so carry the most recent real values
+    // forward; keep scanning older chunks only until both are filled.
     let mut base: Option<SummaryPreview> = None;
     while end > 0 {
         let start = end.saturating_sub(CHUNK);
@@ -774,15 +717,11 @@ fn latest_preview_at(path: &Path) -> Result<Option<SummaryPreview>> {
                     base = Some(preview);
                 }
                 Some(base) => {
-                    // Fill the base's missing posture from the newest older
-                    // chunk that has one — status, confidence, and the
-                    // waiting_on that qualifies it travel together.
                     if base.status.trim().is_empty() && !chunk.status.trim().is_empty() {
                         base.status = chunk.status.clone();
                         base.status_confidence = chunk.status_confidence;
                         base.waiting_on = chunk.waiting_on.clone();
                     }
-                    // Fill missing tags independently — they're durable.
                     if base.tags.is_empty() && !chunk.tags.is_empty() {
                         base.tags = chunk.tags.clone();
                     }
@@ -793,15 +732,11 @@ fn latest_preview_at(path: &Path) -> Result<Option<SummaryPreview>> {
             }
         }
     }
-    // Ran out of history without filling everything — return the base headline
-    // chunk with whatever posture/tags we did carry (missing ones stay empty).
     Ok(base)
 }
 
-/// The preview has carried everything it can: both a posture (`status`) and
-/// topic `tags`. `waiting_on` rides with `status`, so it needs no separate
-/// check. A session that legitimately never emitted tags never settles and
-/// falls through to the end-of-history return, which is correct.
+/// `waiting_on` rides with `status`; a session that never emitted tags never settles and falls
+/// through to the end-of-history return.
 fn carry_settled(preview: &SummaryPreview) -> bool {
     !preview.status.trim().is_empty() && !preview.tags.is_empty()
 }
@@ -948,7 +883,6 @@ impl ChunkLog {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-        // touch
         let _ = OpenOptions::new()
             .create(true)
             .append(true)
@@ -979,10 +913,7 @@ impl ChunkLog {
         Ok(())
     }
 
-    /// Replace the last chunk in the log with `chunk`. Used by heartbeat
-    /// coalescing to bump a recurring monitor-loop post in place instead of
-    /// appending a near-identical new one. The file is small, so we read all,
-    /// swap the last, and rewrite atomically via a temp file.
+    /// the file is small: read all, swap the last, rewrite atomically via a temp file.
     pub fn rewrite_last(&self, chunk: &SummaryChunk) -> Result<()> {
         let mut all = self.read_all()?;
         if all.is_empty() {
@@ -1006,9 +937,8 @@ impl ChunkLog {
         Self::read_all_at(&self.path)
     }
 
-    /// Read every chunk without touching the filesystem: no parent-dir
-    /// creation, no empty-file creation. Repair and search passes inspect
-    /// state they must not mutate; only the writer path uses [`Self::open`].
+    /// repair and search passes inspect state they must not mutate; only the writer path uses
+    /// [`Self::open`].
     pub fn read_all_at(path: &Path) -> Result<Vec<SummaryChunk>> {
         let file = match File::open(path) {
             Ok(f) => f,
@@ -1021,7 +951,6 @@ impl ChunkLog {
             if line.trim().is_empty() {
                 continue;
             }
-            // Be lenient: skip malformed lines rather than refuse to load.
             match serde_json::from_str::<SummaryChunk>(&line) {
                 Ok(chunk) => out.push(chunk),
                 Err(err) => {
@@ -1035,9 +964,6 @@ impl ChunkLog {
         Ok(out)
     }
 
-    /// Read at most the newest `limit` valid JSONL records without scanning an
-    /// unbounded history prefix. Summary projection is a bounded UI cache, so
-    /// its I/O must be bounded by the rows it retains too.
     pub fn read_tail(&self, limit: usize) -> Result<Vec<SummaryChunk>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1212,8 +1138,6 @@ mod tests {
                     headline: "latest body line".into(),
                     slug: "latest-body-line".into(),
                     delta_title: String::new(),
-                    // the content preview now carries the rolling-summary body, not
-                    // just the one-line headline.
                     body: "latest body line\nmore detail".into(),
                     suggested_replies: Vec::new(),
                     status: String::new(),
@@ -1233,7 +1157,6 @@ mod tests {
         }
 
         {
-            // A chunk JSON predating the `segments` field still deserializes.
             let legacy = r#"{"seq":1,"ts_ms":1,"since_pty_offset":0,"until_pty_offset":9,"body":"hi","headline":"h"}"#;
             let chunk: SummaryChunk = serde_json::from_str(legacy).unwrap();
             assert!(chunk.segments.is_empty());

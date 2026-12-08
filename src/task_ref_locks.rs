@@ -93,9 +93,7 @@ fn unowned_by_others(git_dir: &Path, lock: &Path, lock_age: Duration) -> Option<
     repo_process_older_than(git_dir, lock_age)
 }
 
-/// how long ps or lsof may run before the holders count as unknown. lsof
-/// walks every process on the host and can stall behind a wedged mount or a
-/// loaded runner; an unbounded wait hung the whole test binary in CI.
+/// how long ps or lsof may run before the holders count as unknown: lsof walks every process on the host and can stall behind a wedged mount or loaded runner.
 const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// run a probe under [`PROBE_DEADLINE`], killing its process group on expiry.
@@ -123,9 +121,7 @@ fn bounded_output(command: &mut Command, what: &str) -> Result<std::process::Out
 /// nothing on either stream). a success that prints nothing, and any other
 /// failure, leave the answer unknown and are errors.
 fn lsof(args: impl FnOnce(&mut Command) -> &mut Command) -> Result<String, String> {
-    // -w drops lsof's advisory warnings (an unstattable mount, a process
-    // that vanished mid-scan): they land on stderr with the same exit 1 as
-    // a clean no-match, so without it a loaded host reads them as failure.
+    // -w drops lsof's advisory warnings (an unstattable mount, a process that vanished mid-scan): they land on stderr with the same exit 1 as a clean no-match, so a loaded host would read them as failure.
     let mut command = Command::new("lsof");
     command.arg("-w");
     let out = bounded_output(args(&mut command), "lsof")?;
@@ -208,10 +204,7 @@ fn checkout_of(cwd: &Path, git_dir: &Path) -> Checkout {
     let Ok(shared) = git_dir.canonicalize() else {
         return Checkout::Unknown;
     };
-    // git registers every linked worktree in the shared git dir, so a
-    // checkout that lost its own `.git` is still known here. without this a
-    // lost link nested inside an unrelated repository would resolve to that
-    // outer repository and read as confirmed unrelated.
+    // git registers every linked worktree in the shared git dir, so a checkout that lost its own `.git` is still known here; otherwise a lost link nested inside an unrelated repository would resolve to the outer one and read as confirmed unrelated.
     let registered = std::fs::read_dir(shared.join("worktrees")).is_ok_and(|entries| {
         entries.into_iter().any(|entry| {
             let Ok(entry) = entry else {
@@ -256,10 +249,7 @@ fn checkout_of(cwd: &Path, git_dir: &Path) -> Checkout {
     };
     match common.canonicalize() {
         Ok(common) if common == shared => Checkout::Shared,
-        // a linked worktree's own git dir has no `objects` or `refs`, so a
-        // missing `commondir` there is lost metadata, not a standalone
-        // repository: only a dir shaped like a real repository confirms
-        // another one.
+        // a linked worktree's own git dir has no `objects` or `refs`, so a missing `commondir` there is lost metadata, not a standalone repository: only a dir shaped like a real repository confirms another one.
         Ok(common)
             if common.join("objects").is_dir()
                 && common.join("refs").is_dir()
@@ -271,21 +261,14 @@ fn checkout_of(cwd: &Path, git_dir: &Path) -> Checkout {
     }
 }
 
-/// settle every candidate pid against the cwd listing. a candidate
-/// resolves with a cwd record, or by proving dead: the listing can omit a
-/// live process entirely (exit 1, empty) while it still holds the lock, so
-/// an omitted live or unverifiable pid vetoes and only proven ESRCH may
-/// drop. returns the veto, or `None` when no candidate runs in the repo.
+/// settles every candidate pid against the cwd listing: a candidate resolves with a cwd record or by proving dead. the listing can omit a live process (exit 1, empty) while it still holds the lock, so an omitted live or unverifiable pid vetoes and only proven ESRCH may drop. returns the veto, or `None` when no candidate runs in the repo.
 fn resolve_cwds(
     cwds: &str,
     candidates: &[(String, String)],
     repo: &Path,
     git_dir: &Path,
 ) -> Option<String> {
-    // -Fpn output is `p<pid>` lines each followed by the file's fields and
-    // an `n<cwd>` line; the cwd query emits one file per process, whose
-    // descriptor field reads `fcwd`. an incomplete or odd record leaves the
-    // cwds unknown.
+    // -Fpn output is `p<pid>` lines each followed by the file's fields and an `n<cwd>` line; the cwd query emits one file per process, whose descriptor field reads `fcwd`. an incomplete or odd record leaves the cwds unknown.
     let unreadable = |line: &str| {
         Some(format!(
             "lsof cwd output unreadable ({line:?}) so holders are unknown"
@@ -335,10 +318,7 @@ fn resolve_cwds(
             return unreadable(line);
         }
     }
-    // every candidate must resolve: a cwd record reviewed it above, so
-    // anything left pending was omitted by the listing. only proven ESRCH
-    // may drop; pid reuse in the gap is a documented micro-race, far
-    // narrower than vetoing on every vanished short-lived git.
+    // every candidate must resolve: anything still pending was omitted by the listing, and only proven ESRCH may drop. pid reuse in the gap is a documented micro-race, far narrower than vetoing on every vanished short-lived git.
     for pid in pending {
         let dead = pid
             .parse::<u32>()
@@ -353,16 +333,7 @@ fn resolve_cwds(
     None
 }
 
-/// scan `ps -axo pid=,etime=,comm=,args=` output for git writers old
-/// enough to have created the lock. only git can hold a ref lock: tm
-/// never opens `.lock` files itself (every ref write spawns git, and the
-/// lsof check already catches any process with the file open whatever its
-/// name), so a tm process merely naming the repository — a sync worker's
-/// `--git-dir` flag, a supervisor's working directory — must not veto
-/// recovery. matches both `--git-dir=<git dir>` and `-C <repo root>`
-/// spellings: the fail-closed direction keeps a lock on a near miss.
-/// returns the old git processes scoped for the cwd check, or a veto
-/// naming an old git that could own the lock.
+/// scans `ps -axo pid=,etime=,comm=,args=` output for git writers old enough to have created the lock. only git can hold a ref lock (tm never opens `.lock` files itself and the lsof check catches any process with the file open), so a tm process merely naming the repository must not veto recovery. matches both `--git-dir=<git dir>` and `-C <repo root>`; a near miss keeps the lock. returns the old git processes scoped for the cwd check, or a veto naming an old git that could own the lock.
 fn old_git_writers(
     ps: &[u8],
     git_dir_text: &str,
@@ -370,10 +341,7 @@ fn old_git_writers(
     lock_age: Duration,
     me: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    // `ps` etime resolves whole seconds while lock mtimes are sub-second:
-    // comparing raw ages lets a holder younger than one second read as
-    // younger than its own lock. truncate the lock age down so same-second
-    // ambiguity vetoes instead of clearing.
+    // `ps` etime resolves whole seconds while lock mtimes are sub-second: truncate the lock age down so same-second ambiguity vetoes instead of clearing.
     let lock_age = Duration::from_secs(lock_age.as_secs());
     let mut candidates = Vec::new();
     for line in String::from_utf8_lossy(ps).lines() {
@@ -383,9 +351,7 @@ fn old_git_writers(
         else {
             continue;
         };
-        // name the process from its argv[0], not `comm`: macOS truncates
-        // comm to 16 chars, so the Xcode shim git runs as every day reads
-        // as `/Applications/Xc` and a comm match misses the real writer.
+        // name the process from argv[0], not `comm`: macOS truncates comm to 16 chars, so the Xcode shim git runs as reads as `/Applications/Xc`.
         let name = Path::new(argv0).file_name().and_then(|n| n.to_str());
         if pid == me || name != Some("git") || never_locks_refs(fields) {
             continue;
@@ -465,9 +431,7 @@ pub(crate) fn recover(git_dir: &Path, error_text: &str) -> bool {
     remove_if_abandoned(git_dir, &lock)
 }
 
-/// remove a lock written before the OS booted. the lock is renamed aside and
-/// unlinked only when the moved file is the one inspected; a lock a live git
-/// created in between is linked back in place.
+/// removes a lock written before the OS booted: renamed aside and unlinked only when the moved file is the one inspected; a lock a live git created in between is linked back.
 pub(crate) fn remove_if_abandoned(_git_dir: &Path, lock: &Path) -> bool {
     let Some(boot_ms) = boot_time_ms() else {
         tracing::warn!("task ref lock {} kept: boot time unknown", lock.display());
@@ -522,10 +486,7 @@ fn boot_time_ms() -> Option<u64> {
     crate::startup_recovery::os_boot_time_ms()
 }
 
-/// remove every lock named in a multi-ref failure that is provably
-/// abandoned. returns how many were removed, logging what and why.
-/// a fetch that updates many tracking refs strands one lock per ref
-/// when it is killed; each passes the same age plus unowned proof.
+/// removes every provably abandoned lock named in a multi-ref failure and returns how many; a killed fetch updating many tracking refs strands one lock per ref, and each passes the same age plus unowned proof.
 pub(crate) fn recover_all(git_dir: &Path, error_text: &str) -> usize {
     lock_paths_in_error(git_dir, error_text)
         .iter()
@@ -737,11 +698,7 @@ pub(crate) fn remove_if_writer_dead(
     let age = SystemTime::now()
         .duration_since(modified)
         .unwrap_or_default();
-    // a lock past the recovery bound needs no record: the caller's local-refs
-    // lock excludes every live tm writer, and the checks below veto any git
-    // old enough to have created it. a writer that left no record (killed
-    // before it wrote one, or a git tm does not record) stranded these locks
-    // for good, so the record only proves a younger lock.
+    // a lock past the recovery bound needs no record: the caller's local-refs lock excludes every live tm writer and the checks below veto any git old enough to have created it. a writer that left no record (killed early, or a git tm does not record) otherwise stranded these locks for good, so the record only proves a younger lock.
     let recorded_dead = covering.iter().any(|(_, w)| w.started_ms <= written_ms);
     if covering.iter().any(|(_, w)| writer_alive(w)) || !(recorded_dead || age >= STALE_AFTER) {
         return false;
@@ -775,9 +732,7 @@ pub(crate) fn recover_dead_writer(
     any
 }
 
-/// canned `ps` table for timeout-cleanup tests outside this module: the
-/// real table lists every git on the host, so a tempdir outcome would depend
-/// on whatever else the runner is doing. thread-local to the caller.
+/// canned `ps` table for timeout-cleanup tests outside this module: the real table lists every git on the host, so the outcome would depend on the runner. thread-local to the caller.
 #[cfg(test)]
 pub(crate) fn set_test_process_table(table: Option<String>) {
     tests::PROCESS_TABLE.with(|slot| *slot.borrow_mut() = table);
@@ -790,9 +745,7 @@ mod tests {
     use std::process::Stdio;
 
     thread_local! {
-        /// a canned `ps` table: the real one lists every git on the host, and
-        /// any with an unmappable cwd vetoes, so the outcome of a tempdir
-        /// repo would depend on whatever else the runner is doing.
+        /// a canned `ps` table: the real one lists every git on the host and any with an unmappable cwd vetoes.
         pub(super) static PROCESS_TABLE: RefCell<Option<String>> = const { RefCell::new(None) };
         pub(super) static NO_EXTERNAL_HOLDERS: Cell<bool> = const { Cell::new(false) };
         /// the OS boot instant lock recovery compares against; unknown by
@@ -976,9 +929,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            // an old git scoped to the repo vetoes, in both spellings: the
-            // reviewer probe holds its prepared transaction via `-C`, which
-            // names only the repo root and never the git dir.
+            // an old git scoped to the repo vetoes in both spellings: the reviewer probe holds its prepared transaction via `-C`, which names only the repo root.
             let old = format!("2295 00:02:00 git git --git-dir={text} update-ref --stdin\n");
             let veto = old_git_writers(old.as_bytes(), &text, &root, age, "1").unwrap_err();
             assert!(veto.contains("names the repository"), "unexpected: {veto}");

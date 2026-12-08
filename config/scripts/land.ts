@@ -232,7 +232,8 @@ function stampSource(clone: string, source: string) {
   const message = must(clone, ['log', '-1', '--format=%B', 'HEAD'])
   if (!message.split('\n').some((line) => line.trimStart().startsWith('Original-Commit:'))) {
     // land keeps redundant commits, so a pick already on main is empty here
-    must(clone, ['commit', '--amend', '--allow-empty', '--no-gpg-sign', '-m', `${message.trimEnd()}\n\nOriginal-Commit: ${source}\n`], { hooks: false })
+    // --trailer joins the existing trailer block; a separate paragraph would hide Deploy and session trailers from git
+    must(clone, ['commit', '--amend', '--allow-empty', '--no-gpg-sign', '--no-edit', '--trailer', `Original-Commit: ${source}`], { hooks: false })
   }
   return head(clone)
 }

@@ -1,6 +1,6 @@
 ---
 title: Agents, skills and sidecars
-description: Reusable agents, fleet-synced skills across providers, and background sidecar scripts.
+description: How to define reusable agents, sync skills to every provider and machine, and run sidecar scripts in the background.
 order: 4
 ---
 

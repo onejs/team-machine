@@ -9,13 +9,10 @@ use serde_json::Value;
 mod daemon_support;
 mod support;
 
-/// The worker these tests launch and relaunch. Respawn rebuilds a session from
-/// its runner, so the runner definition and the original launch have to name
-/// the same command for `command` to survive the round trip.
+/// respawn rebuilds a session from its runner, so the runner and the original launch must name the
+/// same command.
 const WORKER_SCRIPT: &str = "import os,signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); print('TM_TEST_LAUNCH_CONTEXT=' + os.environ.get('TM_TEST_LAUNCH_CONTEXT', 'missing'), flush=True); time.sleep(60)";
-// exec through sh: a bare `python3` is an unknown harness, which the login
-// home's runner.blocked_models policy refuses. the runner and the original
-// launch share this argv so a respawn replays exactly what was recorded.
+// exec through sh: a bare `python3` is an unknown harness that runner.blocked_models refuses.
 const WORKER_ARGV: [&str; 6] = [
     "/bin/sh",
     "-c",
@@ -29,12 +26,12 @@ fn tm_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tm"))
 }
 
-/// Give the isolated home the permission set these sessions launch under, plus
-/// the local CLI principal that lets this test drive spawn and respawn. There
-/// are no built-in permission sets, so an unseeded home cannot launch anything.
+/// there are no built-in permission sets, so an unseeded home cannot launch anything.
 fn install_respawn_permissions(home: &Path) {
-    install_respawn_config(home);
+    // the contract applies against an empty tree; the legacy files below convert at first use.
+    fs::create_dir_all(home.join("recorded-claude-home")).expect("create recorded account home");
     support::install_fixture_contract(&tm_exe(), home);
+    install_respawn_config(home);
     fs::copy(
         home.join(".claude/CLAUDE.md"),
         home.join("recorded-claude-home/CLAUDE.md"),
@@ -60,14 +57,10 @@ fn install_respawn_config(home: &Path) {
         "schema: 1\nkind: local_cli\npermissions: global:launcher\n",
     )
     .expect("local CLI principal");
-    // respawn relaunches a session from its canonical binding, so the original
-    // has to carry one. every agent must name a runner, and the tests drive an
-    // explicit inline command through it.
+    // respawn relaunches from the canonical binding, so the original must carry a runner.
     fs::create_dir_all(home.join("config/runners")).expect("runner directory");
-    // account_provider is what makes the runner support account routing, which
-    // respawn checks because these sessions record a launch account. only a
-    // provider adapter may declare one, so this is `claude` rather than `shell`
-    // even though the launched command is the test's python.
+    // account_provider makes the runner support account routing, which respawn checks; only a
+    // provider adapter may declare one.
     write_runner(
         home,
         "respawn-shell",
@@ -75,12 +68,10 @@ fn install_respawn_config(home: &Path) {
         &WORKER_ARGV,
         Some("claude"),
     );
-    // a `--resume` respawn rebuilds the harness-native command, so the adapter
-    // that resumes a record has to match the harness that recorded it. the
-    // pi-harness test points its record at this runner for that reason.
+    // the adapter that resumes a record has to match the harness that recorded it.
     write_runner(home, "respawn-pi", "pi", &["pi"], None);
-    // native resume fixtures replace these commands with absolute fake paths
-    // before launch; login tools must never select a real provider executable.
+    // native resume fixtures replace these with absolute fake paths; never select a real provider
+    // executable.
     write_runner(home, "respawn-muse", "muse", &["muse"], None);
     write_runner(
         home,
@@ -92,14 +83,12 @@ fn install_respawn_config(home: &Path) {
     fs::create_dir_all(home.join("config/profiles/respawn")).expect("agent directory");
     fs::write(
         home.join("config/profiles/respawn/profile.md"),
-        // every runner is exposed because an agent may only relaunch through a
-        // runner it declares, and each harness resume test records its own one.
+        // an agent may only relaunch through a runner it declares.
         "---\nschema: 1\npermissions: global:respawn\nrunners:\n  - respawn-shell\n  - respawn-pi\n  - respawn-muse\n  - respawn-claude\nsummarizer: false\nspawn_parenting: owned\nlifecycle:\n  activation: manual\n  placement: project\n  restart: never\n  auto_reap: true\n  project_activity: true\nworkspace:\n  kind: project\npresentation:\n  label: Respawn\n---\n\nRespawn integration fixture.\n",
     )
     .expect("respawn agent definition");
     fs::create_dir_all(home.join("recorded-claude-home")).expect("create recorded account home");
-    // the recorded launch account has to resolve on relaunch, so the provider
-    // the runner names carries the `oss` account these sessions record.
+    // the recorded launch account must resolve on relaunch.
     fs::write(
         home.join("config/engine.yaml"),
         format!(
@@ -110,12 +99,7 @@ fn install_respawn_config(home: &Path) {
     .expect("engine accounts config");
 }
 
-/// Write one runner definition.
-///
-/// `command` is what a relaunch actually execs: respawn rebuilds the launch
-/// from the runner rather than replaying the recorded argv, so a test that
-/// needs the replacement launch to fail rewrites this file instead of the
-/// session record.
+/// `command` is what a relaunch execs: respawn rebuilds from the runner, not the recorded argv.
 fn write_runner(
     home: &Path,
     name: &str,
@@ -125,8 +109,6 @@ fn write_runner(
 ) {
     let mut yaml = format!("schema: 1\nadapter: {adapter}\ncommand:\n");
     for part in command {
-        // json strings are valid yaml double-quoted scalars, so quotes in an
-        // argv part survive.
         yaml.push_str(&format!(
             "  - {}\n",
             serde_json::to_string(part).expect("quote runner argv")
@@ -137,6 +119,7 @@ fn write_runner(
         yaml.push_str(&format!("account_provider: {provider}\n"));
     }
     yaml.push_str("presentation:\n  label: Respawn\n");
+    fs::create_dir_all(home.join("config/runners")).expect("runner directory");
     fs::write(
         home.join("config/runners").join(format!("{name}.yaml")),
         yaml,
@@ -145,11 +128,8 @@ fn write_runner(
 }
 
 fn isolated_tm_command(home: &Path) -> Command {
-    // run the fixture's own executable pair: the daemon spawns its `_session`
-    // wrappers from the tm binary beside it, and a raw Cargo tm has no
-    // signed tm-agent sibling, so the first worker never starts. installing
-    // the pair up front keeps the fixture independent of leftover build
-    // outputs, same as the exec/governor fixtures.
+    support::tree_fixture::convert_if_legacy(&home.join("config"));
+    // a raw Cargo tm has no signed tm-agent sibling, so install the fixture's own pair.
     let fixture_exe = home.join("bin/tm");
     if !fixture_exe.exists() {
         support::install_fixture_executables(&tm_exe(), home);
@@ -160,10 +140,8 @@ fn isolated_tm_command(home: &Path) -> Command {
         .env("TM_HOME", home)
         .env("HOME", home)
         .env("CODEX_HOME", home.join("codex-empty"));
-    // the test's own launch context must not leak into the fixture: `_session`
-    // records TM_RUNNER_OPTIONS and friends into the session record, and a
-    // polluted record fails respawn validation against the fixture runners.
-    // (this only bites when the suite itself runs inside a wrapped session.)
+    // keep the test's own launch context out of the fixture; a polluted record fails respawn
+    // validation.
     for key in [
         "TM_SESSION",
         "TM_TOKEN",
@@ -177,8 +155,6 @@ fn isolated_tm_command(home: &Path) -> Command {
         "TM_LAUNCH_RECEIPT",
         "TM_LAUNCH_ACCOUNT_JSON",
         "TM_SESSION_WORKFLOW",
-        // the outer session's config-home overrides and compact setting must
-        // not redirect the fixture's contract paths or leak into records.
         "TM_COMPACT_AT_OVERRIDE",
         "XDG_CONFIG_HOME",
         "CLAUDE_CONFIG_DIR",
@@ -244,7 +220,6 @@ impl Daemon {
                 "isolated daemon exited before readiness: {}",
                 fs::read_to_string(&diagnostic_path).unwrap_or_default()
             );
-            // a progressing boot is healthy; bound silence rather than total time.
             if let Ok(bytes) = fs::read(
                 tm_machine::paths::daemon_runtime_path_at(&home, "startup.progress").unwrap(),
             ) && let Ok(progress) = serde_json::from_slice::<Value>(&bytes)
@@ -268,10 +243,8 @@ impl Daemon {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // a tokenless loopback caller authenticates as this machine's service
-        // principal, so respawn's stop and relaunch are authorized through it
-        // rather than through the local CLI principal. the daemon mints the
-        // machine id on boot, so this can only be written once it is up.
+        // a tokenless loopback caller authenticates as this machine's service principal; the
+        // machine id is minted on boot.
         daemon_support::install_daemon_client_authority(home);
         daemon
     }
@@ -478,8 +451,6 @@ fn a_finished_ex_holder_cannot_resume_beside_its_replacement() {
     )
     .unwrap();
     let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
-    // the old incarnation: parented and unmanaged, so only the agent binding
-    // says it ever held the identity.
     let (mut lead, lead_record) = start_claude_in(&fixture, &fixture.repo, "lead", "sleep 60");
     let (mut old, mut old_record) =
         start_claude_in(&fixture, &fixture.repo, "old-holder", "sleep 60");
@@ -564,8 +535,6 @@ fn resume_respawn_of_finished_worker_refuses_a_missing_conversation() {
     let after: Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(after["started_at_ms"], record["started_at_ms"]);
     assert!(after["finished_at_ms"].is_number());
-    // the refusal settled as a terminal outcome, so a fresh respawn of the
-    // same session is not blocked by its unresolved receipt.
     let fresh = isolated_tm_command(home)
         .args(["session", "respawn", id, "--quiet"])
         .env("PATH", &fixture.path)
@@ -648,9 +617,6 @@ fn start_original_in(home: &Path, cwd: &Path, options: Value) -> (Child, Value) 
         ])
         .args(WORKER_ARGV)
         .env("TM_TEST_LAUNCH_CONTEXT", "original")
-        // respawn relaunches from the runner captured at launch. `tm run`
-        // and `tm run` states it through these; the internal session under test
-        // here states it the same way so the record carries a full binding.
         .env("TM_RUNNER", "respawn-shell")
         .env("TM_RUNNER_MODE", "control")
         .env("TM_RUNNER_OPTIONS", options.to_string())
@@ -1003,10 +969,8 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
             "recorded field `{field}` changed during respawn"
         );
     }
-    // respawn lands on the same account, but it gets there by pinning the
-    // recorded account name as an explicit choice rather than round-robinning
-    // the pool again. so the account's identity carries across while the
-    // routing provenance honestly describes this launch, not the first one.
+    // respawn pins the recorded account name as an explicit choice rather than round-robinning
+    // again.
     let original_account = &original_record["launch_account"];
     let resumed_account = &resumed["launch_account"];
     for field in ["provider", "name", "pool"] {
@@ -1133,10 +1097,11 @@ fn managed_runner_change_moves_live_children_to_the_successor() {
     let (mut child, child_record) = start_respawn_child(&home, original_id);
     let child_id = child_record["id"].as_str().unwrap();
     fs::write(
-        &definition,
+        home.join("config/.legacy/profiles/standing/profile.md"),
         config.replace("standing-first", "standing-next"),
     )
     .unwrap();
+    support::tree_fixture::convert(&home.join("config"));
 
     let successor = wait_for_record_where(&home, |record| {
         record["agent"] == "global:standing"
@@ -1240,10 +1205,7 @@ fn failed_replacement_leaves_original_running() {
     let (mut original, record) = start_original(&home);
     let id = record["id"].as_str().expect("original id").to_string();
     let socket = PathBuf::from(record["socket_path"].as_str().expect("socket path"));
-    // break the launch where respawn actually reads it. the runner is what a
-    // relaunch execs, so pointing it at a missing binary is what makes the
-    // replacement fail; the recorded argv is rebuilt from here and editing it
-    // would change nothing.
+    // the runner is what a relaunch execs, so break the launch there.
     write_runner(
         &home,
         "respawn-shell",
@@ -1275,8 +1237,6 @@ fn refused_respawn_records_terminal_receipts() {
     let (mut original, record) = start_original(&home);
     let id = record["id"].as_str().expect("original id").to_string();
     let socket = PathBuf::from(record["socket_path"].as_str().expect("socket path"));
-    // fail at record publication, before the wrapper can announce or stamp
-    // its launch token. a missing executable can fail after that publication.
     let manifests = home
         .join("scopes")
         .join(record["scope"].as_str().unwrap())
@@ -1296,7 +1256,11 @@ fn refused_respawn_records_terminal_receipts() {
     wait_for_socket(&socket);
     assert!(worker_ids(&home).contains(&id));
 
-    stop_worker(&home, &id);
+    // a killed leader leaves no person's stop, which no daemon respawn may override.
+    Command::new("/bin/kill")
+        .args(["-9", &record["pid"].as_u64().unwrap().to_string()])
+        .status()
+        .unwrap();
     original.wait().expect("reap original worker");
 
     let receipt = fs::read_dir(home.join("respawn-operations"))
@@ -1350,7 +1314,6 @@ fn refused_respawn_records_terminal_receipts() {
             .contains("replacement failed")
     );
 
-    // old error receipts lack proof that a late wrapper cannot publish.
     let attempt = home
         .join("launch-attempts")
         .join(format!("{child_token}.json"));
@@ -1428,13 +1391,9 @@ fn resume_respawn_preserves_the_harness_native_thread() {
     let id = record["id"].as_str().expect("original id").to_string();
     record["harness"] = Value::String("pi".to_string());
     record["harness_session_id"] = Value::String("pi-native-respawn".to_string());
-    // the adapter that resumes has to match the harness that recorded, and the
-    // adapter comes from the runner. a record claiming the pi harness has to
-    // name the pi runner too, or respawn refuses the resume.
     record["runner"] = Value::String("respawn-pi".to_string());
-    // account routing is a claude/codex adapter capability, so a pi session
-    // never carries a launch account. leaving the fixture's one in place would
-    // ask the pi runner to route an account it cannot.
+    // account routing is a claude/codex adapter capability, so a pi session carries no launch
+    // account.
     record["launch_account"] = Value::Null;
     fs::write(
         home.join("sessions").join(format!("{id}.json")),
@@ -1472,8 +1431,6 @@ fn resume_respawn_preserves_the_harness_native_thread() {
         String::from_utf8_lossy(&output.stderr)
     );
     original.wait().expect("reap original worker");
-    // native resume replaces the wrapper under the same Team Machine id.
-    // the successful CLI reply already waited for this replacement's readiness.
     let resumed: Value = serde_json::from_slice(
         &fs::read(home.join("sessions").join(format!("{id}.json"))).unwrap(),
     )
@@ -1588,10 +1545,8 @@ fn idle_respawn_queued_mail_nudge_carries_pending_context() {
         "pending context holds the brief"
     );
 
-    // queue mail with no direct send: a passive handoff lands in the durable
-    // store only, so the ticker's idle nudge is the replacement's first input.
-    // start_original returns the first worker record, which is the idle
-    // replacement now, so resolve the new source worker by exclusion.
+    // a passive handoff lands in the durable store only, so the idle nudge is the replacement's
+    // first input.
     let (mut source, _) = start_original(&home);
     let source_record = wait_for_record_where(&home, |record| {
         record["kind"] == "worker"
@@ -1682,8 +1637,6 @@ fn idle_respawn_with_resume_is_refused_before_stopping_original() {
     original.wait().expect("reap original worker");
 }
 
-/// Tier fixture worker: the shared worker plus publishing its own session
-/// bearer, so tier tests can call respawn as the agent session itself.
 const TIER_WORKER_SCRIPT: &str = r#"
 import os, signal, time
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -1705,8 +1658,6 @@ const TIER_WORKER_ARGV: [&str; 6] = [
     TIER_WORKER_SCRIPT,
 ];
 
-/// Tier admission fixture: a codex runner whose model/effort options encode
-/// like production, while the launched command stays the fixture worker.
 fn write_tier_runner(home: &Path) {
     let mut yaml = String::from("schema: 1\nadapter: codex\ncommand:\n");
     for part in TIER_WORKER_ARGV {
@@ -1721,8 +1672,6 @@ fn write_tier_runner(home: &Path) {
     fs::write(home.join("config/runners/tier-codex.yaml"), yaml).expect("write tier runner");
 }
 
-/// The grants a tier fixture session needs to respawn itself: stop itself
-/// and spawn its replacement on this machine. Nothing broader.
 fn write_tier_actor_permissions(home: &Path) {
     fs::create_dir_all(home.join("config/permissions")).expect("permission directory");
     fs::write(
@@ -1757,15 +1706,23 @@ fn write_tier_agents(home: &Path) {
     fs::write(&engine, body).expect("extend engine groups");
 }
 
-/// The xl gate these tests exercise is configured policy, not an engine
-/// default: install the synthetic sol rule in the fixture home. The tests
-/// call the endpoint as the agent session itself, with its own bearer,
-/// exactly like `tm session respawn` from inside the session. Named-agent recipes
-/// still bypass the tier rule.
+/// the xl gate is configured policy, not an engine default; named-agent recipes bypass the tier
+/// rule.
 fn write_tier_policy(home: &Path) {
+    fs::create_dir_all(home.join("config")).expect("config directory");
     fs::write(
-        home.join("policy.toml"),
-        "[[runner.tier_rules]]\nname = \"sol-xhigh-max\"\nmodel_regex = \"(?i)sol\"\neffort_regex = \"^(xhigh|max|ultra)$\"\nuse_instead = \"--group lg\"\nreason = \"sol xhigh/max is xl-tier\"\nexcept_human = true\nallow_named_agent = true\nallow_documented_authority = true\n",
+        home.join("config/hooks.yaml"),
+        serde_json::json!({"runner": {"tier_rules": [{
+            "name": "sol-xhigh-max",
+            "model_regex": "(?i)sol",
+            "effort_regex": "^(xhigh|max|ultra)$",
+            "use_instead": "--group lg",
+            "reason": "sol xhigh/max is xl-tier",
+            "except_human": true,
+            "allow_named_agent": true,
+            "allow_documented_authority": true,
+        }]}})
+        .to_string(),
     )
     .expect("tier policy");
 }
@@ -1836,9 +1793,6 @@ fn http_respawn(home: &Path, id: &str, body: Value) -> (reqwest::StatusCode, Str
     (status, text)
 }
 
-/// Respawn as the original agent session itself. The worker publishes the
-/// bearer the wrapper minted for it; presenting that id and token is the
-/// same credential `tm session respawn` sends from inside the session.
 fn http_respawn_as_agent(
     home: &Path,
     record: &Value,
@@ -1901,12 +1855,7 @@ fn standing_handoff_transfers_the_fixed_slug_and_profile_binding() {
         format!("{permissions}  - action: session.permission.write\n    scope: network\n"),
     )
     .unwrap();
-    write_tier_runner(&home);
-    fs::rename(
-        home.join("config/runners/tier-codex.yaml"),
-        home.join("config/runners/codex.yaml"),
-    )
-    .unwrap();
+    write_runner(&home, "codex", "codex", &TIER_WORKER_ARGV, None);
     write_runner(&home, "standing-shell", "shell", &WORKER_ARGV, None);
     let engine = home.join("config/engine.yaml");
     let config = fs::read_to_string(&engine).unwrap();
@@ -1995,9 +1944,6 @@ fn standing_handoff_transfers_the_fixed_slug_and_profile_binding() {
     }
 }
 
-/// An explicit caller escalation into xl-tier refuses through the real
-/// respawn path, before resolution finishes and before any stop: the
-/// original stays live and no replacement exists.
 #[test]
 fn tier_respawn_refuses_explicit_escalation_and_keeps_original_live() {
     let sandbox = tempfile::tempdir().expect("sandbox");
@@ -2026,8 +1972,6 @@ fn tier_respawn_refuses_explicit_escalation_and_keeps_original_live() {
     original.wait().expect("reap original worker");
 }
 
-/// An approved named-agent recipe keeps its inherited xl-tier through the
-/// real respawn path: no caller escalation, no normalization.
 #[test]
 fn tier_respawn_keeps_approved_inheritance() {
     let sandbox = tempfile::tempdir().expect("sandbox");
@@ -2056,9 +2000,6 @@ fn tier_respawn_keeps_approved_inheritance() {
     stop_worker(&home, replacement_id);
 }
 
-/// Coordinator tier fixture: the coordinator agent exposes the tier runner
-/// explicitly, so a caller effort override escalates exactly like an
-/// approved-recipe override on an ordinary session.
 fn write_tier_coordinator_agent(home: &Path) {
     write_tier_actor_permissions(home);
     let dir = home.join("config/profiles/coordinator");
@@ -2112,10 +2053,6 @@ fn start_tier_coordinator_original(home: &Path) -> (Child, Value) {
     (child, record)
 }
 
-/// A non-human coordinator respawn carrying an explicit xl-tier effort
-/// override must refuse through the real daemon path before any stop: the
-/// coordinator keeps its authenticated caller's authority, never a
-/// synthesized human principal.
 #[test]
 fn tier_coordinator_respawn_refuses_explicit_escalation_and_keeps_original_live() {
     let sandbox = tempfile::tempdir().expect("sandbox");
@@ -2144,13 +2081,8 @@ fn tier_coordinator_respawn_refuses_explicit_escalation_and_keeps_original_live(
     original.wait().expect("reap original worker");
 }
 
-// ---- workspace relocation (`tm session respawn --resume --cwd`) ----
-
 const RELOCATE_NATIVE: &str = "claude-native-relocate";
 
-/// A claude stand-in that resumes by working directory like the real one: it
-/// reads its thread from `projects/<cwd key>/<native>.jsonl` under its config
-/// home, and reports the directory it runs in and whether it found the thread.
 const FAKE_CLAUDE_RELOCATE: &str = r#"#!/bin/sh
 native=""
 while [ $# -gt 0 ]; do
@@ -2196,7 +2128,6 @@ fn init_repo(path: &Path, seed: &str) {
     git_in(path, &["commit", "-qm", seed]);
 }
 
-/// A tree prepared the supported way, as the operator does before relocating.
 fn managed_tree(home: &Path, repo: &Path, slug: &str) -> PathBuf {
     let output = isolated_tm_command(home)
         .current_dir(repo)
@@ -2253,7 +2184,6 @@ fn relocate_fixture() -> RelocateFixture {
         &[claude.to_str().unwrap()],
         Some("claude"),
     );
-    // this stand-in emits a terminal prompt, not the provider control protocol.
     let runner_path = home.join("config/runners/respawn-claude.yaml");
     let mut runner: serde_yaml::Value =
         serde_yaml::from_str(&fs::read_to_string(&runner_path).unwrap()).unwrap();
@@ -2278,8 +2208,6 @@ fn relocate_fixture() -> RelocateFixture {
     }
 }
 
-/// A claude-harness session running in `cwd` whose native thread lives where
-/// claude keeps it for that directory.
 fn start_claude_in(
     fixture: &RelocateFixture,
     cwd: &Path,
@@ -2398,8 +2326,6 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
     let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
     let source = managed_tree(home, &fixture.repo, "relocate-source");
     let target = managed_tree(home, &fixture.repo, "relocate-target");
-    // the source holds work only it has: a changed tracked file, an untracked
-    // file, and a detached head. relocation must leave all three alone.
     fs::write(source.join("tracked.txt"), "edited in the source\n").unwrap();
     fs::write(source.join("untracked.txt"), "only here\n").unwrap();
     let source_head = git_in(&source, &["rev-parse", "HEAD"]);
@@ -2448,8 +2374,6 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
 
     let moved = read_record(home, &id);
     assert_eq!(moved["cwd"].as_str(), target.to_str(), "record: {moved}");
-    // the record learns its native id from the harness's own capture, which
-    // this stand-in does not produce; the replacement was launched on it.
     assert!(
         moved["command"]
             .to_string()
@@ -2460,7 +2384,6 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
     for field in ["slug", "parent_id", "runner"] {
         assert_eq!(moved[field], record[field], "{field} changed");
     }
-    // the account is the same one, re-resolved the way every resume does.
     assert_eq!(
         moved["launch_account"]["name"],
         record["launch_account"]["name"]
@@ -2496,7 +2419,6 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
         "the replacement did not find its own thread: {transcript}"
     );
 
-    // the source tree and its thread are exactly as they were.
     assert_eq!(
         fs::read_to_string(source.join("tracked.txt")).unwrap(),
         "edited in the source\n"
@@ -2525,7 +2447,6 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
         "thread-turn-one\n"
     );
 
-    // the detached child followed the id and kept running.
     assert_eq!(
         read_record(home, &child_id)["parent_id"].as_str(),
         Some(id.as_str())
@@ -2535,7 +2456,6 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
         "child was stopped"
     );
 
-    // the new tree is held by the session like any launch into a managed tree.
     let porcelain = git_in(&target, &["worktree", "list", "--porcelain"]);
     assert!(
         porcelain.contains(&format!("locked team-machine:{id}")),
@@ -2552,7 +2472,6 @@ fn relocation_refuses_a_session_with_work_in_flight() {
     let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
     let source = managed_tree(home, &fixture.repo, "busy-source");
     let target = managed_tree(home, &fixture.repo, "busy-target");
-    // output that never settles keeps the session working.
     let (mut original, record) = start_claude_in(
         &fixture,
         &source,
@@ -2586,8 +2505,6 @@ fn relocation_never_resumes_a_stale_copy_of_the_thread_at_the_target() {
     let id = record["id"].as_str().unwrap().to_string();
     wait_until_idle(home, &id);
 
-    // an earlier move left an older copy of the same native id under the
-    // target's key, and the source has taken turns since.
     let project = |cwd: &str| {
         fixture
             .claude_home
@@ -2602,7 +2519,6 @@ fn relocation_never_resumes_a_stale_copy_of_the_thread_at_the_target() {
     fs::create_dir_all(target_thread.parent().unwrap()).unwrap();
     fs::write(&target_thread, "stale-divergent-history\n").unwrap();
 
-    // divergent history is refused before the stop and kept as it was.
     refused_with(&relocate(&fixture, &id, &target), "different copy");
     assert_untouched(&fixture, &record);
     assert_eq!(
@@ -2611,7 +2527,6 @@ fn relocation_never_resumes_a_stale_copy_of_the_thread_at_the_target() {
     );
     assert_eq!(fs::read_to_string(&source_thread).unwrap(), current);
 
-    // an identical copy at the target is the same file, so the move proceeds.
     fs::write(&target_thread, current).unwrap();
     let output = relocate(&fixture, &id, &target);
     assert!(

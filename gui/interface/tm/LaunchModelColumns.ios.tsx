@@ -24,7 +24,7 @@ const ROW_HEIGHT = 36
 const TILE = 40
 const CELL_PAD = 10
 // rows scroll edge to edge; the inset lives inside the scroller, on the form's leading edge
-const EDGE_INSET = 15
+const EDGE_INSET = 16
 
 // every pill is plain rounded text; selection is the only colour
 function Pill({ label, active, disabled, onPress }: {
@@ -146,9 +146,8 @@ export function LaunchModelColumns({
   onSelectAccount,
 }: LaunchModelColumnsProps) {
   return (
-    <Swift.VStack alignment="leading" spacing={6} swiftStyle={{ listRowInsets: { edges: 'all', length: 0 }, paddingTop: 6, paddingBottom: 6 }}>
-      {/* the tile, not its selection fill, sits on the form's leading edge */}
-      <PillRow height={TILE + 34} inset={EDGE_INSET - CELL_PAD} spacing={2}>
+    <Swift.VStack alignment="leading" spacing={9} swiftStyle={{ listRowInsets: { edges: 'all', length: 0 }, paddingTop: 8, paddingBottom: 4 }}>
+      <PillRow height={TILE + 34} spacing={4}>
         {providers.map((provider) => (
           <ProviderCell
             key={provider.id}

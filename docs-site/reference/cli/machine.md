@@ -58,16 +58,14 @@ Backfill historical session artifacts with bounded parallelism
 Usage: tm machine artifacts backfill [OPTIONS]
 
 Options:
-      --destination <NAME>      Destination to sync to (default: configured default_destination)
-      --kind <KIND>             Artifact class to include; repeatable. Default: transformed, summaries, provider_raw
-      --concurrency <N>         Parallel sessions to sync (default 4, max 6) [default: 4]
-      --force                   Retry artifacts already marked successfully synced to the same remote path
-      --dry-run                 Print planned work without invoking rclone
-      --scope <SCOPE>           Limit the backfill to one scope (default: all scopes)
-      --history                 Write compact redacted conversation history to the retention destination instead of ordinary artifact copies; ignores --kind and --destination
-      --legacy-source <REMOTE>  Compact the legacy artifact bucket at this rclone path instead of local sessions; raises the concurrency limit to 32
-      --delete-legacy           After a session's compact history is stored and read back, delete its legacy raw and log objects when the history carries the provider's own prose; other sessions stay untouched
-  -h, --help                    Print help
+      --destination <NAME>  Destination to sync to (default: configured default_destination)
+      --kind <KIND>         Artifact class to include; repeatable. Default: transformed, summaries, provider_raw
+      --concurrency <N>     Parallel sessions to sync (default 4, max 6) [default: 4]
+      --force               Retry artifacts already marked successfully synced to the same remote path
+      --dry-run             Print planned work without invoking rclone
+      --scope <SCOPE>       Limit the backfill to one scope (default: all scopes)
+      --history             Write compact redacted conversation history to the retention destination instead of ordinary artifact copies; ignores --kind and --destination
+  -h, --help                Print help
 ```
 
 ## tm machine artifacts destinations

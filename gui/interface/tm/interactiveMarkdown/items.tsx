@@ -743,8 +743,26 @@ type ImageProps = {
   size?: ShareItemSize
 }
 
+// native showcase assets stay out of the cold-start bundle; the first one a
+// chat shows loads them.
+function useStaticImageUrl(shareId: string) {
+  const pending = One.platform !== 'web' && SHOWCASE_IMAGE_IDS.has(shareId) && !registeredShowcaseUrls.has(shareId)
+  const [, setLoaded] = useState(false)
+  useEffect(() => {
+    if (!pending) return
+    let active = true
+    void import('../showcaseMedia').then(() => {
+      if (active) setLoaded(true)
+    })
+    return () => {
+      active = false
+    }
+  }, [pending])
+  return staticImageUrl(shareId)
+}
+
 export function Image(props: ImageProps) {
-  const url = staticImageUrl(props.shareId)
+  const url = useStaticImageUrl(props.shareId)
   return url ? <ImageTile {...props} url={url} /> : <SharedImage {...props} />
 }
 

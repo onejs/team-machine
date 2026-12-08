@@ -1,8 +1,5 @@
 use super::*;
 
-/// Directories to search for an existing task id: this project first, then the
-/// global lane. Missing/invalid global state should not make project-local
-/// lookups fail.
 pub fn lookup_dirs_for_cwd(cwd: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![project_dir_for_cwd(cwd)];
     if let Ok(global) = global_tasks_dir()
@@ -13,7 +10,6 @@ pub fn lookup_dirs_for_cwd(cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Directories holding cached records, without reconciling the task lanes.
 pub fn cached_lookup_dirs_for_cwd(cwd: &Path) -> Vec<PathBuf> {
     let mut dirs = project_dir_for_write(cwd).into_iter().collect::<Vec<_>>();
     if let Ok(global) = global_cache_dir()
@@ -24,10 +20,7 @@ pub fn cached_lookup_dirs_for_cwd(cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// configured project lanes shared by task listing and lookup. their caches
-/// are read as the daemon's mirror last reconciled them: preparing every lane
-/// here cost a full reconcile and a sync worker per project on each command.
-/// a lane a command writes is prepared by [`locate_in_lanes`] first.
+/// their caches are read as the daemon's mirror last reconciled them: preparing every lane here cost a full reconcile and a sync worker per project on each command. a lane a command writes is prepared by [`locate_in_lanes`].
 pub fn configured_project_lanes() -> Result<Vec<(PathBuf, Option<String>)>> {
     let mut lanes = Vec::new();
     for project in crate::projects::configured_projects_present(None)? {
@@ -40,10 +33,7 @@ pub fn configured_project_lanes() -> Result<Vec<(PathBuf, Option<String>)>> {
     Ok(lanes)
 }
 
-/// resolve a task's lane and full id. exact local hits stay cheap; otherwise
-/// configured projects participate, cached files first and fetches only on a
-/// miss. prefixes must be unique across all searched lanes before any caller
-/// can mutate one.
+/// exact local hits stay cheap; otherwise configured projects participate, cached files first and fetches only on a miss. prefixes must be unique across all searched lanes before any caller can mutate one.
 #[cfg(test)]
 pub fn locate_for_cwd(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)> {
     locate_in_lanes(lookup_dirs_for_cwd(cwd), task_id, configured_lane_dirs)
@@ -61,8 +51,6 @@ pub(super) fn configured_lane_dirs() -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// resolve an exact task without reconciling unrelated writers.
-/// cache misses and prefixes use the normal lane discovery and on-miss fetch.
 pub fn locate_for_read(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)> {
     paths::validate_task_id(task_id)?;
     let mut dirs = vec![project_dir_for_write(cwd)?];
@@ -88,11 +76,7 @@ pub fn locate_for_read(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)> {
         }
     }
     if let Some(dir) = find_cached(&dirs, task_id) {
-        // a cached hit answers from local observations alone and never starts
-        // a lane sync: concurrent read-only shows each spawned a detached
-        // fetch that contended on the lane's refs and pack files with the
-        // reads themselves (t-mvrs77fx-sjg0). the writer and the daemon mirror
-        // own convergence; staleness surfaces through the freshness note.
+        // a cached hit answers from local observations and never starts a lane sync: concurrent read-only shows each spawned a detached fetch that contended with the reads on the lane's refs and pack files. the writer and daemon mirror own convergence.
         note_sync_dir(&dir);
         return Ok((dir, task_id.to_string()));
     }
@@ -102,11 +86,7 @@ pub fn locate_for_read(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)> {
     locate_in_lanes_with(primary_dirs, task_id, configured_lane_dirs, false)
 }
 
-/// whether any lane [`locate_for_read`] searches already holds `task_id`: the
-/// cwd's project, the global lane and every configured project. durable local
-/// observations only, with no fetch and no lane reconcile, so a caller can
-/// decide whether to materialize a carried copy without a second authority
-/// forking the task from the lane that has it.
+/// whether any lane [`locate_for_read`] searches already holds `task_id`, from durable local observations only (no fetch, no reconcile), so a caller can decide to materialize a carried copy without forking the task from the lane that has it.
 pub fn held_in_known_lanes(cwd: &Path, task_id: &str) -> Result<bool> {
     paths::validate_task_id(task_id)?;
     let mut dirs = vec![project_dir_for_write(cwd)?];
@@ -128,11 +108,7 @@ pub fn held_in_known_lanes(cwd: &Path, task_id: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// every known lane directory holding a copy of `task_id`: the primary lane a
-/// caller already located, the global lane and every configured project.
-/// the same task can be materialized in two project stores (created in one,
-/// carried into another), and a caller that writes lane-scoped state such as
-/// a slot rule must write every copy or the copies diverge by cwd.
+/// every known lane directory holding a copy of `task_id`. a task can be materialized in two project stores, and a caller writing lane-scoped state such as a slot rule must write every copy or they diverge by cwd.
 pub(crate) fn lanes_holding_task(primary: &Path, task_id: &str) -> Result<Vec<PathBuf>> {
     paths::validate_task_id(task_id)?;
     let mut dirs = vec![primary.to_path_buf()];
@@ -150,8 +126,6 @@ pub(crate) fn lanes_holding_task(primary: &Path, task_id: &str) -> Result<Vec<Pa
     Ok(dirs)
 }
 
-/// the work tree whose Git lane holds `task_id`, seen from `cwd`. a task
-/// watcher reads that lane's refs, so it runs there whatever the caller's cwd.
 pub fn lane_repo_for_cwd(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)> {
     // a watcher only needs the lane's location: the write-path lookup
     // reconciled every record of a configured lane before answering.
@@ -192,10 +166,7 @@ pub(super) fn locate_in_lanes_with(
     if let Some(dir) = find_cached(&dirs, task_id) {
         return Ok((dir, task_id.to_string()));
     }
-    // a prefix (or an id cached in another project) resolves from the cached
-    // files of every lane first: a fetch round trip per lane only runs when
-    // nothing cached matches, so a short id costs directory listings, not
-    // the network.
+    // a prefix (or an id cached in another project) resolves from the cached files of every lane first; a fetch per lane runs only when nothing cached matches.
     let primary_count = dirs.len();
     for dir in configured()? {
         if !dirs.contains(&dir) {
@@ -273,7 +244,6 @@ pub(super) fn find_local(dirs: &[PathBuf], task_id: &str) -> Result<Option<(Path
     if matches.len() <= 1 {
         return Ok(matches.into_iter().next().map(|(id, dir)| (dir, id)));
     }
-    // a short prefix can match thousands of ids; name a few and the count.
     const SHOWN: usize = 10;
     let mut listed = matches
         .keys()
@@ -287,18 +257,9 @@ pub(super) fn find_local(dirs: &[PathBuf], task_id: &str) -> Result<Option<(Path
     bail!("ambiguous task prefix `{task_id}`: {listed}")
 }
 
-/// most lanes fetched at once during a lookup miss.
 pub(super) const LOOKUP_FETCH_CONCURRENCY: usize = 4;
 
-/// read each lane's local candidates, then fetch on a miss. returns one
-/// message per unreadable lane, so a failed read never means not-found.
-/// Lanes on different repositories fetch concurrently; lanes sharing one
-/// canonical git dir or cache dir (aliases) run in order on one worker so
-/// none is fetched or reconciled twice at once. A lane whose identity cannot
-/// be resolved reports an error and is not dispatched. Messages keep the
-/// order of `dirs`. The first lane whose cache holds the exact id answers the
-/// lookup: pending lanes are skipped and in-flight fetches are ended, so a hit
-/// never waits out another lane's fetch timeout.
+/// read each lane's local candidates, then fetch on a miss; one message per unreadable lane, so a failed read never means not-found. lanes on different repositories fetch concurrently; lanes sharing a git dir or cache dir run in order on one worker. the first lane whose cache holds the exact id answers: pending lanes are skipped and in-flight fetches ended.
 pub(super) fn fetch_lookup_lanes(dirs: &[PathBuf], task_id: &str) -> Vec<String> {
     type Member<'a> = (usize, &'a PathBuf, GitTaskLane);
     // a group's keys are the canonical git dirs and cache dirs its members
@@ -410,14 +371,8 @@ pub(super) fn fetch_lookup_lanes(dirs: &[PathBuf], task_id: &str) -> Vec<String>
 /// lane still errors ambiguous without reading every task's blobs.
 pub(super) const LOOKUP_PREFIX_MATCH_CAP: usize = 64;
 
-/// Reconcile only the tasks `task_id` names after an on-miss fetch. A lookup
-/// miss once ran [`reconcile_local`] per lane, merging thousands of refs and
-/// cache files through thousands of sequential git subprocesses before an
-/// exact read could answer (t-mvejiohf-18eq0: one `task show` burned four
-/// minutes of spawn churn). The lookup only needs its candidates in cache;
-/// lane-wide convergence stays with the detached sync and the mirror.
+/// reconcile only the tasks `task_id` names after an on-miss fetch. reconciling the whole lane per miss ran thousands of sequential git subprocesses before an exact read could answer; lane-wide convergence stays with the detached sync and the mirror.
 pub(super) fn reconcile_lookup_tasks(dir: &Path, lane: &GitTaskLane, task_id: &str) -> Result<()> {
-    // exact sources first: rev-parse per source, no lane scan at all.
     if materialize_lookup_task(dir, task_id)? {
         return Ok(());
     }
@@ -462,12 +417,7 @@ pub(super) fn reconcile_lookup_tasks(dir: &Path, lane: &GitTaskLane, task_id: &s
     Ok(())
 }
 
-/// Merge one task's durable observations into its cache file. `Ok(true)` when
-/// some source names the task, `Ok(false)` when it exists nowhere yet. Locks
-/// only this task's cache file, rereads it under the lock, and writes only on
-/// divergence, mirroring [`reconcile_local`]'s per-record section without its
-/// lane scan. Publication stays with the sync: a lookup converges its own
-/// task's cache, never the lane's refs.
+/// merge one task's durable observations into its cache file: `Ok(true)` when some source names it, `Ok(false)` when it exists nowhere yet. locks only this task's cache file and writes only on divergence, without [`reconcile_local`]'s lane scan. publication stays with the sync.
 pub(super) fn materialize_lookup_task(dir: &Path, task_id: &str) -> Result<bool> {
     let Some((mut record, published)) = load_merged_record(dir, task_id)? else {
         return Ok(false);
@@ -530,13 +480,7 @@ pub fn load_visible_record(dirs: &[PathBuf], task_id: &str) -> Option<(PathBuf, 
     None
 }
 
-// ===========================================================================
-// disk IO
-// ===========================================================================
-
-/// Atomically write a task's markdown file into `dir` (tmp + rename, matching
-/// the session/site convention so a concurrent reader never sees a partial
-/// file). Creates `dir` if needed.
+/// atomically write a task's markdown file (tmp + rename), so a concurrent reader never sees a partial file.
 pub fn write_record(dir: &Path, record: &TaskRecord) -> Result<()> {
     let _deadline = task_write_deadline();
     let lane = writable_task_lane(dir)?;
@@ -635,7 +579,6 @@ pub(super) fn lock_task_file_timeout(
     }
 }
 
-/// One non-blocking attempt; `None` while another process holds the lock.
 pub(super) fn try_lock_task_file(dir: &Path, task_id: &str) -> Result<Option<TaskFileLock>> {
     paths::validate_task_id(task_id)?;
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -706,7 +649,6 @@ pub(super) fn load_cloud_record_with_dir(
     Ok(Some((dir.to_path_buf(), versioned.record)))
 }
 
-/// the cloud lane among `dirs` that holds `task_id`, with its cached copy refreshed.
 pub(super) fn locate_in_cloud(dirs: &[PathBuf], task_id: &str) -> Result<Option<PathBuf>> {
     Ok(locate_cloud_record(dirs, task_id, note_sync_local_error)?.map(|(dir, _)| dir))
 }
@@ -749,7 +691,6 @@ pub(super) fn locate_cloud_record(
     Ok(Some((dir.clone(), record)))
 }
 
-/// Load a single task by id from `dir`.
 pub fn load_record(dir: &Path, task_id: &str) -> Result<TaskRecord> {
     Ok(read_cached_record(dir, task_id)?.0)
 }
@@ -763,7 +704,6 @@ pub(super) fn read_cached_record(dir: &Path, task_id: &str) -> Result<(TaskRecor
     ))
 }
 
-/// merge this task's durable observations without taking any writer locks.
 pub fn load_record_for_read(dir: &Path, task_id: &str) -> Result<TaskRecord> {
     load_record_for_read_reporting(dir, task_id, note_sync_local_error)
 }
@@ -947,7 +887,6 @@ pub(super) fn load_merged_record_with_snapshot(
         } else {
             git_input_untrimmed(&lane, &["cat-file", "--batch"], requests.as_bytes())?
         };
-        // each answer is `<oid> <type> <size>\n<content>\n`, or `<object> missing\n`.
         let mut batch = batch.as_str();
         for ((local, live_ref, object), cached) in sources.into_iter().zip(cached) {
             let observed = match cached {

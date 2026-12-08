@@ -817,7 +817,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
               <div ref={glassLeftRef} className="tm-composer-row">
                 {hardwareSkin ? (
                   <Skinned skin="composer.keywell">
-                    {reactionsMenu ? <HardwareKeycap as="div">{reactionsMenu}</HardwareKeycap> : null}
+                    {reactions ? <HardwareKeycap as="div">{reactionsMenu}</HardwareKeycap> : reactionsMenu}
                     {targetNode ? <HardwareKeycap as="div">{targetNode}</HardwareKeycap> : null}
                     {draftTarget}
                     {collapsed ? null : attachmentsButton ? <HardwareKeycap as="div">{attachmentsButton}</HardwareKeycap> : null}
@@ -1143,7 +1143,8 @@ function ComposerPlusMenu({
   // new session always opens the full create sheet when one is available
   const newSessionTarget = plusMenuNewSessionTarget(!!onCreateSession, sendMenu?.newSession?.items)
   const recent = recentMessages.map((message): MenuAction => {
-    const line = message.body.trim().replace(/\s+/g, ' ')
+    // the title shows 72 characters, so collapse only the head of a long message
+    const line = message.body.trimStart().slice(0, 400).replace(/\s+/g, ' ').trimEnd()
     return {
       id: `recent-${message.id}`,
       title: line.length > 72 ? `${line.slice(0, 71)}…` : line,

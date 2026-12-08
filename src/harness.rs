@@ -35,13 +35,9 @@ pub enum Harness {
     Other,
 }
 
-/// The longest submission Claude still reads as typed text. Claude Code treats
-/// any input chunk past about 800 characters as a paste (probed on 2.1.278:
-/// 747 bytes arrived as typed, 943 arrived wrapped). Counted in bytes, which
-/// is never less than Claude's character count, with margin below the cut.
+/// Claude Code treats an input chunk past about 800 characters as a paste (probed on 2.1.278). counted in bytes, never less than Claude's character count, with margin.
 const CLAUDE_TYPED_TEXT_LIMIT: usize = 700;
 
-/// the first line of a Team Machine agent-mail envelope (`src/control.rs`).
 fn has_agent_mail_header(text: &str) -> bool {
     text.lines().next().is_some_and(|line| {
         crate::diag::strip_message_prefix(line)
@@ -50,13 +46,7 @@ fn has_agent_mail_header(text: &str) -> bool {
 }
 
 impl Harness {
-    /// True when this harness runs a conversation, so its event log records
-    /// turns and prompts whenever it is doing anything at all.
-    ///
-    /// A plain command (`Shell`) or an unrecognized binary (`Other`) can
-    /// legitimately run for hours while recording nothing — a build, a server,
-    /// a `sleep` — so an empty log says nothing about whether it is working.
-    /// Only a conversation harness can be judged empty by what its log holds.
+    /// a plain command (`Shell`) or unrecognized binary (`Other`) can run for hours recording nothing, so an empty log says nothing about it; only a conversation harness can be judged empty by its log.
     pub fn has_conversation_turns(self) -> bool {
         match self {
             Harness::Claude
@@ -151,9 +141,7 @@ impl Harness {
         }
     }
 
-    /// The harness-native session id named by an explicit resume command.
-    /// Shorthands such as `claude --continue` and `codex resume --last` do not
-    /// identify one session and therefore return `None`.
+    /// shorthands such as `claude --continue` and `codex resume --last` identify no one session and return `None`.
     pub fn native_resume_id(self, argv: &[impl AsRef<OsStr>]) -> Option<String> {
         let args: Vec<String> = argv
             .iter()
@@ -206,20 +194,12 @@ impl Harness {
         (!id.is_empty()).then_some(id)
     }
 
-    /// Which activity source this harness uses (`remote.md` §5, the R3
-    /// API spike). `"native"` for harnesses with a validated structured
-    /// API (codex, claude, opencode, grok, agy, muse); `"pty"` for the
-    /// universal parser (pi, shells, unknown harnesses). Static — there is
-    /// no runtime fallback. This is the R3 contribution to the phase-6
-    /// harness adapter metadata, which surfaces it on the `tm _session`
-    /// record.
+    /// `"native"` for harnesses with a validated structured API; `"pty"` for the universal parser (pi, shells, unknown). static, no runtime fallback; surfaced on the `tm _session` record.
     #[allow(dead_code)]
     pub fn activity_source(self) -> &'static str {
         crate::activity::source_for(self).as_str()
     }
 
-    /// Raw bytes that interrupt this harness's input plane. Agent terminals
-    /// use Escape; shells use Ctrl-C.
     pub fn interrupt_sequence(self) -> &'static [u8] {
         match self {
             Harness::Claude => b"\x1b\x1b",
@@ -234,41 +214,24 @@ impl Harness {
         }
     }
 
-    /// Whether this harness's TUI keeps painting while a tool call runs.
-    /// Claude ticks the call's elapsed time every second, so a silent terminal
-    /// under an open call means the process froze. Antigravity paints nothing
-    /// during a long command, so silence there proves nothing.
+    /// Claude ticks a call's elapsed time every second, so a silent terminal under an open call means a frozen process. Antigravity paints nothing during a long command, so silence proves nothing.
     pub fn repaints_while_tool_runs(self) -> bool {
         matches!(self, Harness::Claude)
     }
 
-    /// bytes for submitting user text through a PTY. agent TUIs get a
-    /// bracketed paste so multiline manager feedback lands as one prompt;
-    /// shells get literal text because no application necessarily enabled
-    /// bracketed paste mode. Claude is the exception: it now tags every
-    /// bracketed paste as `<pasted_content>` and refuses instructions in it
-    /// unless the user also typed, so Claude gets ordinary typed text up to
-    /// [`CLAUDE_TYPED_TEXT_LIMIT`]. Past that Claude treats the typed burst as a
-    /// paste anyway: it wraps every ~1 KiB read as its own `<pasted_content>`
-    /// chip and can drop a whole chunk, so a long message arrives cut. A long
-    /// message goes as one bracketed paste, which arrives whole.
+    /// agent TUIs get a bracketed paste so multiline text lands as one prompt; shells get literal text. Claude tags every bracketed paste as `<pasted_content>` and refuses instructions in it unless the user also typed, so it gets typed text up to [`CLAUDE_TYPED_TEXT_LIMIT`]. past that Claude wraps each ~1 KiB read as its own paste chip and can drop a chunk, so a long message goes as one bracketed paste, which arrives whole.
     pub fn submitted_text_payload(self, text: &str) -> Vec<u8> {
         let sanitized = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
         match self {
             Harness::Claude if sanitized.len() <= CLAUDE_TYPED_TEXT_LIMIT => {
-                // typed, not pasted: raw bytes with carriage returns
-                // normalized to newlines so no `\r` in the body can submit
-                // early. the submit `\r` that follows is a real keypress.
+                // typed, not pasted: carriage returns become newlines so no `\r` in the body submits early.
                 sanitized
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .into_bytes()
             }
             Harness::Claude if has_agent_mail_header(&sanitized) => {
-                // the header line is typed so the sender and the agent-origin
-                // label reach Claude as plain input; only the body that is too
-                // long to type goes as the one bracketed paste. nothing is
-                // added or reworded, so the envelope claims no more than before.
+                // the header line is typed so the sender label reaches Claude as plain input; only the body too long to type goes as one bracketed paste. nothing is reworded.
                 let (header, body) = sanitized
                     .split_once('\n')
                     .unwrap_or((sanitized.as_str(), ""));
@@ -297,14 +260,7 @@ impl Harness {
         }
     }
 
-    /// Whether a submitted turn needs confirmation that the harness actually
-    /// started a turn. Agent TUIs can swallow the submit `\r` (a bracketed
-    /// paste chip that has not finalized, or a typed burst the composer has
-    /// not ingested yet), parking the text unsubmitted — so their submission
-    /// must be confirmed (and retried). A shell/other child reads plain text
-    /// terminated by `\r` through its line discipline, which submits
-    /// synchronously with the write; there is nothing to confirm and no
-    /// harness-native user-message event to confirm against.
+    /// agent TUIs can swallow the submit `\r` (a paste chip not yet finalized, a typed burst not yet ingested), parking the text unsubmitted, so their submission must be confirmed and retried. a shell reads plain text synchronously: nothing to confirm.
     pub fn requires_submit_confirmation(self) -> bool {
         match self {
             Harness::Claude
@@ -327,15 +283,7 @@ impl Harness {
             | Harness::Grok
             | Harness::Agy
             | Harness::Muse => {
-                // agent TUIs need a beat to ingest submitted text before Enter
-                // will submit it. bracketed-paste harnesses debounce into a
-                // "[Pasted text +N lines]" chip; Claude takes typed text but
-                // still needs the burst ingested first. a short single-line
-                // submit lands almost immediately, but a large or multiline one
-                // needs longer — otherwise the submit `\r` lands as a newline
-                // and the message parks in the composer, unsent (observed: a
-                // 75-line handoff stuck until a human hit Enter). scale the
-                // wait with the payload's size/shape.
+                // agent TUIs need a beat to ingest submitted text before Enter submits it; a large or multiline submit needs longer, or the `\r` lands as a newline and the message parks unsent. scale the wait with the payload.
                 let newlines = text.bytes().filter(|&b| b == b'\n').count() as u64;
                 let makes_chip = newlines > 0 || text.len() > 80;
                 let ms = if makes_chip {
@@ -349,23 +297,14 @@ impl Harness {
         }
     }
 
-    /// First-run onboarding pickers that prove this harness will never reach
-    /// its composer without human input. agy draws "Select login method"
-    /// transiently inside its sign-in spinner while loading a stored token
-    /// (primary-64 r46044: splash, spinner, picker, then a ready composer), so
-    /// that lead is no evidence for agy: a missing token or incomplete
-    /// onboarding is refused before launch by the agy launch blocker instead.
+    /// agy draws "Select login method" transiently inside its sign-in spinner while loading a stored token, so that is no evidence for agy; a missing token or incomplete onboarding is refused before launch by the agy launch blocker.
     pub fn onboarding_leads(self) -> &'static [&'static str] {
         match self {
             Harness::Agy => &[
                 "choose your color scheme",
                 "choose the text style that looks best",
             ],
-            // claude also stops on its project-settings approval when a
-            // tracked .claude/settings.local.json pre-approves tool grants.
-            // it is keyed by the repo root, not the worktree, so the trust
-            // seeding does not close it and accepting it is the owner's call:
-            // report it instead of typing the first prompt into it.
+            // claude also stops on its project-settings approval when a tracked `.claude/settings.local.json` pre-approves tool grants. it is keyed by the repo root, so trust seeding does not close it and accepting it is the owner's call: report it instead of typing the first prompt into it.
             Harness::Claude => &[
                 "choose your color scheme",
                 "choose the text style that looks best",
@@ -380,11 +319,7 @@ impl Harness {
         }
     }
 
-    /// Whether the screen is one the harness draws before it takes input and
-    /// then leaves unchanged while it loads. agy's sign-in splash and its bare
-    /// footer sit silent until the model status marks the composer live, for
-    /// as long as sign-in and hydration take (a7060 on alpha-24: footer drawn at
-    /// 2s, still bare when a 10s silence bound failed the start).
+    /// agy's sign-in splash and bare footer sit silent until the model status marks the composer live, for as long as sign-in and hydration take.
     pub fn is_loading_screen(self, recent_text: &str) -> bool {
         match self {
             Harness::Agy => {
@@ -392,10 +327,7 @@ impl Harness {
                     && (recent_text.contains("? for shortcuts")
                         || recent_text.contains("Signing in"))
             }
-            // codex draws a kilobytes-wide banner with "loading", then stays
-            // silent while it boots its MCP servers; a loaded machine stretches
-            // that past the 10s silence bound (p66971, p65827 on primary-128). the
-            // spawn wait consults this only before the composer is live.
+            // codex draws a wide "loading" banner then stays silent while it boots its MCP servers; a loaded machine stretches that past the 10s silence bound. consulted only before the composer is live.
             Harness::Codex => {
                 recent_text.contains("OpenAI Codex") && recent_text.contains("loading")
             }
@@ -403,18 +335,9 @@ impl Harness {
         }
     }
 
-    /// Whether the harness TUI has finished booting and rendered its prompt/composer
-    /// in the terminal, ready to accept keyboard/bracketed-paste input.
     pub fn is_prompt_ready(self, recent_text: &str) -> bool {
         match self {
-            // only the hydrated footer: agy paints "? for shortcuts" before
-            // its composer is live, and a first prompt pasted then is echoed
-            // but never submitted — the spawn dies confirming a turn that
-            // never starts (primary-64 r45993: idle on the bare footer, prompt
-            // parked above an empty box, no turn). cold-start hydration
-            // re-renders the footer with the model status ("Model · effort")
-            // once the input box accepts input (r46011 painted it before
-            // injection and started its turn), so readiness needs both.
+            // only the hydrated footer: agy paints "? for shortcuts" before its composer is live, and a prompt pasted then is echoed but never submitted. cold-start hydration re-renders the footer with the model status ("Model · effort") once the input box accepts input, so readiness needs both.
             Harness::Agy => recent_text.contains("? for shortcuts") && recent_text.contains('·'),
             Harness::Claude => {
                 recent_text.contains('❯')
@@ -438,18 +361,9 @@ impl Harness {
                     || recent_text.contains("Grok")
                     || recent_text.contains("shortcuts")
             }
-            // only the composer glyph: the launcher prints "Muse Code updated
-            // 1.3.0-R3401.1 -> 1.4.0-R4161.1" before the TUI exists, and a
-            // first prompt pasted then is echoed by the cooked tty and dropped
-            // when the TUI takes the terminal, so the spawn dies at startup.
+            // only the composer glyph: the launcher prints an update line before the TUI exists, and a prompt pasted then is dropped when the TUI takes the terminal.
             Harness::Muse => recent_text.contains('❯'),
-            // only the composer: opencode paints boot text and a cycling
-            // model footer before its input box is live, and a first prompt
-            // pasted then sits in the composer unsubmitted — the spawn dies
-            // confirming a turn that never starts (m70253/m70237/m70236:
-            // deepseek runs idle on a footer cycling Flint before DeepSeek,
-            // text parked, zero turns). the placeholder only renders once the
-            // input box accepts input, so readiness needs it or a glyph.
+            // only the composer: opencode paints boot text and a cycling model footer before its input box is live, and a prompt pasted then sits unsubmitted. the placeholder renders only once the input box accepts input, so readiness needs it or a glyph.
             Harness::OpenCode => {
                 recent_text.to_ascii_lowercase().contains("ask anything")
                     || recent_text.contains('❯')
@@ -467,11 +381,7 @@ impl Harness {
         }
     }
 
-    /// Whether recent terminal output shows a turn already generating. agy
-    /// renders `Generating...` the moment a submitted prompt starts, several
-    /// seconds before the first session-log step row exists on a cold start,
-    /// so the spawn and send gates accept it as turn-start evidence alongside
-    /// the native user-message event.
+    /// agy renders `Generating...` seconds before the first session-log step row exists on a cold start, so spawn and send gates accept it as turn-start evidence.
     pub fn shows_turn_started(self, recent_text: &str) -> bool {
         match self {
             Harness::Agy => {
@@ -479,30 +389,15 @@ impl Harness {
                     || recent_text.contains("Loading...")
                     || recent_text.contains("Working...")
             }
-            // drawn only once a submitted prompt reached its hooks; a slow
-            // UserPromptSubmit hook holds back every other turn signal
+            // drawn once a submitted prompt reached its hooks; a slow UserPromptSubmit hook holds back every other turn signal.
             Harness::Claude => recent_text.contains("running UserPromptSubmit hook"),
             _ => false,
         }
     }
 }
 
-/// whether a shell session's recent output proves the shell is past its
-/// initializer and accepting input. an interactive shell proves it by
-/// printing its prompt; a command or script proves liveness with a
-/// completed line, and its stdin buffer holds typeahead from spawn either
-/// way. an unfinished line with no prompt sigil is still starting: a
-/// banner typed over too early lets an initializer that reads stdin
-/// consume the first prompt before the real shell exists. empty output
-/// stays ready — a silent `read` waits for input from spawn.
-///
-/// two honest limits. an initializer banner that ends in a prompt sigil
-/// is indistinguishable from a prompt, and an interactive shell with a
-/// fully custom prompt (no sigil at all) never reads ready and fails
-/// startup loudly. no active probe closes either gap: a newline probe
-/// is consumed as stdin data by script children, and a newline-free
-/// probe is echoed by the line discipline whether or not any reader
-/// exists, so its echo proves nothing.
+/// an interactive shell proves readiness by printing its prompt; a command or script by a completed line, and its stdin holds typeahead from spawn either way. an unfinished line with no prompt sigil is still starting: a banner typed over too early lets an initializer that reads stdin consume the first prompt. empty output stays ready (a silent `read` waits from spawn).
+/// limits: an initializer banner ending in a prompt sigil looks like a prompt, and a shell with a fully custom prompt never reads ready and fails startup loudly. no active probe closes either gap: a newline probe is consumed as stdin by script children, and a newline-free probe is echoed whether or not a reader exists.
 fn shell_input_ready(recent_text: &str) -> bool {
     if recent_text.is_empty() || recent_text.ends_with('\n') {
         return true;
@@ -510,11 +405,7 @@ fn shell_input_ready(recent_text: &str) -> bool {
     shell_prompt_on_last_line(recent_text)
 }
 
-/// whether the unfinished last line ends in a shell prompt sigil: `$`/`#`
-/// (sh/bash), `%` (zsh), `>` (fish, repls), `❯›»➜` (fancy prompts), `:`
-/// (`read -p` scripts), `]` (`[work]`-style prompts). biased toward ready:
-/// a missed prompt aborts startup, while an early delivery only typeaheads
-/// into the stdin buffer.
+/// sigils: `$`/`#` (sh/bash), `%` (zsh), `>` (fish, repls), `❯›»➜` (fancy prompts), `:` (`read -p`), `]` (`[work]` prompts). biased toward ready: a missed prompt aborts startup, while an early delivery only typeaheads into stdin.
 fn shell_prompt_on_last_line(recent_text: &str) -> bool {
     let last = recent_text.rsplit('\n').next().unwrap_or("");
     let trimmed = last.trim_end_matches([' ', '\t', '\r']);
@@ -526,8 +417,6 @@ fn shell_prompt_on_last_line(recent_text: &str) -> bool {
     })
 }
 
-/// Compiled markers we use for coarse state detection. The patterns are
-/// matched against decoded, ANSI-stripped recent output.
 pub struct Markers {
     pub tool_call: Vec<&'static str>,
     pub thinking: Vec<&'static str>,
@@ -558,9 +447,7 @@ impl Markers {
                 tool_call: vec!["tool", "Tool"],
                 thinking: vec!["Thinking", "Working"],
             },
-            // pi prints a `⠋ Working...` spinner while the model runs;
-            // tool boundaries are recovered by the activity decoder, not
-            // by coarse markers, so `tool_call` stays empty here.
+            // pi prints a `⠋ Working...` spinner while the model runs; tool boundaries come from the activity decoder, so `tool_call` stays empty.
             Harness::Pi => Markers {
                 tool_call: vec![],
                 thinking: vec!["Working..."],
@@ -585,8 +472,7 @@ mod tests {
     #[test]
     fn harness_prompt_readiness_uses_the_harness_footer_or_prompt() {
         {
-            // ran on agy 1.2.11 (primary-64 r45993/r46011): the bare hint paints
-            // before the composer is live, the model status only once it is.
+            // on agy 1.2.11 the bare hint paints before the composer is live, the model status only once it is.
             assert!(!Harness::Agy.is_prompt_ready(
                 "Welcome to the Antigravity CLI. You are currently not signed in.\n⣷  Signing in..."
             ));
@@ -601,9 +487,7 @@ mod tests {
         }
 
         {
-            // an initializer banner with no prompt sigil is still starting;
-            // typing the first prompt over it lets a stdin-draining initializer
-            // eat the prompt before the real shell exists (t-mv6v722v-10av0).
+            // an initializer banner with no prompt sigil is still starting.
             for recent in [
                 "BOOT-BANNER",
                 "Downloading 50 percent",
@@ -617,8 +501,6 @@ mod tests {
                     "{recent:?} must not read as an input-ready shell"
                 );
             }
-            // a prompt of any common shape, a completed script line, or silence
-            // (a `read` waits for input from spawn) all prove input readiness.
             for recent in [
                 "",
                 "hi\n",
@@ -637,8 +519,7 @@ mod tests {
                 "[work] ",
                 "-first\nsecond$ ",
                 "banner\n$ ",
-                // "Downloading 50%" also matches (trailing `%`): a zsh prompt
-                // outranks a progress line, and an early delivery only typeaheads.
+                // a zsh prompt outranks a progress line, and an early delivery only typeaheads.
                 "Downloading 50%",
             ] {
                 assert!(
@@ -646,7 +527,6 @@ mod tests {
                     "{recent:?} must read as an input-ready shell"
                 );
             }
-            // unknown harnesses keep the old optimistic rule.
             assert!(Harness::Other.is_prompt_ready("BOOT-BANNER"));
             assert!(!Harness::Other.is_prompt_ready(""));
         }
@@ -672,8 +552,6 @@ mod tests {
                 Harness::Codex.submitted_text_payload("hi"),
                 b"\x1b[200~hi\x1b[201~".to_vec()
             );
-            // Claude takes ordinary typed text: no bracketed markers, paste
-            // markers stripped, carriage returns normalized to newlines.
             assert_eq!(
                 Harness::Claude.submitted_text_payload("\x1b[200~hi\x1b[201~"),
                 b"hi".to_vec()

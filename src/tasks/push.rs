@@ -1,6 +1,5 @@
 use super::*;
 
-/// the id git gives these bytes as a blob (`git hash-object --no-filters`).
 pub(super) fn git_blob_oid(content: &str) -> String {
     crate::crypto::git_blob_hash(
         content.as_bytes(),
@@ -8,7 +7,6 @@ pub(super) fn git_blob_oid(content: &str) -> String {
     )
 }
 
-/// store immutable bytes as blobs without consulting existing objects.
 pub(super) fn write_blob_contents(lane: &GitTaskLane, contents: &[String]) -> Result<Vec<String>> {
     if contents.is_empty() {
         return Ok(Vec::new());
@@ -51,7 +49,6 @@ pub(super) fn write_ref_blob(lane: &GitTaskLane, record: &TaskRecord) -> Result<
     update_task_storage(lane, std::slice::from_ref(record), false)
 }
 
-/// one independently leased ref and its remote observation.
 pub(super) struct TaskRefPush {
     pub(super) target: String,
     pub(super) oid: String,
@@ -59,17 +56,13 @@ pub(super) struct TaskRefPush {
     pub(super) tracking: String,
 }
 
-/// a snapshot of the refs to publish and the tracking refs used for retry.
 pub(super) struct TaskPushPlan {
     pub(super) updates: Vec<TaskRefPush>,
     pub(super) observed_tracking: BTreeMap<String, String>,
-    /// updates beyond [`push_batch_limit`] were left for the next batch.
     pub(super) more: bool,
 }
 
-/// Build the lease-guarded push for `task_ids`, or `None` when there is no
-/// remote or nothing changed. Creating an overlay also fences the archive
-/// whose record (or absence) authorized that creation.
+/// creating an overlay also fences the archive whose record (or absence) authorized it.
 pub(super) fn task_push_plan(
     lane: &GitTaskLane,
     task_ids: &[String],
@@ -433,21 +426,13 @@ pub(super) fn server_ref_lock_rejection(summary: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit())
 }
 
-/// Explicit transient server failures, distinct from lease races and policy
-/// rejections: GitHub reports a failed backend write as
-/// `[remote rejected] (Internal Server Error)`, and a push the server cannot
-/// read back as `[remote rejected] (missing necessary objects)` (the client
-/// correctly omits advertised objects, so this string always means the server
-/// advertised what it could not read: replication lag or a backend read
-/// failure, never a client staging gap, which fails locally instead). The
-/// push did not land (a landed write verifies by oid before this
-/// classification), so a verified lease-guarded retry is safe: attempts are
-/// capped and each rechecks the remote first. A server whose storage fails
-/// mid-receive (GitHub: `remote unpack failed: unable to rename temporary pack
-/// file`, seen 2026-11-11 and 2026-11-15 on builder-64) answers every ref
-/// `(unpacker error)`, or reports only the unpack failure on stderr (see
-/// [`remote_storage_failed`]). Other 5xx wordings stay permanent until one is
-/// observed.
+/// explicit transient server failures, distinct from lease races and policy rejections:
+/// GitHub reports a failed backend write as `[remote rejected] (Internal Server Error)`,
+/// and a push it cannot read back as `[remote rejected] (missing necessary objects)`
+/// (replication lag or a backend read failure, never a client staging gap). the push did not
+/// land, so a verified lease-guarded retry is safe. a server whose storage fails mid-receive
+/// answers every ref `(unpacker error)` or reports only the unpack failure on stderr (see
+/// [`remote_storage_failed`]). other 5xx wordings stay permanent.
 pub(super) fn transient_server_rejection(summary: &str) -> bool {
     if !summary.contains("[remote rejected]") {
         return false;
@@ -457,12 +442,10 @@ pub(super) fn transient_server_rejection(summary: &str) -> bool {
         || summary.contains("(unpacker error)")
 }
 
-/// the server could not store the pushed objects or update the ref, so nothing
-/// landed and the same push may be retried: git prints `error: remote unpack
-/// failed: <reason>` (some servers send no per-ref line after it), GitHub's
-/// pre-receive answers `GH009: Git LFS object integrity could not be checked`
-/// from a replica missing a pack, and a ref update that fails after the hooks
-/// passed reports `[remote rejected] ... (failed)`.
+/// the server could not store the pushed objects or update the ref, so the same push may be
+/// retried: git prints `error: remote unpack failed: <reason>` (some servers send no per-ref
+/// line), GitHub's pre-receive answers `GH009` from a replica missing a pack, and a late ref
+/// failure reports `[remote rejected] ... (failed)`.
 pub(crate) fn remote_storage_failed(stderr: &str) -> bool {
     stderr.contains("remote unpack failed")
         || stderr.contains("GH009")
@@ -471,9 +454,8 @@ pub(crate) fn remote_storage_failed(stderr: &str) -> bool {
             .any(|line| line.contains("[remote rejected]") && line.trim_end().ends_with("(failed)"))
 }
 
-/// run one local git writer on piped stdin under the local kill deadline.
-/// callers feed at most a pipe buffer of input or a consumer that drains it
-/// as it reads, so writing before waiting cannot deadlock.
+/// callers feed at most a pipe buffer of input or a consumer that drains it, so writing
+/// before waiting cannot deadlock.
 pub(super) fn git_pipe(
     lane: &GitTaskLane,
     args: &[&str],
@@ -510,10 +492,8 @@ pub(super) fn git_pipe(
     Ok(output)
 }
 
-/// a throwaway object store holding only the blobs `plan` publishes, built
-/// from one pack-objects and one index-pack however many refs the plan
-/// carries: a spawn per blob made a few hundred refs outlast the publication
-/// budget on a loaded host, and the push then never landed.
+/// one pack-objects and one index-pack however many refs: a spawn per blob made a few
+/// hundred refs outlast the publication budget on a loaded host.
 pub(super) fn blob_only_store(
     lane: &GitTaskLane,
     plan: &TaskPushPlan,
@@ -572,17 +552,14 @@ pub(super) fn push_plan_with_objects(
         .updates
         .iter()
         .any(|update| update.target == lane.archive_ref());
-    // a blob-only push packs against every advertised ref the lane store
-    // holds, and the lane shares a store with a repository whose history
-    // makes that walk take minutes on a loaded disk (studio: 60-220s for a
-    // one-blob push). a private store with just these blobs has nothing to
-    // walk, so the push takes one round trip. staging is local work and runs
-    // before the publication budget starts, so it never spends the network window.
+    // a blob-only push packs against every advertised ref the lane store holds, and the lane
+    // shares a store with a repository whose history makes that walk take minutes; a private store
+    // with just these blobs takes one round trip. staging runs before the publication budget.
     let private = (objects.is_none() && !atomic)
         .then(|| blob_only_store(lane, plan))
         .transpose()?;
-    // never `--quiet`: it drops the per-ref porcelain lines of a push that
-    // succeeds, and every landed write then paid an ls-remote to prove it.
+    // never `--quiet`: it drops the per-ref porcelain lines, and every landed write then paid an
+    // ls-remote.
     let mut args = vec![
         "push".to_string(),
         "--no-verify".to_string(),
@@ -606,9 +583,8 @@ pub(super) fn push_plan_with_objects(
     let sent = plan.updates.len();
     let started = Instant::now();
     let pushed = {
-        // receive-pack advertises every ref on the remote before any object
-        // moves (a no-op push to a 170k-ref origin took 4.8s idle), so the
-        // fixed cost of even a one-ref push stretches with load like a fetch.
+        // receive-pack advertises every ref before any object moves, so even a one-ref push
+        // stretches with load.
         let budget = task_fetch_timeout();
         let _publication = TaskWriteDeadline::fresh(budget);
         git_output_timeout_objects(
@@ -771,23 +747,15 @@ pub(super) fn push_plan_with_objects(
     .into())
 }
 
-/// How many lease-guarded push attempts one converging push makes before it
-/// reports the failure for the next sync to retry. Each attempt after the
-/// first refreshes remote state and merges before pushing with a lease on
-/// the fetched value, so a burst of racing writers converges instead of one
-/// of them losing.
+/// how many lease-guarded attempts one converging push makes before the next sync retries.
 pub(super) const MAX_PUSH_ATTEMPTS: u32 = 3;
-/// most ref updates one push carries. thousands of updates in one push outlast
-/// the network bound on a loaded host or remote link, so the push never lands
-/// and a backlog never shrinks; batches each land and the next one follows
-/// until nothing is left. a push costs a few seconds fixed plus tens of
-/// milliseconds per ref on an idle host, and several times that under load, so
-/// the size in use adapts per lane ([`next_push_batch`]) and this is its ceiling.
+/// thousands of updates in one push outlast the network bound, so the push never lands and a
+/// backlog never shrinks; batches each land. the size adapts per lane ([`next_push_batch`])
+/// and this is its ceiling.
 pub(super) const PUSH_BATCH: usize = 400;
 /// smallest batch the adaptive size shrinks to; a lane this slow still moves.
 pub(super) const PUSH_BATCH_MIN: usize = 8;
-/// the lane's current batch size, kept beside its sync state so it survives a
-/// killed push and the next process.
+/// kept beside the lane's sync state so it survives a killed push.
 pub(super) const PUSH_BATCH_FILE: &str = ".push-batch";
 
 pub(super) fn push_batch_limit(lane: &GitTaskLane) -> usize {
@@ -802,10 +770,8 @@ pub(super) fn record_push_batch(lane: &GitTaskLane, size: usize) {
     let _ = fs::write(lane_cache_dir(lane).join(PUSH_BATCH_FILE), size.to_string());
 }
 
-/// The batch size after a push of `sent` refs that took `elapsed` against the
-/// network budget. A kill halves what was sent: its refs may have landed, the
-/// rest are not lost, only retried smaller. A push past half the budget eases
-/// down, and a full batch under a quarter of it doubles back toward the ceiling.
+/// a kill halves what was sent: its refs may have landed. a push past half the budget eases
+/// down, and a full batch under a quarter of it doubles toward the ceiling.
 pub(super) fn next_push_batch(
     limit: usize,
     sent: usize,
@@ -944,10 +910,9 @@ pub(super) fn push_batch_converging(
                 if attempt == MAX_PUSH_ATTEMPTS {
                     break;
                 }
-                // refresh only this plan's refs. a whole-lane fetch plus the
-                // archive outlasted the deadline on a loaded host, so its lease
-                // never refreshed and every pass lost the same race. a refresh
-                // failure means the remote is unreachable; report the push error.
+                // refresh only this plan's refs: a whole-lane fetch outlasted the deadline on a
+                // loaded host,
+                // so its lease never refreshed. a refresh failure means the remote is unreachable.
                 if fetch_plan_refs(lane, remote, &plan).is_err() {
                     break;
                 }
@@ -991,8 +956,6 @@ pub(super) fn push_batch_converging(
     }
 }
 
-/// One bounded fetch of just the refs `plan` pushed, into their tracking refs.
-/// The wildcard also succeeds for a ref the remote does not hold yet.
 pub(super) fn fetch_plan_refs(lane: &GitTaskLane, remote: &str, plan: &TaskPushPlan) -> Result<()> {
     let refspecs: BTreeSet<String> = plan
         .updates
@@ -1009,8 +972,6 @@ pub(super) fn fetch_plan_refs(lane: &GitTaskLane, remote: &str, plan: &TaskPushP
     )
 }
 
-/// Current tracking ref oids for `remote`, without parsing blobs: the retry
-/// gate compares these across a refresh fetch.
 pub(super) fn tracking_oid_map(lane: &GitTaskLane, remote: &str) -> BTreeMap<String, String> {
     let prefix = format!("{TASK_REMOTE_REF_PREFIX}{remote}/");
     let Ok(output) = git_output(
@@ -1033,11 +994,8 @@ pub(super) fn tracking_oid_map(lane: &GitTaskLane, remote: &str) -> BTreeMap<Str
     map
 }
 
-/// Whether the refresh fetch moved tracking for a ref this push attempted.
-/// An unrelated task landing elsewhere in the lane is not actionable for
-/// the failed refs — their leases are unchanged — while a moved lease, a
-/// landed-but-timed-out push, and a partially landed batch all move an
-/// attempted ref's tracking and earn a retry.
+/// an unrelated task landing elsewhere leaves the failed refs' leases unchanged; a moved lease,
+/// a landed-but-timed-out push and a partial batch all move an attempted ref's tracking.
 pub(super) fn tracking_moved_for_plan(
     lane: &GitTaskLane,
     remote: &str,

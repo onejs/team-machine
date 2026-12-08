@@ -13,9 +13,7 @@ pub mod writer;
 #[cfg(test)]
 mod writer_tests;
 
-/// The one namespace the daemon keeps. Team Machine has a single machine-local
-/// data set, so namespace multiplexing (which the engine supports for
-/// multi-tenant hosts) buys nothing here and would split reads across stores.
+/// the one namespace the daemon keeps: a single machine-local data set, so multiplexing would only split reads across stores.
 pub const NAMESPACE: &str = "zero";
 
 use std::path::PathBuf;
@@ -40,15 +38,11 @@ type MutationActors = Arc<Mutex<std::collections::BTreeMap<String, crate::author
 
 const SLOW_STATEMENT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Ceiling on one admin/sql response. The response is produced in-process by
-/// our own engine, so this is a bound on how much a single read is allowed to
-/// materialize, not a wire limit.
+/// bounds how much one admin/sql read may materialize; not a wire limit.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PUSH_BYTES: usize = 2 * 1024 * 1024;
 const RETAIN_CHANGES: i64 = 262_144;
 
-/// An embedded sync host: the SQLite stores, the engine, and the one seam
-/// through which the daemon writes to them.
 pub struct SyncEngine {
     router: Router,
     public_router: Router,
@@ -64,8 +58,6 @@ struct PublicSync {
 }
 
 impl SyncEngine {
-    /// Open the engine over `data_dir`, which holds one `<namespace>.sqlite`
-    /// per namespace.
     #[cfg(test)]
     pub fn open(data_dir: PathBuf) -> anyhow::Result<Self> {
         Self::open_with_trigger(
@@ -166,14 +158,9 @@ impl SyncEngine {
             retain_changes: RETAIN_CHANGES,
             query_resolution: None,
             admin_tx_lease: sync_native::DEFAULT_ADMIN_TX_LEASE,
-            // replica retention evicts and deletes namespace files on a timer.
-            // it only runs under the host's own `run`/`run_on`, which we never
-            // call because the router is nested in the daemon, and these
-            // replicas are the daemon's own read model.
+            // replica retention only runs under the host's own `run`/`run_on`, which we never call because the router is nested in the daemon.
             retention: sync_native::retain::RetentionPolicy::disabled(),
-            // the zero replica is hundreds of MB with a query per mirror tick;
-            // the 64 MB default still leaves the working set churning preads
-            // (measured pre-fix: thousands per second at ~20% of a core).
+            // the zero replica is hundreds of MB with a query per mirror tick; the 64 MB default leaves the working set churning preads.
             sqlite_tuning: sync_native::SqliteTuning {
                 page_cache_kb: 131072,
                 mmap_bytes: 1073741824,
@@ -182,17 +169,8 @@ impl SyncEngine {
         };
 
         let host = SyncNativeHost::new(config, data_dir);
-        // capture the admin token BEFORE the host is consumed into its router.
         let admin_token = host.admin_token().to_string();
-        // The engine's router is nested in the daemon and driven as a porter
-        // service, so it is never a wire boundary and axum's default 2 MB
-        // request limit is a bound nobody here chose. Every request that
-        // reaches it has already passed the bound that does apply: a public
-        // push is read through `MAX_PUSH_BYTES` first, and an admin statement
-        // is built in process. Leaving the default on silently rejected any
-        // statement over 2 MB with a plain-text 413 that read as an unparseable
-        // response, which is how a 100-row batch of ~50 KB turn summaries
-        // retried and rolled back every two seconds for hours.
+        // the router is nested in the daemon as a porter service, so axum's default 2 MB request limit is a bound nobody chose. every request reaching it already passed the bound that applies (`MAX_PUSH_BYTES` for pushes, in-process construction for admin statements). the default would reject a large statement with a plain-text 413 that reads as an unparseable response.
         let router = host
             .into_router_trusted()
             .layer(axum::extract::DefaultBodyLimit::disable());
@@ -207,11 +185,7 @@ impl SyncEngine {
             })
             .layer(CompressionLayer::new());
         Ok(Self {
-            // trusted mode lets the admin routes accept a request that carries
-            // no `ConnectInfo`, which is what driving the router in-process as
-            // a porter service produces. It relaxes only peer identification:
-            // every admin request still has to omit `Origin` and carry the
-            // exact `x-admin-key`.
+            // trusted mode lets admin routes accept a request without `ConnectInfo`, as an in-process porter call produces. it relaxes only peer identification: admin requests still must omit `Origin` and carry the exact `x-admin-key`.
             router,
             public_router,
             admin_token,
@@ -219,21 +193,12 @@ impl SyncEngine {
         })
     }
 
-    /// The engine's routes, for nesting in the daemon's axum app.
     pub fn router(&self) -> Router {
         self.public_router.clone()
     }
 
     pub async fn health(&self) -> Result<(), SyncError> {
-        // Drive the exact public pull route the GUI uses. Keep its cookie so a
-        // healthy steady-state probe reads only changes since the prior check;
-        // resetting to null on every probe would rebuild its query membership
-        // and make health cost grow with the user's history.
-        //
-        // The cookie lock covers only the snapshot and the store-back, never
-        // the pull itself: a slow engine must not serialize every concurrent
-        // health check behind it, failing them all while holding their
-        // connections open.
+        // drive the public pull route the GUI uses and keep its cookie, so a steady-state probe reads only changes; resetting it each time would rebuild query membership and make health cost grow with history. the cookie lock covers only the snapshot and store-back, never the pull, so a slow engine cannot serialize concurrent health checks.
         let cookie = self.health_cookie.lock().await.clone();
         let register_query = cookie.is_null();
         let mut body = json!({
@@ -330,13 +295,7 @@ impl SyncEngine {
         schema::health_payload().map_err(SyncError::Dispatch)
     }
 
-    /// Run one statement against a namespace and return its rows.
-    ///
-    /// This is the write seam: every writer goes through here, so the engine
-    /// keeps its one-writer-per-namespace guarantee and wakes clients only
-    /// when rows actually changed. A read issued after this returns observes
-    /// the write with no settling step, because the request is serialized
-    /// behind the writer thread's completed closure.
+    /// every writer goes through here, keeping the engine's one-writer-per-namespace guarantee and waking clients only when rows changed. a read after this returns observes the write.
     pub async fn sql(
         &self,
         namespace: &str,
@@ -347,11 +306,7 @@ impl SyncEngine {
             .await
     }
 
-    /// Run a batch's statements as one transaction and return each one's rows.
-    ///
-    /// The engine runs the whole batch as one job, so the namespace is held
-    /// only while its statements execute, never across this side's awaits.
-    /// Any failing statement rolls every statement back.
+    /// the whole batch runs as one engine job, so the namespace is held only while statements execute, never across this side's awaits. any failing statement rolls all back.
     pub async fn commit(
         &self,
         namespace: &str,
@@ -426,9 +381,7 @@ impl SyncEngine {
         let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
             .await
             .map_err(|error| SyncError::Dispatch(error.to_string()))?;
-        // status first. A rejection raised by a layer above the handler carries
-        // a plain-text body, and parsing that as JSON reports "unreadable
-        // response" for what is really a status the caller could have acted on.
+        // check status first: a rejection from a layer above the handler has a plain-text body that would parse as "unreadable response".
         if !status.is_success() {
             let payload = serde_json::from_slice::<Value>(&bytes).ok();
             let message = payload
@@ -486,13 +439,7 @@ async fn forward_public_sync(
             );
         }
     };
-    // `serve::enforce_origin_policy` has already ruled on this request's Origin
-    // against the daemon's own Host, which is the only check that can be right
-    // here: the daemon answers on loopback, a LAN address, a tailnet address and
-    // a tunnel hostname, and the engine's origin gate holds a list of exact
-    // origins with no way to express that set. Forwarding the header would make
-    // it refuse every browser. Everything below this line is an in-process call,
-    // which is the originless server-side case the engine already allows.
+    // `serve::enforce_origin_policy` already ruled on this Origin against the daemon's own Host; the engine's gate holds exact origins and cannot express loopback, LAN, tailnet and tunnel hosts, so forwarding the header would refuse every browser. everything below is an in-process, originless call.
     parts.headers.remove(header::ORIGIN);
     parts.headers.insert(
         INTERNAL_SYNC_AUTH_HEADER,
@@ -640,7 +587,6 @@ async fn forward_public_sync(
         return response;
     }
 
-    // The journal becomes visible only after the push transaction commits.
     if let Some(mutations) = request_json.get("mutations").and_then(Value::as_array) {
         for request in mutations {
             let Some(name) = request.get("name").and_then(Value::as_str) else {
@@ -714,7 +660,6 @@ fn sync_response(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-/// Statements that commit together or not at all, sent by `SyncEngine::commit`.
 #[derive(Default)]
 pub struct SyncBatch {
     statements: Vec<Value>,
@@ -744,18 +689,16 @@ fn statement_body(statement: &str, params: &[SqlValue]) -> Result<Value, SyncErr
 
 #[derive(Debug)]
 pub enum SyncError {
-    /// The statement carried a second statement. rusqlite executes only the
-    /// first one of a query string and `extra_check` is off, so `UPDATE a;
-    /// UPDATE b` would run `a` and drop `b` with no error at all.
-    MultipleStatements { statement: String, at: usize },
-    /// The engine rejected or failed the request; `statement` is the index of
-    /// the batch statement that failed.
+    /// rusqlite runs only the first statement of a query string, so `UPDATE a; UPDATE b` would drop `b` silently.
+    MultipleStatements {
+        statement: String,
+        at: usize,
+    },
     Engine {
         status: StatusCode,
         message: String,
         statement: Option<usize>,
     },
-    /// The request never became an answer.
     Dispatch(String),
 }
 
@@ -778,13 +721,7 @@ impl std::fmt::Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
-/// The offset of a statement separator outside string literals, quoted
-/// identifiers and comments, if the statement has one.
-///
-/// Multi-statement SQL is silent data loss here, not a syntax error, which is
-/// exactly the class of bug the storage migration exists to remove. Write one
-/// statement per call, with no trailing `;`; genuinely heterogeneous work goes
-/// through `SyncEngine::transaction`.
+/// offset of a statement separator outside string literals, quoted identifiers and comments. multi-statement SQL is silent data loss here: one statement per call, no trailing `;`; heterogeneous work goes through `SyncEngine::transaction`.
 fn statement_separator(sql: &str) -> Option<usize> {
     let bytes = sql.as_bytes();
     let mut i = 0;

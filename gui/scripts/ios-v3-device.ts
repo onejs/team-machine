@@ -29,12 +29,13 @@ export async function installPreparedDevice(
   framework: string,
   app: string,
   device: string,
-  { launch = false, pins }: { launch?: boolean; pins?: InstallPins } = {},
+  { launch = false, rollback = false, pins }: { launch?: boolean; rollback?: boolean; pins?: InstallPins } = {},
 ) {
+  const mode = rollback ? 'rollback' : launch ? 'launch' : 'install-only'
   const job = Bun.spawn([
     'tm', 'run', '--window', 'narrow', '--here', '--wait', '--param', `scope=${scope}`,
     '--wait-timeout', '15m', '--max', '3m', '--', process.execPath, '--no-env-file',
-    import.meta.path, framework, app, device, launch ? 'launch' : 'install-only', ...(pins ?? []),
+    import.meta.path, framework, app, device, mode, ...(pins ?? []),
   ], { stdin: 'inherit', stdout: 'inherit', stderr: 'inherit' })
   const status = await job.exited
   if (status === 75) return false
@@ -49,7 +50,8 @@ if (import.meta.main) {
   const [framework, app, device, mode, ...pins] = process.argv.slice(2)
   if (!framework || !app || !device || !/^(?:[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{40})$/i.test(device))
     throw new Error('Expected the framework checkout, signed app path and iPhone UDID')
-  if (mode !== 'launch' && mode !== 'install-only') throw new Error('Expected launch or install-only')
+  if (mode !== 'launch' && mode !== 'install-only' && mode !== 'rollback')
+    throw new Error('Expected launch, install-only or rollback')
   const admission = spawnSync('tm', ['machine', 'grant', 'show', '--json'], { encoding: 'utf8' })
   const grant = admission.status === 0 ? JSON.parse(admission.stdout) : null
   if (grant?.kind !== 'heavy' || !grant.scopes?.includes(scope))
@@ -59,7 +61,7 @@ if (import.meta.main) {
   }).trim()
   if (bundle !== iosDirectBundleId) throw new Error(`Expected the ${iosDirectBundleId} app`)
 
-  if (Date.now() < installAfter(device)) {
+  if (mode !== 'rollback' && Date.now() < installAfter(device)) {
     console.log('iPhone deployment is in its 20-minute cooldown')
     process.exit(cooldownExitCode)
   }

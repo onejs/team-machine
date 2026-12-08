@@ -13,6 +13,7 @@ type ExpoPublicEnvKey =
 
 export type TeamMachineEnvKey =
   | 'ONE_PUBLIC_TM_DEMO'
+  | 'ONE_PUBLIC_TM_SHOWCASE'
   | 'VITE_TM_NATIVE_ZERO'
   | 'TM_CONFORMANCE_BUILD'
   | 'TM_CONFORMANCE_SCENARIO'
@@ -40,6 +41,8 @@ export function isFixtureLaunch() {
   return import.meta.env.VITE_TM_FIXTURE_ONLY === '1' || !!import.meta.env.VITE_TM_CONFORMANCE_BUILD
 }
 
+export const MAC_SHOWCASE = import.meta.env.ONE_PUBLIC_TM_SHOWCASE === '1'
+
 function expoPublicEnv(key: ExpoPublicEnvKey) {
   if (typeof process === 'undefined') return undefined
   return (process.env as Record<string, string | undefined>)[key]
@@ -49,6 +52,8 @@ export function envValue(key: TeamMachineEnvKey) {
   switch (key) {
     case 'ONE_PUBLIC_TM_DEMO':
       return import.meta.env.ONE_PUBLIC_TM_DEMO
+    case 'ONE_PUBLIC_TM_SHOWCASE':
+      return import.meta.env.ONE_PUBLIC_TM_SHOWCASE
     case 'VITE_TM_NATIVE_ZERO':
       return import.meta.env.VITE_TM_NATIVE_ZERO || expoPublicEnv('EXPO_PUBLIC_TM_NATIVE_ZERO')
     case 'VITE_TM_CONFORMANCE_BUILD':

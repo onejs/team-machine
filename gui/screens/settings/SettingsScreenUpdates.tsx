@@ -7,6 +7,7 @@ import { style, systemColor } from 'one'
 import * as UI from 'one/ui'
 import { IS_MACOS } from '~/features/tm/platform'
 import { column, fill, lines, row, singleLine, textSize } from '~/interface/layout'
+import { ink } from '~/interface/ink'
 
 const updateCopy = style(column, fill, { gap: 'var(--c-space-0-5)' })
 
@@ -14,13 +15,13 @@ const ios = process.env.VXRN_PLATFORM === 'ios'
 
 // an action row like the other settings actions: regular weight, no chevron.
 const updateLabel = style(textSize[5], singleLine, {
-  color: IS_MACOS ? systemColor.systemBlue : 'var(--accent10)',
+  color: ink.accent,
   ...(IS_MACOS && { fontSize: 13, lineHeight: '17px', fontWeight: '500' }),
   ...(ios && { fontSize: 17, lineHeight: '22px' }),
 })
 
 const updateStatus = style(textSize[2], lines[2], {
-  color: IS_MACOS ? systemColor.secondaryLabel : 'var(--color10)',
+  color: ink.secondary,
   ...(IS_MACOS && { fontSize: 12, lineHeight: '16px' }),
   ...(ios && { fontSize: 15, lineHeight: '20px', color: systemColor.secondaryLabel }),
 })

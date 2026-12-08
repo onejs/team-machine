@@ -1,39 +1,10 @@
-//! Safe fleet git ref cleanup: parent plan items 3b, 3d and 3e.
+//! Safe fleet git ref cleanup. Every family is fail-closed: anything not provably redundant stays.
+//! 3b: `refs/remotes/<name>/` namespaces whose `<name>` is not a configured remote or covered by a fetch refspec destination (tracking copies only; objects stay).
+//! 3d: task refs whose blob is byte-identical to the task's entry in the local task archive (closed-but-unarchived tasks are never touched; archive compaction owns that convergence).
+//! 3e: `refs/recovery/worktrees/*` and `refs/heads/tm/*` whose content is already on the main ref (same tree, ancestor, or squash-landed merge). Always kept: `*-index` refs, refs pinned by a live retirement receipt, refs of managed worktrees not fully retired, branches checked out by any worktree, and `tm/salvage*` branches. `refs/recovery/<session>` snapshots are never visited.
 //!
-//! Three families, each fail-closed — anything not provably redundant stays:
-//!
-//! * 3b — `refs/remotes/<name>/` namespaces whose `<name>` is not a configured
-//!   remote and is not covered by any configured fetch refspec destination.
-//!   Tracking copies only; the objects stay, and a re-added remote refetches.
-//! * 3d — individual task refs (`refs/team-machine/tasks/<id>`,
-//!   `refs/team-machine/global-tasks/<id>`) whose blob is byte-identical to
-//!   the task's entry in the local task archive. Equal blobs mean the archive
-//!   already holds the record (compaction only archives terminal records), so
-//!   deleting the ref loses nothing. Closed-but-unarchived tasks are NOT
-//!   touched: that convergence belongs to task archive compaction, and
-//!   deleting such a ref would lose task data. Tracking copies under
-//!   `refs/team-machine/remotes/<remote>/` are only dropped when `<remote>`
-//!   is no longer configured; configured remotes prune through the normal
-//!   task sync, which owns their lease and merge-base role.
-//! * 3e — `refs/recovery/worktrees/*` and `refs/heads/tm/*` whose content is
-//!   already on the main ref (default `origin/main`): same tree, an ancestor,
-//!   or a merge whose result tree equals main's tree (the squash-landed
-//!   case). Always kept: `*-index` refs (staged source unique by
-//!   construction), refs pinned by a live retirement receipt, refs of managed
-//!   worktrees that are not fully retired, branches checked out by any
-//!   worktree (locked included), and `tm/salvage*` branches. Session
-//!   recovery snapshots (`refs/recovery/<session>`) are outside the scanned
-//!   prefixes and are never visited.
-//!
-//! Every delete is a compare-and-swap: one `git update-ref --stdin`
-//! transaction per chunk with `delete <ref> <expected-oid>`, so a ref that
-//! changed since the scan fails the chunk instead of being clobbered. A
-//! failed chunk is reported, not retried: the next scheduled pass converges.
-//!
-//! The scheduler owns enumeration, admission and metrics; it calls
-//! [`cleanup_repo_refs`] per repository. This module takes no locks of its
-//! own: the CAS guards make concurrent task writers, compactions and fetches
-//! fail a delete rather than lose data.
+//! Every delete is a compare-and-swap (`git update-ref --stdin`, `delete <ref> <expected-oid>`, one transaction per chunk), so a ref that changed since the scan fails the chunk instead of being clobbered. A failed chunk is reported, not retried: the next scheduled pass converges.
+//! The scheduler owns enumeration, admission and metrics and calls [`cleanup_repo_refs`] per repository; this module takes no locks, since the CAS guards make concurrent writers fail a delete, not lose data.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,7 +20,6 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// refs per update-ref transaction: small enough to hold the ref lock
 /// briefly, large enough that thousands of refs do not fork per ref.
 const DELETE_CHUNK: usize = 200;
-/// skip samples kept in the report; counts are unbounded.
 const SKIP_SAMPLE_CAP: usize = 32;
 
 const TASKS_PREFIX: &str = "refs/team-machine/tasks/";
@@ -62,12 +32,9 @@ const RECOVERY_WORKTREES_PREFIX: &str = "refs/recovery/worktrees/";
 const TM_HEADS_PREFIX: &str = "refs/heads/tm/";
 const SALVAGE_PREFIX: &str = "refs/heads/tm/salvage";
 
-/// options for [`cleanup_repo_refs`].
 #[derive(Debug, Clone)]
 pub struct RefCleanupOptions {
-    /// report what would be deleted without deleting anything.
     pub dry_run: bool,
-    /// the ref whose tree proves content survival for family 3e.
     pub main_ref: String,
     /// run family 3e. it costs one merge test per unique tip, minutes on a
     /// repository holding thousands of tm branches.
@@ -84,24 +51,16 @@ impl Default for RefCleanupOptions {
     }
 }
 
-/// outcome of one repository pass.
 #[derive(Debug, Default)]
 pub struct RefCleanupReport {
-    /// repository the pass ran in.
     pub repo: PathBuf,
-    /// whether this was a dry run (nothing deleted).
     pub dry_run: bool,
-    /// refs deleted, in delete order.
     pub deleted: Vec<String>,
     /// dry-run only: refs that would have been deleted, in scan order.
     pub would_delete: Vec<String>,
-    /// deleted refs per family (`3b`, `3d`, `3e`).
     pub deleted_by_family: BTreeMap<&'static str, usize>,
-    /// skipped refs per reason.
     pub skipped_by_reason: BTreeMap<String, usize>,
-    /// up to [`SKIP_SAMPLE_CAP`] skipped refs with their reasons.
     pub skipped_sample: Vec<(String, String)>,
-    /// non-fatal family errors (the family was skipped, the rest ran).
     pub errors: Vec<String>,
 }
 
@@ -213,7 +172,6 @@ fn git_lines(repo: &Path, args: &[&str]) -> Result<Vec<String>> {
         .collect())
 }
 
-/// one snapshot of every ref the three families may visit.
 fn snapshot_refs(repo: &Path) -> Result<Vec<ScannedRef>> {
     let lines = git_lines(
         repo,
@@ -292,7 +250,6 @@ fn destination_covers(destinations: &[String], namespace: &str) -> bool {
         .any(|dst| dst.starts_with(namespace) || namespace.starts_with(dst.as_str()))
 }
 
-/// branches checked out by any worktree of this repository, locked or not.
 fn checked_out_branches(repo: &Path) -> Result<HashSet<String>> {
     let mut branches = HashSet::new();
     for line in git_lines(repo, &["worktree", "list", "--porcelain"])? {
@@ -303,8 +260,6 @@ fn checked_out_branches(repo: &Path) -> Result<HashSet<String>> {
     Ok(branches)
 }
 
-/// `<id> -> blob oid` entries of one task archive tree. a missing archive is
-/// an empty map, not an error.
 fn archive_entries(repo: &Path, archive_ref: &str) -> Result<BTreeMap<String, String>> {
     let output = run_git(
         repo,
@@ -392,7 +347,6 @@ fn lifecycle_pins(repo: &Path) -> Result<HashSet<String>> {
     Ok(pins)
 }
 
-/// resolve `<rev>^{tree}` for many oids in one call.
 fn resolve_trees(repo: &Path, oids: &[String]) -> Result<HashMap<String, String>> {
     let mut trees = HashMap::new();
     if oids.is_empty() {
@@ -477,9 +431,8 @@ fn delete_chunk(repo: &Path, chunk: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Run the 3b/3d/3e pass over one repository checkout. `repo` may be any
-/// worktree: refs are repository-wide. Never touches the index, the working
-/// tree, or any ref outside the six scanned prefixes.
+/// run the 3b/3d/3e pass over one repository checkout. `repo` may be any worktree: refs are
+/// repository-wide. never touches the index, the working tree, or refs outside the scanned prefixes.
 pub fn cleanup_repo_refs(repo: &Path, options: &RefCleanupOptions) -> Result<RefCleanupReport> {
     cleanup_repo_refs_with(repo, options, &checked_out_branches)
 }
@@ -576,7 +529,6 @@ fn cleanup_repo_refs_with(
         }
     }
 
-    // family 3e: recovery snapshots and tm branches already on main.
     let candidates: Vec<&ScannedRef> = refs
         .iter()
         .filter(|scanned| {
@@ -823,7 +775,6 @@ mod tests {
             .success()
     }
 
-    /// disposable repo with an `origin` remote and a local `origin/main`.
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let origin = dir.path().join("origin.git");
@@ -960,7 +911,6 @@ mod tests {
                 &global_blob,
             ],
         );
-        // tracking copies: the gone remote's go, origin's stay.
         git(
             &repo,
             &[
@@ -1042,7 +992,6 @@ mod tests {
     #[test]
     fn merged_snapshots_and_branches_go_unique_data_stays() {
         let (_dir, repo) = fixture();
-        // main advances with two commits after the base.
         git(&repo, &["checkout", "-q", "-b", "tm/ancestor"]);
         let ancestor_tip = commit_file(&repo, "work.txt", "landed\n", "landed work");
         git(&repo, &["checkout", "-q", "main"]);
@@ -1051,7 +1000,6 @@ mod tests {
         git(&repo, &["push", "-q", "origin", "main"]);
         git(&repo, &["fetch", "-q", "origin"]);
 
-        // squash-landed: same tree as origin/main, unrelated history.
         let squash_base = git(&repo, &["rev-parse", "origin/main~1"]);
         git(
             &repo,
@@ -1060,18 +1008,15 @@ mod tests {
         commit_file(&repo, "other.txt", "later\n", "squashed copy");
         let squash_tip = git(&repo, &["rev-parse", "HEAD"]);
 
-        // unique: content main does not have.
         git(&repo, &["checkout", "-q", "-b", "tm/unique", "origin/main"]);
         commit_file(&repo, "unique.txt", "mine\n", "unique work");
 
-        // conflicting: same file changed both ways, merge cannot be clean.
         git(
             &repo,
             &["checkout", "-q", "-b", "tm/conflict", "origin/main~1"],
         );
         commit_file(&repo, "other.txt", "conflict\n", "conflicting work");
 
-        // salvage and checked-out branches hold merged content but stay.
         git(&repo, &["branch", "-f", "tm/salvage-keep", "origin/main"]);
         git(&repo, &["checkout", "-q", "main"]);
         let wt = _dir.path().join("wt-linked");
@@ -1087,8 +1032,6 @@ mod tests {
             ],
         );
 
-        // recovery snapshots: merged head goes, unique head and every index
-        // ref stay.
         git(
             &repo,
             &[
@@ -1122,7 +1065,6 @@ mod tests {
             &["update-ref", "refs/recovery/worktrees/blobby", &blob],
         );
 
-        // a live retirement receipt pins its merged head.
         let entry = _dir.path().join("archive-entry");
         fs::create_dir(&entry).unwrap();
         let mut retired = managed_record("ret1", "tm/ret1");
@@ -1142,7 +1084,6 @@ mod tests {
                 &ancestor_tip,
             ],
         );
-        // an active managed record pins its merged branch.
         let active = managed_record("act1", "tm/act1");
         git(&repo, &["branch", "-f", "tm/act1", &ancestor_tip]);
         write_managed_record(&repo, &active);
@@ -1202,13 +1143,11 @@ mod tests {
         let (_dir, repo) = fixture();
         let main = git(&repo, &["rev-parse", "HEAD"]);
         git(&repo, &["update-ref", "refs/remotes/stale/main", &main]);
-        // the ref moved after the scan: the transaction must refuse it.
         let other = commit_file(&repo, "other.txt", "x\n", "other");
         git(&repo, &["update-ref", "refs/remotes/stale/main", &other]);
         let stale = vec![("refs/remotes/stale/main".to_string(), main)];
         assert!(delete_chunk(&repo, &stale).is_err());
         assert_eq!(git(&repo, &["rev-parse", "refs/remotes/stale/main"]), other);
-        // the fresh oid deletes cleanly.
         let fresh = vec![("refs/remotes/stale/main".to_string(), other)];
         delete_chunk(&repo, &fresh).unwrap();
         assert!(!ref_exists(&repo, "refs/remotes/stale/main"));

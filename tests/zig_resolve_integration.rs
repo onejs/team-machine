@@ -1,8 +1,6 @@
 #![cfg(unix)]
-//! behavioral regression for t-mv3sirpy-vig0: the pinned zig must resolve past
-//! a stale mise shim to a version-matching compiler, without executing the
-//! shim. mismatch and missing controls assert the ambient fallback is
-//! preserved, not silently upgraded.
+//! the pinned zig must resolve past a stale mise shim to a version-matching compiler without
+//! executing the shim; mismatch and missing controls keep the ambient fallback.
 
 #[path = "../build-support/zig_resolve.rs"]
 mod zig_resolve;
@@ -89,7 +87,6 @@ fn pinned_zig_resolves_past_stale_shim_without_executing_it() {
     symlink(&dispatcher, layout.shims.join("zig")).expect("stale shim");
     let real = layout.bin("real");
     let expected = write_zig(&real, REQUIRED);
-    // shims lead, exactly the heavy-window order that hung the build.
     let path = std::env::join_paths([&layout.shims, &real]).expect("join path");
 
     let resolved = resolve_zig(REQUIRED, &path, Some(&layout.shims));
@@ -112,7 +109,6 @@ fn zig_relative_child_probe() {
     let out = PathBuf::from(std::env::var_os("RSI_ZIG_CHILD_OUT").expect("child out"));
     let source = PathBuf::from(std::env::var_os("RSI_ZIG_CHILD_SOURCE").expect("child source"));
     let shims_abs = PathBuf::from(std::env::var_os("RSI_ZIG_CHILD_SHIMS").expect("child shims"));
-    // relative "bin" must anchor to the starting cwd before probing.
     let selected = resolve_zig(REQUIRED, std::ffi::OsStr::new("bin"), Some(&shims_abs))
         .expect("relative bin must resolve");
     let cache = Command::new(&selected)
@@ -126,11 +122,9 @@ fn zig_relative_child_probe() {
         .output()
         .expect("probe build")
         .stdout;
-    // empty entry anchors to cwd/zig through the same path.
     let empty = resolve_zig(REQUIRED, std::ffi::OsStr::new(""), Some(&shims_abs))
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "NONE".to_string());
-    // relative shims dir anchors before the skip comparison.
     let rel_shims = Path::new("home/.local/share/mise/shims");
     let rel_path = std::env::join_paths([rel_shims, Path::new("bin")]).expect("join relative");
     let relshims = resolve_zig(REQUIRED, &rel_path, Some(rel_shims))

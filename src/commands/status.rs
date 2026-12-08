@@ -30,7 +30,6 @@ enum LaunchTokenStatus {
         resolve: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         receipt: Option<String>,
-        /// the target's stage, idle time and worker liveness.
         #[serde(skip_serializing_if = "Option::is_none")]
         progress: Option<Value>,
     },
@@ -40,8 +39,7 @@ enum LaunchTokenStatus {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// the caller's own record of a launch that reached a session, shown when
-    /// the owner cannot be asked or no longer holds the session.
+    /// caller's record when the owner cannot be asked or no longer holds the session
     Recorded {
         session_id: String,
         machine: String,
@@ -67,8 +65,7 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
     if !as_record && let Some(receipt) = crate::execution_receipt::read(token)? {
         return crate::execution_receipt::print(&receipt);
     }
-    // an owner that can still publish a record proves preparation is pending;
-    // reading unrelated history cannot resolve it and can exceed the deadline.
+    // pending preparation cannot be resolved by reading unrelated history
     let active =
         crate::paths::require_state_dir().and_then(|_| match crate::launch_attempt::peek(token)? {
             Some(attempt) => attempt.may_still_start(token),
@@ -97,8 +94,7 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
         }
         Ok(false) => {}
     }
-    // A caller receipt already names the authoritative remote owner. Avoid an
-    // unrelated local archive scan before contacting it.
+    // skip local archive scan when a caller receipt already names the remote owner
     let origin = match crate::launch_receipt::recall(token) {
         Ok(receipt) => receipt,
         Err(error) => {
@@ -119,8 +115,7 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
         }
         return resolve_remembered_launch(receipt, repair, as_record);
     }
-    // require existing state before lookup; never bootstrap a missing home
-    // and never mint a machine identity just to inspect a token.
+    // never bootstrap a missing home or mint a machine id during token lookup
     let result = session::find_by_launch_token(token);
     let record = match result {
         Ok(record) => record,
@@ -133,13 +128,11 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
     if let Some(record) = record {
         return print_found_launch(&record, token, repair, as_record);
     }
-    // a known respawn request outranks any generic attempt or origin receipt.
+    // respawn request outranks generic attempts or origin receipts
     if let Some(code) = print_respawn_request(token, repair, as_record)? {
         return Ok(code);
     }
-    // with --repair, age an orphaned pending to its canonical outcome when the
-    // evidence proves no session started; a launch that may still be running
-    // stays pending. repair never mints a receipt for a missing one.
+    // with --repair, age orphaned pending attempts to terminal without minting missing receipts
     let attempt = if repair {
         match crate::launch_attempt::repair(token) {
             Ok(attempt) => attempt,
@@ -178,8 +171,7 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
     })
 }
 
-// a respawn request id is not a launch token: its operation receipt, not a
-// generic attempt, records the outcome and the derived child token.
+// respawn requests store their outcome and child token in operation receipts
 fn print_respawn_request(token: &str, repair: bool, as_record: bool) -> Result<Option<i32>> {
     use crate::commands::respawn::RespawnRequestOutcome;
     match crate::commands::respawn::respawn_request_outcome(token) {
@@ -295,19 +287,13 @@ fn print_attempt(
     }
 }
 
-/// What `tm stop <launch token>` found: a session to stop, or a launch the
-/// target has now fenced so it can never start.
+/// result of `tm stop <launch token>`: started session or fenced launch
 pub enum TokenCancel {
     Session(String),
     Fenced,
 }
 
-/// Cancel a launch by its canonical token. A started launch yields its session
-/// to stop; an unstarted one is fenced on its target (the settling lookup) and
-/// the caller's receipt is settled, so a delivery that arrives late refuses.
-/// Only a fence or a terminal failure counts as cancelled: a launch the target
-/// is still preparing, or an answer that fenced nothing, is an error, because
-/// the agent may still start.
+/// cancels a launch by token: returns its started session or fences an unstarted one on its target
 pub fn cancel_launch_token(token: &str) -> Result<TokenCancel> {
     use crate::launch_attempt::Attempt;
     let receipt = crate::launch_receipt::recall(token)?;
@@ -331,8 +317,7 @@ pub fn cancel_launch_token(token: &str) -> Result<TokenCancel> {
     if let Some(record) = session::find_by_launch_token(token)? {
         return Ok(TokenCancel::Session(record.id));
     }
-    // this machine owns the attempt. a token it never saw has nothing to fence
-    // here and belongs to the machine that launched it.
+    // only fence attempts this machine owns
     if crate::launch_attempt::peek(token)?.is_none() {
         anyhow::bail!(
             "launch {token} is unknown on this machine: stop it from the machine that launched it"
@@ -360,9 +345,7 @@ pub fn cancel_launch_token(token: &str) -> Result<TokenCancel> {
     }
 }
 
-/// Cancel the caller's own in-flight remote launch without reporting on stdout,
-/// which a waited command's output owns. Errors while the target is still
-/// preparing or unreachable are retryable by the caller.
+/// cancels an in-flight remote launch silently so waited commands keep stdout ownership
 pub(crate) fn cancel_inflight_launch(
     token: &str,
     timeout: std::time::Duration,
@@ -498,8 +481,7 @@ fn resolve_remote_launch(
     Ok(None)
 }
 
-/// Print a target lookup answer. Returns nothing for an unproved absence, so
-/// the caller keeps asking instead of reporting the launch absent.
+/// prints target lookup outcome; returns None for unproved absence so callers keep polling
 fn print_remote_lookup(
     receipt: &crate::launch_receipt::PendingLaunchReceipt,
     value: &serde_json::Value,
@@ -539,8 +521,6 @@ fn print_remote_lookup(
         .map(Some);
     }
     if let Some(error) = value.get("failed").and_then(serde_json::Value::as_str) {
-        // the target's failure is final: record it on the caller's receipt so
-        // this machine stops reporting the launch pending.
         settle_origin_receipt(receipt, "failed", Some(error.to_string()));
         return print_launch_status(&LaunchTokenStatus::Absent {
             receipt: Some("failed".to_string()),
@@ -563,9 +543,7 @@ fn print_remote_lookup(
     Ok(None)
 }
 
-/// Rewrite the caller's receipt terminal once the target proves the launch
-/// never arrived or failed, so later reads settle locally. The fence on the
-/// target is the safety; a rewrite failure only costs another lookup round trip.
+/// marks the caller's receipt terminal once the target proves failure or non-arrival
 fn settle_origin_receipt(
     receipt: &crate::launch_receipt::PendingLaunchReceipt,
     status: &str,
@@ -601,9 +579,7 @@ fn print_settled_origin_receipt(
     })
 }
 
-/// Answer from a receipt that resolved to a session: ask the owner for the
-/// live record, and fall back to what this caller recorded when the owner is
-/// unreachable or no longer holds the session. Never reports absent.
+/// answers from a recorded receipt by asking the owner, falling back to the local record when unreachable
 fn print_recorded_launch(
     receipt: &crate::launch_receipt::PendingLaunchReceipt,
     as_record: bool,
@@ -649,8 +625,6 @@ fn print_resolved_session(
     lookup: &serde_json::Value,
     as_record: bool,
 ) -> Result<i32> {
-    // the target named the session: keep that on this caller's receipt so the
-    // next read is answered here.
     if !receipt.machine.is_empty()
         && let Err(error) =
             crate::launch_receipt::resolve(&receipt.launch_token, &receipt.machine, session_id)
@@ -711,9 +685,7 @@ fn print_session_view(view: Value, as_record: bool) -> Result<i32> {
     print_launch_status(&found_launch_status(&record, None))
 }
 
-/// read the exact target's verdict without letting daemon readiness or HTTP
-/// lookup extend the caller's command deadline. errors and late answers carry
-/// no authority; the caller retains its existing pending receipt.
+/// reads the target's verdict within caller deadlines; errors leave the pending receipt intact
 pub(crate) fn launch_verdict_on_target(
     token: &str,
     machine: &str,
@@ -742,8 +714,7 @@ pub(crate) fn launch_verdict_on_target(
                                     == Some(receipt.machine.as_str()))
                     })
             })
-            // records redact their launch token. the authenticated exact-token
-            // request establishes that binding, not the redacted record field.
+            // records redact launch_token; exact-token lookup proves binding
             .map(|value| {
                 if value.get("startup_failed").and_then(Value::as_bool) == Some(true) {
                     return LaunchVerdict::Failed(
@@ -762,9 +733,7 @@ pub(crate) fn launch_verdict_on_target(
     rx.recv_timeout(timeout).unwrap_or(LaunchVerdict::Unknown)
 }
 
-/// Ask the target named on a caller's receipt. Query errors leave its outcome
-/// unknown, distinct from an authenticated target answer that it is preparing.
-/// With repair, the target may fence a missing attempt as abandoned.
+/// asks the target named on a receipt; `--repair` may fence a missing attempt
 fn lookup_remote_launch(
     receipt: &crate::launch_receipt::PendingLaunchReceipt,
     repair: bool,
@@ -781,10 +750,7 @@ fn lookup_remote_launch_with_timeout(
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    // look up through the coordinator's peer links: a participant's local
-    // daemon holds no link to other participants, and its cloud lane cannot
-    // reach cloud-off peers. load_fleet still falls back to the local daemon
-    // when the coordinator is unreachable.
+    // route via coordinator links since participants lack direct peer/cloud-off links
     let client = crate::commands::federated::DaemonClient::load_fleet_with_timeout(Some(
         timeout.min(std::time::Duration::from_secs(5)),
     ))
@@ -842,19 +808,13 @@ fn receipt_state(receipt: Option<&crate::launch_attempt::Attempt>) -> String {
 }
 
 pub fn run(request: StatusRequest) -> Result<i32> {
-    // an unresolved reference stays unresolved: the daemon is asked with the
-    // reference as given, and a failed resolution is reported instead of being
-    // read as the session not existing.
+    // keep unresolved errors distinct from non-existent sessions
     let (id, resolve_error) = match session::resolve_id(&request.session) {
         Ok(id) => (id, None),
         Err(error) => (request.session.clone(), Some(error)),
     };
     let mut record = match session::load_record(&id) {
-        // A socket that answers here proves this machine owns the session's
-        // current state. Anything else local — a corpse, a move remnant, a
-        // previous incarnation's archive — yields to the fleet authority
-        // (which routes to the owning machine), falling back to the local
-        // copy only when no daemon answers.
+        // live local socket is authoritative; otherwise consult fleet before trusting a dead copy
         Ok(record) if session::is_record_live(&record) => record,
         Ok(record) if request.session.contains('@') => record,
         Ok(record) => {
@@ -869,10 +829,7 @@ pub fn run(request: StatusRequest) -> Result<i32> {
                     print_daemon_view(view)?;
                     return Ok(0);
                 }
-                // A dead local copy is only authority when the fleet confirms
-                // the miss or cannot be reached at all. When it positively
-                // reports the owner's route down (or a queued command), the
-                // stale copy must not silently win over that error.
+                // dead local copy only wins when fleet confirms missing or is unreachable
                 Err(fleet_err)
                     if crate::commands::federated::remote_authority_unavailable(&fleet_err) =>
                 {
@@ -901,9 +858,6 @@ pub fn run(request: StatusRequest) -> Result<i32> {
         }
         crate::commands::federated::ensure_machine(&local_view, request.machine.as_deref())?;
     }
-    // read-time enrichments so `status` shows the derived title, including
-    // summary-derived replacements for raw prompt chrome, and the
-    // harness↔Team Machine session-id mapping.
     session::enrich_latest_summary(&mut record);
     session::enrich_derived_from_events(&mut record);
     session::enrich_pty_retention(&mut record);

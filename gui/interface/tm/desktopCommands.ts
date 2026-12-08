@@ -60,6 +60,7 @@ export const webCommands = defineCommands({
   ...desktopCommands.commands,
   'chat.new': { label: 'New Chat', shortcut: 'Mod+Shift+O' },
   'terminal.detach': { label: 'Open Terminal in New Window', shortcut: 'Mod+Alt+T' },
+  'settings.open': { label: 'Settings', shortcut: 'Mod+,' },
 })
 
 export const appleKeyboard = () =>

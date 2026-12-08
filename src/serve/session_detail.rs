@@ -1,7 +1,5 @@
 use super::*;
 
-// --- /api/sessions/<id>/chunks ---------------------------------------------
-
 #[derive(Deserialize, utoipa::IntoParams)]
 pub(super) struct ChunksQuery {
     #[serde(default)]
@@ -95,11 +93,7 @@ pub(super) async fn chunks_write_handler(
     Ok(axum::Json(written))
 }
 
-/// Keep only the last `limit` items of an oldest → newest ordered vec; `None` is
-/// unbounded. Used to cap the summary lens to the most-recent N chunks. Compute
-/// any cursor (`condensed_next_seq`) from the full set *before* calling this —
-/// trimming older items preserves the max seq, so the order is equivalent, but
-/// computing the cursor first keeps the intent explicit and consumer-safe.
+/// compute any cursor (`condensed_next_seq`) from the full set before calling this.
 fn keep_last_n<T>(mut items: Vec<T>, limit: Option<usize>) -> Vec<T> {
     if let Some(limit) = limit
         && items.len() > limit
@@ -129,8 +123,6 @@ fn condensed_next_seq(
     }
     Ok(covered)
 }
-
-// --- /api/sessions/<id>/source ---------------------------------------------
 
 /// Query for the summary-segment expansion endpoint (`remote.md` §6).
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -263,9 +255,7 @@ pub(super) async fn source_handler(
     Ok(axum::Json(redact_response(body)?))
 }
 
-/// Read `activity.*` event rows from a session's events.jsonl, treating
-/// the 1-based line index as each row's `seq` (matching the daemon's WS
-/// fanout). Returns rows whose seq falls in `[from_seq, to_seq]`.
+/// the 1-based line index is each row's `seq`, matching the daemon's WS fanout.
 pub(super) fn read_activity_rows(
     path: &std::path::Path,
     from_seq: u64,
@@ -313,8 +303,6 @@ pub(super) fn read_activity_rows(
     }
     Ok(out)
 }
-
-// --- /api/sessions/<id>/context --------------------------------------------
 
 #[derive(Deserialize, utoipa::IntoParams)]
 pub(super) struct ContextQuery {
@@ -447,8 +435,7 @@ pub(super) async fn context_handler(
         let log = ChunkLog::open(chunks_path)?;
         let chunks = log.read_since_event_seq(since_seq)?;
         let next_seq = condensed_next_seq(&record, &chunks, since_seq)?;
-        // bound the summary lens to the recent window — but never when driving a
-        // consumer cursor, which must see every chunk since its position.
+        // never bound a consumer cursor: it must see every chunk since its position.
         let chunks = if q.consumer.is_none() {
             keep_last_n(chunks, q.chunk_limit)
         } else {
@@ -543,12 +530,7 @@ pub(super) fn build_context_response(
     })
 }
 
-/// Render the requested PTY tail without touching the transcript when the
-/// caller explicitly asks for zero lines. Remote `tm show summary` uses the
-/// context endpoint only for condensed chunks and passes `tail_lines=0`; a
-/// needless read + terminal cleanup here otherwise scales with the entire PTY
-/// log (hundreds of MB for long-running sessions) even though no tail bytes
-/// can appear in the response.
+/// `tail_lines=0` skips the transcript read entirely: remote `tm show summary` needs only condensed chunks, and the read scales with the whole PTY log.
 fn context_tail_text(
     tail_lines: usize,
     harness: crate::harness::Harness,
@@ -564,8 +546,6 @@ fn context_tail_text(
     let start = denoised.len().saturating_sub(tail_lines);
     denoised[start..].join("\n")
 }
-
-// --- /api/sessions/<id>/terminal ------------------------------------------
 
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub(super) struct TerminalDiagnosticsResponse {
@@ -691,9 +671,7 @@ pub(super) async fn terminal_diag_handler(
     }))
 }
 
-/// Read-only terminal-grid snapshot replayed from `pty.log`. This never
-/// attaches a viewport and never resizes the worker PTY; use WS `term.attach`
-/// for interactive mirroring.
+/// read-only: never attaches a viewport or resizes the worker PTY; use WS `term.attach` for interactive mirroring.
 pub(super) async fn terminal_capability_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -874,8 +852,6 @@ pub(super) fn terminal_snapshot_from_engine_snapshot(
     }
 }
 
-// --- /api/sessions/<id>/transcript -----------------------------------------
-
 #[derive(Deserialize, utoipa::IntoParams)]
 pub(super) struct TranscriptQuery {
     /// 1-based line cursor; return the rendered lines *after* this one. `0`
@@ -975,11 +951,7 @@ mod transcript_federation_skew_tests {
 
     #[test]
     fn peer_transcript_wire_accepts_old_and_current_retention_metadata() {
-        // A peer built before PTY log rotation existed omits the retention fields
-        // entirely. The coordinator must serve that peer's transcript instead of
-        // answering 500 `serialize: missing field "retained_start_offset"`, and it
-        // must read the absence as "this peer cannot truncate" — which is the truth
-        // for any binary without rotation.
+        // a peer built before PTY log rotation omits the retention fields; serve its transcript and read the absence as "cannot truncate".
         {
             let payload = serde_json::json!({
                 "since": 0,
@@ -997,8 +969,7 @@ mod transcript_federation_skew_tests {
             assert_eq!(body.lines, vec!["hello".to_string(), "world".to_string()]);
         }
 
-        // A rotating peer's truncation signal must still survive the hop — the
-        // default must not flatten a real truncation into "complete transcript".
+        // a rotating peer's truncation signal must survive the hop.
         {
             let payload = serde_json::json!({
                 "since": 0,
@@ -1190,10 +1161,7 @@ pub(super) async fn conversation_export_handler(
     )?;
     let format = crate::conversation::ExportFormat::parse(&q.format)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    // The Content-Type is this coordinator's, derived from the format it
-    // parsed and asked for. An owner's reported content type is never echoed:
-    // it is peer-controlled input, and a buggy or hostile owner could
-    // otherwise make this daemon serve an export body under any type it liked.
+    // the Content-Type is this coordinator's, from the parsed format; an owner's reported type is peer-controlled and never echoed.
     let content_type = format.content_type();
     let body = if is_remote_session(&state, &id).await {
         match select_remote_transport(
@@ -1262,11 +1230,7 @@ pub(super) async fn conversation_export_handler(
             }
         })?
     };
-    // Coordinator-side redaction, the same pass every other session-content
-    // route takes before returning. The owner redacts its own payloads, but a
-    // peer running an older binary (or a hostile one) is not a substitute for
-    // this daemon's own pass, and it also covers the export envelope — titles
-    // and attachment names the owner copies through verbatim.
+    // coordinator-side redaction, like every other session-content route; it also covers the export envelope's titles and attachment names an owner copies through.
     let (body, _redacted) = crate::redaction::redact_bytes_counted(&body);
     if body.len() > crate::conversation::EXPORT_MAX_BYTES {
         return Err(ApiError {
@@ -1282,8 +1246,6 @@ pub(super) async fn conversation_export_handler(
     );
     Ok((headers, body).into_response())
 }
-
-// --- /api/sessions/<id>/turns and /changes (M1) ----------------------------
 
 #[utoipa::path(get, path = "/api/sessions/{id}/turns", tag = "sessions",
     params(("id" = String, Path, description = "session id")),
@@ -1301,13 +1263,7 @@ pub(super) async fn turns_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        // A remote session's turns come from the machine that owns them, which
-        // rebuilds them from its own event log exactly like the local branch
-        // below. The cloud projection used to shortcut this, but it could not
-        // answer it correctly: `turn.fleetTurns` is a FLEET-WIDE `LIMIT 64`, so
-        // one session's turns were whatever subset of the newest 64 rows in the
-        // whole fleet happened to belong to it, and a busy fleet silently
-        // returned a partial or empty list rather than an error.
+        // a remote session's turns come from its owner's event log; the cloud projection could not answer this, since `turn.fleetTurns` is a fleet-wide `LIMIT 64`.
         let params = serde_json::to_value(&query).map_err(ApiError::from_serde)?;
         let payload =
             route_remote_data_request(&state, &actor, &id, DataRequestKind::Turns, params)
@@ -1315,7 +1271,6 @@ pub(super) async fn turns_handler(
                 .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "remote turns read failed"))?;
         let mut body: Vec<crate::turns::Turn> =
             serde_json::from_value(payload).map_err(ApiError::from_serde)?;
-        // an older owner ignores `last` and answers the whole list
         if query.limit.is_none() {
             crate::turns::keep_last(&mut body, query.last);
         }
@@ -1371,8 +1326,6 @@ pub(super) async fn output_handler(
     .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
     Ok(axum::Json(redact_response(body)?))
 }
-
-// --- /api/sessions/<id>/timeline -------------------------------------------
 
 #[derive(Deserialize, utoipa::IntoParams)]
 pub(super) struct TimelineQuery {
@@ -1548,7 +1501,6 @@ pub(super) fn build_timeline_response(
             }
         }
     }
-    // independent of the raw delta cursor: a share can land while the session is idle.
     if since_seq > 0 {
         let first = items
             .len()
@@ -1578,10 +1530,7 @@ pub(super) async fn changes_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        // Same as the turns endpoint above: changes are derived from a
-        // session's turns, so the owner rebuilds them from its own event log
-        // rather than from the fleet-wide `LIMIT 64` turn window, which could
-        // only ever carry a fraction of one session's history.
+        // like the turns endpoint: the owner rebuilds changes from its own event log, not the fleet-wide turn window.
         let payload =
             route_remote_data_request(&state, &actor, &id, DataRequestKind::Changes, Json::Null)
                 .await
@@ -1613,11 +1562,7 @@ pub(super) struct MailSendBody {
     pub(super) notice: crate::mailbox::NoticeDelivery,
 }
 
-/// Internal durable-write into a session's mailbox store. Not a public mail
-/// surface (the `mail` CLI/MCP were retired) — the only caller is `handoff`'s
-/// remote path, recording the canonical handoff copy on the peer that owns the
-/// recipient (the live delivery rides the unified `/send` instead). A
-/// non-polling recipient is surfaced its unread store by the idle nudge.
+/// internal durable write into a session's mailbox; the only caller is `handoff`'s remote path, recording the handoff copy on the recipient's owner.
 pub(super) async fn mail_send_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1682,8 +1627,6 @@ pub(super) struct MailWithdrawBody {
     prefix: String,
 }
 
-/// withdraw the session's unread mail whose key starts with `prefix`, so a
-/// script replacing its own earlier notice learns whether one was still unread.
 pub(super) async fn mail_withdraw_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1972,10 +1915,6 @@ async fn require_commit_actor(
     )
 }
 
-/// `GET /api/commits/{sha}` — attribute a commit to sessions (the
-/// forward direction of `attribution::why`). Requires a project_id when
-/// the commit exists in multiple repos; otherwise auto-detects from the
-/// first project whose `git cat-file -e` succeeds.
 pub(super) async fn commits_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,

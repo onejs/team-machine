@@ -1,13 +1,7 @@
-//! Caller-side memory of peers whose startup just failed.
-//!
-//! When automatic placement retries a confirmed startup failure on the next
-//! candidate, the failed machine is recorded here for the configured
-//! `placement.startup_failure_block_ms`. Later placements from this machine
-//! treat it as ineligible with the recorded reason, so a broken peer
-//! (alpha-24's denied external volume) does not win every placement until it
-//! recovers. Each fresh failure re-records, so the block lasts until the
-//! machine launches successfully; an explicit `--machine` bypasses it, since
-//! a deliberate choice outranks this memory. Zero disables the block.
+//! caller-side memory of peers whose startup just failed: a blocked machine is
+//! ineligible for automatic placement for `placement.startup_failure_block_ms`,
+//! re-recorded on each fresh failure. an explicit `--machine` bypasses it; zero
+//! disables the block.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,12 +9,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Cap on one stored reason. Startup errors can carry stderr tails; the file
-/// stays small while keeping enough to diagnose the block.
+/// startup errors can carry stderr tails; keep the file small.
 const MAX_STORED_REASON_CHARS: usize = 2000;
 
-/// Cap on the reason shown in a placement decision. Dry-run listings stay
-/// readable; the full text lives in the blocker file.
+/// full text lives in the blocker file.
 const MAX_DISPLAY_REASON_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,8 +52,6 @@ fn prune(file: &mut BlockerFile, now_ms: u64) {
         .retain(|_, entry| entry.expires_at_ms > now_ms);
 }
 
-/// The configured block window for `cwd`: `placement.startup_failure_block_ms`,
-/// zero when unconfigured or unreadable (no block).
 pub(crate) fn configured_ttl_ms(cwd: Option<&std::path::Path>) -> u64 {
     let cwd = cwd
         .map(|p| p.to_path_buf())
@@ -76,9 +66,6 @@ pub(crate) fn configured_ttl_ms(cwd: Option<&std::path::Path>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Record a confirmed startup failure on `machine_id` for `ttl_ms`.
-/// Zero disables the block: the failure is not recorded. Every fresh
-/// failure re-records, so a still-broken machine stays blocked.
 pub(crate) fn record(machine_id: &str, reason: &str, ttl_ms: u64) -> Result<()> {
     if ttl_ms == 0 {
         return Ok(());
@@ -103,8 +90,6 @@ pub(crate) fn record_with_expiry(machine_id: &str, reason: &str, expires_at_ms: 
     store(&file)
 }
 
-/// Live blocks as machine id to recorded reason. Expired entries are pruned
-/// from the file when any are found.
 pub(crate) fn active(now_ms: u64) -> BTreeMap<String, String> {
     let mut file = load();
     let before = file.blockers.len();
@@ -118,9 +103,7 @@ pub(crate) fn active(now_ms: u64) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Exclude blocked machines from an automatic placement decision, moving the
-/// choice to the next eligible candidate. An explicitly named machine is
-/// never blocked: a deliberate `--machine` outranks this memory.
+/// an explicitly named machine is never blocked.
 pub(crate) fn apply_to_decision(
     decision: &mut crate::placement::PlacementDecision,
     explicit: Option<&str>,

@@ -4,6 +4,7 @@ import { useHeldValue } from '~/interface/tm/mobile/useStableMenuActions'
 import { preload, useQuery } from '../tm/zeroClient'
 import { zeroClientAvailable } from '../tm/zeroClientGate'
 import { useFixtureRows } from '../tm/conformanceScenarioContext'
+import { useMacStartupSettled } from '../tm/macLaunchState'
 import { machines, machineStorage } from '../tm/data/machine/queries'
 import { withMachineStorage } from '../tm/machineStorage'
 import {
@@ -50,7 +51,7 @@ export function useProjects() {
 
 export function useZeroMachines() {
   const [rows, result] = useQuery(machines)
-  const [storage] = useQuery(machineStorage)
+  const [storage] = useQuery(machineStorage, undefined, { enabled: useMacStartupSettled() })
   const stableRows = rows ?? EMPTY_MACHINE_ROWS
   const merged = useHeldValue<MachineWithStorage[]>(
     (previous) => withMachineStorage(stableRows, storage ?? [], previous ?? []),
@@ -79,10 +80,11 @@ export function useMachineConfigCatalogRow(
   machineId: string | undefined,
   projectId: string | undefined,
 ) {
+  const startupSettled = useMacStartupSettled()
   const [row, result] = useQuery(
     machineConfigCatalogByMachineProject,
     { machine_id: machineId || '', project_id: projectId },
-    { enabled: !!machineId, ttl: '5m' },
+    { enabled: !!machineId && startupSettled, ttl: '5m' },
   )
   const fixtureRows = useFixtureRows()
   return useMemo(
@@ -151,7 +153,7 @@ export function useWorktrees() {
 }
 
 export function useLocalServers() {
-  const [rows, result] = useQuery(localServers)
+  const [rows, result] = useQuery(localServers, undefined, { enabled: useMacStartupSettled() })
   const stableRows = rows ?? EMPTY_LOCAL_SERVER_ROWS
   const fixtureRows = useFixtureRows()
   return useMemo(

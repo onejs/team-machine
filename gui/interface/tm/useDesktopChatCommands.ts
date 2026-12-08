@@ -10,6 +10,7 @@ export function useDesktopChatCommands(
   selectedId: string,
   session: SessionRow | undefined,
   openSession: (id: string) => void,
+  active = true,
 ) {
   const terminalId = session && isLive(session) ? session.id : undefined
   const openWindow = useWorkspaceWindow()
@@ -29,10 +30,10 @@ export function useDesktopChatCommands(
   }, [lastSelectedRef, openSessionRef, selectedRef])
   const canGoBack = adjacentChatSessionId(selectedId, -1, visibleOrder, lastSelectedId) !== undefined
   const canGoForward = adjacentChatSessionId(selectedId, 1, visibleOrder, lastSelectedId) !== undefined
-  useCommand('chat.previous', () => moveHistory(-1), { enabled: canGoBack })
-  useCommand('chat.next', () => moveHistory(1), { enabled: canGoForward })
+  useCommand('chat.previous', () => moveHistory(-1), { enabled: active && canGoBack })
+  useCommand('chat.next', () => moveHistory(1), { enabled: active && canGoForward })
   useCommand('terminal.detach', () => terminalId && openWindow({ kind: 'terminal', id: terminalId }), {
-    enabled: !!terminalId,
+    enabled: active && !!terminalId,
   })
   return useMemo(
     () => ({ canGoBack, canGoForward, currentId: lastSelectedId, moveHistory }),

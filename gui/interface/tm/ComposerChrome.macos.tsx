@@ -15,15 +15,6 @@ import { useWorkspaceChat } from './workspace/chats/state'
 
 const pane = style(column)
 const card = style(composerCard, { position: 'relative', borderRadius: COMPOSER_RADIUS, borderWidth: 0, backgroundColor: 'transparent', overflow: 'visible' })
-const accessoryEdge = style({
-  position: 'absolute',
-  inset: -0.5,
-  borderRadius: COMPOSER_RADIUS + 0.5,
-  borderWidth: 0.5,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.17), rgba(255, 255, 255, 0.14))',
-  pointerEvents: 'none',
-})
 const dropRing = style({
   position: 'absolute',
   inset: -1.5,
@@ -60,7 +51,6 @@ export function ComposerSurface({ children }: { children: ReactNode }) {
     <div {...pane} style={{ paddingInline }} data-testid="composer-pane">
       <div {...card} data-testid="composer-card">
         <WorkspaceGlass radius={COMPOSER_RADIUS}>{children}</WorkspaceGlass>
-        {composerHeight !== undefined && <div {...accessoryEdge} />}
         {dropping && <div {...dropRing} />}
       </div>
     </div>

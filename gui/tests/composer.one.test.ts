@@ -318,7 +318,7 @@ test(
   'swiping a Chats row reveals its Voice and Close actions',
   async () => {
     const app = await open('/')
-    const locator = app.getByTestId('overview-row:s-overview-scale-10')
+    const locator = app.getByTestId('overview-row:s-overview-scale-0')
     await app.swipe(
       { locator, x: 290, y: 20 },
       { locator, x: 152, y: 20 },

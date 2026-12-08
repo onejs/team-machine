@@ -1,25 +1,15 @@
-//! `tm daemon` manages the user-level supervisor that runs `tm daemon serve`:
-//! a launchd agent on macOS, a systemd user unit on Linux
-//! (`super::daemon_systemd`).
+//! `tm daemon` manages the user-level supervisor that runs `tm daemon serve`: a launchd agent on macOS,
+//! a systemd user unit on Linux (`super::daemon_systemd`). the supervisor is the recovery layer: launchd
+//! `KeepAlive` and systemd `Restart=always` relaunch the daemon whenever it exits, and
+//! `ThrottleInterval` / `RestartSec` floor the relaunch rate so a crashing build can't tight-loop.
 //!
-//! The supervisor is the recovery layer: launchd's `KeepAlive` and systemd's
-//! `Restart=always` relaunch the daemon whenever it exits, and
-//! `ThrottleInterval` / `RestartSec` put a floor under the relaunch rate so a
-//! crashing build can't tight-loop (neither supervisor has exponential
-//! backoff — the throttle is its native crash-loop brake).
-//!
-//! The plist execs the *installed* binary (`<checkout>/.deploy/tm`, see
-//! `paths::installed_binary`) — never `current_exe()`, which would re-point
-//! the live daemon at whatever build happened to run `install`, including
-//! cargo's `target/release/tm` that the next release build overwrites.
-//! `install` bootstraps that path by promoting the running eligible binary into
-//! it; `scripts/deploy-daemon.sh` is the checked update path that builds an
-//! eligible candidate, promotes it, restarts this job, and runs the canary.
+//! the plist execs the installed binary (`<checkout>/.deploy/tm`, see `paths::installed_binary`), never
+//! `current_exe()`, which would re-point the live daemon at whatever build ran `install`, including
+//! cargo's `target/release/tm` that the next release build overwrites. `install` bootstraps that path by
+//! promoting the running eligible binary; `scripts/deploy-daemon.sh` is the checked update path.
 
-// the launchd half of this module is macOS-only and the systemd half is
-// Linux-only, so each platform compiles the other's helpers unreachable. They
-// stay compiled on both so a change to the shared serve-config, promotion, and
-// status code cannot break one supervisor without the compiler saying so.
+// the launchd half is macOS-only and the systemd half Linux-only. both stay compiled on every platform so
+// a change to the shared serve-config, promotion and status code cannot break one supervisor unnoticed.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -40,35 +30,21 @@ use super::daemon_systemd;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("`tm daemon` supervises with launchd (macOS) or systemd --user (Linux) only");
 
-/// launchd job label + plist basename.
 const LABEL: &str = "com.team-machine.serve";
-/// Installed label from before the Team Machine rename. The protected deploy
-/// migrates this registration before restarting the promoted binary, then
-/// removes it. It is never used for a new installation.
-const LEGACY_LABEL: &str = "com.agentbus.serve";
-/// Minimum seconds between launchd relaunches — the crash-loop brake.
 const THROTTLE_SECS: u32 = 10;
-/// how long a busy daemon gets to drain its owned sidecars and exit after
-/// SIGTERM. launchd's relaunch throttle starts after this phase, not when the
-/// signal is sent.
+/// how long a busy daemon gets to drain its owned sidecars and exit after SIGTERM; launchd's relaunch
+/// throttle starts after this phase.
 const RESTART_SHUTDOWN_SECS: u32 = crate::daemon_restart::SHUTDOWN_GRACE_SECS;
 const RESTART_LEASE_GRACE: Duration = Duration::from_secs(10);
-/// How long a readiness wait tolerates seeing NO progress from a booting
-/// daemon. This is deliberately not a budget for the whole boot: the durable
-/// rehydration scales with how much history a machine holds (a machine with a large history needed
-/// ~75s for thousands of sessions and timelines while a small machine finished in a
-/// fraction of that), so any fixed whole-boot budget is a guess that gets a
-/// healthy heavy machine rolled back. A boot that keeps publishing progress
-/// keeps its patience; one that publishes nothing for this long is wedged.
-/// A restart cannot beat `THROTTLE_SECS`, so a relaunch gets that floor on top.
+/// how long a readiness wait tolerates seeing no progress from a booting daemon. not a budget for the
+/// whole boot: durable rehydration scales with history size (~75s for thousands of sessions on a large
+/// machine), so a fixed whole-boot budget rolls back a healthy heavy machine. a relaunch gets the
+/// `THROTTLE_SECS` floor on top.
 const RESTART_READY_SECS: u32 = 45;
-/// Absolute backstop on any readiness wait. Progress alone cannot justify
-/// waiting forever — a deployment holding its lock indefinitely is its own
-/// failure — but this is a runaway brake, never the readiness decision.
+/// absolute backstop on any readiness wait: a runaway brake, never the readiness decision.
 const READY_CEILING_SECS: u64 = 900;
-/// Boots that died before serving before we call it a crash loop and stop
-/// waiting. One death is an ordinary restart transition; two in a row is a
-/// binary that cannot come up, and no amount of further patience helps.
+/// boots that died before serving before we call it a crash loop. one death is an ordinary restart;
+/// two in a row is a binary that cannot come up.
 const CRASH_LOOP_DEATHS: u32 = 2;
 pub(crate) const PEER_UPGRADE_STATE_SCHEMA: u32 = 1;
 pub(crate) const PEER_UPDATE_PROTOCOL_CURRENT: u32 = 8;
@@ -89,16 +65,11 @@ pub enum DaemonRequest {
         expected_sha: Option<String>,
     },
     Install {
-        /// `None` = keep the existing plist's value (else default 7777).
         port: Option<u16>,
-        /// Bind address/interface. Loopback (127.0.0.1) = local only;
-        /// non-loopback (0.0.0.0/tailnet) reaches other machines + phones and
-        /// requires a token. There is no coordinator "mode": every daemon is
-        /// always coordinator-capable, so `bind` is the only reach knob.
-        /// `None` = keep the existing plist's value (else default 127.0.0.1).
+        /// bind address/interface. loopback = local only; non-loopback reaches other machines and phones
+        /// and requires a token. every daemon is coordinator-capable, so `bind` is the only reach knob.
+        /// `None` = keep the existing plist's value (else loopback).
         bind: Option<String>,
-        /// Bearer token. `None` = keep the existing plist's token;
-        /// auto-generated for a non-loopback bind if still absent.
         token: Option<String>,
     },
     Restart {
@@ -108,8 +79,6 @@ pub enum DaemonRequest {
         json: bool,
     },
     Wait {
-        /// Seconds of no published boot progress before the daemon is called
-        /// wedged. Never a budget for the whole boot.
         idle_timeout: u64,
     },
     RestartAfterDelay {
@@ -188,9 +157,6 @@ fn check(expected_sha: Option<&str>) -> Result<i32> {
     Ok(0)
 }
 
-// --- install / uninstall / restart -----------------------------------------
-
-/// The `tm daemon serve` invocation a launchd plist encodes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ServeConfig {
     port: u16,
@@ -198,13 +164,8 @@ struct ServeConfig {
     token: Option<String>,
 }
 
-/// Parse the serve invocation out of the currently-installed supervisor
-/// definition, if any. Lets a re-install/restart PRESERVE the running
-/// bind/port/token instead of resetting to defaults — the bug that silently
-/// downgraded a daemon reachable on the tailnet (`--bind 0.0.0.0`) back to
-/// loopback-only, breaking the phone.
-/// The loopback port this machine's daemon serves on: the running daemon's,
-/// else the installed service's, else the default.
+/// the loopback port this machine's daemon serves on: the running daemon's, else the installed
+/// service's, else the default.
 pub(crate) fn configured_port() -> u16 {
     crate::serve::ServeInfo::load()
         .ok()
@@ -219,9 +180,8 @@ fn existing_serve_config() -> Option<ServeConfig> {
     installed_serve_config(&text)
 }
 
-/// Pure core of [`existing_serve_config`] for a launchd plist: pull the serve
-/// invocation out of its flat `<string>` ProgramArguments list. `None` when it
-/// isn't a serve argv.
+/// pure core of [`existing_serve_config`] for a launchd plist: pull the serve invocation out of its flat
+/// ProgramArguments list; `None` when it isn't a serve argv.
 fn parse_serve_config(plist_text: &str) -> Option<ServeConfig> {
     let vals: Vec<String> = plist_text
         .lines()
@@ -235,9 +195,8 @@ fn parse_serve_config(plist_text: &str) -> Option<ServeConfig> {
     serve_config_from_args(&vals)
 }
 
-/// The serve flags carried by an argv, whichever supervisor spelled it. One
-/// implementation so a plist and a systemd unit can never disagree about what
-/// `--bind` means.
+/// the serve flags carried by an argv, whichever supervisor spelled it, so a plist and a systemd unit
+/// never disagree about what `--bind` means.
 fn serve_config_from_args(args: &[String]) -> Option<ServeConfig> {
     if !args.iter().any(|arg| arg == "serve") {
         return None;
@@ -255,8 +214,6 @@ fn serve_config_from_args(args: &[String]) -> Option<ServeConfig> {
     })
 }
 
-/// The serve argv the supervisor definition encodes. The token never rides on
-/// it: `tm daemon serve` reads it from the user-only token file.
 fn serve_argv(bin: &Path, cfg: &ServeConfig) -> Vec<String> {
     vec![
         bin.to_string_lossy().to_string(),
@@ -269,31 +226,18 @@ fn serve_argv(bin: &Path, cfg: &ServeConfig) -> Vec<String> {
     ]
 }
 
-// --- supervisor seam --------------------------------------------------------
-//
-// Everything below dispatches to launchd on macOS and to the systemd user
-// manager on Linux. The two supervisors differ in exactly three ways that
-// matter to callers, and each is handled where it arises rather than by
-// branching at every call site:
-//
-//   * where the definition lives (a plist under LaunchAgents, a unit under
-//     ~/.config/systemd/user) and how a serve argv is spelled in it,
-//   * whether this shell may install at all (launchd needs the user's own GUI
-//     login domain; systemd needs a user manager and lingering),
-//   * whether a promoted binary needs the registration refreshed (a managed
-//     launch constraint is a macOS concept; systemd re-reads the unit).
-//
-// Restart is deliberately NOT one of them: both supervisors relaunch after a
-// same-uid SIGTERM, which is what lets an agent session restart the daemon.
+// everything below dispatches to launchd on macOS and the systemd user manager on Linux. the two differ
+// in where the definition lives and how a serve argv is spelled in it, whether this shell may install at
+// all (launchd needs the user's GUI login domain; systemd needs a user manager and lingering), and
+// whether a promoted binary needs its registration refreshed (a macOS launch-constraint concept).
+// restart is deliberately not one of them: both relaunch after a same-uid SIGTERM, which lets an agent
+// session restart the daemon.
 
-/// What the definition file is called, for the lines a human reads.
 #[cfg(target_os = "macos")]
 const DEFINITION_KIND: &str = "plist";
 #[cfg(target_os = "linux")]
 const DEFINITION_KIND: &str = "unit";
 
-/// One line describing what the supervisor currently holds: running with a pid,
-/// loaded but stopped with the reason it stopped, or not loaded at all.
 fn supervisor_state_line() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
@@ -344,7 +288,6 @@ pub(super) fn serving_build(addr: std::net::SocketAddr) -> Result<crate::build_i
         .context("could not read the daemon version")
 }
 
-/// How this daemon is supervised, for the lines a human reads.
 fn supervised_by() -> String {
     #[cfg(target_os = "macos")]
     {
@@ -356,7 +299,6 @@ fn supervised_by() -> String {
     }
 }
 
-/// The file that defines the supervised daemon.
 fn definition_path() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -371,14 +313,13 @@ fn definition_path() -> Result<PathBuf> {
     }
 }
 
-/// The definition currently on disk, including a pre-rename one on macOS.
 fn existing_definition_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         if let Some(config) = external_launchd().ok()? {
             return config.definition.exists().then_some(config.definition);
         }
-        existing_plist_path()
+        plist_path().ok().filter(|path| path.exists())
     }
     #[cfg(target_os = "linux")]
     {
@@ -386,7 +327,6 @@ fn existing_definition_path() -> Option<PathBuf> {
     }
 }
 
-/// Read the serve config out of a definition file's text.
 fn installed_serve_config(definition_text: &str) -> Option<ServeConfig> {
     #[cfg(target_os = "macos")]
     {
@@ -398,9 +338,8 @@ fn installed_serve_config(definition_text: &str) -> Option<ServeConfig> {
     }
 }
 
-/// argv[0] of the installed definition's serve invocation — the binary the
-/// supervisor actually execs. Read back from the file rather than recomputed,
-/// so `daemon status` reports ground truth.
+/// argv[0] of the installed definition's serve invocation: the binary the supervisor actually execs, read
+/// back from the file so `daemon status` reports ground truth.
 fn installed_program_path(definition_text: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -422,31 +361,26 @@ fn installed_program_path(definition_text: &str) -> Option<String> {
     }
 }
 
-/// The environment the supervised daemon runs with. Shared by both
-/// supervisors so a fix to one can never leave the other resolving a different
-/// set of harness binaries.
+/// the environment the supervised daemon runs with, shared by both supervisors so a fix to one can't
+/// leave the other resolving different harness binaries.
 fn daemon_environment(home: &Path, path: &str) -> Vec<(String, String)> {
     let mut env = vec![
         ("PATH".to_string(), path.to_string()),
         ("HOME".to_string(), home.to_string_lossy().to_string()),
-        // bun 1.4.2's shared runtime transpiler cache spins forever at ~100%
-        // cpu importing scripts on some fleet machines (t-mv8x77lm-4fl0).
-        // every session and sidecar inherits the daemon's env, so disable it
-        // for the whole tree here. remove once the fleet is past the broken bun.
+        // bun 1.4.2's shared runtime transpiler cache spins forever at ~100% cpu importing scripts on some
+        // machines, and every session and sidecar inherits the daemon's env: disable it for the whole tree.
+        // remove once the fleet is past the broken bun.
         (
             "BUN_RUNTIME_TRANSPILER_CACHE_PATH".to_string(),
             "0".to_string(),
         ),
     ];
-    // Propagate a custom state dir so an install under TM_HOME doesn't
-    // silently serve a different state than the shell that ran it.
     if let Some(custom) = std::env::var_os("TM_HOME") {
         env.push(("TM_HOME".to_string(), custom.to_string_lossy().to_string()));
     }
     env
 }
 
-/// Render and atomically write the definition this platform's supervisor reads.
 fn write_definition(
     definition: &Path,
     bin: &Path,
@@ -480,7 +414,6 @@ fn write_definition(
     }
 }
 
-/// Replace whatever the supervisor is running with the definition on disk.
 fn load_definition(definition: &Path, state: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -488,16 +421,12 @@ fn load_definition(definition: &Path, state: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        // systemd addresses the unit by name, not by path; the file at
-        // `definition` is what the `daemon-reload` inside `load` picks up.
         let _ = definition;
         stop_manual_serve(state)?;
         daemon_systemd::load(RESTART_SHUTDOWN_SECS)
     }
 }
 
-/// Point the installed definition at the installed binary without touching any
-/// other setting it carries.
 fn refresh_installed_definition_program_arguments(installed_binary: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -598,11 +527,8 @@ fn refresh_installed_plist_program_arguments(installed_binary: &Path) -> Result<
     Ok(plist)
 }
 
-/// argv[0] of the installed plist's serve invocation — the binary launchd
-/// actually execs. Read out of the plist rather than recomputed, so `daemon
-/// status` reports ground truth: moving off the old shared cargo output path is
-/// precisely a change to this string, and a status that recomputed the expected
-/// path would report the migration done before launchd agreed.
+/// argv[0] of the installed plist's serve invocation, read out of the plist rather than recomputed, so
+/// `daemon status` never reports a migration done before launchd agreed.
 fn parse_program_path(plist_text: &str) -> Option<String> {
     let vals: Vec<&str> = plist_text
         .lines()
@@ -611,8 +537,6 @@ fn parse_program_path(plist_text: &str) -> Option<String> {
             t.strip_prefix("<string>")?.strip_suffix("</string>")
         })
         .collect();
-    // argv is [binary, "daemon", "serve", …] or the older [binary, "serve", …].
-    // the only earlier <string> is the Label.
     let serve = vals.iter().position(|v| *v == "serve")?;
     let bin_idx = if serve >= 1 && vals.get(serve - 1).copied() == Some("daemon") {
         serve.checked_sub(2)?
@@ -622,9 +546,8 @@ fn parse_program_path(plist_text: &str) -> Option<String> {
     vals.get(bin_idx).map(|s| s.to_string())
 }
 
-/// Resolve the serve config to install: each explicit arg wins, else the
-/// existing plist's value is preserved, else a default. A non-loopback bind
-/// requires a token (auto-minted if still absent).
+/// resolve the serve config to install: each explicit arg wins, else the existing plist's value is
+/// preserved, else a default. a non-loopback bind requires a token (auto-minted if absent).
 fn resolve_serve_config(
     port: Option<u16>,
     bind: Option<String>,
@@ -637,8 +560,6 @@ fn resolve_serve_config(
     let bind = bind
         .or_else(|| existing.as_ref().map(|e| e.bind.clone()))
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    // token: explicit > an older definition's argv > the token file; then
-    // auto-mint for a network bind.
     let mut token = token
         .or_else(|| existing.and_then(|e| e.token))
         .or_else(|| crate::serve::read_serve_token().ok().flatten());
@@ -649,16 +570,11 @@ fn resolve_serve_config(
     ServeConfig { port, bind, token }
 }
 
-/// Copy the running binary into the installed path the plist names. `install`
-/// is the bootstrap for that path — `scripts/deploy-daemon.sh` takes over every
-/// update after it, but that script can only promote once something is already
-/// there to roll back to. The caller has already required a build-eligible
-/// binary, so only a clean origin/main build is ever promoted.
-///
-/// Renaming over the installed path is safe while a daemon executes it: macOS
-/// keeps the running image alive on its old inode until the process exits,
-/// which is exactly how `deploy-daemon.sh` has always promoted. Re-running
-/// `install` from the installed binary is a same-file no-op.
+/// copy the running binary into the installed path the plist names. `install` bootstraps that path;
+/// `scripts/deploy-daemon.sh` handles every update after it but needs something there to roll back to.
+/// the caller already required a build-eligible binary. renaming over the installed path is safe while a
+/// daemon executes it (the old inode lives until exit), and re-running from the installed binary is a
+/// same-file no-op.
 fn promote_installed_binary(running: &Path, installed: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -675,8 +591,7 @@ fn promote_installed_binary(running: &Path, installed: &Path) -> Result<()> {
         .with_context(|| format!("copy {} -> {}", running.display(), staged.display()))?;
     let promoted = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
         .with_context(|| format!("chmod {}", staged.display()))
-        // a copy invalidates the ad-hoc signature the same way an scp between
-        // machines does, and AMFI kills an invalidly-signed binary at launch.
+        // a copy invalidates the ad-hoc signature and AMFI kills an invalidly-signed binary at launch:
         // re-sign before anything can exec it.
         .and_then(|()| codesign_stable(&staged))
         .and_then(|()| {
@@ -691,24 +606,17 @@ fn promote_installed_binary(running: &Path, installed: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Constant code signing identifier. macOS records an unbundled binary's path
-/// and code requirement for privacy grants. Keep the installed path fixed and
-/// the requirement stable. Keep in step with `sign_identifier` in
-/// scripts/deploy/codesign-stable.ts.
+/// constant code signing identifier: macOS records an unbundled binary's path and code requirement for
+/// privacy grants. keep in step with `sign_identifier` in scripts/deploy/codesign-stable.ts.
 const SIGN_IDENTIFIER: &str = "dev.team-machine.cli";
 const AGENT_SIGN_IDENTIFIER: &str = "dev.team-machine.agent";
 
-/// Sign so that macOS sees the same program across rebuilds. A plain
-/// `codesign --sign -` embeds no requirement, so the system synthesizes one
-/// from the cdhash at read time, and the cdhash changes on every build — every
-/// deploy looked like a brand new program and re-prompted for every permission.
-/// A constant identifier is NOT enough on its own: what decides cdhash
-/// substitution is whether a requirement is EMBEDDED, so it has to be declared
-/// explicitly with -r. It is then byte-identical across rebuilds and previously
-/// granted permissions match. See scripts/deploy/codesign-stable.ts, which does the
-/// same thing for the deploy path and carries the full rationale including the
-/// security trade this ad-hoc route accepts. Duplicated rather than shelled out
-/// to because the installed binary cannot assume the repo is present.
+/// sign so macOS sees the same program across rebuilds. a plain `codesign --sign -` embeds no
+/// requirement, so the system synthesizes one from the cdhash, which changes every build and re-prompts
+/// for every permission. a constant identifier alone is not enough: an embedded requirement decides
+/// cdhash substitution, so declare it explicitly with -r. see scripts/deploy/codesign-stable.ts for the
+/// rationale and security trade. duplicated rather than shelled out to because the installed binary
+/// cannot assume the repo is present.
 fn codesign_stable(path: &Path) -> Result<()> {
     if cfg!(not(target_os = "macos")) {
         return Ok(());
@@ -729,12 +637,10 @@ fn codesign_stable(path: &Path) -> Result<()> {
     verify_stable_requirement(path)
 }
 
-/// Assert on the DESIGNATED REQUIREMENT ITSELF, not on whether the binary
-/// satisfies it. `codesign --verify -R='identifier "..."'` is the wrong check:
-/// a binary signed with the identifier but no embedded requirement has
-/// DR=cdhash — the exact bug — and still satisfies the identifier, so that form
-/// passes silently. A leading '#' on the printed requirement means nothing is
-/// embedded and macOS will synthesize from the cdhash.
+/// assert on the designated requirement itself, not on whether the binary satisfies it. `codesign
+/// --verify -R='identifier "..."'` is the wrong check: a binary signed with the identifier but no embedded
+/// requirement has DR=cdhash and still satisfies the identifier. a leading '#' on the printed
+/// requirement means nothing is embedded and macOS will synthesize from the cdhash.
 fn verify_stable_requirement(path: &Path) -> Result<()> {
     verify_designated_requirement(path, SIGN_IDENTIFIER)
 }
@@ -746,8 +652,6 @@ pub(crate) fn verify_designated_requirement(path: &Path, identifier: &str) -> Re
         .arg(path)
         .output()
         .context("read designated requirement")?;
-    // codesign writes the requirement to stderr on some releases and stdout on
-    // others, so scan both rather than betting on one.
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     let actual = text
@@ -859,10 +763,9 @@ fn unsigned_peer_agent_sha256(path: &Path) -> Result<String> {
     Ok(crate::federation::sha256_hex(&bytes))
 }
 
-/// `codesign --remove-signature` leaves a host-dependent `__LINKEDIT`
-/// vmsize (macOS 26 keeps the signed page rounding, macOS 27 shrinks it) and
-/// nothing else differs, so the agent identity digest ignores that one field.
-/// Every other byte, including all code and data, still counts.
+/// `codesign --remove-signature` leaves a host-dependent `__LINKEDIT` vmsize (macOS 26 keeps the signed
+/// page rounding, macOS 27 shrinks it) and nothing else differs, so the agent identity digest ignores
+/// that one field.
 fn zero_linkedit_vmsize(bytes: &mut [u8]) -> Result<()> {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_SEGMENT_64: u32 = 0x19;
@@ -1391,19 +1294,6 @@ fn update_peer_upgrade_state(
     write_peer_upgrade_state(state)
 }
 
-pub(crate) fn layout_rollback_armed() -> Result<bool> {
-    let installed = crate::paths::installed_binary()?;
-    let (_, peer_rollback) = peer_update_paths(&installed)?;
-    for path in [installed.with_extension("rollback"), peer_rollback] {
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
-        }
-    }
-    Ok(false)
-}
-
 fn peer_update_paths(current: &Path) -> Result<(PathBuf, PathBuf)> {
     let parent = current
         .parent()
@@ -1570,7 +1460,6 @@ fn available_space_bytes(path: &Path) -> Result<u64> {
         return Err(std::io::Error::last_os_error()).context("read available filesystem space");
     }
     let stats = unsafe { stats.assume_init() };
-    // f_bavail is u32 on macos and u64 on linux.
     #[allow(clippy::useless_conversion)]
     let available_blocks = u64::from(stats.f_bavail);
     Ok(available_blocks.saturating_mul(stats.f_frsize))
@@ -1583,9 +1472,8 @@ fn required_peer_update_space(
     current_agent_bytes: u64,
     runtime_bytes: u64,
 ) -> u64 {
-    // candidate and rollback both exist before promotion. The runtime has a
-    // staged and final copy during its atomic install. Leave room for
-    // codesign's rewrite of each binary plus the journal and filesystem churn.
+    // candidate and rollback both exist before promotion, and the runtime has a staged and final copy
+    // during its atomic install: leave room for codesign's rewrite of each binary plus journal churn.
     candidate_bytes
         .saturating_mul(2)
         .saturating_add(current_bytes.saturating_mul(2))
@@ -1772,10 +1660,8 @@ pub(crate) fn stage_peer_update(
         let _ = std::fs::remove_file(&candidate);
         return Err(error);
     }
-    // The candidate check executes the candidate's own `daemon check`, which
-    // requires the supplied writer runtime beside the candidate. Install it
-    // before the check so a cold peer without this build's runtime can still
-    // verify the candidate.
+    // the candidate check executes the candidate's own `daemon check`, which needs the supplied writer
+    // runtime beside it: install it first so a cold peer without this build's runtime can still verify.
     if let Err(error) = crate::commands::cloud_writer::install_transferred_runtime(
         &candidate,
         expected_git_sha,
@@ -1914,8 +1800,6 @@ pub(crate) fn stage_peer_update(
     } else {
         None
     };
-    // Re-verify the runtime installed before the candidate check above; this
-    // is a no-op when it is still in place with the expected hash.
     if let Err(error) = crate::commands::cloud_writer::install_transferred_runtime(
         &candidate,
         expected_git_sha,
@@ -2161,9 +2045,8 @@ fn recover_peer_update(
         },
         relaunch_idle_budget(),
     );
-    // the restored binary may predate the candidate canary's cli contract.
-    // its exact bytes, restarted pid, and healthy endpoint are the compatible
-    // recovery proof; this same binary passed its canary before promotion.
+    // the restored binary may predate the candidate canary's cli contract: its exact bytes, restarted pid
+    // and healthy endpoint are the recovery proof, since this binary passed its canary before promotion.
     let recovery = recovered
         .then_some(())
         .ok_or_else(|| anyhow::anyhow!("restored daemon did not return healthy"));
@@ -2254,7 +2137,6 @@ fn finish_peer_update(
             Ok(0)
         }
         Err(error) => {
-            // a candidate the restart never promoted must not outlive the rollback
             let _ = std::fs::remove_file(&candidate);
             if let Some(paths) = &agent_paths {
                 let _ = std::fs::remove_file(&paths.candidate);
@@ -2277,7 +2159,6 @@ fn validate_persistent_service_env(
             state.display()
         );
     }
-    // launchd and systemd user domains belong to the uid, regardless of HOME.
     let home = crate::paths::canonical_or_ancestor(home);
     let login_home = crate::paths::canonical_or_ancestor(login_home);
     if home != login_home {
@@ -2304,7 +2185,6 @@ fn validate_persistent_service_env(
     Ok(())
 }
 
-/// Write and load the service definition, preserving omitted settings on re-install.
 pub fn install(port: Option<u16>, bind: Option<String>, token: Option<String>) -> Result<i32> {
     let home = home_dir()?;
     let definition = definition_path()?;
@@ -2325,13 +2205,10 @@ pub fn install(port: Option<u16>, bind: Option<String>, token: Option<String>) -
     }
     crate::build_info::require_daemon_build()?;
     crate::session::require_compatible_wrapper_protocols()?;
-    // Linux checks that this machine can supervise a daemon BEFORE anything is
-    // promoted, linked, or written, so a refusal leaves the binary, the CLI
-    // links, and the unit exactly as they were. macOS keeps its own preflight
-    // further down on purpose: a written plist still auto-loads at the next
-    // login, so writing it first is the recovery there rather than a mutation
-    // to regret. systemd has no such consolation — an unloadable unit is just
-    // a file — so the check belongs before the first write.
+    // Linux checks that this machine can supervise a daemon before anything is promoted, linked or written,
+    // so a refusal leaves the binary, CLI links and unit as they were. macOS keeps its preflight further
+    // down on purpose: a written plist still auto-loads at the next login, so writing it first is the
+    // recovery there. an unloadable systemd unit is just a file, so its check comes before the first write.
     #[cfg(target_os = "linux")]
     if let Some(refusal) = daemon_systemd::eligibility_refusal(
         &daemon_systemd::eligibility(),
@@ -2358,9 +2235,8 @@ pub fn install(port: Option<u16>, bind: Option<String>, token: Option<String>) -
 
     let cfg = resolve_serve_config(port, bind, token);
 
-    // Always (re)write the definition — it's harmless, makes re-install
-    // idempotent, and on macOS means launchd auto-loads it at the next login
-    // even if we can't load it right now.
+    // always (re)write the definition: harmless, makes re-install idempotent, and on macOS means launchd
+    // auto-loads it at the next login even if we can't load it now.
     if let Some(parent) = definition.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -2383,11 +2259,9 @@ pub fn install(port: Option<u16>, bind: Option<String>, token: Option<String>) -
         },
     );
 
-    // Preflight: launchd only lets a process bootstrap into its OWN login
-    // session's domain. Some detached automation domains report Aqua but
-    // reject every bootstrap with EIO. Probe that BEFORE tearing down a
-    // running serve we couldn't replace. Linux ran its equivalent check at the
-    // top of this function, before the first mutation.
+    // preflight: launchd only lets a process bootstrap into its own login session's domain, and some
+    // detached automation domains report Aqua but reject every bootstrap with EIO. probe before tearing
+    // down a running serve we couldn't replace.
     #[cfg(target_os = "macos")]
     if !can_bootstrap_domain()? {
         print_session_domain_help(&definition);
@@ -2396,9 +2270,8 @@ pub fn install(port: Option<u16>, bind: Option<String>, token: Option<String>) -
 
     load_definition(&definition, &state)?;
 
-    // Same boot budget as a restart. A fresh bootstrap skips launchd's throttle
-    // floor, but the daemon still needs the full RESTART_READY_SECS to bind and
-    // serve /health, and 10s was short enough to report a false failure.
+    // same boot budget as a restart: a fresh bootstrap skips launchd's throttle floor, but the daemon still
+    // needs the full RESTART_READY_SECS to bind and serve /health.
     let probe_host = health_host(&cfg.bind);
     if wait_for_health(
         &probe_host,
@@ -2422,11 +2295,9 @@ pub fn install(port: Option<u16>, bind: Option<String>, token: Option<String>) -
     }
 }
 
-/// Bootstrap the plist into the user's launchd domain: bootout any prior load,
-/// stop a manual serve, then bootstrap + enable + kickstart. Shared by
-/// `install` and `restart`'s recovery so there is one load path, not two.
+/// bootstrap the plist into the user's launchd domain: bootout any prior load, stop a manual serve,
+/// then bootstrap + enable + kickstart. shared by `install` and `restart`'s recovery.
 fn load_into_launchd(plist: &Path, state: &Path) -> Result<()> {
-    // Clean slate so a re-load picks up a fresh plist and never double-binds.
     if is_loaded() {
         let _ = launchctl(&["bootout", &service_target()]);
         wait_until(|| !is_loaded(), Duration::from_secs(5));
@@ -2441,8 +2312,6 @@ fn bootstrap_launchd_label(plist: &Path, label: &str) -> Result<()> {
     let out = launchctl(&["bootstrap", &domain_target(), &plist.to_string_lossy()])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // A racing bootout can leave the service briefly loaded; kickstart
-        // recovers that. Any other failure is real.
         if !stderr.contains("service already loaded") {
             bail!("launchctl bootstrap failed: {}", stderr.trim());
         }
@@ -2452,9 +2321,8 @@ fn bootstrap_launchd_label(plist: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Probe whether this shell's launchd session can bootstrap agents at all, by
-/// loading + unloading a throwaway `/usr/bin/true` job. Returns false on the
-/// EIO you get from an isolated (non-login) domain.
+/// probe whether this shell's launchd session can bootstrap agents at all, by loading and unloading a
+/// throwaway `/usr/bin/true` job. false on the EIO an isolated (non-login) domain returns.
 fn can_bootstrap_domain() -> Result<bool> {
     let probe = format!("com.team-machine.preflight.{}", std::process::id());
     let plist = std::env::temp_dir().join(format!("{probe}.plist"));
@@ -2523,8 +2391,6 @@ fn uninstall() -> Result<i32> {
     Ok(0)
 }
 
-/// Stop and deregister the supervised daemon, leaving the definition file for
-/// the caller to remove.
 fn unload_definition() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -2569,143 +2435,8 @@ fn validate_supervised_restart(info: &crate::serve::ServeInfo) -> Result<()> {
     Ok(())
 }
 
-fn relabel_legacy_plist(plist: &str) -> Result<String> {
-    let legacy = format!("<string>{LEGACY_LABEL}</string>");
-    let current = format!("<string>{LABEL}</string>");
-    if plist.matches(&legacy).count() != 1 {
-        bail!("legacy daemon plist does not contain exactly one {LEGACY_LABEL} label");
-    }
-    Ok(plist.replacen(&legacy, &current, 1))
-}
-
-fn bootout_label(label: &str) -> Result<()> {
-    if !is_label_loaded(label) {
-        return Ok(());
-    }
-    let target = service_target_for(label);
-    let output = launchctl(&["bootout", &target])?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("No such process") {
-            bail!("launchctl bootout {label} failed: {}", stderr.trim());
-        }
-    }
-    // bootout waits for the daemon's graceful shutdown before the job
-    // disappears from launchd. A busy daemon can spend substantially longer
-    // than five seconds draining its owned sessions, which made label
-    // migration fail only on the busiest machine even though shutdown was
-    // progressing normally. use the same shutdown budget as an ordinary
-    // protected restart.
-    if !wait_until(
-        || !is_label_loaded(label),
-        Duration::from_secs(RESTART_SHUTDOWN_SECS as u64),
-    ) {
-        bail!("launchd job {label} remained loaded {RESTART_SHUTDOWN_SECS}s after bootout");
-    }
-    Ok(())
-}
-
-/// Move the pre-rename launchd registration onto Team Machine's label before
-/// the normal protected restart. The plist is copied byte-for-byte except for
-/// its label, so bind, token, environment, paths, and launch constraints stay
-/// intact. The old registration remains recoverable until the new job is
-/// healthy; after success there is one plist and one loaded job.
-fn migrate_legacy_launchd_label(promote: &dyn Fn() -> Result<()>) -> Result<bool> {
-    if external_launchd()?.is_some() {
-        return Ok(false);
-    }
-    if is_loaded() || !is_label_loaded(LEGACY_LABEL) {
-        return Ok(false);
-    }
-    let legacy_plist = plist_path_for(LEGACY_LABEL)?;
-    if !legacy_plist.exists() {
-        bail!(
-            "legacy launchd job {LEGACY_LABEL} is loaded but {} is missing",
-            legacy_plist.display()
-        );
-    }
-    if !can_bootstrap_domain()? {
-        bail!(
-            "cannot migrate launchd job {LEGACY_LABEL} from this shell because it cannot bootstrap the gui/{} domain",
-            uid()
-        );
-    }
-
-    let installed_binary = crate::paths::installed_binary()?;
-    promote()?;
-    let legacy_text = std::fs::read_to_string(&legacy_plist)
-        .with_context(|| format!("read legacy daemon plist {}", legacy_plist.display()))?;
-    let cfg = parse_serve_config(&legacy_text).context("parse legacy daemon serve config")?;
-    let current_plist = plist_path()?;
-    let relabeled = relabel_legacy_plist(&legacy_text)?;
-    let refreshed = refresh_plist_program_arguments(&relabeled, &installed_binary, &cfg)?;
-    write_atomic(&current_plist, &refreshed)?;
-    let old_pid = crate::serve::ServeInfo::load().ok().map(|info| info.pid);
-    let host = health_host(&cfg.bind);
-
-    let migrate = (|| -> Result<()> {
-        bootout_label(LEGACY_LABEL)?;
-        bootstrap_launchd_label(&current_plist, LABEL)?;
-        let ready = wait_for_ready(
-            "daemon launchd label migration",
-            || {
-                crate::serve::ServeInfo::load().ok().is_some_and(|info| {
-                    old_pid != Some(info.pid)
-                        && pid_is_live(info.pid as i32)
-                        && http_status(&format!("{host}:{}", cfg.port), "/health") == Some(200)
-                })
-            },
-            relaunch_idle_budget(),
-        );
-        if !ready {
-            bail!("daemon did not become healthy under launchd label {LABEL}");
-        }
-        Ok(())
-    })();
-
-    if let Err(error) = migrate {
-        let _ = bootout_label(LABEL);
-        let _ = std::fs::remove_file(&current_plist);
-        let restored = bootstrap_launchd_label(&legacy_plist, LEGACY_LABEL).and_then(|()| {
-            let ready = wait_for_ready(
-                "legacy daemon launchd label rollback",
-                || {
-                    crate::serve::ServeInfo::load().ok().is_some_and(|info| {
-                        pid_is_live(info.pid as i32)
-                            && http_status(&format!("{host}:{}", cfg.port), "/health") == Some(200)
-                    })
-                },
-                relaunch_idle_budget(),
-            );
-            if ready {
-                Ok(())
-            } else {
-                bail!("legacy daemon did not recover under launchd label {LEGACY_LABEL}")
-            }
-        });
-        if let Err(restore_error) = restored {
-            bail!(
-                "launchd label migration failed: {error:#}; restoring {LEGACY_LABEL} also failed: {restore_error:#}"
-            );
-        }
-        return Err(error.context(format!(
-            "launchd label migration failed; restored {LEGACY_LABEL}"
-        )));
-    }
-
-    std::fs::remove_file(&legacy_plist)
-        .with_context(|| format!("remove migrated daemon plist {}", legacy_plist.display()))?;
-    println!(
-        "migrated daemon launchd label {LEGACY_LABEL} -> {LABEL}; preserved {}",
-        current_plist.display()
-    );
-    Ok(true)
-}
-
-/// An older install carried the bearer token on the supervisor's command line,
-/// and a plain restart never rewrites the definition, so the token stayed in
-/// the file and in every relaunch's argv. Move it to the token file and drop
-/// the flag; the relaunched daemon reads the file.
+/// an older install carried the bearer token on the supervisor's command line, and a plain restart never
+/// rewrites the definition: move it to the token file and drop the flag.
 fn move_installed_token_to_file(installed_binary: &Path) -> Result<()> {
     let path = definition_path()?;
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -2725,10 +2456,8 @@ fn move_installed_token_to_file(installed_binary: &Path) -> Result<()> {
     Ok(())
 }
 
-/// the staged CLI replaces the installed one only when the daemon is about to
-/// stop, after its turn and drain. until then the old daemon and the old CLI
-/// both stay current, so a new route is never called while the daemon that must
-/// serve it is still waiting for its turn.
+/// the staged CLI replaces the installed one only when the daemon is about to stop, so a new route is
+/// never called while the daemon that must serve it is still waiting for its turn.
 fn promote_staged(promote: &[(PathBuf, PathBuf)]) -> Result<()> {
     for (staged, installed) in promote {
         std::fs::rename(staged, installed).with_context(|| {
@@ -2766,11 +2495,6 @@ fn restart(
         crate::session::require_compatible_wrapper_protocols()?;
         None
     };
-    // The pre-rename registration only ever existed under launchd.
-    #[cfg(target_os = "macos")]
-    if !isolated && migrate_legacy_launchd_label(promote)? {
-        return Ok(0);
-    }
     let old_pid = info.pid as i32;
     let (addr, preflight, installed_binary) = if let Some(addr) = isolated_addr {
         (
@@ -2822,7 +2546,6 @@ fn restart(
     if !isolated {
         let state = crate::paths::state_dir()?;
         crate::home_layout::prepare_daemon_logs(&state)?;
-        refresh_supervisor_log_paths(&state)?;
     }
     if let Some(preflight) = preflight.filter(|p| p.mode == PromotionMode::Reregister) {
         if preflight.managed_lwcr {
@@ -2977,9 +2700,8 @@ fn launchd_properties_have_managed_lwcr(text: &str) -> bool {
     })
 }
 
-/// Whether the loaded job carries a managed launchd configuration, and whether
-/// the registration the supervisor holds is the one the installed definition
-/// describes. Only the first can be true on macOS; systemd has no equivalent.
+/// whether the loaded job carries a managed launchd configuration, and whether the registration the
+/// supervisor holds is the one the installed definition describes. macOS only; systemd has no equivalent.
 #[cfg(target_os = "macos")]
 fn loaded_job_promotion_state() -> Result<(bool, bool)> {
     if let Some(config) = external_launchd()? {
@@ -2992,8 +2714,6 @@ fn loaded_job_promotion_state() -> Result<(bool, bool)> {
             );
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        // a declared wrapper stays unchanged when the installed daemon moves;
-        // only a direct launch needs its code requirement refreshed.
         if config.program_prefix.is_empty() && launchd_properties_have_managed_lwcr(&text) {
             bail!(
                 "external supervisor {} has a managed launch constraint; its operator must refresh registration before promotion",
@@ -3018,15 +2738,8 @@ fn loaded_job_promotion_state() -> Result<(bool, bool)> {
         return Ok((false, true));
     }
     let current_target = service_target();
-    let mut output = launchctl(&["print", &current_target])?;
+    let output = launchctl(&["print", &current_target])?;
     let current_label_loaded = output.status.success();
-    if !output.status.success() {
-        let legacy_target = service_target_for(LEGACY_LABEL);
-        let legacy = launchctl(&["print", &legacy_target])?;
-        if legacy.status.success() {
-            output = legacy;
-        }
-    }
     if !output.status.success() {
         let live = crate::serve::ServeInfo::load()
             .ok()
@@ -3089,128 +2802,6 @@ fn loaded_job_promotion_state() -> Result<(bool, bool)> {
     ))
 }
 
-fn supervisor_log_paths(
-    state: &Path,
-) -> impl Iterator<Item = (&'static str, &'static str, PathBuf, PathBuf)> + '_ {
-    [
-        (
-            "StandardOutPath",
-            "StandardOutput",
-            crate::paths::DAEMON_OUT_LOG_FILE,
-        ),
-        (
-            "StandardErrorPath",
-            "StandardError",
-            crate::paths::DAEMON_ERR_LOG_FILE,
-        ),
-    ]
-    .into_iter()
-    .map(|(plist, unit, name)| (plist, unit, state.join(name), state.join("logs").join(name)))
-}
-
-fn refresh_supervisor_log_paths(state: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    if external_launchd()?.is_some() {
-        return Ok(());
-    }
-    let definition = definition_path()?;
-    let original = std::fs::read_to_string(&definition)
-        .with_context(|| format!("read daemon supervisor definition {}", definition.display()))?;
-    let mut updated = original.clone();
-    for (_plist, _unit, old, new) in supervisor_log_paths(state) {
-        #[cfg(target_os = "macos")]
-        if let Some((start, end)) = plist_log_path_bounds(&updated, _plist)
-            && updated[start..end] == xml_escape(&old.to_string_lossy())
-        {
-            updated.replace_range(start..end, &xml_escape(&new.to_string_lossy()));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            updated = updated.replace(
-                &format!("\n{_unit}=append:{}\n", old.display()),
-                &format!("\n{_unit}=append:{}\n", new.display()),
-            );
-        }
-    }
-    if updated != original {
-        write_atomic(&definition, &updated)?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn plist_log_path_bounds(text: &str, key: &str) -> Option<(usize, usize)> {
-    let tag = format!("<key>{key}</key>");
-    let after_key = text.find(&tag)? + tag.len();
-    let start_tag = after_key + text[after_key..].find("<string>")?;
-    if !text[after_key..start_tag].trim().is_empty() {
-        return None;
-    }
-    let start = start_tag + "<string>".len();
-    Some((start, start + text[start..].find("</string>")?))
-}
-
-#[cfg(target_os = "macos")]
-fn registered_with_legacy_logs(state: &Path, target: &str) -> Result<Option<bool>> {
-    let output = launchctl(&["print", target])?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let values = [
-        grep_launchctl_value(&text, "stdout path"),
-        grep_launchctl_value(&text, "stderr path"),
-    ];
-    if values.iter().any(Option::is_none) {
-        return Ok(None);
-    }
-    let state = crate::paths::canonical_or_ancestor(state);
-    Ok(Some(supervisor_log_paths(&state).zip(values).any(
-        |((_, _, old, _), actual)| {
-            actual.is_some_and(|value| {
-                let path = Path::new(value.trim_matches('"'));
-                path.file_name() == old.file_name()
-                    && path
-                        .parent()
-                        .is_some_and(|parent| crate::paths::canonical_or_ancestor(parent) == state)
-            })
-        },
-    )))
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn layout_log_registration_pending(state: &Path) -> Result<bool> {
-    Ok(!layout_rollback_armed()?
-        && external_launchd()?.is_none()
-        && registered_with_legacy_logs(state, &service_target())? == Some(true)
-        && can_bootstrap_domain()?)
-}
-
-pub(crate) fn supervisor_uses_layout_logs(state: &Path) -> Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        let target = match external_launchd()? {
-            Some(config) => config.target,
-            None => service_target(),
-        };
-        Ok(registered_with_legacy_logs(state, &target)? == Some(false))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let properties = daemon_systemd::show()?;
-        if properties.get("LoadState").map(String::as_str) != Some("loaded")
-            || !daemon_systemd::registration_matches_unit_file(&properties)
-        {
-            return Ok(false);
-        }
-        let text = std::fs::read_to_string(definition_path()?)?;
-        Ok(!supervisor_log_paths(state).any(|(_, unit, old, _)| {
-            let legacy = format!("{unit}=append:{}", old.display());
-            text.lines().any(|line| line == legacy)
-        }))
-    }
-}
-
 fn promotion_mode(
     registration_refresh_required: bool,
     can_refresh_gui_registration: bool,
@@ -3225,23 +2816,12 @@ fn promotion_mode(
 pub(crate) fn promotion_preflight() -> Result<PromotionPreflight> {
     let (managed_lwcr, registration_current) = loaded_job_promotion_state()?;
     let registration_refresh_required = managed_lwcr || !registration_current;
-    let state = crate::paths::state_dir()?;
+    // a refresh under launchd needs a session that can bootstrap the GUI domain, which an SSH shell cannot.
+    // `systemd --user` has no such split: any shell that reaches the user manager can reload the unit.
     #[cfg(target_os = "macos")]
-    let log_paths_need_refresh = external_launchd()?.is_none()
-        && registered_with_legacy_logs(&state, &service_target())? == Some(true);
-    #[cfg(target_os = "linux")]
-    let log_paths_need_refresh = registration_current && !supervisor_uses_layout_logs(&state)?;
-    // A refresh under launchd needs a session that can bootstrap the GUI
-    // domain, which an SSH shell cannot. systemd --user has no such split: any
-    // shell that reaches the user manager can reload and restart the unit, and
-    // `install` already refused if it could not.
-    #[cfg(target_os = "macos")]
-    let can_refresh_gui_registration =
-        !(registration_refresh_required || log_paths_need_refresh) || can_bootstrap_domain()?;
+    let can_refresh_gui_registration = !registration_refresh_required || can_bootstrap_domain()?;
     #[cfg(target_os = "linux")]
     let can_refresh_gui_registration = true;
-    let registration_refresh_required =
-        registration_refresh_required || (log_paths_need_refresh && can_refresh_gui_registration);
     Ok(PromotionPreflight {
         managed_lwcr,
         registration_current,
@@ -3312,14 +2892,10 @@ fn build_wait_action(
     }
 }
 
-/// Wait for launchd to run the exact build represented by this binary. This
-/// works while `serve.info` is absent during a relaunch and stops a live
-/// mismatched build so launchd can pick up the restored binary.
-///
-/// `idle_secs` bounds how long the promoted build may publish nothing, not how
-/// long its boot may take. The distinction is the whole point: a machine
-/// rehydrating thousands of sessions is healthy and slow, and failing it into a
-/// rollback loses a good deploy.
+/// wait for launchd to run the exact build represented by this binary. works while `serve.info` is
+/// absent during a relaunch and stops a live mismatched build so launchd can pick up the restored binary.
+/// `idle_secs` bounds how long the promoted build may publish nothing, not how long its boot may take: a
+/// machine rehydrating thousands of sessions is healthy and slow.
 fn wait(idle_secs: u64) -> Result<i32> {
     crate::build_info::require_daemon_build()?;
     let plist = definition_path()?;
@@ -3366,8 +2942,6 @@ fn wait(idle_secs: u64) -> Result<i32> {
                             .unwrap_or("unknown"),
                         expected.git_sha_short
                     );
-                    // SAFETY: signalling a live, same-uid serve pid read from
-                    // the daemon's own state file and verified over /health.
                     let result = unsafe { libc::kill(pid, libc::SIGTERM) };
                     if result != 0 {
                         eprintln!(
@@ -3415,8 +2989,6 @@ fn wait(idle_secs: u64) -> Result<i32> {
     }
 }
 
-// --- status / logs ----------------------------------------------------------
-
 fn status() -> Result<i32> {
     let cwd = std::env::current_dir()?;
     let _ = crate::config::Config::load_for_cwd(&cwd)?;
@@ -3442,10 +3014,8 @@ fn status() -> Result<i32> {
             "absent"
         }
     );
-    // the most common wrong assumption about this daemon is that
-    // `cargo build --release` updates it. show what the supervisor actually
-    // execs, and the one command that replaces it, right where someone checks
-    // daemon state.
+    // show what the supervisor actually execs and the one command that replaces it: people assume
+    // `cargo build --release` updates the daemon.
     let program = std::fs::read_to_string(&definition)
         .ok()
         .and_then(|text| installed_program_path(&text));
@@ -3585,8 +3155,6 @@ fn logs(follow: bool, lines: u64) -> Result<i32> {
         crate::paths::DAEMON_OUT_LOG_FILE,
         crate::paths::DAEMON_ERR_LOG_FILE,
     ] {
-        // oldest first: the rotated predecessor fills in whatever the
-        // current file no longer holds after a rotation.
         let mut files: Vec<PathBuf> = (1..=9)
             .rev()
             .map(|generation| state.join(format!("{name}.{generation}")))
@@ -3606,8 +3174,6 @@ fn logs(follow: bool, lines: u64) -> Result<i32> {
         return Ok(0);
     }
     if follow {
-        // -F retries across rotation: a plain -f would keep following the
-        // rotated-away descriptor and show nothing new.
         let current: Vec<PathBuf> = streams
             .iter()
             .filter_map(|files| files.last().cloned())
@@ -3639,12 +3205,8 @@ fn logs(follow: bool, lines: u64) -> Result<i32> {
     Ok(0)
 }
 
-/// Bytes read from the end of each log generation: enough for any sane
-/// `--lines`, bounded so a 100MB log does not get slurped whole.
 const TAIL_READ_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The last `max_bytes` of `path`, lossy-decoded from a byte boundary.
-/// Returns None when the file cannot be read at all.
 fn read_tail_bytes(path: &Path, max_bytes: u64) -> Option<String> {
     use std::fs::File;
     let mut file = File::open(path).ok()?;
@@ -3657,9 +3219,8 @@ fn read_tail_bytes(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The last `n` lines across `chunks` (oldest first), spanning generation
-/// boundaries: when the current log holds fewer than `n` lines, the
-/// remainder comes from its rotated predecessors.
+/// the last `n` lines across `chunks` (oldest first), spanning generation boundaries when the current log
+/// holds fewer than `n` lines.
 fn last_n_lines<'a>(chunks: &[&'a str], n: usize) -> Vec<&'a str> {
     if n == 0 {
         return Vec::new();
@@ -3678,10 +3239,6 @@ fn last_n_lines<'a>(chunks: &[&'a str], n: usize) -> Vec<&'a str> {
     taken
 }
 
-// --- plist ------------------------------------------------------------------
-
-/// True when a bind string is a loopback address (no token required, and not
-/// reachable from a phone).
 fn is_loopback_bind(bind: &str) -> bool {
     matches!(bind, "localhost")
         || bind
@@ -3690,9 +3247,8 @@ fn is_loopback_bind(bind: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Host to probe for `/health` given a bind. `0.0.0.0`/`::`/loopback are
-/// reachable on 127.0.0.1; a specific IP is probed directly; an interface name
-/// is resolved, falling back to loopback.
+/// host to probe for `/health` given a bind: wildcard and loopback binds probe loopback, a specific IP
+/// is probed directly, an interface name is resolved with loopback as fallback.
 fn health_host(bind: &str) -> String {
     if bind == "0.0.0.0" || bind == "::" || bind.is_empty() || is_loopback_bind(bind) {
         return "127.0.0.1".to_string();
@@ -3706,9 +3262,8 @@ fn health_host(bind: &str) -> String {
     }
 }
 
-/// Build the `<string>…</string>` ProgramArguments lines for `tm daemon serve`.
-/// The plist rendering of [`serve_argv`]. Both supervisors build the argv the
-/// same way, so a flag can never appear in one definition and not the other.
+/// the plist rendering of [`serve_argv`]: both supervisors build the argv the same way, so a flag can
+/// never appear in one definition and not the other.
 fn serve_args_xml(bin: &Path, cfg: &ServeConfig) -> String {
     serve_argv(bin, cfg)
         .iter()
@@ -3716,17 +3271,12 @@ fn serve_args_xml(bin: &Path, cfg: &ServeConfig) -> String {
         .collect()
 }
 
-/// PATH baked into the daemon plist. launchd starts agents with a bare PATH and
-/// does NOT source the login-shell rc, so without this the daemon resolves a
-/// different set of harness binaries than the user's login shell:
-/// version-manager installs (mise/asdf/volta) vanish entirely (`pi` → "not
-/// found", spawn fails) and a tool can silently fall back to a stale system copy
-/// (an old `/opt/homebrew/bin/codex` that rejects the user's `~/.codex` config,
-/// so the worker dies on launch and every send 400s). Resolve the user's login
-/// PATH directly. A deploy often arrives through non-login SSH, whose minimal
-/// PATH must not become the permanent launchd environment. The Team Machine
-/// wrapper dirs that ride along are harmless because every harness spawn
-/// re-derives a wrapper-free PATH (`path_without_wrappers`) before exec.
+/// PATH baked into the daemon plist. launchd starts agents with a bare PATH and does not source the
+/// login-shell rc, so without this the daemon resolves different harness binaries than the user's login
+/// shell: version-manager installs vanish and a tool can fall back to a stale system copy that rejects
+/// the user's config. resolve the user's login PATH directly: a deploy often arrives through non-login
+/// SSH, whose minimal PATH must not become the permanent launchd environment. wrapper dirs that ride
+/// along are harmless because every harness spawn re-derives a wrapper-free PATH (`path_without_wrappers`).
 fn daemon_path(home: &Path) -> String {
     let login_path = crate::headless_cli::login_shell_path(home);
     daemon_path_from(
@@ -3736,9 +3286,8 @@ fn daemon_path(home: &Path) -> String {
     )
 }
 
-/// Pure core of [`daemon_path`]: prefer the login-shell PATH, retain the
-/// caller's PATH only when the login shell cannot provide one, then use a sane
-/// arm64 default. Split out so it is testable without changing process state.
+/// pure core of [`daemon_path`]: prefer the login-shell PATH, keep the caller's PATH only when the login
+/// shell can't provide one, else a sane arm64 default.
 fn daemon_path_from(login: Option<&str>, current: Option<&str>, home: &Path) -> String {
     let local_bin = format!("{}/.local/bin", home.display());
     let base = match login
@@ -3813,8 +3362,6 @@ fn render_plist(bin: &Path, cfg: &ServeConfig, state: &Path, home: &Path, path: 
     )
 }
 
-// --- launchd + process helpers ----------------------------------------------
-
 fn external_launchd() -> Result<Option<crate::config::ExternalLaunchdConfig>> {
     Ok(crate::config::Config::load()?.daemon.external_launchd)
 }
@@ -3837,7 +3384,6 @@ fn is_label_loaded(label: &str) -> bool {
 }
 
 pub(crate) fn uid() -> u32 {
-    // SAFETY: getuid is always safe — it reads the calling process's real uid.
     unsafe { libc::getuid() }
 }
 
@@ -3854,23 +3400,10 @@ fn service_target_for(label: &str) -> String {
 }
 
 fn plist_path() -> Result<PathBuf> {
-    plist_path_for(LABEL)
-}
-
-fn plist_path_for(label: &str) -> Result<PathBuf> {
     Ok(home_dir()?
         .join("Library")
         .join("LaunchAgents")
-        .join(format!("{label}.plist")))
-}
-
-fn existing_plist_path() -> Option<PathBuf> {
-    let current = plist_path().ok()?;
-    if current.exists() {
-        return Some(current);
-    }
-    let legacy = plist_path_for(LEGACY_LABEL).ok()?;
-    legacy.exists().then_some(legacy)
+        .join(format!("{LABEL}.plist")))
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -3879,8 +3412,8 @@ fn home_dir() -> Result<PathBuf> {
         .context("HOME is not set")
 }
 
-/// SIGTERM (then SIGKILL) a manually-launched `tm daemon serve` so the daemon
-/// can take over the pidfile + port. No-op if none is running.
+/// SIGTERM (then SIGKILL) a manually-launched `tm daemon serve` so the daemon can take over the pidfile
+/// and port. no-op if none is running.
 fn stop_manual_serve(state: &Path) -> Result<()> {
     let pidfile = crate::paths::daemon_runtime_path_at(state, "serve.pid")?;
     let Ok(text) = std::fs::read_to_string(&pidfile) else {
@@ -3893,7 +3426,6 @@ fn stop_manual_serve(state: &Path) -> Result<()> {
         return Ok(());
     }
     println!("stopping running `tm daemon serve` (pid {pid}) so the daemon can take over…");
-    // SAFETY: kill with a valid pid + signal; we only signal a live serve pid.
     unsafe { libc::kill(pid, libc::SIGTERM) };
     if wait_until(|| !pid_is_live(pid), Duration::from_secs(5)) {
         return Ok(());
@@ -3904,20 +3436,17 @@ fn stop_manual_serve(state: &Path) -> Result<()> {
 }
 
 fn pid_is_live(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes existence/permission, never delivers.
     let result = unsafe { libc::kill(pid, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
-
-// --- health probe -----------------------------------------------------------
 
 fn wait_for_health(host: &str, port: u16, timeout: Duration) -> bool {
     let addr = format!("{host}:{port}");
     wait_until(|| http_status(&addr, "/health") == Some(200), timeout)
 }
 
-/// Minimal blocking HTTP/1.0 GET — returns the status code. Raw TCP keeps the
-/// daemon manager dependency-free (mirrors how `pty.rs` talks to the daemon).
+/// minimal blocking HTTP/1.0 GET returning the status code; raw TCP keeps the daemon manager
+/// dependency-free.
 fn http_status(addr: &str, path: &str) -> Option<u16> {
     let (status, _) = http_get(addr, path, None)?;
     Some(status)
@@ -3967,38 +3496,26 @@ fn http_get(addr: &str, path: &str, token: Option<&str>) -> Option<(u16, String)
     Some((status, body))
 }
 
-// --- readiness ---------------------------------------------------------------
-
-/// One poll's view of the local boot, with process liveness already resolved so
-/// [`StartupWatch::observe`] stays a pure decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StartupSighting {
     pid: u32,
     step: u64,
-    /// The boot has not reached [`Phase::Serving`] yet.
     booting: bool,
     pid_live: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum StartupSignal {
-    /// A boot in flight moved: it advanced its counter, appeared, or reached
-    /// the serving phase. Whatever we were waiting on is still working.
     Advanced,
-    /// A boot in flight disappeared without ever serving.
     Died,
-    /// Nothing observable changed.
     Quiet,
 }
 
-/// Tracks the one boot currently in flight, so a wait can tell work from a
-/// wedge. Only a boot we watched counts: the daemon already serving when the
-/// wait starts is about to be replaced on purpose, and its exit is not a crash.
+/// tracks the one boot currently in flight, so a wait can tell work from a wedge. only a boot we watched
+/// counts: the daemon already serving when the wait starts is about to be replaced on purpose.
 #[derive(Default)]
 struct StartupWatch {
-    /// pid and last step of the boot in flight, once one is visible.
     tracked: Option<(u32, u64)>,
-    /// how many tracked boots died before they served.
     deaths: u32,
 }
 
@@ -4017,8 +3534,6 @@ impl StartupWatch {
                         StartupSignal::Quiet
                     }
                 }
-                // a different pid is booting, so the one we were watching is
-                // gone without ever having served.
                 Some(_) => {
                     self.tracked = Some((sighting.pid, sighting.step));
                     self.deaths += 1;
@@ -4036,8 +3551,6 @@ impl StartupWatch {
         };
         self.tracked = None;
         match sighting {
-            // our boot finished its durable work and published its listener.
-            // whether it actually answers is `/health`'s call, not ours.
             Some(sighting) if sighting.pid == pid && sighting.pid_live => StartupSignal::Advanced,
             _ => {
                 self.deaths += 1;
@@ -4047,15 +3560,11 @@ impl StartupWatch {
     }
 }
 
-/// Wait for `ready`, staying patient exactly as long as a booting daemon keeps
-/// publishing progress (`src/startup_progress.rs`).
-///
-/// `idle_budget` bounds silence, not the boot. A daemon rehydrating a large
-/// durable store takes as long as that machine's history takes, and every fixed
-/// whole-boot deadline we have used was eventually too small for the biggest
-/// machine in the fleet — which is how a healthy Alder-24 deploy got rolled back.
-/// A dead, wedged, or crash-looping daemon publishes nothing new, so it still
-/// fails at `idle_budget` rather than at the backstop.
+/// wait for `ready`, staying patient exactly as long as a booting daemon keeps publishing progress.
+/// `idle_budget` bounds silence, not the boot: a daemon rehydrating a large durable store takes as long
+/// as that machine's history takes, and every fixed whole-boot deadline eventually rolled back a healthy
+/// deploy on the biggest machine. a dead, wedged or crash-looping daemon publishes nothing, so it still
+/// fails at `idle_budget` rather than the backstop.
 pub(crate) fn wait_for_ready(
     label: &str,
     mut ready: impl FnMut() -> bool,
@@ -4095,9 +3604,6 @@ pub(crate) fn wait_for_ready(
                 }
             }
             StartupSignal::Died => {
-                // launchd waits `THROTTLE_SECS` before relaunching, so give the
-                // replacement its own silence budget rather than counting the
-                // throttle against it.
                 last_progress = Instant::now();
                 if watch.deaths >= CRASH_LOOP_DEATHS {
                     eprintln!(
@@ -4125,19 +3631,15 @@ pub(crate) fn wait_for_ready(
     }
 }
 
-/// Silence budget for a wait that must also absorb launchd's relaunch throttle
-/// before the replacement can publish anything at all.
 fn relaunch_idle_budget() -> Duration {
     Duration::from_secs((THROTTLE_SECS + RESTART_READY_SECS) as u64)
 }
 
-/// True when the supervisor holds the daemon job and is still bringing the
-/// daemon back: the drain after SIGTERM (serve.info is already gone but the
-/// old process lives), the exit-to-relaunch gap (launchd's `THROTTLE_SECS`
-/// wait, or systemd's auto-restart delay) and the replacement's start before
-/// it publishes any boot progress. A job that is not loaded, or that systemd
-/// gave up on, is a stopped daemon and reports false. The supervised job serves the default state
-/// directory, so a custom `TM_HOME` never asks it.
+/// true when the supervisor holds the daemon job and is still bringing the daemon back: the drain after
+/// SIGTERM, the exit-to-relaunch gap (launchd's `THROTTLE_SECS` or systemd's restart delay) and the
+/// replacement's start before it publishes progress. a job that is not loaded, or that systemd gave up
+/// on, is a stopped daemon. the supervised job serves the default state directory, so a custom `TM_HOME`
+/// never asks it.
 pub(crate) fn relaunch_pending() -> bool {
     if std::env::var_os("TM_HOME").is_some() {
         return false;
@@ -4164,9 +3666,6 @@ pub(crate) fn relaunch_pending() -> bool {
     }
 }
 
-/// True while a supervised restart of the local daemon is under way: a boot
-/// another process is publishing progress for, or the supervisor still holding
-/// the job. An absent, stopped or in-process daemon is not a restart.
 pub(crate) fn restart_in_progress() -> bool {
     crate::daemon_restart::launches_closed()
         || crate::startup_progress::load().is_some_and(|progress| {
@@ -4177,9 +3676,6 @@ pub(crate) fn restart_in_progress() -> bool {
         || relaunch_pending()
 }
 
-/// The running daemon's `serve.info`, waiting out a supervised restart. Only a
-/// positively observed restart is a dependency wait; an absent, stopped or
-/// in-process daemon still fails at once with the original error.
 pub(crate) fn load_serve_info_waiting() -> Result<crate::serve::ServeInfo> {
     crate::serve::ServeInfo::load().or_else(|error| {
         if !restart_in_progress() {
@@ -4193,7 +3689,6 @@ pub(crate) fn load_serve_info_waiting() -> Result<crate::serve::ServeInfo> {
     })
 }
 
-/// True when the local daemon is bound and answering `/health`.
 pub(crate) fn is_serving() -> bool {
     let Ok(info) = crate::serve::ServeInfo::load() else {
         return false;
@@ -4201,13 +3696,9 @@ pub(crate) fn is_serving() -> bool {
     pid_is_live(info.pid as i32) && http_status(&info.addr, "/health") == Some(200)
 }
 
-/// Block until the local daemon is serving again, or `abort` is set. Returns
-/// true only for a daemon that came back.
-///
-/// For anything supervised alongside the daemon, a restart is a dependency
-/// outage rather than its own failure, and this is how it waits one out. The
-/// budget bounds SILENCE, not the boot, so a machine rehydrating a large
-/// history keeps its wait as long as it is publishing progress.
+/// block until the local daemon is serving again, or `abort` is set; true only for a daemon that came
+/// back. for anything supervised alongside the daemon, a restart is a dependency outage rather than its
+/// own failure. the budget bounds silence, not the boot.
 pub(crate) fn wait_for_serving(label: &str, abort: &AtomicBool) -> bool {
     let served = wait_for_ready(
         label,
@@ -4220,9 +3711,6 @@ pub(crate) fn wait_for_serving(label: &str, abort: &AtomicBool) -> bool {
     served && !abort.load(Ordering::SeqCst)
 }
 
-// --- misc helpers -----------------------------------------------------------
-
-/// Poll `cond` every 100ms until it's true or `timeout` elapses.
 pub(crate) fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -4236,7 +3724,6 @@ pub(crate) fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> b
     }
 }
 
-/// Pull a value out of launchctl's `key = value` output.
 fn grep_launchctl_value(text: &str, key: &str) -> Option<String> {
     let quoted = format!("\"{key}\"");
     let bare = format!("{key} ");
@@ -4375,7 +3862,6 @@ mod tests {
         }
 
         {
-            // synthetic headers only: no real binary is read or executed here.
             let foreign: &[u8] = if cfg!(target_os = "macos") {
                 &[
                     0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 62, 0,
@@ -4422,12 +3908,10 @@ mod tests {
             std::fs::write(&rollback, b"previous").unwrap();
             let previous_sha256 = crate::federation::sha256_hex(b"previous");
 
-            // Positive control first: the real rename restores the prior bytes.
             restore_peer_binary(&current, &rollback, &previous_sha256).unwrap();
             assert_eq!(std::fs::read(&current).unwrap(), b"previous");
             assert!(!rollback.exists());
 
-            // Negative control: a corrupted rollback cannot report recovery.
             std::fs::write(&rollback, b"corrupt").unwrap();
             assert!(
                 restore_peer_binary(&current, &rollback, &previous_sha256)

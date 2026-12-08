@@ -42,6 +42,7 @@ fn install_permissions(home: &Path) {
         "schema: 1\nkind: local_cli\npermissions: global:launcher\n",
     )
     .expect("local CLI principal");
+    support::tree_fixture::convert(&home.join("config"));
 }
 
 fn isolated_tm_command(home: &Path) -> Command {

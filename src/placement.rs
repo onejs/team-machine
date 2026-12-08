@@ -54,7 +54,6 @@ impl<'a> LaunchRole<'a> {
     }
 }
 
-/// Count working and recently active agents, excluding Model API conversations.
 pub(crate) fn weighs_on_placement(
     record: &crate::session::SessionRecord,
     now_ms: u64,
@@ -78,7 +77,6 @@ pub(crate) fn weighs_on_placement(
     }
 }
 
-/// refresh placement activity from live owner records newer than the load report.
 pub(crate) fn account_for_session_activity<'a>(
     load: &mut MachineLoad,
     records: impl IntoIterator<Item = &'a crate::session::SessionRecord>,
@@ -155,10 +153,9 @@ pub(crate) fn account_for_session_activity<'a>(
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub(crate) struct PlacementRequest {
     pub cwd: String,
-    /// Caller-derived cross-machine project identity (root commit + path
-    /// inside the repo). The coordinator cannot derive it: the caller cwd
-    /// lives on another machine's disk. Absent from older callers and
-    /// direct HTTP posts, which keep the literal-path matching below.
+    /// caller-derived cross-machine project identity (root commit + path inside the repo); the caller cwd
+    /// lives on another machine's disk, so the coordinator cannot derive it. absent from older callers and
+    /// direct HTTP posts, which keep literal-path matching.
     #[serde(default)]
     pub project: Option<crate::projects::ProjectIdentity>,
     #[serde(default)]
@@ -178,8 +175,7 @@ pub(crate) struct PlacementRequest {
     #[serde(default)]
     pub explicit_machine: Option<String>,
     pub source_machine_id: String,
-    /// Explicit account selector from the spawn. Absent on older callers,
-    /// which keep the catalog's default-pool eligibility.
+    /// explicit account selector from the spawn. absent on older callers, which keep default-pool eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,11 +236,9 @@ pub(crate) struct CandidateInput {
     pub git_paths: Vec<String>,
     /// Only this daemon can verify a child of a checkout root exists.
     pub cwd_confirmed: bool,
-    /// This candidate's own absolute cwd for the request's project identity
-    /// (filled by the coordinator from that machine's project inventory).
-    /// `None` means the machine hosts no checkout of the project.
+    /// this candidate's own absolute cwd for the request's project identity, from that machine's project
+    /// inventory. `None` means the machine hosts no checkout of the project.
     pub mapped_cwd: Option<String>,
-    /// The mapped checkout is a git checkout worktrees can be created from.
     pub mapped_has_git: bool,
     pub catalog: Option<AgentCatalog>,
     pub catalog_error: Option<String>,
@@ -257,9 +251,8 @@ pub(crate) struct RankedCandidate {
     pub eligible: bool,
     pub score: Option<f64>,
     pub reason: String,
-    /// The candidate's own absolute cwd for this spawn when eligible by
-    /// project identity. The launcher sends this path to the peer, never
-    /// the caller's cwd.
+    /// the candidate's own absolute cwd for this spawn when eligible by project identity; the launcher
+    /// sends this to the peer, never the caller's cwd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,7 +261,6 @@ pub(crate) struct RankedCandidate {
     /// candidate; a host holding an earlier tier outranks a less loaded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_tier: Option<usize>,
-    /// one-minute load per core when the candidate reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_per_core: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,7 +274,6 @@ pub(crate) struct PlacementDecision {
 }
 
 impl RankedCandidate {
-    /// whether a `--machine` reference (id or label) names this candidate.
     pub fn matches(&self, reference: &str) -> bool {
         self.machine_id == reference || self.label.eq_ignore_ascii_case(reference)
     }
@@ -296,12 +287,10 @@ impl PlacementDecision {
     }
 }
 
-/// The machine a spawn actually launches on. An explicit child-spawn machine
-/// (a lead naming `--machine` by hand) is honored only while ranking still
-/// finds it eligible; otherwise, same as an automatic spawn, the decision's
-/// own best-ranked peer wins. This is what stops a lead's explicit choice
-/// from escaping the idle floor and session cap that automatic placement
-/// already enforces. `Err` lists every candidate's refusal reason.
+/// the machine a spawn launches on. an explicit child-spawn machine is honored only while ranking
+/// still finds it eligible, so a lead's choice cannot escape the idle floor and session cap that
+/// automatic placement enforces; otherwise the decision's best-ranked peer wins. `Err` lists every
+/// candidate's refusal reason.
 pub(crate) fn pick_machine(
     explicit: Option<&str>,
     decision: &PlacementDecision,
@@ -420,9 +409,8 @@ fn rank_candidates(
                 Err(reason) => (None, reason),
             };
             let eligible = score.is_some();
-            // an eligible candidate reached by project identity reports the
-            // peer's own absolute cwd so the launcher never sends the
-            // caller's path across homes.
+            // an eligible candidate reached by project identity reports the peer's own absolute cwd, so the
+            // launcher never sends the caller's path across homes.
             let target_cwd = eligible.then_some(candidate.mapped_cwd).flatten();
             let last_resort = is_last_resort_with_pools(
                 policy,
@@ -545,11 +533,10 @@ pub(crate) fn rank_decided(
     ))
 }
 
-/// The refusal when the requesting machine provably cannot reach `candidate`.
-/// A machine that is online to the coordinator can still be unreachable from
-/// its caller: a stopped tailnet leaves only the LAN socket. Work placed there
-/// strands the caller's follow-up reads, builds and attaches. Unknown routes
-/// and an explicit `--machine` choice are never refused here.
+/// the refusal when the requesting machine provably cannot reach `candidate`: a machine online to the
+/// coordinator can be unreachable from its caller (a stopped tailnet leaves only the LAN socket), which
+/// would strand the caller's follow-up reads, builds and attaches. unknown routes and an explicit
+/// `--machine` are never refused here.
 fn route_refusal(
     request: &PlacementRequest,
     source: Option<&crate::machine::RouteReport>,
@@ -792,7 +779,6 @@ pub(crate) fn verify_launch_safety_for(
         .flatten())
 }
 
-/// GUI and simulator launches stay off a Mac whose console cannot draw.
 pub(crate) fn console_aqua_refusal(requires: bool, aqua: Option<bool>) -> Option<String> {
     (requires && aqua == Some(false))
         .then(|| "console has no live Aqua session; restoring it needs a console login".into())
@@ -1056,7 +1042,6 @@ fn eligible_group(
     ))
 }
 
-/// the earliest launchable tier, including an explicit preference before the group.
 fn earliest_group_tier(
     catalog: Option<&AgentCatalog>,
     request: &PlacementRequest,
@@ -1155,11 +1140,9 @@ fn eligible_catalog_runner(
     Ok(())
 }
 
-/// One group runner's launchability on this machine, for the login audit:
-/// placement's own per-runner verdict (account routing included) plus the
-/// harness binary check on the resolved base runner. A group names shorthand
-/// specs (`grok-medium`); the spec resolves to its base runner before the
-/// binary check, so a missing binary reports instead of reading available.
+/// one group runner's launchability on this machine for the login audit: placement's per-runner
+/// verdict plus the harness binary check on the resolved base runner. a group names shorthand specs
+/// (`grok-medium`), so the spec resolves to its base runner first.
 pub(crate) fn audit_runner_refusal(
     catalog: &crate::agents::AgentCatalog,
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
@@ -1177,11 +1160,9 @@ pub(crate) fn audit_runner_refusal(
     crate::agents::runner_binary_refusal(snapshot, base.id.as_str(), spec, &options)
 }
 
-/// A named account or pool this machine's account policy does not offer. The
-/// catalog's `account_ids` already drop accounts the machine refuses, so a
-/// pick outside them would only be refused on arrival, after placement had
-/// committed to the machine (t-mv40rvy9: `--account work` placed on desk,
-/// which admits codex `personal` only).
+/// a named account or pool this machine's account policy does not offer. the catalog's `account_ids`
+/// already drop refused accounts, so a pick outside them would only be refused on arrival, after
+/// placement committed to the machine.
 fn machine_account_mismatch(
     runner: &crate::config_engine::PublicRunner,
     request: &PlacementRequest,
@@ -1202,11 +1183,9 @@ fn machine_account_mismatch(
     None
 }
 
-/// `active` and `project` name the default pointer. a real account name, a
-/// pinning strategy, or a non-empty pool is the caller's own routing. a
-/// rotating strategy over the default pool skips the same paused accounts the
-/// catalog already refused, so alone it changes nothing (t-mv42ukef: desk
-/// accepted `--account-strategy round_robin`, then refused on arrival).
+/// `active` and `project` name the default pointer. a real account name, a pinning strategy, or a
+/// non-empty pool is the caller's own routing; a rotating strategy over the default pool skips the
+/// same paused accounts the catalog already refused, so alone it changes nothing.
 fn request_overrides_default_account_routing(request: &PlacementRequest) -> bool {
     use crate::accounts::AccountRoutingStrategy;
     let pinning = matches!(

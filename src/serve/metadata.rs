@@ -22,28 +22,16 @@ struct UpgradeCompatibility {
     peer_update_protocol_min: u32,
     peer_update_protocol_current: u32,
     peer_upgrade_state_schema: u32,
-    /// `tm session respawn` may ask this daemon to ready a replacement and leave the
-    /// original running (`keep_original`). A daemon without it ignores the
-    /// field and stops the original, cascading into its children, so the CLI
-    /// checks this before launching anything.
+    /// supports respawn `keep_original` without stopping predecessor and children
     respawn_keeps_original: bool,
-    /// `tm session respawn --idle` may ask this daemon to stage the replacement's
-    /// first prompt as pending context instead of injecting it. A daemon
-    /// without it ignores the field and starts a turn, so the CLI checks
-    /// this before launching anything.
+    /// supports respawn `--idle` staging initial prompt as pending context
     respawn_idle: bool,
-    /// `tm session respawn --resume --cwd` may ask this daemon to continue a native
-    /// thread from another managed worktree. A daemon without it ignores the
-    /// field and resumes in place, so the CLI checks this before launching
-    /// anything.
+    /// supports respawn `--resume --cwd` across managed worktrees
     respawn_cwd: bool,
-    /// `tm session respawn --resume --cwd --stop-first` may ask this daemon to stop a
-    /// working session first and relocate it. A daemon without it ignores the
-    /// field and refuses the working session until it is idle, so the CLI
-    /// checks this before launching anything.
+    /// supports respawn `--resume --cwd --stop-first` on working sessions
     respawn_cwd_stop_first: bool,
     respawn_reboot_guard: bool,
-    /// a respawn may name `target_machine` to launch its fresh successor there.
+    /// supports respawn `target_machine` placement
     respawn_target_machine: bool,
 }
 
@@ -76,10 +64,7 @@ pub(super) struct ContextProposeResponse {
     pub(super) id: String,
 }
 
-/// OpenAPI document for the whole daemon wire surface (`remote.md` R0b).
-/// Served at `GET /doc`; the demo web client and product apps generate
-/// their typed clients from this single source of truth (no hand-written
-/// client drift).
+/// OpenAPI 3.1 schema served at `GET /doc` for generated clients
 #[derive(utoipa::OpenApi)]
 #[openapi(
     info(
@@ -208,7 +193,6 @@ pub(super) struct ContextProposeResponse {
 )]
 pub struct ApiDoc;
 
-/// `GET /doc` — the OpenAPI 3.1 schema for generated clients.
 pub(super) async fn doc_handler() -> impl IntoResponse {
     use utoipa::OpenApi;
     axum::Json(ApiDoc::openapi())
@@ -217,9 +201,7 @@ pub(super) async fn doc_handler() -> impl IntoResponse {
 #[utoipa::path(get, path = "/health", tag = "meta",
     responses((status = 200, description = "daemon is up")))]
 pub(super) async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    // The signature header is the identity a local client verifies to tell a real
-    // daemon from a port squatter. Body stays "ok\n" so status-200 probes are
-    // unaffected.
+    // signature header lets local clients distinguish a real daemon from a port squatter
     (
         StatusCode::OK,
         [
@@ -237,7 +219,7 @@ pub(super) async fn health(State(state): State<AppState>) -> impl IntoResponse {
     responses((status = 200, body = VersionResponse)))]
 pub(super) async fn version(State(state): State<AppState>) -> impl IntoResponse {
     let body = VersionResponse {
-        // this protocol value stays stable until the durable identity cutover.
+        // fixed protocol value until durable identity cutover
         name: "team-machine",
         version: env!("CARGO_PKG_VERSION"),
         pid: std::process::id(),
@@ -265,9 +247,7 @@ pub(super) async fn version(State(state): State<AppState>) -> impl IntoResponse 
     axum::Json(body)
 }
 
-/// Apply a signed context bundle locally or route it over the authenticated
-/// coordinator-to-peer federation channel. The peer does its own target
-/// mapping and ownership preflight before acknowledging success.
+/// applies a signed context bundle locally or routes it to a paired peer
 #[utoipa::path(
     post,
     path = "/api/context/deploy",
@@ -306,11 +286,7 @@ pub(super) async fn context_deploy_handler(
         .map_err(ApiError::from)?;
         return Ok(axum::Json(ContextDeployResponse { applied }));
     }
-    // a peer this coordinator has no live link to never saw the bundle, the
-    // same as one that never answered: the sender holds the bundle pending and
-    // reconnect reconciliation delivers it, so it is a timeout, not a refusal.
-    // `tm context deploy` reads 504 as lagging only for unreviewed deploys, so
-    // a reviewed overwrite still fails closed.
+    // treat offline peers as 504 timeouts so unreviewed deploys can lag while reviewed overwrites fail closed
     let peer = state
         .peers
         .read()
@@ -330,8 +306,7 @@ pub(super) async fn context_deploy_handler(
     let applied = peer_context_deploy(&peer, &actor, body.bundle, body.reviews)
         .await
         .map_err(|error| ApiError {
-            // a peer that never answered keeps its pending bundle and is a
-            // timeout; only a peer that answered and refused is a bad gateway.
+            // 504 preserves pending retry state; 502 signals an explicit peer refusal
             status: match error {
                 PeerRequestError::Unreachable(_) => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::BAD_GATEWAY,
@@ -420,9 +395,7 @@ pub(super) async fn notify_inbox_profile_of_proposal(
     result
 }
 
-/// Accept an edit proposal locally if this daemon is the writer machine, or
-/// forward it over the authenticated coordinator-to-peer federation channel
-/// to the peer that owns the writer repository.
+/// accepts an edit proposal locally or forwards it to the owning writer peer
 #[utoipa::path(
     post,
     path = "/api/context/propose",
@@ -620,16 +593,7 @@ pub(super) async fn load_messenger_overview()
         .context("messenger overview task failed")?
 }
 
-/// Publish a messenger change by making the next reconcile tick rebuild the
-/// machine row, rather than writing the one column on its own.
-///
-/// The reconcile tick is the only producer of a machine row, and it writes
-/// every column at once. A targeted write here would be a second producer of
-/// `messenger_overview` and the only partial put in the writer, which the
-/// cloud lane cannot carry: the edge merges a put column-wise and requires
-/// every encrypted column on an insert, so a partial row either wedges the
-/// drain as an insert or, once `prepareCloudBatchForUpload` supplies the
-/// manifest's `defaulted` columns, silently nulls the ones it omitted.
+/// triggers full machine-row rebuild on the next reconcile tick instead of a partial cloud put
 async fn mirror_messenger_overview_to_sync(state: &AppState) {
     *state.reference_projection_next_reconcile.lock().await = Instant::now();
 }
@@ -1076,8 +1040,7 @@ pub(super) async fn runners_handler(
     Ok(axum::Json(catalog))
 }
 
-/// Effective canonical agents for a repository context. Project definitions
-/// replace same-named globals and qualified global ids remain addressable.
+/// effective canonical agents for a repo context; project definitions override same-named globals
 #[utoipa::path(get, path = "/api/agents", tag = "meta",
     params(("cwd" = Option<String>, Query), ("machine_id" = Option<String>, Query)),
     responses((status = 200, body = crate::agents::AgentCatalog)))]
@@ -1262,58 +1225,31 @@ fn remote_catalog_machine(state: &AppState, machine_id: Option<String>) -> Optio
         .filter(|machine_id| machine_id != state.machine_id.as_ref())
 }
 
-/// How long identical alert content stays suppressed after it is delivered.
-/// Long enough that a per-minute probe alerts once instead of thirty times,
-/// short enough that a still-broken thing re-announces itself rather than
-/// going quiet forever.
+/// suppression window for identical alerts
 const ALERT_DEDUPE_WINDOW: Duration = Duration::from_secs(30 * 60);
 
-/// One content digest's delivery history within the current window.
 pub(super) struct AlertRepeat {
     window_started: Instant,
-    /// Identical alerts swallowed since `window_started`.
     pub(super) suppressed: u64,
 }
 
-/// Whether this alert reaches the owner, and how many identical ones were
-/// swallowed on its behalf since the last time it did.
 pub(super) enum AlertDecision {
     Deliver {
         suppressed_since: u64,
     },
     Suppress,
-    /// The reader muted this thread: the row and any escalation stand, and
-    /// nothing sounds or reaches a device.
+    /// inbox row and escalation stand, but sound and notifications are suppressed
     Muted,
 }
 
-/// Record the alert, then ask whether it should sound. Both alert doors go
-/// through here: the local HTTP handler that the CLI, the supervisor, and the
-/// fleet-loop probes all POST to, and the federated branch a peer's alert
-/// arrives on.
-///
-/// The order is the point, and it is why this is one function instead of two
-/// lines written twice. The inbox collapses on ROW IDENTITY (is this the same
-/// item?) while `alert_decision` decides whether it SOUNDS again — two
-/// different questions about the same event. Asking the second one first lets
-/// a suppressed repeat return before anything touches the item, so the `x14`
-/// the app shows would be a lie and the escalation rule watching that number
-/// could never fire.
-///
-/// The federated branch did exactly that and under-counted every peer repeat:
-/// a recurring incident read as one occurrence on the coordinator while the
-/// participant's own inbox showed the true count. A caller that receives both
-/// values at once cannot return early from the suppressed case without the
-/// item having been recorded first.
+/// records alert into inbox (updating `repeat_count`) before deciding whether to notify
 pub(super) async fn record_then_decide(
     state: &AppState,
     request: &crate::commands::alert::AlertRequest,
 ) -> (Option<crate::inbox::InboxItem>, AlertDecision) {
     let posted = post_alert_to_inbox(request);
     let decision = match &posted {
-        // The durable row is the duplicate check that survives a daemon
-        // restart: content the inbox collapsed onto an existing row already
-        // reached the reader once, and its `xN` count carries every repeat.
+        // durable inbox row carries repeat suppression across daemon restarts
         Some(item) if item.repeat_count > 0 => AlertDecision::Suppress,
         Some(item) if item.muted => AlertDecision::Muted,
         _ => alert_decision(state, request).await,
@@ -1321,9 +1257,7 @@ pub(super) async fn record_then_decide(
     (posted, decision)
 }
 
-/// The single dedupe gate. Every path that can sound, notify, or broadcast to
-/// the owner routes through here — the local HTTP handler and the federated
-/// coordinator branch — so a repeat cannot slip in via the other door.
+/// shared dedupe gate for local HTTP and federated coordinator alert paths
 async fn alert_decision(
     state: &AppState,
     request: &crate::commands::alert::AlertRequest,
@@ -1336,9 +1270,7 @@ async fn alert_decision(
             entry.suppressed += 1;
             AlertDecision::Suppress
         }
-        // The window elapsed and the same thing is still happening. Deliver
-        // once more, carrying the count, so a persistent failure stays visible
-        // without spending a turn per occurrence.
+        // re-announce once the dedupe window expires
         Some(entry) => {
             let suppressed_since = entry.suppressed;
             entry.window_started = now;
@@ -1346,12 +1278,7 @@ async fn alert_decision(
             AlertDecision::Deliver { suppressed_since }
         }
         None => {
-            // Alert text often embeds a timestamp or a varying stack, so each
-            // one can mint its own digest. Drop entries that are two windows
-            // stale before adding another — nothing has repeated against them
-            // for a full window past expiry, so their count is already spent,
-            // and this is what keeps the map from growing for the life of the
-            // daemon.
+            // drop expired entries so alerts with embedded timestamps cannot leak memory
             recent.retain(|_, entry| {
                 now.duration_since(entry.window_started) < ALERT_DEDUPE_WINDOW * 2
             });
@@ -1369,9 +1296,7 @@ async fn alert_decision(
     }
 }
 
-/// Add the swallowed-repeat count to what the owner actually reads. Applied to
-/// a copy after the digest is computed, so the annotation never changes the
-/// dedupe key and breaks its own suppression.
+/// appends suppressed count after digest computation so dedupe keys stay stable
 pub(super) fn annotate_suppressed(
     request: &crate::commands::alert::AlertRequest,
     suppressed_since: u64,
@@ -1460,7 +1385,7 @@ pub(crate) async fn dispatch_alert(
     if state.participant && (request.wants_triage() || request.require_coordinator) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = {
-            // the ack handler takes this lock too, so a heartbeat cannot race registration.
+            // shared lock prevents heartbeat ack races during registration
             let mut pending = state
                 .participant_alert_results
                 .lock()
@@ -1524,20 +1449,13 @@ pub(crate) async fn dispatch_alert(
                 suppressed: true,
                 silent: false,
                 handling: Some(crate::commands::alert::AlertHandling::SuppressedDuplicate),
-                // The item still exists and still counted the repeat, so the
-                // caller can quote it even though nothing was rendered.
                 item_id: posted.as_ref().map(|item| item.item_id.clone()),
             });
         }
         AlertDecision::Deliver { suppressed_since } => Some(suppressed_since),
     };
-    // Whether this sounds, and whether it reaches an agent, are both the
-    // reader's policy now. `tm app alert` used to ping every app and mail the lane
-    // manager on every single alert, and that is what turned managers and the
-    // coordinator into mailboxes.
     let decision = inbox_delivery_for(posted.as_ref());
-    // Both halves matter: an escalation target with no stored item hands off
-    // nothing, so it is not an owner.
+    // require both a stored item and escalation target to count as owned
     let handed_to_agent = posted.is_some() && decision.escalate_to.is_some();
     if let (Some(item), Some(target)) = (&posted, decision.escalate_to) {
         let item = item.clone();
@@ -1581,11 +1499,7 @@ pub(super) struct InboxNotifyRequest {
     pub(super) item_id: String,
 }
 
-/// `POST /api/inbox/notify` — ping every connected app about one inbox item.
-///
-/// The posting side already wrote the item and already applied the reader's
-/// policy; this is only the ping. It exists so a pushed question does not have
-/// to travel as an alert, which would draw a second row saying the same thing.
+/// broadcasts an existing inbox item to connected apps without creating a duplicate alert row
 pub(super) async fn inbox_notify_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1613,8 +1527,7 @@ pub(super) async fn inbox_notify_handler(
         }));
     }
 
-    // An agent's own process is often headless, so the desktop half happens
-    // here: the daemon is the process that reliably has the user's GUI session.
+    // run desktop alerts from the daemon so headless agent processes reach the GUI session
     let request = crate::commands::alert::AlertRequest {
         require_coordinator: false,
         title: item.title.clone(),
@@ -1624,9 +1537,7 @@ pub(super) async fn inbox_notify_handler(
             item.body.clone()
         },
         tier: crate::commands::alert::AlertTier::Strong,
-        // A re-render of an item the inbox already holds. This path only
-        // sounds and broadcasts, so the severity that decided anything was the
-        // original post's; `info` says this render is not a new event.
+        // info prevents re-escalating an already-posted inbox item
         severity: Some(crate::commands::alert::AlertSeverity::Info),
         reference: None,
         session_id: item.session_id.clone(),
@@ -1634,10 +1545,7 @@ pub(super) async fn inbox_notify_handler(
         machine: None,
         project: item.project_id.clone(),
     };
-    // Sound and desktop notification off the request path. `afplay` runs for
-    // the length of the sound file and `osascript` can hang, so awaiting them
-    // here held a caller that only wanted the item to land — the agent posting
-    // an ask waited on this response before it could even federate.
+    // spawn_blocking keeps afplay/osascript off the request handler so federation does not wait
     let local_delivery = request.clone();
     tokio::task::spawn_blocking(move || {
         crate::commands::alert::deliver_on_this_machine(&local_delivery);
@@ -1664,18 +1572,7 @@ pub(super) struct InboxFederateResponse {
     pub(super) accepted: bool,
 }
 
-/// `POST /api/inbox/federate` — hand a local inbox item to the coordinator,
-/// where the reader's app reads it.
-///
-/// Standalone and coordinator daemons already hold the row the app reads, so
-/// this is a no-op success there. A participant queues the item onto the
-/// federation link and waits for the coordinator's ack, the same way alerts do.
-///
-/// The wait is bounded but it re-kicks the flush on a timer, because the ack
-/// arriving is the only thing that tells `tm session inbox ask` the reader can see the
-/// question. One lost notify (or a reconnect that swallowed the first attempt)
-/// must not read as "the reader will never see this": the queue is durable and
-/// the federation session retries it every heartbeat anyway.
+/// queues a local inbox item to the coordinator and waits for its ack
 pub(super) async fn inbox_federate_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
@@ -1724,9 +1621,7 @@ pub(super) async fn inbox_federate_handler(
         )));
     }
     state.participant_alert_notify.notify_one();
-    // Re-offer the queued row while we wait. The federation loop flushes on
-    // this notify, and a flush is idempotent on the coordinator (same item_id),
-    // so a second offer costs one frame and covers the lost first one.
+    // periodic re-notify covers lost wakes; coordinator deduplicates by item_id
     let kicker_state = state.clone();
     let kicker = tokio::spawn(async move {
         loop {
@@ -1772,11 +1667,7 @@ pub(super) async fn inbox_answer_http_handler(
     Ok(axum::Json(answered))
 }
 
-/// The reader's policy for an item that just landed.
-///
-/// An item that failed to land has no policy, and the safe reading of that is
-/// to ping: losing an incident because a disk write failed is worse than one
-/// stray notification, and the failure is already in the daemon log.
+/// defaults to ping if inbox storage failed so alerts are not silently lost
 pub(super) fn inbox_delivery_for(
     item: Option<&crate::inbox::InboxItem>,
 ) -> crate::inbox::InboxDelivery {
@@ -1790,29 +1681,15 @@ pub(super) fn inbox_delivery_for(
     crate::inbox::decide(item, &config.inbox, crate::session::now_ms())
 }
 
-/// Turn one alert into an inbox item.
-///
-/// An alert threads by its LANE, not by the session that raised it. A watcher
-/// runs from a fresh session every tick, so threading by session would produce
-/// a new thread per occurrence, which is the noise this feature exists to end.
-/// The lane is also what the user thinks in: "soot production is unhappy".
+/// writes an alert into the inbox threaded by lane (`project`, else `session_id`)
 fn post_alert_to_inbox(
     request: &crate::commands::alert::AlertRequest,
 ) -> Option<crate::inbox::InboxItem> {
-    // An alert with neither a lane nor a session still has to land somewhere;
-    // `post` threads it as unattributed. Returning early here instead would
-    // drop the alert entirely, which is the one outcome worse than a badly
-    // threaded row.
     let thread = request
         .project
         .clone()
         .or_else(|| request.session_id.clone());
-    // Store the SEVERITY, not the tier. This field used to hold "strong" or
-    // "subtle", which described loudness while being named severity, so
-    // `--severity critical --subtle` would have been stored as "subtle" and
-    // read back as the least urgent thing in the inbox. The two values map
-    // one-to-one onto the derived defaults (strong -> warn, subtle -> info),
-    // so every alert that existed before this reads the same as it did.
+    // store severity (`info`/`warn`/`critical`), not loudness tier
     let severity = request.severity().as_str();
     crate::inbox::post(crate::inbox::NewInboxItem {
         kind: Some(crate::inbox::InboxKind::Alert),
@@ -1901,9 +1778,7 @@ pub(super) struct AlertRouteQuery {
     pub(super) project: Option<String>,
 }
 
-/// Answer the addressing question for callers that raise alerts from outside
-/// the daemon: the service supervisors. They ask once and send once; the
-/// decision itself is never theirs to make.
+/// resolves the recipient session for an external alert without sending
 #[utoipa::path(get, path = "/api/alerts/route", tag = "meta", params(AlertRouteQuery),
     responses((status = 200, body = AlertRoute), (status = 404)))]
 pub(super) async fn alert_route_handler(
@@ -1949,8 +1824,6 @@ pub(super) fn broadcast_alert(
         warning: None,
         suppressed: false,
         silent: false,
-        // Broadcasting answers "did an app take this". What will act on the
-        // alert is the caller's decision, and the caller fills these in.
         handling: None,
         item_id: None,
     }
@@ -2202,8 +2075,6 @@ async fn fleet_account_status(
     Ok(rows)
 }
 
-/// Publish this machine's account statuses to Zero; the upsert's cloud memo
-/// drops an unchanged row, so the reconcile tick costs a few small file reads.
 pub(super) async fn mirror_accounts_to_sync(state: &AppState) {
     let response = tokio::task::spawn_blocking(|| {
         Ok::<_, anyhow::Error>((
@@ -2220,7 +2091,7 @@ pub(super) async fn mirror_accounts_to_sync(state: &AppState) {
                 for provider in &mut response.providers {
                     for account in &mut provider.accounts {
                         let snapshot = &mut account.snapshot;
-                        // passive credential checks stamp every read; only their observed state belongs in sync.
+                        // publish observed credential status only; skip passive read timestamps
                         if snapshot.status == crate::accounts::AccountStatus::SignedOut
                             && matches!(
                                 snapshot.source.as_deref(),

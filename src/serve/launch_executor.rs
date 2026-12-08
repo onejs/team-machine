@@ -7,16 +7,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static EXECUTOR: AtomicBool = AtomicBool::new(false);
-/// set once the launch has a session record (announced) or has finished.
 static PAST_PREPARATION: AtomicBool = AtomicBool::new(false);
 /// the newest preparation step reported, so a timed-out receipt names where the
 /// time went instead of leaving the cause unknown.
 static LAST_PHASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// how long a tracked launch may prepare (resolve, managed worktree, hydrate)
-/// before its session record exists. a stalled volume holds git and clonefile
-/// calls in uninterruptible wait with no bound of their own, which left a
-/// launch pending for 16 minutes (t-mvi5p8lj-yh50).
+/// how long a tracked launch may prepare (resolve, managed worktree, hydrate) before its session
+/// record exists. a stalled volume holds git and clonefile calls in uninterruptible wait with no bound
+/// of their own.
 pub(super) fn preparation_timeout() -> Duration {
     let configured = crate::config_engine::runtime_global_snapshot()
         .ok()
@@ -114,8 +112,6 @@ impl Request {
         ))
     }
 
-    /// the sessions whose own quiet window never defers this launch, when it is
-    /// a hidden command job (`tm exec`) rather than an agent.
     fn quiet_deferrable(&self) -> Option<Vec<String>> {
         let (env, parent, spawner) = match self {
             Self::Local { request, .. } => (&request.env, &request.parent_id, &request.spawner_id),
@@ -576,8 +572,6 @@ pub(crate) fn run() -> Result<i32> {
     };
     EXECUTOR.store(true, Ordering::Relaxed);
     let failure_notice = request.failure_notice();
-    // preparation names its slow steps (base fetch, repository lock, checkout)
-    // so the daemon's spawn inventory shows where a quiet launch is spending time.
     crate::worktree_lifecycle::report_phases_with(|phase| {
         *LAST_PHASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(phase.to_string());
         send(Response::Phase(phase.to_string()));

@@ -7,7 +7,6 @@ import { Command, FileDiff, MessageSquare, PanelLeft, PanelRight, Search, Termin
 import { column, fill, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { useShellOverviewCards } from '../useShellOverviewCards'
 import { useWorkspaceWindow } from '../useWorkspaceWindow'
-import { MetaSeparator } from '../MetaSeparator'
 import { chatHref } from '../workspace/chats/chatUrl'
 import { useCustomPanes } from '../workspace/paneRegistry'
 import { navigateWorkspaceSection, workspaceCommandId, workspaceSections } from '../workspace/sections'
@@ -53,10 +52,7 @@ const sheet = style(column, {
   maxHeight: '68vh',
   borderRadius: 14,
   overflow: 'hidden',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14))',
-  backgroundColor: 'light-dark(rgba(252, 252, 253, 0.96), rgba(20, 21, 24, 0.96))',
+  backgroundColor: 'light-dark(rgba(252, 252, 253, 0.96), rgba(32, 33, 37, 0.96))',
   boxShadow: '0 24px 64px rgba(0, 0, 0, 0.32)',
 })
 
@@ -66,7 +62,6 @@ const searchRow = style(row, {
   alignItems: 'center',
   gap: 10,
   paddingInline: 16,
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
 })
 
 const searchInput = style({
@@ -82,12 +77,14 @@ const searchInput = style({
   fontSize: 15,
 })
 
-const listWrap = style(scrollY, { maxHeight: '52vh', minHeight: 0, paddingBlock: 8 })
+const listWrap = style(scrollY, { maxHeight: '52vh', minHeight: 0, paddingBottom: 8 })
 const groupHeading = style(textSize[2], {
+  display: 'block',
   fontWeight: '600',
   color: 'var(--color10)',
   paddingInline: 16,
-  paddingTop: 10,
+  // every group opens with the same gap, the first one under the field included
+  paddingTop: 12,
   paddingBottom: 4,
 })
 
@@ -97,7 +94,7 @@ const itemRow = style(row, {
   gap: 12,
   minHeight: 38,
   marginInline: 8,
-  paddingInline: 10,
+  paddingInline: 8,
   paddingBlock: 6,
   borderRadius: 8,
   backgroundColor: { default: 'transparent', hover: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.07))' },
@@ -116,9 +113,7 @@ const kbd = style(textSize[2], {
   paddingInline: 6,
   paddingBlock: 2,
   borderRadius: 5,
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'light-dark(rgba(0, 0, 0, 0.10), rgba(255, 255, 255, 0.12))',
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.08))',
   color: 'var(--color10)',
   fontFamily: 'var(--f-mono, monospace)',
   fontSize: 11,
@@ -150,12 +145,12 @@ const footer = style(row, {
   alignItems: 'center',
   justifyContent: 'space-between',
   paddingInline: 16,
-  borderTop: '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
+  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.025), rgba(255, 255, 255, 0.03))',
   color: 'var(--color10)',
   fontSize: 11,
 })
 
-const footerHints = style(row, { alignItems: 'center', gap: 8 })
+const footerHints = style(row, { alignItems: 'center', gap: 16 })
 
 const iconBtn = style(row, {
   width: 26,
@@ -454,7 +449,8 @@ function WorkspaceCommandPaletteDialog({
   }, [activeOptionId])
 
   const execute = (entry: PaletteEntry, split = false) => {
-    close(entry.run !== toggleActiveSplitPane)
+    const keepsFocus = entry.id === 'action:sidebar' || entry.group === 'Themes'
+    close(keepsFocus)
     if (split && entry.onSplit) entry.onSplit()
     else entry.run()
   }
@@ -462,6 +458,8 @@ function WorkspaceCommandPaletteDialog({
   const onDialogKeyDown = (event: {
     key: string
     altKey: boolean
+    ctrlKey?: boolean
+    shiftKey?: boolean
     defaultPrevented?: boolean
     preventDefault(): void
     stopPropagation(): void
@@ -473,19 +471,25 @@ function WorkspaceCommandPaletteDialog({
       close()
       return
     }
-    if (event.key === 'Tab') {
-      // trap focus inside the command palette while open
-      event.preventDefault()
-      inputRef.current?.focus()
+    if (!results.length) {
+      if (event.key === 'Tab') {
+        event.preventDefault()
+        inputRef.current?.focus()
+      }
       return
     }
-    if (!results.length) return
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || (event.ctrlKey && event.key === 'n') || (event.key === 'Tab' && !event.shiftKey)) {
       event.preventDefault()
       setActiveIndex((prev) => (prev + 1) % results.length)
-    } else if (event.key === 'ArrowUp') {
+    } else if (event.key === 'ArrowUp' || (event.ctrlKey && event.key === 'p') || (event.key === 'Tab' && event.shiftKey)) {
       event.preventDefault()
       setActiveIndex((prev) => (prev - 1 + results.length) % results.length)
+    } else if (event.key === 'PageDown') {
+      event.preventDefault()
+      setActiveIndex((prev) => Math.min(results.length - 1, prev + 8))
+    } else if (event.key === 'PageUp') {
+      event.preventDefault()
+      setActiveIndex((prev) => Math.max(0, prev - 8))
     } else if (event.key === 'Home') {
       event.preventDefault()
       setActiveIndex(0)
@@ -609,9 +613,7 @@ function WorkspaceCommandPaletteDialog({
         <div {...footer}>
           <div {...footerHints}>
             <span>↑↓ Navigate</span>
-            <MetaSeparator />
             <span>↵ Open</span>
-            <MetaSeparator />
             <span>{apple ? '⌥↵' : 'Alt+↵'} Open in Split</span>
           </div>
           <span>Esc Close</span>

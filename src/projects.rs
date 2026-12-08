@@ -1,18 +1,4 @@
-//! Projects — the top-level product object (`plans/remote.md` §4b,
-//! `plans/apps.md` §3).
-//!
-//! A project is **derived, never hand-created**: from a working directory
-//! Team Machine resolves the git root, the repo's root commit, the current
-//! branch/head, and a display name. The `scope` (the nearest-`.git`
-//! basename, `src/scope.rs`) is kept as the compatibility/display field; the
-//! product UI speaks `project`.
-//!
-//! Identity is **rename-stable**: the id keys on the repo's *root commit*
-//! (plus machine), not its path — so renaming or moving the checkout keeps
-//! the same `project_id` (the same idea opencode keys instances on, and what
-//! `apps.md` §3 calls for). Outside a git repo we fall back to the canonical
-//! cwd + machine. `git_root` / `branch` / `head` ride along as current-state
-//! fields, not identity.
+//! projects: the top-level product object (`plans/remote.md` §4b, `plans/apps.md` §3). a project is derived from a working directory, never hand-created. identity is rename-stable: the id keys on the repo's root commit plus machine, not its path; outside git it falls back to the canonical cwd + machine. `git_root` / `branch` / `head` are current state, not identity. `scope` (nearest-`.git` basename, `src/scope.rs`) stays as the compatibility field.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,12 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::session::SessionRecord;
 
 const DERIVE_CACHE_TTL: Duration = Duration::from_secs(2);
-/// wrapper startup walks the same non-repo cwd several times. remember the
-/// miss briefly there; the daemon does not, so a later git init stays visible.
+/// wrapper startup walks the same non-repo cwd several times, so it remembers the miss briefly; the daemon does not, so a later git init stays visible.
 const STARTUP_NEGATIVE_DERIVE_TTL: Duration = Duration::from_secs(30);
 
-/// How long configured project rows stay fresh. Derivation shells out to Git
-/// once per exact path, and branch metadata rarely needs sub-second refreshes.
 const CONFIGURED_PROJECTS_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -51,43 +34,27 @@ fn derive_cache() -> &'static Mutex<HashMap<ProjectDeriveCacheKey, CachedProject
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A derived project. Sessions, local servers, summaries, and diffs all
-/// group under one of these (`remote.md` §4b — canonical shape).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct ProjectRecord {
     pub project_id: String,
-    /// durable daemon-assigned palette slot. clients render this replicated
-    /// value directly; they never derive a color from project order or path.
+    /// durable daemon-assigned palette slot; clients render the replicated value and never derive a color from project order or path.
     pub color_slot: i16,
-    /// Machine the project lives on. `None` reads as "this machine",
-    /// matching [`SessionRecord::machine_id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
-    /// Display name — repo basename, else cwd basename.
     pub name: String,
-    /// Canonical working directory the project was derived from.
     pub cwd: String,
-    /// git toplevel, or `None` outside a work tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_root: Option<String>,
-    /// The repo's first (parentless) commit — the rename-stable identity
-    /// anchor. `None` outside git / before the first commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_commit: Option<String>,
-    /// Current branch (`None` outside git or in detached HEAD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Current HEAD commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The Team Machine scope (nearest-`.git` basename) — compatibility field.
     pub scope: String,
 }
 
 impl ProjectRecord {
-    /// Derive a project from a working directory. Best-effort: git lookups
-    /// that fail (not a repo, repo on another machine the coordinator can't
-    /// see) leave the git fields `None` and the id falls back to cwd+machine.
     pub fn derive(cwd: &Path, machine_id: Option<&str>) -> ProjectRecord {
         let canonical = std::fs::canonicalize(cwd)
             .unwrap_or_else(|_| cwd.to_path_buf())
@@ -140,11 +107,7 @@ impl ProjectRecord {
         project
     }
 
-    /// a configured-inventory row for a checkout Git could not read: present on
-    /// disk, no git_root and no root_commit. the picker lists it as unreadable;
-    /// placement and catalogs must not treat it as a usable project. only
-    /// meaningful for rows from the configured inventory, since a plain
-    /// directory derived from a request cwd has the same shape.
+    /// a configured-inventory row for a checkout Git could not read: present on disk, no git_root and no root_commit. the picker lists it as unreadable; placement and catalogs must not treat it as usable. only meaningful for configured-inventory rows, since a plain directory derived from a request cwd has the same shape.
     pub fn is_unreadable_checkout(&self) -> bool {
         self.git_root.is_none() && self.root_commit.is_none()
     }
@@ -153,9 +116,6 @@ impl ProjectRecord {
         self.git_root.is_some() && self.root_commit.is_some() && self.head.is_some()
     }
 
-    /// Derive the repository-level row shown in project inventory. Sessions in
-    /// linked worktrees still belong to the primary checkout's project card;
-    /// the separate worktree rows retain their own paths and branches.
     pub fn derive_for_inventory(cwd: &Path, machine_id: Option<&str>) -> ProjectRecord {
         let project = Self::derive(cwd, machine_id);
         let Some(git_root) = project.git_root.as_deref() else {
@@ -171,12 +131,7 @@ impl ProjectRecord {
     }
 
     fn derive_uncached(cwd: &Path, machine_id: Option<&str>, canonical: String) -> ProjectRecord {
-        // daemon principals resolve from the non-git state directory on every
-        // request. check the checkout on disk before starting git: negative git
-        // reads are uncached, and slow children otherwise delay authentication.
-        // recheck each time so a later git init is visible immediately.
-        // each step reports to a launching parent's progress log, so a slow
-        // checkout names the step instead of reading as one silent stall.
+        // daemon principals resolve from the non-git state directory on every request. check the checkout on disk before starting git: negative git reads are uncached and slow children would delay authentication. recheck each time so a later git init is visible immediately.
         let in_git =
             crate::diag::startup_operation("project_git_marker", Path::new(&canonical), || {
                 crate::scope::in_git_project(Path::new(&canonical))
@@ -208,7 +163,6 @@ impl ProjectRecord {
             crate::diag::startup_operation("project_git_head", root, || crate::git::head(root))
         });
 
-        // name: repo basename, else cwd basename.
         let name = git_root
             .as_deref()
             .or_else(|| Some(Path::new(&canonical)))
@@ -235,12 +189,7 @@ impl ProjectRecord {
         }
     }
 
-    /// true when this derived record should appear in the project inventory.
-    /// a session launched from `/` is not a project: it has no git root and no
-    /// basename, so surfacing it produces the junk `_` picker row. A non-git
-    /// checkout under a system scratch root (sandbox-eval dirs like
-    /// `/private/tmp/sb-eval/a1`, `mktemp` scratch) is throwaway, never a real
-    /// project — keep it out of the picker too.
+    /// a session launched from `/` is not a project (no git root, no basename: the junk `_` picker row), and a non-git checkout under a system scratch root is throwaway; keep both out of the picker.
     pub fn belongs_in_inventory(&self) -> bool {
         if self.git_root.is_none() && under_temp_root(&self.cwd) {
             return false;
@@ -249,10 +198,7 @@ impl ProjectRecord {
     }
 }
 
-/// System scratch roots whose contents are ephemeral. `cwd` is canonicalized in
-/// [`ProjectRecord::derive`], so macOS' `/tmp` → `/private/tmp` and
-/// `$TMPDIR` → `/private/var/folders/…` already; both spellings are listed so a
-/// non-canonical caller is covered too.
+/// system scratch roots whose contents are ephemeral. `cwd` is canonicalized in [`ProjectRecord::derive`], but both spellings are listed so a non-canonical caller is covered.
 fn under_temp_root(cwd: &str) -> bool {
     const TEMP_ROOTS: &[&str] = &[
         "/tmp/",
@@ -263,29 +209,16 @@ fn under_temp_root(cwd: &str) -> bool {
     TEMP_ROOTS.iter().any(|root| cwd.starts_with(root))
 }
 
-/// Cross-machine project identity: the repo's **root commit** plus the caller
-/// cwd's **path inside the repo**. This is the one definition shared by
-/// capacity placement (`src/placement.rs`, `src/serve.rs`) and the mobile
-/// machine picker (`gui/interface/tm/mobile/machinePicker.ts`, which matches
-/// projects across machines by shared `root_commit`): both sides read the
-/// same project-row fields (`root_commit` for identity, `git_root`/`cwd`
-/// for the checkout path). `docs/placement.md` states the rule and names
-/// the remaining picker/placement disagreements.
+/// cross-machine project identity: the repo's root commit plus the caller cwd's path inside the repo. one definition shared by capacity placement (`src/placement.rs`, `src/serve.rs`) and the mobile machine picker (`gui/interface/tm/mobile/machinePicker.ts`); `docs/placement.md` states the rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct ProjectIdentity {
     pub root_commit: String,
-    /// Repo-relative path from the toplevel to the caller cwd, `""` at the
-    /// root. Always `""` when the caller cwd is inside a linked worktree: a
-    /// worktree cwd maps to the peer's primary checkout unless the peer
-    /// holds that same path as a checkout of the same project.
+    /// repo-relative path from the toplevel to the caller cwd. always `""` inside a linked worktree: that maps to the peer's primary checkout unless the peer holds the same path as a checkout of the project.
     pub relpath: String,
-    /// The caller cwd was inside a linked worktree (toplevel != primary).
     pub from_worktree: bool,
 }
 
-/// One machine's own absolute checkout for a [`ProjectIdentity`]: the cwd a
-/// spawn should run in there, plus the checkout root (the relpath may not
-/// exist on a peer whose branch never created that subdir).
+/// one machine's own checkout for a [`ProjectIdentity`]: the cwd to spawn in, plus the checkout root, since the relpath may not exist on a peer whose branch never created that subdir.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedCheckout {
     pub cwd: PathBuf,
@@ -294,9 +227,6 @@ pub struct MappedCheckout {
 }
 
 impl ProjectIdentity {
-    /// Derive the identity of `cwd`. `None` outside a repo or before the
-    /// first commit (no root commit): such a cwd has no cross-machine
-    /// identity and only ever matches by literal path.
     pub fn derive(cwd: &Path) -> Option<Self> {
         let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let toplevel = crate::git::toplevel(&canonical)?;
@@ -319,18 +249,10 @@ impl ProjectIdentity {
         })
     }
 
-    /// The project id a checkout of this project has on `machine_id`: the
-    /// root-commit id `ProjectRecord::derive` gives any git checkout there,
-    /// without reading a path that may exist only on that machine.
     pub fn project_id_on(&self, machine_id: Option<&str>) -> String {
         project_id(Some(&self.root_commit), "", machine_id)
     }
 
-    /// Map this identity onto one machine's project inventory: that
-    /// machine's own absolute cwd for the same project. Reads only the
-    /// project-row fields (`root_commit`, `git_root`, `cwd`) — the same
-    /// fields the picker reads from the Zero project rows. First checkout
-    /// with a matching root commit wins.
     pub fn map_checkout(&self, projects: &[ProjectRecord]) -> Option<MappedCheckout> {
         let project = projects
             .iter()
@@ -349,15 +271,7 @@ impl ProjectIdentity {
     }
 }
 
-/// Map a spawn's cwd onto this machine's own checkout of the same
-/// project (root commit + path inside the repo — the same identity placement
-/// and the picker match on). The caller's identity is authoritative: when it
-/// does not resolve to a checkout here, the launch is refused. The
-/// home-relative mapping the caller applied never stands in for a missing
-/// project — the same relative path on the target can be a different checkout
-/// (most of the fleet shares one user home), and a wrong launch is worse than
-/// a refusal. Only a caller without an identity (a cwd outside a repo, or an
-/// older binary) keeps the home-relative behavior.
+/// map a spawn's cwd onto this machine's checkout of the same project (root commit + path inside the repo). the caller's identity is authoritative: if it resolves to no checkout here the launch is refused, because the home-relative mapping can name a different checkout (most of the fleet shares one user home) and a wrong launch is worse than a refusal. only a caller without an identity keeps the home-relative behavior.
 pub(crate) fn map_spawn_cwd_onto_local_checkout(
     cwd: Option<PathBuf>,
     identity: Option<&crate::projects::ProjectIdentity>,
@@ -400,7 +314,6 @@ pub(crate) fn map_spawn_cwd_onto_local_checkout(
             return Ok(Some(mapped.root));
         }
     }
-    // a project with no configured inventory retains its literal checkout.
     if own.is_some() {
         return Ok(cwd);
     }
@@ -434,19 +347,12 @@ impl std::fmt::Display for ClaimedRootPending {
 
 impl std::error::Error for ClaimedRootPending {}
 
-/// a configured checkout whose root-history scan keeps hitting Git's read
-/// deadline (a cold or loaded volume, a repository with thousands of packs) is
-/// present, not absent. the caller already names the root commit it wants, so
-/// ask Git the narrower questions that claim implies: that commit is a
-/// parentless commit reachable from a local or remote branch. repositories
-/// can have multiple roots, but an unrelated fetched object alone does not
-/// establish this checkout's identity.
+/// a configured checkout whose root-history scan keeps hitting Git's read deadline is present, not absent. the caller names the root commit it wants, so ask the narrower question: that commit is a parentless commit reachable from a local or remote branch. an unrelated fetched object alone does not establish this checkout's identity.
 fn checkout_proving_claimed_root(
     identity: &ProjectIdentity,
     diagnostic: &mut ClaimedRootDiagnostic,
 ) -> Option<MappedCheckout> {
     let claimed = identity.root_commit.as_str();
-    // the claim arrives from a peer and becomes a Git argument.
     if !(claimed.len() == 40 || claimed.len() == 64)
         || !claimed.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
@@ -480,8 +386,6 @@ fn checkout_proving_claimed_root(
             if !commit.status.success() {
                 return None;
             }
-            // header lines end at the first blank line; a parent line there means
-            // the claimed commit is not a root.
             let header = String::from_utf8_lossy(&commit.stdout);
             if header
                 .lines()
@@ -634,10 +538,7 @@ fn diagnostic_fact(value: &str) -> serde_json::Value {
     serde_json::json!({ "value": &value[..end], "truncated": end != value.len() })
 }
 
-/// Compute the stable project id. Keyed on the **root commit + machine**
-/// when in a repo (rename-stable: moving the checkout keeps the id), else on
-/// the **canonical cwd + machine**. The machine dimension keeps two clones
-/// of the same repo on different machines distinct (`remote.md` §4b).
+/// the stable project id: root commit + machine in a repo (rename-stable), else canonical cwd + machine. the machine dimension keeps clones on different machines distinct.
 fn project_id(root_commit: Option<&str>, canonical_cwd: &str, machine_id: Option<&str>) -> String {
     let machine = machine_id.unwrap_or("local");
     let key = match root_commit {
@@ -647,18 +548,13 @@ fn project_id(root_commit: Option<&str>, canonical_cwd: &str, machine_id: Option
     format!("proj-{}", crate::session_id::base36(fnv1a(key.as_bytes())))
 }
 
-/// number of project accent slots shared by the daemon and GUI palette.
 pub const PROJECT_COLOR_SLOT_COUNT: u64 = 8;
 
-/// stable initial assignment for a canonical daemon-owned project id. the
-/// assigned value is persisted on the project row and preserved by upserts;
-/// this function is also the deterministic migration for pre-slot rows.
+/// stable initial assignment for a project id, persisted on the project row and preserved by upserts; also the deterministic migration for pre-slot rows.
 pub fn color_slot_for_project_id(project_id: &str) -> i16 {
     (fnv1a(project_id.as_bytes()) % PROJECT_COLOR_SLOT_COUNT) as i16
 }
 
-/// FNV-1a 64-bit — a small, well-defined, stable hash (no dependency, no
-/// version drift, unlike `std::hash::Hash`).
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -668,17 +564,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Build the project inventory from a set of sessions: derive local session
-/// projects from cwd/root commit and dedupe by `project_id`. A project's
-/// `machine_id` comes from the session that surfaced it, so remote
-/// (peer-mirrored) sessions yield projects tagged to their own machine.
-///
-/// Remote sessions keep their owner-computed `project_id` when present because
-/// a coordinator may not be able to resolve the peer's path locally. Local
-/// persisted ids are intentionally ignored; stale records are read through the
-/// current derivation so one repo cannot split into multiple project rows.
-///
-/// First occurrence wins, so the inventory order follows session order.
+/// build the project inventory from sessions, deduped by `project_id`; first occurrence wins. a project's `machine_id` comes from the session that surfaced it. remote sessions keep their owner-computed `project_id` when present, since a coordinator may not resolve the peer's path; local persisted ids are ignored so stale records cannot split one repo into several rows.
 pub fn inventory(sessions: &[SessionRecord], local_machine_id: Option<&str>) -> Vec<ProjectRecord> {
     let mut out: Vec<ProjectRecord> = Vec::new();
     for session in sessions {
@@ -723,17 +609,7 @@ fn configured_projects_cache() -> &'static Mutex<Option<CachedConfiguredProjects
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// The exact configured repository paths, as project rows.
-///
-/// This answers "what can this machine host a session for?" without depending
-/// on history. It is the authoritative project-picker source, so sessions,
-/// worktrees, and temporary dev-server paths cannot grow the inventory.
-///
-/// Nothing enumerates a containing directory or searches beneath a configured
-/// path. Each path must resolve directly into a real Git checkout.
-///
-/// Blocking (`git`), so runtime callers wrap this in `spawn_blocking`. Cached
-/// for [`CONFIGURED_PROJECTS_CACHE_TTL`].
+/// the exact configured repository paths, as project rows: the authoritative project-picker source, so sessions, worktrees and dev-server paths cannot grow the inventory. nothing enumerates a containing directory; each path must resolve directly into a real Git checkout. blocking (`git`), so runtime callers use `spawn_blocking`; cached for [`CONFIGURED_PROJECTS_CACHE_TTL`].
 pub fn configured_projects(machine_id: Option<&str>) -> Vec<ProjectRecord> {
     let Ok(roots) = configured_project_roots() else {
         return Vec::new();
@@ -756,8 +632,6 @@ pub fn configured_projects(machine_id: Option<&str>) -> Vec<ProjectRecord> {
         return hit;
     }
 
-    // resolve aliases before deriving rows so an in-flight retarget also
-    // invalidates this entry on the next read. warm reads make no git calls.
     let resolved_roots = roots
         .iter()
         .filter(|raw| !raw.trim().is_empty())
@@ -770,8 +644,6 @@ pub fn configured_projects(machine_id: Option<&str>) -> Vec<ProjectRecord> {
     let (projects, cacheable) =
         projects_from_paths(&roots, machine_id, RootScan::Lenient).unwrap_or_default();
 
-    // missing roots are checked by canonicalization above. unreadable metadata
-    // on a present root must be read again, never retained as a missing project.
     *configured_projects_cache()
         .lock()
         .expect("configured projects cache") = cacheable.then(|| CachedConfiguredProjects {
@@ -784,17 +656,11 @@ pub fn configured_projects(machine_id: Option<&str>) -> Vec<ProjectRecord> {
     projects
 }
 
-/// The bootstrap inventory read. A bad config, unreadable path, or checkout
-/// that Git cannot inspect fails instead of looking like an authoritative
-/// smaller project list.
 pub(crate) fn configured_projects_complete(machine_id: Option<&str>) -> Result<Vec<ProjectRecord>> {
     configured_projects_from_global_engine(machine_id, RootScan::Complete)
 }
 
-/// The configured projects checked out on this machine. A light machine need
-/// not hold every configured repository, and a lane it does not hold cannot be
-/// read here, so readers of local lanes skip absent roots; config errors still
-/// fail.
+/// a light machine need not hold every configured repository, so readers of local lanes skip absent roots; config errors still fail.
 pub(crate) fn configured_projects_present(machine_id: Option<&str>) -> Result<Vec<ProjectRecord>> {
     configured_projects_from_global_engine(machine_id, RootScan::Present)
 }
@@ -809,16 +675,12 @@ pub(crate) fn configured_projects_reachable(
     configured_projects_from_global_engine(machine_id, RootScan::Reachable)
 }
 
-/// resolve a known tree against configuration without requiring unrelated
-/// checkouts to be healthy. the caller runs on the machine owning the path.
 pub(crate) fn configured_project_for_path(
     path: &Path,
     machine_id: Option<&str>,
 ) -> Result<ProjectRecord> {
     let inventory = ProjectRecord::derive_for_inventory(path, machine_id);
     let Some(root) = inventory.git_root else {
-        // a tree linked to a bare repository is a worktree, but has no primary
-        // checkout to name its configured project
         if let Some(bare) =
             crate::git::toplevel(path).and_then(|_| crate::git::primary_worktree(path))
         {
@@ -827,10 +689,7 @@ pub(crate) fn configured_project_for_path(
                 bare.display()
             );
         }
-        // the refusal must carry git's own reason: a stalled volume
-        // (rev-parse past its deadline), an ownership dispute, and a plain
-        // directory all read the same `.git`-present shape, and the adopter
-        // cannot tell them apart from this line alone.
+        // the refusal carries git's own reason: a stalled volume, an ownership dispute and a plain directory all read the same `.git`-present shape.
         bail!(
             "source is not a Git worktree: {}",
             rejection_reason(path, &["rev-parse", "--show-toplevel"])
@@ -891,23 +750,18 @@ fn configured_project_roots() -> Result<Vec<String>> {
         .collect())
 }
 
-/// how a configured root that cannot be read is treated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootScan {
-    /// any unreadable, invalid or absent root fails.
     Complete,
     /// an absent checkout is skipped; a root that is present but unreadable,
     /// not a directory or rejected by Git fails, since it may hold task lanes.
     Present,
-    /// the project picker: every bad root is skipped.
     Lenient,
     /// like `Lenient`, for a command that can proceed without the root: each
     /// root skipped is named on stderr with the reason.
     Reachable,
 }
 
-/// why Git will not identify `path`, read again so the answer is current rather
-/// than the cached miss that sent the caller here.
 fn rejection_reason(path: &Path, args: &[&str]) -> String {
     match crate::git::git_output(path, args) {
         Err(error) => format!("git {args:?}: {error:#}"),
@@ -925,20 +779,12 @@ fn rejection_reason(path: &Path, args: &[&str]) -> String {
 
 type KnownCheckouts = HashMap<(PathBuf, Option<String>), ProjectRecord>;
 
-/// the last row each configured root read with a full git identity. a root
-/// commit and checkout root never change for a checkout that is still there,
-/// but every git read has a short deadline, so a loaded host or a slow volume
-/// drops a present checkout from one scan. placement reads a published
-/// snapshot while the launch check scans live: without this, the snapshot
-/// advertises the checkout and the launch then refuses it as absent.
+/// the last row each configured root read with a full git identity. every git read has a short deadline, so a loaded host drops a present checkout from one scan; without this, placement's published snapshot advertises the checkout and the live launch check refuses it as absent.
 fn known_checkouts() -> &'static Mutex<KnownCheckouts> {
     static KNOWN: OnceLock<Mutex<KnownCheckouts>> = OnceLock::new();
     KNOWN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// remember a fully read root, and keep the remembered identity when a read of
-/// a root that is still a checkout on disk came back without one. the
-/// picker-style scans tolerate bad roots; the strict scans keep failing loudly.
 fn retain_checkout_identity(
     project: ProjectRecord,
     path: &Path,
@@ -1011,11 +857,7 @@ fn projects_from_paths(
         project = retain_checkout_identity(project, &path, machine_id, scan);
         if project.git_root.is_none() {
             match scan {
-                // the picker keeps a configured root whose `.git` is on disk but
-                // which Git could not read in time, so it reads "unreadable" and
-                // not "no checkout". the row carries no git_root or root_commit
-                // (the id is path-keyed), so it maps no launch and the strict
-                // scans below still refuse it.
+                // the picker keeps a configured root whose `.git` is on disk but which Git could not read in time, as "unreadable". the row has no git_root or root_commit, so it maps no launch and the strict scans still refuse it.
                 RootScan::Lenient => {
                     if crate::scope::in_git_project(Path::new(&project.cwd))
                         && !out.iter().any(|row| row.project_id == project.project_id)
@@ -1099,15 +941,10 @@ mod tests {
             error.starts_with("source is not a Git worktree: "),
             "{error}"
         );
-        // the refusal carries git's own reason, so an adopter can tell a
-        // plain directory from a stall or an ownership dispute.
         assert!(error.contains("not a git repository"), "{error}");
     }
 
-    /// `project_id` keys on the repo's root commit, so two fixture repos with
-    /// byte-identical seed commits (same content, message, author, second)
-    /// legitimately collapse to one project. Any test that wants N distinct
-    /// projects must seed them distinctly.
+    /// `project_id` keys on the root commit, so fixture repos with byte-identical seed commits collapse to one project; seed them distinctly.
     fn init_repo_seeded(repo: &Path, seed: &str) {
         git(repo, &["init", "-q", "-b", "main"]);
         git(repo, &["config", "user.email", "t@t.test"]);
@@ -1227,8 +1064,6 @@ mod tests {
     fn id_is_rename_stable_and_subdir_stable() {
         let dir = tempfile::tempdir().expect("tempdir");
         init_repo(dir.path());
-        // a nested cwd inside the same repo derives the SAME project id
-        // (keyed on the root commit, not the path).
         let sub = dir.path().join("src/deep");
         std::fs::create_dir_all(&sub).unwrap();
 
@@ -1240,7 +1075,6 @@ mod tests {
             "subdir → same durable color slot"
         );
 
-        // a different machine → a different id for the same repo.
         let other_machine = ProjectRecord::derive(dir.path(), Some("mc-2"));
         assert_ne!(root.project_id, other_machine.project_id);
     }
@@ -1252,7 +1086,6 @@ mod tests {
         let repo_a = home_a.path().join("repo");
         std::fs::create_dir_all(&repo_a).unwrap();
         init_repo(&repo_a);
-        // a clone shares the root commit at a different absolute path.
         git(
             home_b.path(),
             &[
@@ -1270,7 +1103,6 @@ mod tests {
         assert_eq!(identity.relpath, "src/deep");
         assert!(!identity.from_worktree);
 
-        // the peer inventory holds the peer's own checkout rows.
         let peer_project = ProjectRecord::derive(&repo_b, Some("mc-peer"));
         assert_eq!(
             peer_project.root_commit,
@@ -1280,14 +1112,11 @@ mod tests {
         let mapped = identity
             .map_checkout(std::slice::from_ref(&peer_project))
             .expect("same project maps across homes");
-        // derivation canonicalizes (macOS /tmp → /private/tmp), so the
-        // mapped peer path is canonical too.
         let canon_b = std::fs::canonicalize(&repo_b).unwrap();
         assert_eq!(mapped.cwd, canon_b.join("src/deep"));
         assert_eq!(mapped.root, canon_b);
         assert!(mapped.has_git);
 
-        // an unrelated repo never maps, even at a basename-matching path.
         let other = home_b.path().join("other");
         std::fs::create_dir_all(&other).unwrap();
         init_repo_seeded(&other, "unrelated\n");
@@ -1299,7 +1128,6 @@ mod tests {
             "unrelated root commit does not map"
         );
 
-        // outside a repo there is no cross-machine identity.
         let plain = home_a.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert!(ProjectIdentity::derive(&plain).is_none());

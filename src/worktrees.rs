@@ -1,8 +1,4 @@
-//! derived and created worktree records for the GUI tree rail.
-//!
-//! the sidebar projection keeps inactive task worktrees hidden so large repos
-//! stay readable. id lookups include inactive worktrees so a just-created tree
-//! can be spawned into before it has an active session.
+//! the sidebar projection hides inactive task worktrees so large repos stay readable; id lookups include them so a just-created tree can be spawned into before it has a session.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,8 +42,6 @@ pub enum WorktreeState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct WorktreeDirtySummary {
-    /// `false` when the daemon cannot inspect the path, such as a remote
-    /// peer's working copy or a deleted local checkout.
     pub scanned: bool,
     pub total: u32,
     pub modified: u32,
@@ -107,7 +101,6 @@ pub struct GitCommitSummary {
     pub committed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_at_ms: Option<u64>,
-    // the Team Machine sessions its trailers name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
 }
@@ -136,7 +129,6 @@ pub struct WorktreeGitOverview {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct GitPacePoint {
     pub committed_at_ms: u64,
-    // the Team Machine sessions its trailers name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
 }
@@ -196,8 +188,6 @@ pub struct CreateWorktreeRequest {
 }
 
 impl WorktreeRecord {
-    /// a task tree no live session has touched is real, so placement sees it,
-    /// but lists leave it out as noise.
     pub(crate) fn listed(&self) -> bool {
         !matches!(self.kind, WorktreeKind::Task) || self.last_active_ms.is_some()
     }
@@ -270,11 +260,7 @@ pub(crate) fn list_for_project_projection(
     list_for_project_filtered(project, sessions, include_inactive_tasks, true)
 }
 
-/// The authoritative inventory: uncached, and an error rather than a degraded
-/// primary-only guess. `include_inactive_tasks` means the same thing it does
-/// for the cached list — a task worktree no session has touched is sidebar
-/// noise, but it is still a real worktree, and a caller that just created one
-/// has to be able to see it.
+/// uncached, and an error rather than a degraded primary-only guess. `include_inactive_tasks` as in the cached list: an untouched task worktree is sidebar noise but still real.
 pub(crate) fn list_for_project_complete(
     project: &ProjectRecord,
     sessions: &[SessionRecord],
@@ -400,10 +386,7 @@ fn record_from_git_entry(
         worktree_deleted: false,
         created_at_ms: 0,
         last_active_ms,
-        // "managed" means tm holds a durable record for this tree and its sweep
-        // may remove it. Living under `~/.worktrees` proves nothing: about a
-        // hundred hand-made trees are already there, and calling those managed
-        // would offer the GUI a removal tm will never perform.
+        // "managed" means tm holds a durable record and its sweep may remove it. living under `~/.worktrees` proves nothing: many hand-made trees are there.
         managed: managed_row.is_some(),
         remove_after_ms: managed_row.and_then(|managed| {
             remove_after_ms(managed, last_active_ms, locked_by.is_some(), managed_index)
@@ -419,7 +402,6 @@ fn record_from_git_entry(
     }
 }
 
-/// Managed records for one project's repository, read once per listing.
 struct ManagedIndex {
     rows: HashMap<String, crate::git_operations::ManagedWorktree>,
     clean_idle_ms: u64,
@@ -465,9 +447,7 @@ impl ManagedIndex {
     }
 }
 
-/// The earliest the sweep could remove this tree: the clean-and-published
-/// grace, which is the shortest of the two. A locked tree has an owner, so it
-/// has no removal time at all.
+/// the clean-and-published grace, the shorter of the two. a locked tree has an owner and no removal time.
 fn remove_after_ms(
     managed: &crate::git_operations::ManagedWorktree,
     last_active_ms: Option<u64>,
@@ -490,11 +470,7 @@ fn lock_reason_from_entry(entry: &GitWorktree) -> Option<String> {
     })
 }
 
-/// Like [`list_for_project`] but fills each record's dirty summary with a real
-/// `git status`. The scans run in parallel and block — call this inside
-/// `spawn_blocking`, never directly on the async runtime, so a repo with many
-/// worktrees can't starve the PTY loop. Lookups (`find_worktree*`) deliberately
-/// skip this; only the sidebar list needs dirty.
+/// fills each record's dirty summary with a real `git status`, scanned in parallel and blocking: call inside `spawn_blocking` so a repo with many worktrees cannot starve the PTY loop. lookups skip this; only the sidebar list needs dirty.
 pub fn list_for_project_with_dirty(
     project: &ProjectRecord,
     sessions: &[SessionRecord],
@@ -504,9 +480,6 @@ pub fn list_for_project_with_dirty(
     records
 }
 
-/// Replace each record's dirty summary with a fresh `git status`, scanning all
-/// records concurrently (one scoped thread each). Blocking — runtime callers
-/// must wrap in `spawn_blocking`.
 pub fn fill_dirty(records: &mut [WorktreeRecord]) {
     if records.is_empty() {
         return;
@@ -533,9 +506,7 @@ pub fn fill_dirty(records: &mut [WorktreeRecord]) {
     }
 }
 
-/// On-demand Git dashboard data for one worktree. This deliberately stays out
-/// of the Zero identity row: status and history are filesystem-backed, can be
-/// expensive, and only the visible Git tab needs them.
+/// on-demand and kept out of the Zero identity row: status and history are filesystem-backed, expensive, and only the visible Git tab needs them.
 pub fn git_overview(path: &Path, limit: usize) -> Result<WorktreeGitOverview> {
     let branch = run_git_checked(path, &["branch", "--show-current"])?;
     let head = run_git_checked(path, &["rev-parse", "--short=10", "HEAD"])?;
@@ -570,8 +541,7 @@ pub fn git_overview(path: &Path, limit: usize) -> Result<WorktreeGitOverview> {
             GIT_LOG_FORMAT,
         ],
     )?;
-    // Keep the dashboard totals aligned with the expanded Changes view. That
-    // view includes untracked files, unlike `git diff --numstat` on its own.
+    // the dashboard totals match the expanded Changes view, which includes untracked files unlike `git diff --numstat`.
     let changes = crate::turns::worktree_change_set("git_overview", path, false, None)?;
     let additions = changes.files.iter().fold(0u32, |total, file| {
         total.saturating_add(file.additions as u32)
@@ -613,7 +583,6 @@ pub struct RemoteHead {
     pub identity_head: Option<String>,
 }
 
-/// probe origin's default branch and HEAD sha without fetching objects.
 pub fn remote_head(path: &Path) -> Result<RemoteHead> {
     let remote_head = run_remote_git(
         path,
@@ -754,11 +723,7 @@ pub(crate) fn reap_git_overview_attempts() -> Result<()> {
     overview_store::reap_interrupted()
 }
 
-// stream non-merge commits and stop after 256 consecutive commits older than
-// 24h: avoids walking 50k+ commits like `--since-as-filter`, preserves real
-// commits and session trailers behind merge commits, and substitutes
-// source-identity publication clocks when available so queued commits are
-// counted when they landed rather than when they were authored.
+// stream non-merge commits and stop after 256 consecutive ones older than 24h: avoids walking 50k+ commits like `--since-as-filter`, keeps commits and trailers behind merges, and uses source-identity publication clocks so queued commits count when they landed.
 const REMOTE_PACE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 const REMOTE_PACE_STOP_AFTER_OLDER: usize = 256;
 const REMOTE_PACE_FORMAT: &str =
@@ -798,8 +763,7 @@ fn remote_pace(
     let _ = child.kill();
     let _ = child.wait();
 
-    // A commit landed in the last 24h whose committer timestamp is older than
-    // the bounded committer-date walk still belongs in the landing pace.
+    // a commit landed in the last 24h with an older committer timestamp still belongs in the landing pace.
     let missing: Vec<&str> = landed_times
         .iter()
         .filter(|(commit_sha, ms)| **ms >= cutoff_ms && !seen.contains(commit_sha.as_str()))
@@ -1031,8 +995,7 @@ pub fn create_for_project(
         .ok_or_else(|| anyhow::anyhow!("managed create receipt has no worktree id"))?;
     let managed = service.inspect_worktree(managed_id)?;
     let canonical = canonical_path_string(Path::new(&managed.canonical_path));
-    // a worktree created moments ago has no session activity yet, so the
-    // sidebar's inactive-task filter would hide the very row we just made.
+    // a just-created worktree has no session activity yet, so the inactive-task filter would hide its row.
     let listed = list_for_project_complete(project, &[], true)?;
     let mut record = listed
         .iter()
@@ -1221,10 +1184,7 @@ pub(crate) fn linked_worktree_registrations(
 }
 
 fn git_worktree_list_output(repo: &Path) -> Result<String> {
-    // placement lists every project's worktrees per request window, so this
-    // read must be bounded like every other git metadata read: the shared
-    // helper carries the 30s worktree-list timeout instead of hanging a
-    // placement on a stalled volume.
+    // placement lists every project's worktrees per request, so this read is bounded by the shared helper's 30s worktree-list timeout instead of hanging on a stalled volume.
     let out = crate::git::git_output(repo, &["worktree", "list", "--porcelain"])
         .with_context(|| format!("run git worktree list in {}", repo.display()))?;
     if !out.status.success() {
@@ -1237,9 +1197,7 @@ fn git_worktree_list_output(repo: &Path) -> Result<String> {
     String::from_utf8(out.stdout).context("git worktree list output is not utf-8")
 }
 
-/// Session identity normalization can touch many rows from the same checkout
-/// in one list request. Cache that checkout's authoritative worktree inventory
-/// so it does not shell out to `git worktree list` per row.
+/// caches a checkout's worktree inventory so identity normalization over many rows does not run `git worktree list` per row.
 fn git_worktree_list_cached(repo: &Path) -> Option<Vec<GitWorktree>> {
     let now = Instant::now();
     let cache_key = canonical_path_string(repo);
@@ -1273,9 +1231,6 @@ pub(crate) fn invalidate_worktree_list_cache(repo: &Path) {
         .remove(&cache_key);
 }
 
-/// Every checkout path registered for the Git project containing `repo`.
-/// Uses the same short-lived inventory cache as project/worktree views so
-/// session discovery does not spawn one Git process per record.
 pub(crate) fn project_worktree_paths(repo: &Path) -> Vec<PathBuf> {
     git_worktree_list_cached(repo)
         .unwrap_or_default()
@@ -1402,10 +1357,7 @@ fn same_path_string(left: &str, right: &str) -> bool {
 }
 
 fn dirty_summary(path: &Path) -> WorktreeDirtySummary {
-    // t-mv9nldpn-1yqd0: this runs in every tree for the sidebar list and
-    // must never take index.lock: a plain status rewrites the index,
-    // failing a concurrent rebase's picks. the flag precedes the
-    // subcommand; the env covers git children.
+    // the sidebar list runs this in every tree and must never take index.lock: a plain status rewrites the index and fails a concurrent rebase's picks. the flag precedes the subcommand; the env covers git children.
     let Ok(out) = tm_machine::git::command("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
@@ -1586,10 +1538,7 @@ mod tests {
 
     #[test]
     fn worktree_inventory_keeps_git_identity_and_refuses_unsafe_paths() {
-        // t-mv9nldpn-1yqd0: the sidebar list runs `git status` in every
-        // tree; a plain status rewrites the index (taking index.lock) and
-        // fails a concurrent rebase's picks. the summary must report the
-        // edit while leaving the index file untouched.
+        // a plain status rewrites the index (taking index.lock) and fails a concurrent rebase's picks: the summary must report the edit and leave the index untouched.
         {
             use std::os::unix::fs::MetadataExt;
 

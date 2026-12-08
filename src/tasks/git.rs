@@ -1,53 +1,34 @@
 use super::*;
 
 pub(super) static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
-/// How long a lane's fetched remote state stays fresh. The throttle is a
-/// marker file in the lane (see [`fetch_marker_path`]), shared by every
-/// process: a per-process window cannot throttle the CLI, where each
-/// invocation is a fresh process that would fetch unconditionally.
+/// the throttle is a marker file in the lane ([`fetch_marker_path`]) shared by every process: a per-process window cannot throttle the CLI, where each invocation is fresh.
 pub(super) const TASK_FETCH_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const TASK_ARCHIVE_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(super) const LANE_CONVERGED_FILE: &str = ".lane-converged";
 pub(super) const LANE_RETRY_FILE: &str = ".lane-retry";
-/// Operator hold: while this file exists in a lane's cache dir, every lane
-/// sync (the daemon's 30-second mirror and detached workers) returns before
-/// touching the repository, so the checkout's `.git` can be relocated.
+/// operator hold: while it exists in a lane's cache dir every lane sync returns before touching the repository, so the checkout's `.git` can be relocated.
 pub(super) const LANE_RELOCATION_HOLD_FILE: &str = ".relocation-hold";
 
-/// Kill deadline for a synchronous network git op (fetch/push). The daemon
-/// mirror, cache-miss lookups and explicit ownership receipts wait on network;
-/// ordinary cached reads and writes do not.
+/// kill deadline for a synchronous network git op; cached reads and writes do not wait on network.
 pub(super) const TASK_GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Kill deadline for a local lane git op (rev-parse, cat-file, hash-object,
-/// update-ref, ...). Local used to mean instant, until a stalled volume
-/// wedged one for 17m; healthy ops take milliseconds, so this only ever fires
-/// on a wedged repo or disk, failing the op instead of hanging its caller.
+/// kill deadline for a local lane git op. healthy ops take milliseconds (a stalled volume once wedged one for 17m), so this only fires on a wedged repo or disk, failing the op instead of hanging its caller.
 pub(crate) const TASK_GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-// local writes share one budget across hashes and ref transactions.
-// synchronous ownership publication has separate bounded network phases.
 pub(super) const TASK_WRITE_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// the write budget on an idle host, stretched by load per core (at most 6x):
-/// each git spawn costs several times more under load, and a budget that
-/// expires mid-transaction kills git holding a ref lock or a half-written
-/// object.
+/// idle-host write budget stretched by load per core (at most 6x): a budget that expires mid-transaction kills git holding a ref lock or a half-written object.
 pub(super) fn task_write_timeout() -> Duration {
     TASK_WRITE_BASE_TIMEOUT.mul_f64(load_per_core().clamp(1.0, 6.0))
 }
 
-/// the fetch kill deadline, stretched by load per core (at most 3x): a fetch
-/// is a few ssh round trips plus object-store walks that all slow down under
-/// load, and a kill discards the received pack so the retry starts over.
+/// fetch kill deadline stretched by load per core (at most 3x); a kill discards the received pack so the retry starts over.
 pub(super) fn task_fetch_timeout() -> Duration {
     TASK_GIT_NETWORK_TIMEOUT.mul_f64(load_per_core().clamp(1.0, 3.0))
 }
 
-/// how long a bounded lane read waits for one lane: the idle budget stretched
-/// by host load like a fetch, so a loaded host does not refuse finishes a
-/// quiet one would complete.
+/// the idle budget stretched by host load like a fetch, so a loaded host does not refuse finishes a quiet one would complete.
 pub fn lane_read_deadline() -> Duration {
     Duration::from_secs(20).mul_f64(load_per_core().clamp(1.0, 3.0))
 }
@@ -108,7 +89,6 @@ pub(super) fn lane_read_phase(phase: LaneReadPhase) {
 
 pub(super) fn load_per_core() -> f64 {
     let mut loads = [0.0; 1];
-    // safety: getloadavg writes at most one double into the array.
     let load = if unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) } == 1 {
         loads[0]
     } else {
@@ -118,8 +98,6 @@ pub(super) fn load_per_core() -> f64 {
     load / cores
 }
 
-/// a foreground or publication deadline and the budget it was set from, so a
-/// timeout reports the budget that expired rather than today's idle default.
 #[derive(Clone, Copy)]
 pub(super) struct WriteDeadline {
     pub(super) at: Instant,
@@ -130,16 +108,13 @@ thread_local! {
     pub(super) static WRITE_DEADLINE: Cell<Option<WriteDeadline>> = const { Cell::new(None) };
 }
 
-/// reads inside the local-refs lock are bounded well below the 60s read kill
-/// bound: waiters give up at the write deadline, so a longer hold only blocks them.
+/// waiters give up at the write deadline, so a longer hold only blocks them.
 pub(super) const TASK_LOCKED_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 thread_local! {
     pub(super) static LOCKED_READS: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-// one deadline covers every read under the lock, so successive reads share
-// the bound instead of each taking a fresh one.
 pub(super) struct LockedReads(Option<Instant>);
 
 impl LockedReads {
@@ -171,8 +146,6 @@ pub(crate) fn task_write_deadline() -> TaskWriteDeadline {
 }
 
 impl TaskWriteDeadline {
-    // ownership work starts when the phase starts, independent of CLI lookup
-    // or worker launch setup. dropping the guard restores the caller's budget.
     pub(super) fn fresh(timeout: Duration) -> Self {
         Self(WRITE_DEADLINE.replace(Some(WriteDeadline {
             at: Instant::now() + timeout,
@@ -199,8 +172,6 @@ pub(super) fn task_git_budget(timeout: Duration) -> Result<Duration> {
     Ok(remaining)
 }
 
-// reads keep their local kill bound even while a foreground write is active.
-// only operations that publish objects, refs or remote state spend its budget.
 pub(super) fn locked_read_budget(timeout: Duration) -> Result<Duration> {
     let Some(deadline) = LOCKED_READS.get() else {
         return Ok(timeout);
@@ -215,7 +186,6 @@ pub(super) fn locked_read_budget(timeout: Duration) -> Result<Duration> {
     Ok(remaining)
 }
 
-/// the git subcommand, past any leading `-c key=value` pairs.
 pub(super) fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
@@ -229,7 +199,6 @@ pub(super) fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
 
 pub(super) fn task_git_operation_timeout(args: &[&str], timeout: Duration) -> Result<Duration> {
     let timeout = locked_read_budget(timeout)?;
-    // hash-object only publishes an object with -w; cache verification is a read.
     if matches!(
         git_subcommand(args),
         Some("mktree" | "commit-tree" | "update-ref" | "fetch" | "push" | "notes")
@@ -241,57 +210,32 @@ pub(super) fn task_git_operation_timeout(args: &[&str], timeout: Duration) -> Re
     }
 }
 
-/// How many times a guarded ref transaction rebuilds from live state before
-/// reporting the conflict. Ref writes run without task locks (see the module
-/// docs); a concurrent writer moving the same ref fails the expected-old and
-/// the next attempt transacts on its state instead.
+/// ref writes run without task locks (see the module docs); a concurrent writer moving the ref fails the expected-old and the next attempt transacts on its state.
 pub(super) const REF_TRANSACTION_ATTEMPTS: u32 = 3;
 
-/// Base pause before a guarded ref-transaction retry. Git holds ref locks
-/// for milliseconds, but each attempt pays several git spawns (~200ms on a
-/// loaded box) and a burst of fleet writers keeps the same lock hot across
-/// all of them: immediate retries land inside one burst and fail the
-/// command. The pause is attempt-scale with jitter, so retries land past
-/// the burst instead of in lockstep with the writers that caused it, and a
-/// contended update waits at most ~1.4s past its attempts.
+/// each attempt pays several git spawns (~200ms loaded) and fleet writers keep the lock hot across a burst, so immediate retries fail. attempt-scale pause with jitter lands past the burst; a contended update waits at most ~1.4s past its attempts.
 pub(super) const REF_TRANSACTION_BACKOFF: Duration = Duration::from_millis(300);
 
-/// Git's own wait for a ref lock another process holds. The default is 100ms,
-/// shorter than one contending writer's rebuild, so a lock held by a live
-/// concurrent writer (a batch of ref updates preparing, a lane sync) failed
-/// all three attempts of the rebuild loop. Waiting inside git serializes
-/// writers on the lock itself and never touches a lock a live holder owns.
-/// Stays under the 5s write budget so a wedged holder still fails the write.
+/// git's default 100ms ref-lock wait is shorter than one contending writer's rebuild, failing all three attempts. waiting inside git serializes writers on the lock and never touches a live holder's lock; stays under the 5s write budget so a wedged holder still fails.
 pub(super) const REF_LOCK_WAIT_CONFIG: [&str; 2] = ["-c", "core.filesRefLockTimeout=2000"];
 
-/// Grace to reap our own SIGKILLed git writer before cleaning the locks it
-/// stranded. Delivery plus reap is normally instant; a writer still wedged
-/// past both graces reaps in a detached waiter instead, and the next
-/// writer's age check remains the backstop when even that never reaps.
+/// grace to reap our own SIGKILLed git writer before cleaning its stranded locks; a writer still wedged reaps in a detached waiter, with the next writer's age check as backstop.
 pub(super) const OWN_LOCK_REAP_GRACE: Duration = Duration::from_secs(2);
 
-/// Sleep before retrying a failed ref transaction. Doubles per failed
-/// attempt with up to 50% added jitter; timeouts never reach this (they
-/// fail fast in the retry guard), and the last attempt never sleeps.
+/// doubles per failed attempt with up to 50% jitter; timeouts fail fast in the retry guard and the last attempt never sleeps.
 pub(super) fn ref_transaction_backoff(failed_attempt: u32) {
     let base = REF_TRANSACTION_BACKOFF * 2u32.saturating_pow(failed_attempt.saturating_sub(1));
     let jitter = rand::rng().random_range(0..=base.as_millis() as u64 / 2);
     std::thread::sleep(base + Duration::from_millis(jitter));
 }
 
-/// bounded attempts for concurrent ref locks and confirmed missing tracking
-/// objects. unreachable remotes and timeouts fail on the first try.
+/// bounded attempts for concurrent ref locks and confirmed missing tracking objects; unreachable remotes and timeouts fail on the first try.
 pub(super) const FETCH_CONTENTION_ATTEMPTS: u32 = 3;
 
-/// How long a write waits for a contended task lock before failing with the
-/// reason. Locks guard cache-file reads and writes only — never a subprocess
-/// — so anything longer is a pile-up worth surfacing, not waiting out.
+/// locks guard cache-file reads and writes only, never a subprocess, so a longer wait is a pile-up worth surfacing.
 pub(super) const TASK_FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A lane git op the watchdog killed past its deadline. Typed (not matched
-/// by message) so retry loops can tell "the disk is wedged, fail fast" from
-/// "a concurrent writer moved my ref, rebuild and retry", and soft readers
-/// can tell it from "no such ref".
+/// typed (not matched by message) so retry loops tell "disk wedged, fail fast" from "writer moved my ref, rebuild", and soft readers tell it from "no such ref".
 #[derive(Debug)]
 pub(super) struct GitTimeout {
     pub(super) command: String,
@@ -314,8 +258,7 @@ pub(super) fn git_timeout(command: String, timeout: Duration) -> anyhow::Error {
     anyhow::Error::new(GitTimeout { command, timeout })
 }
 
-/// A lookup fetch ended because another lane already holds the exact task.
-/// Not a lane failure: the answer exists, this lane's fetch is just moot.
+/// not a lane failure: the answer exists, this lane's fetch is moot.
 #[derive(Debug)]
 pub(super) struct LookupAnswered;
 
@@ -328,8 +271,6 @@ impl std::fmt::Display for LookupAnswered {
 impl std::error::Error for LookupAnswered {}
 
 thread_local! {
-    /// set on a lookup worker thread so its network git ops stop as soon as
-    /// the lookup is answered, instead of running out their own timeout.
     pub(super) static LOOKUP_ANSWERED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -346,19 +287,13 @@ pub(super) const TASK_ARCHIVE_REF: &str = "refs/team-machine/task-archive";
 pub(super) const GLOBAL_TASK_REF_PREFIX: &str = "refs/team-machine/global-tasks/";
 pub(super) const GLOBAL_TASK_ARCHIVE_REF: &str = "refs/team-machine/global-task-archive";
 pub(super) const TASK_REMOTE_REF_PREFIX: &str = "refs/team-machine/remotes/";
-/// The dedicated notes ref for commit attribution. A normal clone never pulls
-/// it, and after the notes-migration ordinary fetch never touches it either:
-/// the lane fetches it into an owned tracking ref and merges explicitly.
+/// a normal clone never pulls it; the lane fetches it into an owned tracking ref and merges explicitly.
 pub(crate) const NOTES_REF: &str = "refs/notes/team-machine";
-/// the notes ref from before the agentbus to team-machine rename. a direct
-/// fetch mapping for it fails every fetch once the remote ref is gone.
+/// from before the agentbus rename; a direct fetch mapping fails every fetch once the remote ref is gone.
 pub(crate) const LEGACY_NOTES_REF: &str = "refs/notes/agentbus";
-/// Tracking suffix under [`TASK_REMOTE_REF_PREFIX`]`<remote>/`, so notes
-/// tracking lives beside task tracking and out of ordinary fetch.
 pub(super) const NOTES_TRACKING_SUFFIX: &str = "notes-team-machine";
 pub(super) const GIT_LANE_MARKER: &str = ".git-store.json";
-/// Detached sync failures (fetch/push) append here. `git --quiet` writes
-/// nothing on success, so this file holds failures only.
+/// `git --quiet` writes nothing on success, so this holds failures only.
 pub(super) const GIT_SYNC_ERROR_LOG: &str = ".git-sync-errors.log";
 pub(super) const GIT_SYNC_ERROR_LOG_MAX_BYTES: u64 = 64 * 1024;
 pub(super) const GIT_SYNC_PENDING_ERRORS: &str = ".git-sync-pending-errors.json";
@@ -370,10 +305,7 @@ pub(super) struct UnpublishedTaskError {
     pub(super) local_oid: String,
 }
 
-/// Which task namespace a Git lane carries. Project lanes live in the
-/// project's own repository; the global lane lives in the one configured
-/// authority repository under separate refs and a separate cache, so a
-/// project fetch never materializes global records and the reverse.
+/// project lanes live in the project's repository; the global lane lives in the configured authority repository under separate refs and cache, so neither fetch materializes the other's records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TaskLaneScope {
@@ -402,7 +334,6 @@ pub(super) struct GitTaskLane {
 }
 
 impl GitTaskLane {
-    /// canonical ref prefix of this lane's open tasks.
     pub(super) fn task_prefix(&self) -> &'static str {
         match self.scope {
             TaskLaneScope::Project => TASK_REF_PREFIX,
@@ -417,7 +348,6 @@ impl GitTaskLane {
         }
     }
 
-    /// tracking prefix of `remote`'s copies of this lane's task refs.
     pub(super) fn tracking_tasks_prefix(&self, remote: &str) -> String {
         let leaf = match self.scope {
             TaskLaneScope::Project => "tasks",
@@ -426,10 +356,7 @@ impl GitTaskLane {
         format!("{TASK_REMOTE_REF_PREFIX}{remote}/{leaf}/")
     }
 
-    /// the tracking namespaces a lane fingerprint and snapshot scan. a project
-    /// lane keeps the whole remotes tree; the global lane shares its
-    /// repository with project lanes, so it scans only its own task refs and
-    /// its own archive, which a peer can move without touching any task ref.
+    /// a project lane keeps the whole remotes tree; the global lane shares its repository with project lanes, so it scans only its own task refs and archive.
     pub(super) fn tracking_scan_prefixes(&self) -> Vec<String> {
         match (self.scope, self.remote.as_deref()) {
             (TaskLaneScope::Global, Some(remote)) => {
@@ -452,7 +379,6 @@ impl GitTaskLane {
     }
 
     pub(super) fn archive_fetch_refspec(&self, remote: &str) -> String {
-        // a wildcard also succeeds before the first archive exists.
         format!("{}*:{}*", self.archive_ref(), self.tracking_archive(remote))
     }
 
@@ -464,7 +390,6 @@ impl GitTaskLane {
         format!("{TASK_REMOTE_REF_PREFIX}{remote}/{leaf}")
     }
 
-    /// the cache dir that mirrors this lane's refs.
     pub(super) fn cache_leaf(&self) -> &'static str {
         match self.scope {
             TaskLaneScope::Project => "tasks",
@@ -473,9 +398,7 @@ impl GitTaskLane {
     }
 }
 
-/// hand an unreaped timed-out writer to a detached waiter. the foreground
-/// caller already owns its timeout; holder checks preserve locks when their
-/// ownership cannot be established.
+/// the foreground caller owns its timeout; holder checks preserve locks whose ownership cannot be established.
 pub(super) fn arm_late_own_lock_cleanup(
     lane: &GitTaskLane,
     args: &[&str],
@@ -513,15 +436,13 @@ pub(super) fn git_input(lane: &GitTaskLane, args: &[&str], input: &[u8]) -> Resu
     Ok(git_input_untrimmed(lane, args, input)?.trim().to_string())
 }
 
-/// stdout exactly as git wrote it, for output whose own whitespace is data.
 pub(super) fn git_input_untrimmed(
     lane: &GitTaskLane,
     args: &[&str],
     input: &[u8],
 ) -> Result<String> {
     let timeout = task_git_operation_timeout(args, TASK_GIT_LOCAL_TIMEOUT)?;
-    // regular files cannot deadlock on pipe capacity or inherited pipe
-    // descriptors after the deadline kills the git leader.
+    // regular files cannot deadlock on pipe capacity or inherited descriptors after the deadline kills the git leader.
     let mut stdin = tempfile::tempfile().context("capture git input")?;
     stdin.write_all(input)?;
     stdin.rewind()?;
@@ -557,8 +478,7 @@ pub(super) fn git_input_untrimmed(
             )
         })
         .flatten();
-    // a disk-stalled process may not reap even after SIGKILL. the waiter
-    // owns the child until it exits, while the caller keeps its deadline.
+    // a disk-stalled process may not reap even after SIGKILL; the waiter owns the child until it exits while the caller keeps its deadline.
     let pid = child.id();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -569,14 +489,10 @@ pub(super) fn git_input_untrimmed(
     let status = match receiver.recv_timeout(timeout) {
         Ok(status) => status?,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // safety: this child leads the private group created above.
-            // SIGTERM first: git removes its ref locks and tmp objects on
-            // it, while SIGKILL strands them.
+            // this child leads the private group created above.
+            // SIGTERM first: git removes its ref locks and tmp objects on it, while SIGKILL strands them.
             unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
-            // the waiter sends exactly one status, so the TERM-grace reap
-            // owns it: keep it instead of testing only for expiry.
-            // discarding it used to run the cleanup wait below on an empty
-            // channel and skip cleanup for a writer that exited on SIGTERM.
+            // the waiter sends exactly one status, so keep the TERM-grace reap's result; discarding it skipped cleanup for a writer that exited on SIGTERM.
             let reaped = match receiver.recv_timeout(OWN_LOCK_REAP_GRACE) {
                 Ok(status) => Some(status),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -628,11 +544,8 @@ pub(super) fn git_input_untrimmed(
     Ok(output)
 }
 
-/// `git -C <repo> ...` with the local kill deadline.
 pub(super) fn git_worktree_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
     let timeout = task_git_operation_timeout(args, TASK_GIT_LOCAL_TIMEOUT)?;
-    // files, never pipes: a child wedged past the deadline keeps no pipe the
-    // waiter below could block on (see [`wait_git_output`]).
     let mut stdout = tempfile::tempfile().context("capture git stdout")?;
     let mut stderr = tempfile::tempfile().context("capture git stderr")?;
     let label = format!("git {args:?} in {}", repo.display());
@@ -650,13 +563,7 @@ pub(super) fn git_worktree_output(repo: &Path, args: &[&str]) -> Result<std::pro
     wait_git_output(&mut child, &mut stdout, &mut stderr, label, timeout)
 }
 
-/// Wait for a lane git child without outliving `timeout`, even when the child
-/// remains alive after a kill. A stalled volume wedges git in
-/// uninterruptible IO (primary-128, 2026-10-29: one `task show` never returned),
-/// and the blocking `wait_with_output` this replaces then holds the caller
-/// forever — past the deadline, with no output. The exit wait ends
-/// the child's group past the deadline and reports the timeout instead; an
-/// unreaped child keeps no capture the caller waits on.
+/// a stalled volume wedges git in uninterruptible IO; the blocking `wait_with_output` this replaces held the caller forever. past the deadline the child's group is ended and the timeout reported; an unreaped child keeps no capture the caller waits on.
 pub(super) fn wait_git_output(
     child: &mut std::process::Child,
     stdout: &mut File,
@@ -696,9 +603,7 @@ pub(super) fn git_stdout_worktree(repo: &Path, args: &[&str]) -> Option<String> 
     (!value.is_empty()).then_some(value)
 }
 
-/// Local lane git with a kill deadline (see [`TASK_GIT_LOCAL_TIMEOUT`]).
-/// Same stdio shape as `Command::output` (null stdin, captured out/err),
-/// except capture is files, never pipes (see [`wait_git_output`]).
+/// capture is files, never pipes (see [`wait_git_output`]).
 pub(super) fn git_output(lane: &GitTaskLane, args: &[&str]) -> Result<std::process::Output> {
     let timeout = task_git_operation_timeout(args, TASK_GIT_LOCAL_TIMEOUT)?;
     let mut stdout = tempfile::tempfile().context("capture git stdout")?;
@@ -721,8 +626,7 @@ pub(super) fn git_output(lane: &GitTaskLane, args: &[&str]) -> Result<std::proce
         format!("git {args:?}"),
         timeout,
     );
-    // a timed-out writer may have been killed after failing to clean up its
-    // lock. an unreaped writer may still own it, so leave it alone.
+    // a timed-out writer may not have cleaned its lock; an unreaped writer may still own it, so leave it alone.
     if output.as_ref().err().is_some_and(is_git_timeout)
         && matches!(child.try_wait(), Ok(Some(status)) if !status.success())
         && let Some(locked) = crate::task_ref_locks::locked_ref_in_argv(args)
@@ -732,10 +636,6 @@ pub(super) fn git_output(lane: &GitTaskLane, args: &[&str]) -> Result<std::proce
     output
 }
 
-/// Network git ops (fetch/push) with a kill deadline. Local git ops run
-/// through [`git_output`], which carries the same bound through its own poll
-/// loop (see [`wait_git_output`]): a wedged repo or disk fails the op
-/// instead of hanging its caller.
 pub(super) fn git_output_timeout(
     lane: &GitTaskLane,
     args: &[&str],
@@ -744,8 +644,7 @@ pub(super) fn git_output_timeout(
     git_output_timeout_objects(lane, args, timeout, None)
 }
 
-// retain only typed timing and known phase names, never Trace2 argv, messages,
-// config, URLs or task bodies. the private raw capture dies with this call.
+// retain only typed timing and known phase names, never Trace2 argv, messages, config, URLs or task bodies.
 pub(super) fn task_git_trace_tail(trace: &mut File) -> std::io::Result<serde_json::Value> {
     use std::io::SeekFrom;
     let size = trace.metadata()?.len();
@@ -780,8 +679,7 @@ pub(super) fn task_git_trace_tail(trace: &mut File) -> std::io::Result<serde_jso
             continue;
         };
         let mut safe = serde_json::json!({"event": event});
-        // hash the session identifier so nested Git events remain distinguishable
-        // without retaining any free-form identifier supplied by a child.
+        // hash the session identifier so nested events stay distinguishable without retaining a child's free-form identifier.
         if let Some(sid) = value["sid"].as_str() {
             safe["process"] = serde_json::json!(crate::crypto::sha256_hex(sid.as_bytes())[..16]);
         }
@@ -834,8 +732,7 @@ pub(super) fn task_git_trace_tail(trace: &mut File) -> std::io::Result<serde_jso
                 safe[key] = serde_json::json!(word);
             }
         }
-        // git's unclassified children use "?"; keep a fixed command role without
-        // retaining argv. do not search past options, wrappers or shell commands.
+        // unclassified children use "?"; keep a fixed command role without retaining argv.
         if event == "child_start"
             && value["use_shell"].as_bool() == Some(false)
             && value["argv"][0].as_str() == Some("git")
@@ -915,7 +812,6 @@ pub(super) fn task_git_timeout_evidence(
         "stderr": task_git_capture_summary(stderr).ok(),
         "trace": task_git_trace_tail(trace).ok(),
     });
-    // tempfile creates mode 0600. only the small allowlisted record survives;
     // a diagnostic I/O failure must not hide or change the typed timeout.
     let mut file = tempfile::Builder::new()
         .prefix("tm-task-git-timeout-")
@@ -926,8 +822,7 @@ pub(super) fn task_git_timeout_evidence(
     file.keep().ok().map(|(_, path)| path)
 }
 
-/// the command for an error message: a push of hundreds of refs would
-/// otherwise print every refspec.
+/// a push of hundreds of refs would otherwise print every refspec.
 pub(super) fn git_label(args: &[&str]) -> String {
     const SHOWN: usize = 4;
     if args.len() <= SHOWN + 2 {
@@ -940,8 +835,6 @@ pub(super) fn git_label(args: &[&str]) -> String {
     )
 }
 
-/// [`git_output_timeout`] reading objects from `objects` instead of the
-/// lane's own store.
 pub(super) fn git_output_timeout_objects(
     lane: &GitTaskLane,
     args: &[&str],
@@ -949,32 +842,25 @@ pub(super) fn git_output_timeout_objects(
     objects: Option<&Path>,
 ) -> Result<std::process::Output> {
     let timeout = task_git_budget(timeout)?;
-    // file capture lets Git finish even when output exceeds pipe capacity.
     let mut stdout = tempfile::tempfile().context("capture git stdout")?;
     let mut stderr = tempfile::tempfile().context("capture git stderr")?;
     let mut trace = tempfile::NamedTempFile::new().context("capture git phase timing")?;
     let git_dir = format!("--git-dir={}", lane.git_dir.display());
     let mut command = crate::git::command();
     if let Some(objects) = objects {
-        // pack-objects otherwise lazily fetches unrelated annotated tags from
-        // a promisor remote into this deliberately blob-only store.
+        // pack-objects otherwise lazily fetches unrelated annotated tags from a promisor remote into this blob-only store.
         command
             .env("GIT_OBJECT_DIRECTORY", objects)
             .env("GIT_NO_LAZY_FETCH", "1");
     }
     let mut child = command
         .env("GIT_TRACE2_EVENT", trace.path())
-        // fetch-pack phases nest at three and negotiation rounds at four.
         .env("GIT_TRACE2_EVENT_NESTING", "5")
         .arg(&git_dir)
         .args(args)
-        // task refs are blobs with no LFS objects, so the repository's LFS
-        // pre-push hook has nothing to send. its lock check blocked every
-        // publish while GitHub's LFS lock API failed, and on a new ref it
-        // lists every remote branch, past the publication timeout.
+        // task refs have no LFS objects, and the repo's LFS pre-push lock check blocked every publish while GitHub's LFS lock API failed.
         .env("GIT_LFS_SKIP_PUSH", "1")
-        // a credential or host-key prompt stalled publication until the
-        // timeout; refuse to ask so the failure says why.
+        // a credential or host-key prompt stalled publication until the timeout; refuse to ask so the failure says why.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
@@ -983,7 +869,6 @@ pub(super) fn git_output_timeout_objects(
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
-        // its own group, so a timeout ends the ssh transport with git.
         .process_group(0)
         .spawn()
         .with_context(|| format!("run git {args:?}"))?;
@@ -1035,8 +920,7 @@ pub(super) fn git_output_timeout_objects(
     }
 }
 
-/// `None` means the ref (or config) is absent; spawn failures and watchdog
-/// timeouts are errors, never silent absence.
+/// spawn failures and watchdog timeouts are errors, never silent absence.
 pub(super) fn git_stdout(lane: &GitTaskLane, args: &[&str]) -> Result<Option<String>> {
     let output = git_output(lane, args)?;
     if !output.status.success() {

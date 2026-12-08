@@ -1,11 +1,5 @@
-//! Publish text or an attachment through `tm share`, with an optional question.
-//!
-//! `tm share open` with no id opens the local share folder in Finder. That
-//! folder links captured local files and writes URL weblocs; it does not
-//! download peer-hosted bodies until `tm share open <id>`.
-//!
-//! `tm share --watch` has no UI: it polls for new explicit shares, downloads
-//! each through the same path as `tm share open <id>`, and opens it natively.
+//! `tm share open` with no id opens the local share folder (captured files and URL weblocs; peer-hosted bodies download only on `tm share open <id>`).
+//! `tm share --watch` polls for new explicit shares, downloads each like `open <id>` and opens it natively.
 
 use std::collections::HashSet;
 use std::process::Command;
@@ -82,13 +76,10 @@ fn unseen_share_ids(seen: &HashSet<String>, rows: &[ShareRow]) -> Vec<String> {
         .filter(|row| !seen.contains(&row.share_id))
         .map(|row| row.share_id.clone())
         .collect();
-    // catalog is newest-first; open in the order they arrived
     fresh.reverse();
     fresh
 }
 
-/// Resolve the target session: an explicit `--session`, else the calling
-/// agent's own `$TM_SESSION`.
 pub(crate) fn resolve_session(explicit: Option<String>) -> Result<String> {
     let id = match explicit {
         Some(id) => id,
@@ -269,11 +260,7 @@ fn recent_shares() -> Vec<share::ExplicitShareRecord> {
 }
 
 fn list(limit: usize, json: bool) -> Result<i32> {
-    // The fleet view comes from the local daemon, which merges its local
-    // shares with the fleet rows filed in its Zero store (cloud sync plus
-    // federated pushes) and its retained peer shares. The CLI never connects
-    // to the coordinator: when the daemon is down the list degrades to the
-    // on-disk shares, same as before fleet listing existed.
+    // the daemon merges local shares with fleet rows from its Zero store and retained peer shares. the CLI never contacts the coordinator: with the daemon down the list degrades to on-disk shares.
     if json {
         let rows = catalog();
         let shown: Vec<_> = rows.into_iter().take(limit).collect();
@@ -627,9 +614,7 @@ pub fn fetch_share(target: &str, open_after: bool) -> Result<String> {
     if open_after {
         open_target(&target_path)?;
     }
-    // A person opening the share IS reading its inbox delivery; a plain fetch to
-    // review it must not clear the unread pin. Best-effort: a fetch that
-    // materialized fine must not fail because the receipt write did.
+    // opening a share reads its inbox delivery; a plain fetch must not clear the unread pin. best effort: a failed receipt write must not fail a fetch.
     if open_after && crate::authorization::current_session().is_none() {
         for item in crate::inbox::mark_read_by_share_id(&row.share_id).unwrap_or_default() {
             let _ = crate::inbox::queue_read_for_origin(&item);
@@ -881,8 +866,7 @@ fn hydrate_remote_file(row: &ShareRow, quiet: bool) -> Result<String> {
 
 fn print_download_progress(title: &str, copied: u64, total: Option<u64>) {
     use std::io::{IsTerminal, Write};
-    // a `\r` line only redraws in a terminal; piped, each chunk became a new
-    // line (a 161MB download wrote 43k tokens of progress in its first second).
+    // a `\r` line only redraws in a terminal; piped, each chunk would be a new line.
     if !std::io::stderr().is_terminal() {
         return;
     }
@@ -994,13 +978,7 @@ pub(crate) fn open_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// A share is addressed to the user, so it belongs in the inbox next to the
-/// updates and questions from the same agent. The PiP card still opens; this is
-/// the durable record of it, and it is what makes a share still findable after
-/// the card is dismissed.
-///
-/// Best-effort on purpose: a share that published fine must not fail because
-/// the inbox write did, and the failure is worth seeing rather than swallowing.
+/// a share belongs in the inbox beside the same agent's updates and questions, and stays findable after the PiP card is dismissed. best effort: a failed inbox write must not fail a published share, but is surfaced.
 pub(crate) fn post_to_inbox(
     record: &share::ExplicitShareRecord,
     session_record: &crate::session::SessionRecord,
@@ -1047,10 +1025,7 @@ pub(crate) fn post_to_inbox(
         }
     };
 
-    // The inbox row is what the app shows, and the app reads one inbox on one
-    // machine. A share made on a participant whose row never leaves this
-    // machine is a share the user never sees, however well the bytes
-    // themselves federate.
+    // the app reads one inbox on one machine, so a share whose row never leaves a participant is never seen however well the bytes federate.
     crate::commands::inbox::publish_or_warn(&item);
 }
 
@@ -1215,11 +1190,9 @@ mod tests {
                 session_id: None,
             };
 
-            // Root folder
             let root = materialize_target(&row, None).unwrap();
             assert_eq!(root, folder.canonicalize().unwrap().to_string_lossy());
 
-            // Child file index.html
             let index = materialize_target(&row, Some("index.html")).unwrap();
             assert_eq!(
                 index,
@@ -1230,7 +1203,6 @@ mod tests {
                     .to_string_lossy()
             );
 
-            // Nested child
             let sub = materialize_target(&row, Some("sub/page.html")).unwrap();
             assert_eq!(
                 sub,
@@ -1241,7 +1213,6 @@ mod tests {
                     .to_string_lossy()
             );
 
-            // Path traversal outside folder must fail
             assert!(materialize_target(&row, Some("../outside.txt")).is_err());
             assert!(materialize_target(&row, Some("sub/../../outside.txt")).is_err());
         }

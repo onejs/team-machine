@@ -18,8 +18,6 @@ use crate::session::{self, ScopeFilter, SessionRecord};
 const RECENTLY_CLOSED_WINDOW_MS: u64 = 30 * 60 * 1_000;
 const RECENTLY_CLOSED_LIMIT: usize = 5_000;
 
-/// How far back closed sessions are listed: `--ended-since` when given, else
-/// the default recently-closed window.
 fn closed_window_ms(request: &ListRequest) -> u64 {
     request.ended_since_ms.unwrap_or(RECENTLY_CLOSED_WINDOW_MS)
 }
@@ -33,8 +31,6 @@ struct ListEntry {
     kind: String,
     agent: Option<String>,
     permissions: Option<String>,
-    /// The session that spawned this one, if any — exposes the spawn tree so a
-    /// manager/GUI can see (and `tm stop` can cascade) parent→child.
     parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workflow: Option<session::SessionWorkflow>,
@@ -49,8 +45,6 @@ struct ListEntry {
     pending_question: Option<session::PendingQuestion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_limit_wedge: Option<session::ProviderLimitWedge>,
-    /// When the current unanswered question opened (ms). A watcher uses
-    /// `now - awaiting_since_ms` to tell a stuck worker from a live dialogue.
     awaiting_since_ms: Option<u64>,
     /// Whether the owning socket is reachable now. `None` is unknown, not
     /// dead: a stale or incomplete cloud-writer projection must never
@@ -61,7 +55,6 @@ struct ListEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     liveness: Option<crate::fleet::Liveness>,
     age_ms: u64,
-    /// Milliseconds since the session last changed state or produced activity.
     active_ms: u64,
     started_at_ms: u64,
     last_state_change_ms: u64,
@@ -72,10 +65,7 @@ struct ListEntry {
     scope: String,
     cwd: String,
     harness: String,
-    /// The harness's own session id mapped to this Team Machine session
-    /// (claude UUID, codex `threadId`, opencode `sessionID`), when known.
     harness_session_id: Option<String>,
-    /// The model serving this session, when it can be determined.
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_ref: Option<String>,
@@ -119,7 +109,6 @@ struct ListEntry {
     /// build stamping.
     build_sha_short: Option<String>,
     build_dirty: bool,
-    /// Stable human-friendly title derived from the session's prompts.
     title: Option<String>,
     /// compact stable handle for dense rows. falls back to the latest summary
     /// slug only for records that predate stable identity derivation.
@@ -150,7 +139,6 @@ pub(crate) struct DaemonMachine {
     pub(crate) load: Option<RoutedLoad>,
 }
 
-/// The slice of a machine's load sample that carries its transports and window counts.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct RoutedLoad {
     #[serde(default)]
@@ -164,7 +152,6 @@ pub(crate) struct RoutedLoad {
 }
 
 impl DaemonMachine {
-    /// Why a connected machine is only partly reachable, when its report says so.
     pub(crate) fn degraded(&self) -> Option<&'static str> {
         if !self.online {
             return None;
@@ -274,17 +261,11 @@ fn run_with_children(
             decision.reason
         );
     }
-    // A participant resolves machine names from the signed projection. Its
-    // local peer registry only contains the coordinator, so resolving first
-    // would reject every other fleet machine before the projection sees it.
-    //
-    // The projection is also the only complete fleet-wide view, so a
-    // coordinator reads it too. A coordinator's own peer session mirrors carry
-    // live sessions only and stay deliberately small, so counting them
-    // reported `online 0` for a peer running five sessions, with no hint the
-    // view was partial, while every participant read the full projection. A
-    // `--machine` listing on a coordinator still goes to that machine's
-    // authoritative store, which holds more than the projection window.
+    // a participant resolves machine names from the signed projection; its local peer registry
+    // holds only the coordinator. the projection is the only complete fleet-wide view, so a
+    // coordinator reads it too: its own peer mirrors carry live sessions only and reported `online
+    // 0` for a peer running five. a `--machine` listing on a coordinator still goes to that
+    // machine's authoritative store.
     let participant = crate::federation::Network::load()?.is_some();
     let fleet_wide = request.all && request.machine.is_none();
     if crate::cloud_outbox::reads_fleet_projection()
@@ -307,10 +288,8 @@ fn run_with_children(
     let project_root = cwd.as_deref().map(scope::project_root);
     let default_scope = cwd.as_deref().map(scope::project_name);
     let explicit_scope = request.scope.as_deref();
-    // outside any git project the derived "project" is the bare directory
-    // name (the home directory name from $HOME) and matches nothing, so an
-    // unscoped `tm ls` there shows the whole machine instead of an empty
-    // pseudo-project.
+    // outside any git project the derived "project" is the bare directory name and matches nothing,
+    // so an unscoped `tm ls` shows the whole machine.
     let machine_wide =
         explicit_scope.is_none() && !cwd.as_deref().is_some_and(scope::in_git_project);
     let scope_filter = if machine_wide {
@@ -474,9 +453,8 @@ fn list_records_for_display(
         Some(now.saturating_sub(window_ms)),
     )?);
 
-    // Finalization archives a record before removing its live snapshot. If a
-    // list lands in that narrow overlap, keep the live copy and avoid rendering
-    // the same session twice.
+    // finalization archives a record before removing its live snapshot: keep the live copy if a
+    // list lands in the overlap.
     let mut seen = std::collections::HashSet::new();
     records.retain(|record| seen.insert(record.id.clone()));
     Ok(records)
@@ -501,9 +479,7 @@ fn retain_requested_window(
     });
 }
 
-/// Keep only entries whose summary preview satisfies the requested `--tag` /
-/// `--waiting-on` filters. One predicate shared by the local, daemon, and
-/// cloud paths so the three cannot disagree.
+/// one predicate shared by the local, daemon and cloud paths so they cannot disagree.
 fn retain_preview_filter(entries: &mut Vec<ListEntry>, request: &ListRequest) {
     let want_tags = crate::chunks::normalize_tag_filter(&request.tags);
     let want_waiting = crate::chunks::normalize_waiting_filter(request.waiting_on.as_deref());
@@ -518,8 +494,7 @@ fn retain_preview_filter(entries: &mut Vec<ListEntry>, request: &ListRequest) {
     }
 }
 
-/// authorizes against the listed record itself: reloading it by id walked
-/// every scope directory for each archived session in the list.
+/// reloading the record by id walked every scope directory for each archived session.
 fn project_entry_for_actor(
     actor: &authorization::Actor,
     record: &SessionRecord,
@@ -550,8 +525,7 @@ fn project_entry_for_actor(
     entry.lifecycle_cause = None;
 }
 
-/// Whether a record belongs in an unscoped local list. One predicate shared
-/// by the row filter and the hidden-session count so the two cannot disagree.
+/// shared by the row filter and the hidden-session count so the two cannot disagree.
 fn local_record_selected(
     record: &SessionRecord,
     explicit_scope: Option<&str>,
@@ -607,26 +581,20 @@ fn scope_notice(
     )
 }
 
-/// A `--machine` filter resolved to a concrete federated machine.
 struct MachineFilter {
     id: String,
-    /// True when the query resolved to THIS machine, so records that predate
-    /// machine stamping (`machine_id == None`, which means "this machine")
-    /// still match.
+    /// true when the query resolved to this machine, so records predating machine stamping
+    /// (`machine_id == None`) still match.
     is_self: bool,
-    /// Human label, used in the empty-result message.
     label: String,
 }
 
-/// Resolve a `--machine` query (machine id, label, hostname, or
-/// `self`/`local`/`me`) to a concrete federated machine. Errors — listing the
-/// known machines — when the query matches nothing or is ambiguous, so a typo
-/// fails loudly instead of silently returning zero sessions.
+/// errors listing the known machines when the query matches nothing or is ambiguous, so a typo
+/// fails loudly.
 fn resolve_machine_filter(query: &str) -> Result<MachineFilter> {
     let q = query.trim();
     let ql = q.to_ascii_lowercase();
 
-    // (id, is_self, label, lowercased aliases)
     let mut candidates: Vec<(String, bool, String, Vec<String>)> = Vec::new();
     if let Ok(m) = crate::machine::Machine::load_or_init() {
         candidates.push((
@@ -681,12 +649,9 @@ fn resolve_machine_filter(query: &str) -> Result<MachineFilter> {
             .join(", ")
     };
 
-    // 1. exact machine id — the unambiguous form other commands (`send
-    //    --machine`) already accept.
     if let Some(c) = candidates.iter().find(|c| c.0 == q) {
         return Ok(pick(c));
     }
-    // 2. exact (case-insensitive) label / hostname / alias.
     let exact: Vec<_> = candidates
         .iter()
         .filter(|c| c.3.iter().any(|a| a == &ql))
@@ -696,7 +661,6 @@ fn resolve_machine_filter(query: &str) -> Result<MachineFilter> {
         [] => {}
         many => anyhow::bail!("`--machine {q}` is ambiguous; matches: {}", describe(many)),
     }
-    // 3. unique case-insensitive substring on id or any alias.
     let fuzzy: Vec<_> = candidates
         .iter()
         .filter(|c| c.0.to_ascii_lowercase().contains(&ql) || c.3.iter().any(|a| a.contains(&ql)))
@@ -714,7 +678,6 @@ fn resolve_machine_filter(query: &str) -> Result<MachineFilter> {
 fn machine_matches(record_machine_id: Option<&str>, filter: &MachineFilter) -> bool {
     match record_machine_id {
         Some(id) => id == filter.id,
-        // a record with no machine_id predates stamping ⇒ it is a local session.
         None => filter.is_self,
     }
 }
@@ -756,8 +719,6 @@ fn print_entries(
             print_section(&machine.label, &rows, wide, machines, false);
         }
 
-        // a newer peer can surface a session before its machine metadata reaches
-        // this daemon. keep those rows visible under their stable machine id.
         let mut unknown = std::collections::BTreeMap::<String, Vec<&ListEntry>>::new();
         for entry in entries {
             if !printed.contains(entry.id.as_str()) {
@@ -792,10 +753,8 @@ fn print_entries(
     print_recently_closed(entries, wide, &[], false, now);
 }
 
-/// Scopes that name where the daemon runs rather than a project: the
-/// login home directory's own name (whatever the account calls it) and the
-/// literal `home`. Derived per call from the environment so any machine's
-/// home identity is generic — no account name is compiled in.
+/// the login home directory's own name and the literal `home`, derived per call from the
+/// environment so no account name is compiled in.
 fn is_home_scope(scope: &str) -> bool {
     if scope == "home" {
         return true;
@@ -818,8 +777,6 @@ fn project_sections(entries: &[ListEntry]) -> Vec<(String, Vec<&ListEntry>)> {
         .map(|entry| (entry.id.as_str(), entry))
         .collect::<std::collections::HashMap<_, _>>();
 
-    // Resolve an entry's project section by ascending parent_id links so
-    // children stay grouped and visually nested under their parent's project.
     let section_label_for = |entry: &ListEntry| -> String {
         let mut current = entry;
         let mut seen = std::collections::HashSet::new();
@@ -921,9 +878,8 @@ fn print_rows_block(
     print_rows(&rows, wide, machines, show_machine, layout.as_ref());
 }
 
-/// The one closed list, after every live section: agent sessions that ended in
-/// the last ten minutes, newest first, at most ten. Shells are left out; an
-/// older or longer tail is what `tm session resume` searches.
+/// agent sessions that ended in the last ten minutes, newest first, at most ten; shells are left
+/// out.
 fn print_recently_closed(
     entries: &[ListEntry],
     wide: bool,
@@ -1044,8 +1000,8 @@ fn print_rows(
             format!(
                 "{:<18} {:<18} {:<30} {:<10} {:<11} {:>7} {:<10} {:<8} {:<10} {:>6} {:>6}  {:<13}  {:<18}  {:<28}  {:<28}  {}",
                 entry.id,
-                // the recorded parent_id, shown even when the parent is outside
-                // this listing, so an orphaned row is not mistaken for a root.
+                // shown even when the parent is outside this listing, so an orphaned row is not
+                // mistaken for a root.
                 entry.parent_id.as_deref().unwrap_or("-"),
                 slug,
                 entry.kind,
@@ -1120,8 +1076,6 @@ fn machine_label_cell(machine_id: &str, label: &str, width: usize, color: bool) 
     format!("\x1b[38;2;{red};{green};{blue}m{padded}\x1b[0m")
 }
 
-/// The terminal rendering of the mobile overview's `machineColor`: the same
-/// stable machine-id hash and HSL values, converted to terminal RGB.
 fn machine_rgb(machine_id: &str) -> (u8, u8, u8) {
     let hash = machine_id.bytes().fold(0_u32, |hash, byte| {
         hash.wrapping_mul(31).wrapping_add(u32::from(byte))
@@ -1229,8 +1183,8 @@ fn tree_rows<'a>(entries: &[&'a ListEntry]) -> Vec<TreeRow<'a>> {
         append(root, Vec::new(), true, &children, &mut visited, &mut rows);
     }
 
-    // malformed historical records can contain parent cycles. keep every row
-    // visible by treating the newest unvisited member of each cycle as a root.
+    // malformed historical records can contain parent cycles: treat the newest unvisited member of
+    // each cycle as a root.
     for entry in entries {
         append(entry, Vec::new(), true, &children, &mut visited, &mut rows);
     }
@@ -1275,8 +1229,7 @@ impl NarrowLayout {
             .saturating_sub(layout.terminal);
         shrink_width(&mut layout.agent, 8, &mut overflow);
         shrink_width(&mut layout.slug, 18, &mut overflow);
-        // the id is never shrunk: it is what every command and grep takes, and
-        // `r455…` matched nothing (r45223 had to reach for --wide).
+        // the id is never shrunk: every command and grep takes it.
         shrink_width(&mut layout.state, 4, &mut overflow);
         shrink_width(&mut layout.ask, 3, &mut overflow);
         shrink_width(&mut layout.slug, 4, &mut overflow);
@@ -1492,10 +1445,8 @@ fn wrapper_build_label(sha: Option<&str>, dirty: bool) -> String {
     truncate(&label, 13)
 }
 
-/// Render a path with the home dir as `~` for the human-readable column (the
-/// `--json` output keeps the raw cwd). Uses the universal macOS/Linux home
-/// layouts so it's also correct for remote sessions whose cwd lives on another
-/// machine — matching the GUI's `displayPath()`.
+/// the `--json` output keeps the raw cwd; the universal macOS/Linux home layouts also fit remote
+/// sessions, matching the GUI's `displayPath()`.
 fn tildify(path: &str) -> String {
     for prefix in ["/Users/", "/home/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
@@ -1511,9 +1462,6 @@ fn tildify(path: &str) -> String {
     path.to_string()
 }
 
-/// `claude gpt-5.5` when a model is known, else just the harness. The model
-/// id is shortened to its most distinctive tail so it fits the column (e.g.
-/// `claude-opus-4-8` → `opus-4-8`).
 fn agent_label(harness: &str, model: Option<&str>, provider_backend: Option<&str>) -> String {
     if model == Some("unknown")
         && let Some(provider_backend) = provider_backend
@@ -1526,23 +1474,16 @@ fn agent_label(harness: &str, model: Option<&str>, provider_backend: Option<&str
     }
 }
 
-/// Compact a model id for the narrow `agent` column. `claude-…` ids drop the
-/// vendor prefix; `gpt-…`/everything else is kept as-is.
 fn short_model(model: &str) -> String {
     model.strip_prefix("claude-").unwrap_or(model).to_string()
 }
 
-/// whether a record should appear in `list` output given the request flags.
-/// roster-hidden jobs (peer `tm exec` shells, canaries) are machinery, shown
-/// only with `--internal`.
+/// roster-hidden jobs (peer `tm exec` shells, canaries) are machinery, shown only with
+/// `--internal`.
 fn display_record(record: &SessionRecord, request: &ListRequest) -> bool {
     request.internal || record.roster_hidden != Some(true)
 }
 
-/// Append the summary topic tags (and a `·<waiting>` qualifier) to a row
-/// label as a compact `#mobile #design` suffix, so the searchable tags are
-/// visible in the plain list. Untagged sessions get nothing, keeping legacy
-/// rows clean.
 fn label_with_summary_tags(label: String, summary: Option<&SummaryPreview>) -> String {
     let Some(summary) = summary else {
         return label;
@@ -1570,9 +1511,7 @@ fn sort_entries_for_list(entries: &mut [ListEntry]) {
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
 }
 
-/// Replace a workflow's implementation sessions with one presentation row.
-/// The durable sessions remain independently addressable through `--internal`;
-/// this projection only changes the default roster shape.
+/// the durable sessions remain addressable through `--internal`.
 fn condense_workflow_entries(entries: &mut Vec<ListEntry>, show_internal: bool) {
     if show_internal {
         return;
@@ -1722,9 +1661,8 @@ fn condense_workflow_entries(entries: &mut Vec<ListEntry>, show_internal: bool) 
     *entries = visible;
 }
 
-/// build a display entry from an already-enriched record. both the local path
-/// (which enriches first) and the daemon path route through this projection, so
-/// a new field is added once.
+/// both the local path and the daemon path route through this projection, so a new field is added
+/// once.
 fn build_entry(record: &SessionRecord, now: u64, live: bool, self_id: Option<&str>) -> ListEntry {
     let latest_summary = record.latest_summary.clone();
     let slug = display_slug(record.slug.as_deref(), latest_summary.as_ref());
@@ -1774,11 +1712,9 @@ fn build_entry(record: &SessionRecord, now: u64, live: bool, self_id: Option<&st
         live: Some(live),
         liveness: Some(crate::fleet::Liveness::local(live, now)),
         age_ms: now.saturating_sub(record.started_at_ms),
-        // `active` reports work, not state-machine churn. `last_state_change_ms`
-        // moves on every TUI repaint and idle/running flip (a native session's
-        // spinner alone moved it every ~1.5s), so it showed a parked session as
-        // freshly active. The newest tool or assistant evidence is the honest
-        // signal; fall back to the state stamp only when the record has none.
+        // `active` reports work, not state-machine churn: `last_state_change_ms` moves on every TUI
+        // repaint, so it showed a parked session as active. fall back to the state stamp only when
+        // no tool or assistant evidence exists.
         active_ms: now.saturating_sub(
             record
                 .last_action_ts_ms
@@ -1903,7 +1839,6 @@ fn run_cloud_fleet_list(
         }
         query.append_pair("kind", "worker");
         if let Some(machine) = machine {
-            // local aliases name the caller, not a label in the fleet projection.
             let target = match machine.trim().to_ascii_lowercase().as_str() {
                 "self" | "local" | "me" => crate::machine::Machine::load_or_init()?.id().to_owned(),
                 _ => machine.to_owned(),
@@ -1987,8 +1922,8 @@ fn run_cloud_fleet_list(
                 .map(|row| row.state)
                 .unwrap_or(crate::fleet::ProjectionState::Missing);
             let is_self = machine.role == "self";
-            // a machine configured without a cloud writer (a build host) is
-            // watched through federation; its missing rows are not a fault.
+            // a machine configured without a cloud writer (a build host) is watched through
+            // federation; its missing rows are not a fault.
             let writer_off = !engine
                 .machine_policy(&machine.machine_id, &machine.label)
                 .cloud_writer;
@@ -2039,9 +1974,8 @@ fn run_cloud_fleet_list(
                 status,
                 role: machine.role,
                 session_count,
-                // A machine whose projection is fresh carries its whole
-                // window, so its count is the count. A frozen window reports
-                // no count; staleness still rides in `status`/`error`.
+                // a machine with a fresh projection carries its whole window; a frozen window
+                // reports no count.
                 count_is_lower_bound: false,
                 error: if writer_off {
                     None
@@ -2145,12 +2079,9 @@ fn run_cloud_fleet_list(
     Ok(())
 }
 
-/// A machine whose every projected row has unknown liveness has no session
-/// count to give this view: an expired cloud lease freezes the row at whatever
-/// it claimed when last observed, and the count cannot tell that from a live
-/// session. Meadow-16's nine expired rows read as nine sessions against its
-/// eight-session cap while its owner reported two live. Unknown is neither
-/// zero nor the row count, so report no count until fresh evidence arrives.
+/// a machine whose every projected row has unknown liveness gives no count: an expired cloud lease
+/// freezes rows at whatever they claimed, and the count cannot tell that from live sessions.
+/// unknown is neither zero nor the row count.
 fn projection_session_count(
     state: crate::fleet::ProjectionState,
     observed: usize,
@@ -2194,34 +2125,23 @@ fn cloud_peer_machine_status(
     }
 }
 
-/// Authoritative liveness for one cloud-fleet row. `Some` only on evidence
-/// that settles it; `None` while the writer is stale or incomplete, never a
-/// manufactured verdict either way. This mirrors the holder predicate in
-/// worktree_lifecycle: live only on fresh/socket evidence saying live, dead
-/// only on an authoritative exit or a fresh lease confirming death.
+/// `Some` only on evidence that settles it, `None` while the writer is stale or incomplete. mirrors
+/// the holder predicate in worktree_lifecycle.
 pub(crate) fn cloud_session_live(
     wire_live: Option<bool>,
     liveness: Option<&crate::fleet::Liveness>,
     state: crate::state::State,
 ) -> Option<bool> {
-    // An authoritative exit is still an exit under any lease.
     if matches!(state, crate::state::State::Exited) {
         return Some(false);
     }
     let liveness = liveness?;
-    // Local socket rows carry their own probe; the cloud lease never
-    // overrides them.
     if !matches!(liveness.source, crate::fleet::LivenessSource::CloudLease) {
         return wire_live;
     }
     match liveness.state {
-        // A stale or expired lease says nothing about the session: the row is
-        // frozen at whatever it claimed when last observed.
         crate::fleet::LivenessState::Stale | crate::fleet::LivenessState::Expired => None,
-        // A fresh lease confirms what the row says, live or dead.
         crate::fleet::LivenessState::Fresh | crate::fleet::LivenessState::Live => wire_live,
-        // A dead lease confirms death but never buries a row that still
-        // claims to be live; conflicting evidence stays unknown.
         crate::fleet::LivenessState::Dead => match wire_live {
             Some(false) => Some(false),
             _ => None,
@@ -2229,23 +2149,14 @@ pub(crate) fn cloud_session_live(
     }
 }
 
-/// A cloud row whose lease is stale or expired is liveness-unknown, so it
-/// must not render as a live session — and, symmetrically, must not render
-/// as a dead one either (`live: false` is what owner checks read as session
-/// death). The state column used to say `run` while the only staleness
-/// signal hid in a headline suffix the narrow layout truncates past 36
-/// columns (day-old primary-128 rows shown live, 2026-09-16). Exited rows keep
-/// their state and their `Some(false)` — a stale exit is still an exit.
-/// Errored rows keep their state (the outcome stays visible) but their
-/// reachability still goes unknown: the process may sit at its prompt.
-/// An expired lease renders as `stale`, never `expired`: the lease bucket
-/// is about the writer's projection (route age past its horizon), not the
-/// session, and a live peer's sessions briefly lease-expire whenever its
-/// writer stalls (t-mv7top3o-1fxb0). The lease detail stays in `liveness`.
+/// a cloud row whose lease is stale or expired is liveness-unknown: it must not render as live or
+/// as dead (`live: false` is what owner checks read as session death). exited rows keep their state
+/// and `Some(false)`; errored rows keep their state but their reachability goes unknown. an expired
+/// lease renders as `stale`, never `expired`: the lease bucket describes the writer's projection,
+/// and a live peer's sessions briefly lease-expire whenever its writer stalls. the lease detail
+/// stays in `liveness`.
 fn apply_cloud_lease_state(entry: &mut ListEntry) {
-    // A terminal exit survives a stale lease: a frozen subscription that
-    // exited is still exited, and clobbering it with `stale` would hide the
-    // outcome.
+    // a terminal exit survives a stale lease.
     if entry.state == "exited" {
         return;
     }
@@ -2420,17 +2331,14 @@ fn run_daemon_list(
     children_output: impl FnOnce(&[ListEntry], &crate::cli::ChildrenRequest, bool, bool) -> Result<()>,
 ) -> Result<()> {
     let client = crate::commands::federated::DaemonClient::load_fleet()?;
-    // a paired participant whose coordinator link failed answers from its own
-    // daemon, which knows no other machine: its machine list is only itself, so
-    // membership of the fleet is unknown, not "every listed machine is online".
+    // a participant whose coordinator link failed answers from its own daemon, whose machine list
+    // is only itself: fleet membership is unknown.
     let coordinator_unreachable = machine.is_none()
         && client.is_local_daemon()
         && crate::federation::Network::load()?.is_some();
     let kind = "worker";
-    // Ask only for the window this command actually renders. Without it the
-    // owner sorted every archive it had ever written and parsed up to
-    // `RECENTLY_CLOSED_LIMIT` of them, and `retain_requested_window` then threw
-    // all but the newest thirty minutes away.
+    // ask only for the window this command renders; otherwise the owner sorts and parses every
+    // archive.
     let recent_exited = if request.include_exited {
         0
     } else {
@@ -2504,9 +2412,8 @@ fn run_daemon_list(
         {
             continue;
         }
-        // `--scope` combines with `--all` and `--machine` (exact match, the
-        // same semantics the server applies to its scope query). Without
-        // this `--machine X --scope S` silently showed every scope on X.
+        // `--scope` combines with `--all` and `--machine` (exact match, like the server's scope
+        // query).
         if let Some(scope) = request.scope.as_deref()
             && record.scope != scope
         {
@@ -2579,7 +2486,6 @@ fn run_daemon_list(
                 candidate,
                 &entries,
                 (machine_archive_available || machine.is_none()) && error.is_none(),
-                // Full archive listings still use the bounded live mirror.
                 machine.is_none() && request.include_exited,
             );
             if error.is_some() {
@@ -2598,9 +2504,8 @@ fn run_daemon_list(
         );
     }
     machines.sort_by(|left, right| left.label.cmp(&right.label));
-    // Without the cloud projection this view is only as complete as the rows
-    // the answering daemon holds, and a peer counted out of its live mirror is
-    // a floor, not a count. Both make the fleet view partial.
+    // without the cloud projection the view is only as complete as the answering daemon's rows, and
+    // a peer counted out of its live mirror is a floor, not a count.
     let complete = !coordinator_unreachable
         && machines
             .iter()
@@ -2720,14 +2625,9 @@ pub(crate) fn known_machines_with_timeout(
         Some(timeout) => client.get_json_with_timeout("/api/machines", timeout)?,
         None => client.get_json("/api/machines")?,
     };
-    // `role` describes the machine RELATIVE TO THE DAEMON THAT ANSWERED, and on a
-    // participant that daemon is the coordinator (`DaemonClient::load_fleet`), which
-    // reports itself as "self". Every reader below means "the machine this CLI is
-    // running on" instead: it picks the row rendered `local`, sorts it first, and
-    // attributes sessions carrying no machine_id stamp to it. Taking the responder's
-    // word for that showed the coordinator as `self` on every participant and filed
-    // this machine's own unstamped sessions under the coordinator. Re-derive it from
-    // the local machine identity, which is the only authority on who we are.
+    // `role` is relative to the daemon that answered; on a participant that is the coordinator,
+    // which reports itself as "self". every reader below means the machine this CLI runs on (the
+    // `local` row, unstamped sessions), so re-derive it from the local machine identity.
     let local_machine_id = crate::machine::Machine::load_or_init()?.id().to_string();
     for machine in &mut daemon_machines {
         machine.role = if machine.machine_id == local_machine_id {
@@ -2764,8 +2664,6 @@ pub(crate) fn known_machines_for_spawn(
     timeout: Option<std::time::Duration>,
 ) -> Result<Vec<DaemonMachine>> {
     let mut machines = known_machines_with_timeout(client, timeout)?;
-    // A route-only participant has signed membership but no replicated fleet
-    // rows; labels are still needed to enforce the target's launch policy.
     if client.is_local_daemon()
         && !crate::cloud_outbox::reads_fleet_projection()
         && crate::commands::cloud_writer::command_transport_available()
@@ -2799,13 +2697,9 @@ pub(crate) fn known_machines_for_spawn(
     Ok(machines)
 }
 
-/// `mirrored_peer`: this listing counted the machine's sessions out of the
-/// answering daemon's live federation mirror rather than out of its own store.
-/// The mirror carries live sessions only and stays deliberately small, so a
-/// count taken from it is a floor. Reporting it as `online <n>` read as the
-/// whole truth and sent the coordinator stopping sessions that were never in
-/// the mirror; a mirrored peer says `mirror` and counts `<n>+`, and a peer the
-/// mirror never mentioned counts nothing at all rather than zero.
+/// `mirrored_peer`: the sessions were counted out of the answering daemon's live federation mirror,
+/// which carries live sessions only, so the count is a floor: a mirrored peer says `mirror` and
+/// counts `<n>+`, and a peer the mirror never mentioned counts nothing rather than zero.
 fn machine_list_status(
     candidate: DaemonMachine,
     entries: &[ListEntry],
@@ -2820,8 +2714,6 @@ fn machine_list_status(
         .count();
     let session_count = match (available, mirrored) {
         (false, _) => None,
-        // no mirror rows at all is no evidence, and "0" is the one answer that
-        // reads as evidence of absence.
         (true, true) if observed == 0 => None,
         (true, _) => Some(observed),
     };
@@ -3093,7 +2985,6 @@ options:
         }
 
         {
-            // native Claude keeps its genuine identity.
             let mut native = test_record("p-native", SessionKind::Worker);
             native.model = Some("claude-opus-4-8".into());
             let native = build_entry(&native, 100, true, None);
@@ -3106,7 +2997,6 @@ options:
                     .is_none()
             );
 
-            // Muse through the Claude harness reports its configured backend.
             let mut muse = test_record("p-muse", SessionKind::Worker);
             muse.model = Some("muse-spark-1.3-contributor".into());
             muse.runner = Some("muse".into());
@@ -3126,7 +3016,6 @@ options:
                 Some("muse-spark-1.3-contributor")
             );
 
-            // DeepSeek through its Claude-compatible endpoint reports DeepSeek.
             let mut ds = test_record("p-ds", SessionKind::Worker);
             ds.model = Some("deepseek-v4-flash".into());
             ds.runner = Some("claudedsf".into());
@@ -3140,13 +3029,10 @@ options:
             assert_eq!(ds.backend_provider, "deepseek");
             assert_eq!(ds.backend_model.as_deref(), Some("deepseek-v4-flash"));
 
-            // mismatch control: harness branding alone cannot tell the redirected
-            // sessions apart from native Claude, but the backend fields can.
             assert_eq!(muse.harness, native.harness);
             assert_ne!(muse.backend_provider, native.backend_provider);
             assert_ne!(ds.backend_provider, native.backend_provider);
 
-            // backend identity carries no secrets.
             let json = serde_json::to_string(&ds).expect("serialize list entry");
             assert!(!json.contains("never-render-this-secret"), "{json}");
         }
@@ -3173,8 +3059,6 @@ options:
                 load: None,
             };
 
-            // fleet-wide: a peer's rows came out of the bounded live mirror, so the
-            // count is a floor and an empty mirror is no evidence at all.
             let mirrored = machine_list_status(peer("mc-air"), &entries, true, true);
             assert_eq!(mirrored.status, "mirror");
             assert_eq!(mirrored.session_count, Some(2));
@@ -3184,13 +3068,11 @@ options:
             assert_eq!(unobserved.session_count, None);
             assert!(unobserved.error.is_some());
 
-            // `--machine` asks the owner, whose own store is authoritative.
             let asked = machine_list_status(peer("mc-air"), &entries, true, false);
             assert_eq!(asked.status, "online");
             assert_eq!(asked.session_count, Some(2));
             assert!(!asked.count_is_lower_bound);
 
-            // this machine's own rows are never mirrored, empty or not.
             let local = machine_list_status(
                 DaemonMachine {
                     machine_id: "mc-local".into(),
@@ -3232,21 +3114,14 @@ options:
             let mut stale = leased_entry("running", LivenessState::Stale);
             super::apply_cloud_lease_state(&mut stale);
             assert_eq!(stale.state, "stale");
-            // a stale writer row is unknown, never dead: owner checks read
-            // `live: false` as session death.
             assert_eq!(stale.live, None);
-            // unknown stays explicit on the wire (`null`), never false.
             assert!(serde_json::to_value(&stale).expect("entry json")["live"].is_null());
 
-            // an expired lease is still just a stalled writer: same stale
-            // rendering as above, never session `expired` (t-mv7top3o-1fxb0).
             let mut expired = leased_entry("idle", LivenessState::Expired);
             super::apply_cloud_lease_state(&mut expired);
             assert_eq!(expired.state, "stale");
             assert_eq!(expired.live, None);
 
-            // an errored outcome stays visible, but reachability still goes
-            // unknown under a stale lease: the process may sit at its prompt.
             let mut errored = leased_entry("errored", LivenessState::Stale);
             super::apply_cloud_lease_state(&mut errored);
             assert_eq!(errored.state, "errored");
@@ -3257,12 +3132,10 @@ options:
             assert_eq!(fresh.state, "running");
             assert_eq!(fresh.live, Some(true));
 
-            // a stale exit is still an exit.
             let mut exited = leased_entry("exited", LivenessState::Expired);
             super::apply_cloud_lease_state(&mut exited);
             assert_eq!(exited.state, "exited");
 
-            // local socket rows and rows without lease evidence are untouched.
             let mut local = leased_entry("running", LivenessState::Stale);
             local.liveness.as_mut().expect("liveness").source = LivenessSource::LocalSocket;
             super::apply_cloud_lease_state(&mut local);
@@ -3292,7 +3165,6 @@ options:
 
             use crate::state::State::{Exited, Running};
 
-            // stale and expired leases are unknown whatever the wire flag says.
             for wire in [Some(true), Some(false), None] {
                 assert_eq!(
                     super::cloud_session_live(wire, Some(&lease(LivenessState::Stale)), Running),
@@ -3306,7 +3178,6 @@ options:
                 );
             }
 
-            // a fresh lease confirms the row: live stays live, dead stays dead.
             assert_eq!(
                 super::cloud_session_live(Some(true), Some(&lease(LivenessState::Fresh)), Running),
                 Some(true)
@@ -3315,13 +3186,11 @@ options:
                 super::cloud_session_live(Some(false), Some(&lease(LivenessState::Fresh)), Running),
                 Some(false)
             );
-            // fresh evidence with nothing on the wire stays unknown, not dead.
             assert_eq!(
                 super::cloud_session_live(None, Some(&lease(LivenessState::Fresh)), Running),
                 None
             );
 
-            // a dead lease confirms death but never buries a live row.
             assert_eq!(
                 super::cloud_session_live(Some(false), Some(&lease(LivenessState::Dead)), Running),
                 Some(false)
@@ -3331,7 +3200,6 @@ options:
                 None
             );
 
-            // an authoritative exit is dead under any lease.
             for lease_state in [
                 LivenessState::Fresh,
                 LivenessState::Stale,
@@ -3345,16 +3213,13 @@ options:
                 );
             }
 
-            // no lease evidence at all is unknown, never false.
             assert_eq!(super::cloud_session_live(Some(false), None, Running), None);
             assert_eq!(super::cloud_session_live(None, None, Running), None);
-            // ...but an exit without lease evidence is still an exit.
             assert_eq!(
                 super::cloud_session_live(Some(true), None, Exited),
                 Some(false)
             );
 
-            // local socket truth passes through untouched.
             let local = Liveness {
                 source: LivenessSource::LocalSocket,
                 ..lease(LivenessState::Stale)

@@ -1,9 +1,4 @@
-//! Identity of a launch whose outcome is not yet confirmed.
-//!
-//! The target's attempt receipt lives under `launch-attempts`. This module is
-//! the caller's copy: token, machine, worktree, and the command that resolves
-//! the real session once it exists. `tm show <token>` reads it here and, when
-//! a daemon can reach the target, asks that machine.
+//! identity of a launch whose outcome is not yet confirmed: the caller's copy of the target's attempt receipt.
 
 use std::fs;
 use std::io::Read;
@@ -16,16 +11,11 @@ use serde_json::Value;
 
 use crate::paths;
 
-/// How long after the caller saves a pending receipt a spawn may still begin
-/// on the target: the daemon's worst-case spawn answer (its direct ack budget
-/// plus reconcile, during which a cloud resend may be issued) plus one cloud
-/// Spawn expiry plus clock-skew slack. Past this, a target that reads absent
-/// proves the launch never arrived: every cloud command expired and the
-/// originating request ended.
+/// how long after saving a pending receipt a spawn may still begin on the target:
+/// daemon worst-case spawn answer plus one cloud Spawn expiry plus clock-skew slack.
+/// past this, a target that reads absent proves the launch never arrived.
 pub const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
 
-/// How long a task slot waits for a remote launch to produce a session before
-/// it settles the launch as failed and lets the series retry.
 pub const SLOT_LAUNCH_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,27 +28,16 @@ pub struct PendingLaunchReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
     pub resolve: String,
-    /// The target proved it accepted the spawn and is still preparing. Absent
-    /// when the reply was merely lost, where the outcome is only unconfirmed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preparing: bool,
-    /// Unix ms when the caller saved this receipt, bounding the last moment a
-    /// delivery may still begin. Absent on receipts written before the field
-    /// existed; [`recall`] fills it from the file's mtime instead.
+    /// unix ms when the caller saved this receipt; absent on older receipts, where [`recall`] uses the file mtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_at_ms: Option<u64>,
-    /// The target's terminal failure, kept once the caller settles this
-    /// receipt as failed so later reads report it without asking again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The session the launch resolved to. Set once the target answers with
-    /// it; the receipt then stays as the caller's record of a started launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// The exit status the waiting caller returned for the session. The
-    /// owner's session record stays authoritative while it exists; this
-    /// answers `tm show <token>` after the owner dropped the session or when
-    /// it cannot be reached.
+    /// exit status the waiting caller returned; answers `tm show <token>` once the owner dropped the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,12 +46,8 @@ pub struct PendingLaunchReceipt {
     pub execution: Option<Box<crate::execution_receipt::Receipt>>,
 }
 
-/// How long a started or finished receipt is kept for `tm show <token>`.
 const RESOLVED_RETENTION: Duration = Duration::from_secs(14 * 24 * 3600);
 
-/// True once no delivery of this launch can still begin, so a target that
-/// reads absent proves the launch never arrived. A receipt with no time at
-/// all reads as still open rather than settled.
 pub fn delivery_window_closed(receipt: &PendingLaunchReceipt) -> bool {
     let Some(written) = receipt.written_at_ms else {
         return false;
@@ -111,7 +86,6 @@ impl PendingLaunchReceipt {
         }
     }
 
-    /// A receipt for a target that proved it is still preparing the launch.
     pub fn preparing(
         launch_token: impl Into<String>,
         machine: impl Into<String>,
@@ -154,8 +128,6 @@ impl std::fmt::Display for PendingLaunchReceipt {
 
 impl std::error::Error for PendingLaunchReceipt {}
 
-/// A spawn body that outlived the reconcile window. Absent when the body is a
-/// started session or any other answer.
 pub fn pending_receipt_from_spawn_body(
     body: &Value,
     fallback_token: &str,
@@ -197,8 +169,6 @@ pub fn pending_receipt_from_spawn_body(
     Some(receipt)
 }
 
-/// Session id from a launch-token lookup answer. A pending answer with no
-/// session is still preparing. A session id means the launch landed.
 pub fn session_id_from_lookup(value: &Value) -> Option<String> {
     let session_id = value
         .get("session_id")
@@ -207,16 +177,13 @@ pub fn session_id_from_lookup(value: &Value) -> Option<String> {
     Some(session_id.to_string())
 }
 
-/// What a target's launch-token lookup settled. Callers branch on this, never
-/// on the wording of an error: only `SettledAbsent` proves nothing ran and the
-/// token is fenced, so a relaunch under a fresh token cannot run twice.
+/// callers branch on this, never on error wording: only `SettledAbsent` proves nothing ran and the token is fenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchVerdict {
     Session(String),
     Pending,
     Failed(String),
     SettledAbsent,
-    /// No proof either way: an unsettled absence, or the target was unreachable.
     Unknown,
 }
 
@@ -257,15 +224,10 @@ fn receipt_path(token: &str) -> Result<PathBuf> {
         .join(format!("{token}.json")))
 }
 
-/// Remember a pending launch on the caller. The target keeps its own attempt
-/// receipt; this is how `tm show <token>` on the caller knows which machine
-/// to ask. Stamps the save time unless the receipt already carries one, so a
-/// terminal rewrite keeps the original delivery bound.
+/// stamps the save time unless the receipt already has one, so a terminal rewrite keeps the original delivery bound.
 pub fn remember(receipt: &PendingLaunchReceipt) -> Result<()> {
     let path = receipt_path(&receipt.launch_token)?;
     let _lock = crate::launch_attempt::lock_receipt(&path)?;
-    // a delayed acknowledgement may still carry a pending receipt after a
-    // concurrent lookup has already recorded the session and its exit.
     let mut receipt = receipt.clone();
     if let Some(saved) = read_receipt(&receipt.launch_token, false)? {
         if saved.session_id.is_some() || (!saved.pending && receipt.pending) {
@@ -344,14 +306,8 @@ fn write_receipt(path: &std::path::Path, receipt: &PendingLaunchReceipt) -> Resu
     paths::atomic_write_private(path, &bytes)
 }
 
-/// Keep the caller's receipt as the record of a launch that resolved to a
-/// session, so `tm show <token>` on this machine answers started or finished
-/// instead of absent. The receipt is created when the caller never saved a
-/// pending one. The first resolution wins: a lookup that captured the receipt
-/// while it was pending can answer after the waiting caller already recorded
-/// the result, and must not turn that finished launch back into a started one.
-/// `resolve` and [`finish`] read and replace the receipt under one lock, so
-/// concurrent processes cannot overwrite each other's copy.
+/// the first resolution wins: a lookup that captured the receipt while pending must not turn a finished launch back into started.
+/// `resolve` and [`finish`] hold one lock while replacing the receipt.
 pub fn resolve(token: &str, machine: &str, session_id: &str) -> Result<()> {
     let path = receipt_path(token)?;
     let _lock = crate::launch_attempt::lock_receipt(&path)?;
@@ -388,11 +344,7 @@ pub(crate) fn record_startup_failure(
     write_receipt(&path, &receipt)
 }
 
-/// Record the exit status the waiting caller returned for a resolved launch.
-/// A token with no resolved receipt is left alone: only a launch that reached
-/// a session has a result to keep.
 pub fn finish(token: &str, exit_code: i32) -> Result<()> {
-    // a local wait has no receipt; locking one would only leave a stray lock file.
     let path = receipt_path(token)?;
     if !path.exists() {
         return Ok(());
@@ -418,7 +370,6 @@ fn retention_ms() -> u64 {
         .unwrap_or(RESOLVED_RETENTION.as_millis() as u64)
 }
 
-/// Retained outcomes expire when read. Only orphan locks need a filesystem sweep.
 pub(crate) fn prune_orphan_locks(scan: &mut Option<fs::ReadDir>) {
     const ENTRIES_PER_SWEEP: usize = 1024;
     let Ok(dir) = paths::require_state_dir().map(|dir| dir.join("launch-receipts")) else {
@@ -461,7 +412,6 @@ pub(crate) fn prune_orphan_locks(scan: &mut Option<fs::ReadDir>) {
     }
 }
 
-/// Drop the caller's receipt: the launch was refused and nothing started.
 pub fn forget(token: &str) {
     if let Ok(path) = receipt_path(token)
         && let Ok(_lock) = crate::launch_attempt::lock_receipt(&path)
@@ -690,7 +640,6 @@ mod tests {
                 .expect("remember stamps the save time");
             assert!(written >= before);
             assert!(written <= crate::session::now_ms());
-            // a terminal rewrite keeps the original bound instead of restarting it.
             let mut terminal = recalled.clone();
             terminal.pending = false;
             terminal.status = "abandoned".to_string();
@@ -721,15 +670,12 @@ mod tests {
             remember(&PendingLaunchReceipt::new("lt-late", "builder-64", None)).unwrap();
             resolve("lt-late", "builder-64", "s1").unwrap();
             finish("lt-late", 7).unwrap();
-            // a `tm show` that captured the pending receipt answers after the wait ended.
             resolve("lt-late", "builder-64", "s1").unwrap();
-            // a delayed spawn acknowledgement can also save its old pending copy.
             remember(&PendingLaunchReceipt::new("lt-late", "builder-64", None)).unwrap();
             let kept = recall("lt-late").unwrap().expect("kept");
             assert_eq!(kept.status, "finished");
             assert_eq!(kept.exit_code, Some(7));
             assert!(kept.finished_at_ms.is_some());
-            // a wait on a token that never saved a receipt leaves nothing behind.
             finish("lt-never", 0).unwrap();
             assert!(recall("lt-never").unwrap().is_none());
             assert!(

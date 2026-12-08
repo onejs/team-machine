@@ -1,5 +1,5 @@
 import { style } from 'one'
-import { memo } from 'react'
+import { memo, type ReactNode } from 'react'
 import { RefreshCw } from '~/interface/icons/lucide'
 import { sessionStatus } from '~/features/tm/sessionView'
 import { column } from '~/interface/layout'
@@ -26,10 +26,10 @@ import {
   composerTrailingActions,
   ComposerTextArea,
 } from './composerParts'
-import { COMPOSER_TEXT_INSET, CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from './style'
-import { useComposer, type ComposerProps } from './useComposer'
+import { COMPOSER_LINE_HEIGHT, COMPOSER_TEXT_INSET, CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from './style'
+import { useComposer, type ComposerButton, type ComposerModel, type ComposerProps } from './useComposer'
 
-const composerColumn = style(column, {
+export const composerColumn = style(column, {
   width: '100%', maxWidth: CONVERSATION_MAX_WIDTH + CONVERSATION_GUTTER * 2, alignSelf: 'center',
 })
 export const Composer = memo(function Composer({ instanceKey, ...props }: ComposerProps & { instanceKey?: string }) {
@@ -45,29 +45,60 @@ export const Composer = memo(function Composer({ instanceKey, ...props }: Compos
 function ComposerContents(props: ComposerProps) {
   const { session } = props
   const composer = useComposer(props)
-  const { attachments, attachment, commands, error, send, stop, voice } = composer
+  const { attachments, attachment, commands } = composer
   useComposerFiles(attachment.addFiles)
   return (
-    <>
-      {attachments.length ? (
-        <div {...attachmentStrip}>
-          <ComposerAttachmentStrip attachments={attachments} onRemove={attachment.remove} />
-        </div>
-      ) : null}
-      <ComposerSlashCommands matches={commands.matches} selected={commands.selected} inset={COMPOSER_TEXT_INSET} onSelect={commands.complete} />
-      <div {...composerField}>
-        <ComposerTextArea composer={composer} />
-      </div>
-      <div {...composerInlineActions}>
-        <div {...composerLeadingActions}>
+    <ComposerFrame
+      composer={composer}
+      above={
+        <>
+          {attachments.length ? (
+            <div {...attachmentStrip}>
+              <ComposerAttachmentStrip attachments={attachments} onRemove={attachment.remove} />
+            </div>
+          ) : null}
+          <ComposerSlashCommands matches={commands.matches} selected={commands.selected} inset={COMPOSER_TEXT_INSET} onSelect={commands.complete} />
+        </>
+      }
+      leading={
+        <>
           <ComposerAttachmentMenu composer={composer} />
           {session ? <ComposerTerminalButton session={session} /> : null}
           {session ? <RecentSharesRow sessionId={session.id} working={sessionStatus(session) === 'working'} inline /> : null}
           {composer.resume ? <ComposerMetaButton icon={RefreshCw} label="Resume" onPress={composer.resume} /> : null}
-        </div>
+        </>
+      }
+      model={session ? <ComposerModelChip session={session} onError={composer.setControlError} /> : null}
+    />
+  )
+}
+
+// the one composer body: text over a single control row, choices leading and the
+// model beside send. a chat and a new chat fill the same slots.
+export function ComposerFrame({ composer, above, fields, leading, model, error = composer.error, send = composer.send, below, minLines = 1 }: {
+  composer: ComposerModel
+  above?: ReactNode
+  fields?: ReactNode
+  leading: ReactNode
+  model: ReactNode
+  error?: string
+  send?: ComposerButton
+  below?: ReactNode
+  minLines?: number
+}) {
+  const { stop, voice } = composer
+  return (
+    <>
+      {above}
+      <div {...composerField}>
+        <ComposerTextArea composer={composer} style={minLines > 1 ? { minHeight: COMPOSER_LINE_HEIGHT * minLines } : undefined} />
+      </div>
+      {fields}
+      <div {...composerInlineActions}>
+        <div {...composerLeadingActions}>{leading}</div>
         <div {...composerTrailingActions}>
           {/* the row keeps only the model chip, beside send */}
-          {session ? <ComposerModelChip session={session} onError={composer.setControlError} /> : null}
+          {model}
           {error ? <span {...composerError} role="status">{error}</span> : null}
           {composer.retry && <ComposerMetaButton icon={RefreshCw} label="Retry" onPress={composer.retry} />}
           <div {...composerSendActions}>
@@ -77,6 +108,7 @@ function ComposerContents(props: ComposerProps) {
           </div>
         </div>
       </div>
+      {below}
     </>
   )
 }

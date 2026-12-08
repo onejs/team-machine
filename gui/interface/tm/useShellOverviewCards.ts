@@ -1,7 +1,8 @@
 import { createContext, createElement, useContext, useEffect, useMemo, type ReactNode } from 'react'
 import { useTaskAssignments } from '~/features/tasks/useTasks'
+import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspace'
-import { seedSessionViewCursors, useSessionViewCursors } from './mobile/sessionViewCursor'
+import { readSessionViewCursors, seedSessionViewCursors, useSessionViewCursorsHydrated } from './mobile/sessionViewCursor'
 import { useOverviewAgentPresentations } from './mobile/overview/useOverviewAgentPresentations'
 import { useControlRoomOverviewCards } from './useControlRoomOverviewCards'
 import { useControlRoomRows } from './useControlRoomRows'
@@ -31,8 +32,15 @@ export function useShellOverviewCards(): ShellOverviewCardsValue {
 
 export function useShellOverviewCardsSource(): ShellOverviewCardsValue {
   const { rows } = useControlRoomRows()
-  const tasks = useTaskAssignments().rows
-  const viewCursors = useSessionViewCursors()
+  const tasks = useTaskAssignments(useMacStartupSettled()).rows
+  const cursorsHydrated = useSessionViewCursorsHydrated()
+  const viewedAtBySession = useMemo(
+    () => readSessionViewCursors(),
+    // re-read cursors only when hydration completes or session rows change; per-row
+    // unread state subscribes locally in BoardRow so markSessionViewed never rebuilds the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cursorsHydrated, rows.sessionRows],
+  )
   const agents = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
   const result = useControlRoomOverviewCards({
     active: true,
@@ -41,11 +49,11 @@ export function useShellOverviewCardsSource(): ShellOverviewCardsValue {
     worktreeRows: rows.worktreeRows,
     machineRows: rows.machineRows,
     tasks,
-    viewedAtBySession: viewCursors.cursors,
+    viewedAtBySession,
     agents,
   })
   useEffect(() => {
-    if (viewCursors.hydrated) seedSessionViewCursors(result.cards)
-  }, [result.cards, viewCursors.hydrated])
+    if (cursorsHydrated) seedSessionViewCursors(result.cards)
+  }, [result.cards, cursorsHydrated])
   return useMemo(() => ({ ...result, machineRows: rows.machineRows }), [result, rows.machineRows])
 }

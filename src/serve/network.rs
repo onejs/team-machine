@@ -1,7 +1,5 @@
 use super::*;
 
-// --- POST /pair/<token> ----------------------------------------------------
-
 /// `POST /pair/<token>` — coordinator-side one-shot pairing. The joining
 /// machine sends its Ed25519 identity plus an X25519 public key bound to the
 /// signed invite transcript; on success it gets bearer and public pending
@@ -38,15 +36,14 @@ pub(super) async fn pair_handler(
         )));
     }
 
-    // Consume the one-shot token (≤10 min / first use).
     let Some(pair_token) = state.pair_tokens.consume(&token).await else {
         return Err(ApiError::unauthorized(
             "pairing token is invalid, already used, or expired",
         ));
     };
     let peer_record_guard = lock_peer_record(&state, &body.machine_id).await;
-    // Mint this peer's bearer. The coordinator stores only its sha256 hash
-    // + the peer's pubkey — never the bearer plaintext (remote.md §7 step 4).
+    // mint this peer's bearer. the coordinator stores only its sha256 hash and the peer's pubkey, never
+    // the plaintext (remote.md §7 step 4).
     let machine_token = federation::random_hex(32);
     let token_hash = federation::sha256_hex(machine_token.as_bytes());
     let network_id = coordinator_network_id(&state).await?;
@@ -126,8 +123,7 @@ pub(super) async fn pair_handler(
     }
     drop(peer_record_guard);
 
-    // The trust fingerprint is sha256 of the coordinator's ed25519 pubkey
-    // — the participant pins it (R6 verifies a signed hello against it).
+    // the participant pins the sha256 of the coordinator's ed25519 pubkey as its trust fingerprint.
     let trust_fingerprint = federation::sha256_hex(state.machine.keypair.public.as_bytes());
 
     tracing::info!("paired peer {} ({})", body.machine_id, label);
@@ -147,8 +143,6 @@ pub(super) async fn pair_handler(
         encryption_enrollment: enrollment,
     }))
 }
-
-// --- POST /api/network/invite (coordinator) --------------------------------
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct NetworkInviteBody {
@@ -200,8 +194,6 @@ pub(super) async fn network_invite_handler(
     }))
 }
 
-// --- POST /api/network/kick (coordinator) ----------------------------------
-
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct NetworkKickBody {
     pub(super) machine_id: String,
@@ -240,8 +232,6 @@ pub(super) async fn network_kick_handler(
     // a stale record back onto disk.
     let connected = state.peers.write().await.remove(&machine_id);
     let was_connected = connected.is_some();
-    // A revoked peer's shares leave with it; `PeerRecord::revoke` below drops
-    // the retained snapshot from disk.
     state.retained_peer_shares.write().await.remove(&machine_id);
     state
         .share_generation
@@ -266,8 +256,6 @@ pub(super) async fn network_kick_handler(
         was_connected,
     }))
 }
-
-// --- POST /api/network/rename (coordinator) ---------------------------------
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct NetworkRenameBody {

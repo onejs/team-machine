@@ -1,17 +1,5 @@
-//! `tm machine network <subcommand>` provides multi-machine federation control
-//! (`plans/remote.md` §7, phase R5).
-//!
-//!   invite  — coordinator: mint a one-shot pairing token, print + QR the
-//!             join URL
-//!   join    — participant: POST our pubkey to a `/pair/<token>` URL,
-//!             write `network.json`, and the daemon's federation client
-//!             picks it up
-//!   status  — print this machine's federation role + network + peers
-//!   peers   — coordinator: list paired peers
-//!   kick    — coordinator: revoke a peer
-//!   update  — coordinator: push this Team Machine binary to peer(s), then restart
-//!   restart-daemon — coordinator: restart peer daemon(s) without SSH
-//!   leave   — participant: drop `network.json`
+//! `tm machine network <subcommand>`: multi-machine federation control (`plans/remote.md` §7, phase R5).
+//! invite and join pair a participant with a coordinator; status, peers, kick, update, restart-daemon and leave inspect and manage the network. a coordinator pushes this binary to peers (`update`) and restarts their daemons without SSH.
 
 use std::time::Duration;
 
@@ -47,12 +35,9 @@ pub fn run(request: NetworkRequest) -> Result<i32> {
     }
 }
 
-// --- the running coordinator daemon ----------------------------------------
-
 const LOCAL_TEAM_MACHINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BINARY_UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Read `serve.info` to find the local daemon's address + bearer.
 fn local_daemon() -> Result<ServeInfo> {
     crate::commands::daemon::load_serve_info_waiting()
 }
@@ -114,10 +99,7 @@ struct PublicNetworkStatus<'a> {
     coordinator_lan_urls: &'a [String],
 }
 
-/// Every machine with its live load, as the coordinator sees it. A
-/// participant's own daemon holds only the cloud projection, which omits a
-/// machine whose cloud writer is off (desk) though federation still carries
-/// its fresh load.
+/// every machine with its live load, as the coordinator sees it. a participant's own daemon holds only the cloud projection, which omits a machine whose cloud writer is off though federation still carries its fresh load.
 pub(crate) fn daemon_machines() -> Result<Vec<MachineInfo>> {
     let client = crate::commands::federated::DaemonClient::load_fleet()?;
     daemon_machines_with_client(&client)
@@ -142,8 +124,6 @@ fn daemon_machines_with_client(
 ) -> Result<Vec<MachineInfo>> {
     client.get_json("/api/machines")
 }
-
-// --- invite ----------------------------------------------------------------
 
 fn invite(label: &str, coordinator_url: Option<&str>, no_qr: bool) -> Result<i32> {
     let daemon = local_daemon()?;
@@ -230,16 +210,11 @@ fn invite_coordinator_url(
     Ok(format!("http://{bound}"))
 }
 
-// --- join ------------------------------------------------------------------
-
 fn join(url: &str, new_key: bool) -> Result<i32> {
-    // Reject re-joining — one network per machine for v1.
     if Network::load()?.is_some() {
         bail!("this machine is already in a network. `tm machine network leave` first.");
     }
 
-    // Split `<coordinator-url>/pair/<token>?network_id=<id>` into its signed
-    // pairing transcript inputs.
     let parsed = reqwest::Url::parse(url).with_context(|| format!("parse pairing URL {url}"))?;
     let network_id = parsed
         .query_pairs()
@@ -260,8 +235,6 @@ fn join(url: &str, new_key: bool) -> Result<i32> {
     coordinator.set_path(&path[..idx]);
     let coordinator_url = coordinator.as_str().trim_end_matches('/').to_string();
 
-    // pairing and cloud enrollment are separate steps. flag the missing writer
-    // before consuming the invite, while still allowing first-time enrollment.
     if !crate::cloud_outbox::is_configured() {
         eprintln!(
             "Team Machine: WARNING: no cloud writer is configured on this machine. \
@@ -272,8 +245,7 @@ fn join(url: &str, new_key: bool) -> Result<i32> {
         );
     }
 
-    // Generating the independent X25519 keypair is the first enrollment
-    // side effect. Ordinary machine startup never creates it.
+    // generating the independent X25519 keypair is the first enrollment side effect; ordinary machine startup never creates it.
     let mut machine = Machine::load_or_init().context("load machine identity")?;
     let encryption_public_key = if new_key {
         machine
@@ -362,29 +334,18 @@ fn join(url: &str, new_key: bool) -> Result<i32> {
     Ok(0)
 }
 
-// --- status ----------------------------------------------------------------
-
 fn status(json: bool) -> Result<i32> {
     let machine = Machine::load_or_init().context("load machine identity")?;
     let network = Network::load()?;
     let peers = PeerRecord::load_all().unwrap_or_default();
-    // Asking the daemon is how this command learns peer liveness, and that ask
-    // can fail for reasons that say nothing about the peers: no daemon running,
-    // or this session's own actor bearer rejected. Discarding the error and
-    // rendering `online=false` turns "I could not ask" into "they are all down".
-    // A coordinator whose claims had lapsed reported exactly that — four peers
-    // offline, version unknown — while every peer was in fact up, and the wrong
-    // reading was passed on as fact. Keep the error and say "unknown".
+    // asking the daemon is how this learns peer liveness, and the ask can fail for reasons that say nothing about the peers (no daemon, a rejected actor bearer). discarding the error would render `online=false` and read "I could not ask" as "they are all down"; keep the error and say "unknown".
     let live_machines = daemon_machines();
     let machines_error = live_machines
         .as_ref()
         .err()
         .map(|error| format!("{error:#}"));
     let live_machines = live_machines.ok();
-    // Role: coordinator if there are peers and no network.json; participant
-    // if network.json exists; standalone otherwise. (A coordinator with no
-    // peers yet still reads as standalone here — `serve --coordinator` is
-    // the authoritative role; this is a best-effort disk view.)
+    // coordinator if there are peers and no network.json; participant if network.json exists; standalone otherwise. a best-effort disk view: `serve --coordinator` is the authoritative role.
     let role = if network.is_some() {
         "participant"
     } else if !peers.is_empty() {
@@ -393,7 +354,6 @@ fn status(json: bool) -> Result<i32> {
         "standalone"
     };
 
-    // Participant: how many events are queued waiting for the coordinator.
     let queue_depth = if network.is_some() {
         OfflineQueue::depth().unwrap_or(0)
     } else {
@@ -418,9 +378,7 @@ fn status(json: bool) -> Result<i32> {
             "network": public_network,
             "peer_count": peers.len(),
             "machines": live_machines,
-            // present only when the daemon could not be asked. a consumer that
-            // sees this must treat `machines` as unknown, never as an empty or
-            // offline fleet.
+            // present only when the daemon could not be asked; a consumer must treat `machines` as unknown, never as an empty or offline fleet.
             "machines_error": machines_error,
             "offline_queue_depth": queue_depth,
         });
@@ -493,8 +451,6 @@ fn status(json: bool) -> Result<i32> {
         let version = live
             .and_then(|machine| machine.team_machine_version.as_deref())
             .unwrap_or("unknown");
-        // None means the daemon could not be asked, which is distinct from a
-        // daemon that answered and did not list this peer as online.
         let online = if machines_error.is_some() {
             None
         } else {
@@ -523,20 +479,9 @@ fn status(json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// How this peer's managed context compares to what the writer wants for it.
-///
-/// The writer's own deployment record is not evidence about the peer: a peer
-/// that was never deployed to, or that has since been rolled back or
-/// hand-edited, is only visible by asking it. So this prefers the peer's live
-/// self-report and falls back to the local record when the peer is offline,
-/// labelling which one it used. Silence here is what let alpha-24 sit on default
-/// launch config until a spawn failed on it.
+/// how this peer's managed context compares to what the writer wants. the writer's own deployment record is no evidence about the peer, so this prefers the peer's live self-report and falls back to the local record when it is offline, labelling which one it used.
 fn peer_context_health_suffix(machine_id: &str, online: Option<bool>) -> String {
-    // `None` is "liveness could not be determined", so nothing below is knowable
-    // either: the peer's self-report comes through the same daemon that just
-    // failed. Do not label an unknown peer as offline or never-deployed. This
-    // returns before `expected`, whose `global_context::status` shells out to git
-    // twice per peer — work that was pure waste on the unreachable-daemon path.
+    // `None` means liveness could not be determined, so the peer's self-report (through the same failed daemon) is unknowable too: do not label it offline or never-deployed. returns before `expected`, whose `global_context::status` shells out to git twice per peer.
     let Some(online) = online else {
         return " [CTX:UNKNOWN]".to_string();
     };
@@ -571,14 +516,7 @@ fn short_commit(commit: &str) -> &str {
     &commit[..commit.len().min(8)]
 }
 
-// --- peers -----------------------------------------------------------------
-
-/// The empty-peer-list line, told from this machine's actual role.
-///
-/// A participant joined someone else's coordinator, so it owns no peer sockets
-/// and an empty list is its normal shape. Blaming "not a coordinator, or none
-/// have joined" there reads as "this machine is alone in the fleet", which is
-/// the opposite of true.
+/// the empty-peer-list line, told from this machine's role: a participant owns no peer sockets, so an empty list is its normal shape and "not a coordinator, or none have joined" would read as the opposite of true.
 fn no_peers_line() -> Result<String> {
     Ok(match Network::load()? {
         Some(network) => format!(
@@ -594,9 +532,7 @@ fn no_peers_line() -> Result<String> {
 fn peers(json: bool) -> Result<i32> {
     let live = crate::commands::federated::DaemonClient::load_fleet()
         .and_then(|client| daemon_machines_with_client(&client));
-    // Same rule as `status`: a failed ask is not a fact about the peers. This
-    // path already declines to print liveness, so name the reason rather than
-    // letting the paired-only view read as the whole truth.
+    // same rule as `status`: a failed ask is not a fact about the peers, so name the reason rather than letting the paired-only view read as the whole truth.
     let live_error = live.as_ref().err().map(|error| format!("{error:#}"));
     if let Ok(machines) = live {
         let self_machine_id = crate::machine::Machine::load_or_init()?.id().to_string();
@@ -645,10 +581,7 @@ fn peers(json: bool) -> Result<i32> {
     }
 
     let peers = PeerRecord::load_all().context("load peer records")?;
-    // The ask failed, so everything below is the on-disk pairing record rather
-    // than the live fleet. Name that FIRST: the empty case used to return
-    // before this line, so "no paired peers" was asserted exactly when the
-    // command had no way to know. stderr keeps it out of `--json` stdout.
+    // the ask failed, so everything below is the on-disk pairing record rather than the live fleet; name that first, on stderr so `--json` stdout stays clean.
     if let Some(error) = &live_error {
         eprintln!("liveness UNKNOWN — could not ask this daemon: {error}");
     }
@@ -705,11 +638,7 @@ fn retention_health_suffix(report: &crate::retention::RetentionReport) -> String
     }
 }
 
-// --- kick ------------------------------------------------------------------
-
 fn kick(machine_id: &str) -> Result<i32> {
-    // Prefer the running daemon — it can also drop a live connection. Fall
-    // back to a pure on-disk revoke if no daemon is up.
     match local_daemon() {
         Ok(daemon) => {
             let client = http_client();
@@ -737,7 +666,6 @@ fn kick(machine_id: &str) -> Result<i32> {
             }
         }
         Err(_) => {
-            // No daemon — revoke straight on disk.
             let revoked = PeerRecord::revoke(machine_id).context("revoke peer record")?;
             if revoked {
                 println!("revoked peer {machine_id} (no daemon running — disk-only)");
@@ -748,8 +676,6 @@ fn kick(machine_id: &str) -> Result<i32> {
     }
     Ok(0)
 }
-
-// --- update / restart ------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RemoteBinaryStatus {
@@ -781,10 +707,7 @@ fn peer_update_protocol_supported(version: u32) -> bool {
 }
 
 fn peer_update_target_failure(status: &RemoteBinaryStatus) -> Option<String> {
-    // the candidate is this process's own binary, so it always matches the
-    // local native target. a peer that predates target advertisement reports
-    // neither field and refuses: its receiver predates the executable check
-    // too, so passing it through would re-open the wrong-os transfer.
+    // the candidate is this process's own binary, so it matches the local native target. a peer that predates target advertisement reports neither field and refuses, since its receiver predates the executable check and would re-open the wrong-os transfer.
     crate::federation::peer_target_refusal(
         status.os.as_deref(),
         status.arch.as_deref(),
@@ -936,7 +859,6 @@ pub(crate) fn target_peers(
             .into_iter()
             .filter(|machine| machine.machine_id != self_machine_id)
             .collect();
-        // update the coordinator last so its restart cannot interrupt peer transfers.
         peers.sort_by_key(|machine| machine.role == "self");
         if peers.is_empty() {
             bail!("no remote machines in the fleet roster");
@@ -1299,8 +1221,6 @@ fn update(target: &str) -> Result<i32> {
     ))
 }
 
-// --- leave -----------------------------------------------------------------
-
 fn leave() -> Result<i32> {
     let removed = Network::remove().context("remove network.json")?;
     if removed {
@@ -1387,7 +1307,6 @@ mod tests {
                 promotion_mode: Some("restart".to_string()),
                 upgrade: None,
             };
-            // this is the exact decision `update` runs before staging any bytes.
             let failure = peer_update_target_failure(&status).expect("a wrong-os peer refuses");
             assert!(
                 failure.contains(&format!("needs a {peer_os}/{peer_arch} artifact")),
@@ -1403,10 +1322,6 @@ mod tests {
             same_target.arch = Some(native_arch.to_string());
             assert_eq!(peer_update_target_failure(&same_target), None);
 
-            // a peer that predates target advertisement refuses before the
-            // sender posts any bytes: its receiver predates the executable
-            // check, so passing it through would re-open the wrong-os transfer.
-            // this is the exact old-peer input from the review probe.
             let mut unknown = status.clone();
             unknown.os = None;
             unknown.arch = None;

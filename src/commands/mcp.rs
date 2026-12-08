@@ -114,11 +114,7 @@ async fn serve_http(routes: Arc<Vec<Route>>, port: u16) -> Result<()> {
     if ServeInfo::load()?.token.is_none() {
         bail!("MCP over HTTP requires the local daemon to have a bearer token");
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(45))
-        .build()?;
+    let client = crate::http::loopback_async(Duration::from_secs(45))?;
     let app = axum::Router::new()
         .route("/mcp", post(http_request))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

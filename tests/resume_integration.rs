@@ -1,13 +1,5 @@
-//! End-to-end test for resume *continuity*: relaunching an exited session via
-//! its harness's own `--resume` reuses the SAME Team Machine session id, so the
-//! event log, pty log and rolling summary continue in place instead of forking
-//! a fresh stub.
-//!
-//! The mechanism lives in `pty::run` (`resolve_adopt_id`): a launch whose argv
-//! is a harness-native resume is mapped back to the Team Machine session that owns
-//! that native id and adopts it. This test exercises that path directly with a
-//! fake `pi` on PATH, so it needs neither a real harness nor the LLM matcher
-//! that `tm session resume <query>` uses to pick a session.
+//! resume continuity: relaunching an exited session via its harness's own `--resume` reuses the same session id, so event log, pty log and summary continue in place.
+//! the mechanism is `pty::run` (`resolve_adopt_id`); a fake `pi` on PATH exercises it without a real harness or the LLM matcher.
 
 #[path = "support/daemon.rs"]
 mod daemon_support;
@@ -84,10 +76,7 @@ fn start_daemon_exe(home: &Path, cwd: &Path, path: &str, executable: &Path) -> D
     DaemonGuard(child)
 }
 
-/// The `pi` runner both resume tests point a record at.
-///
-/// A resume rebuilds the launch from the runner rather than the recorded argv,
-/// so a record naming a runner this home does not define cannot be resumed.
+/// a resume rebuilds the launch from the runner, not the recorded argv, so a record naming an undefined runner cannot be resumed.
 fn install_resume_pi_runner(home: &Path) {
     fs::create_dir_all(home.join("config/runners")).unwrap();
     fs::write(
@@ -95,6 +84,7 @@ fn install_resume_pi_runner(home: &Path) {
         "schema: 1\nadapter: pi\ncommand: [pi]\nmode: terminal\ncapture_provider_raw: false\npresentation:\n  label: Pi\n",
     )
     .unwrap();
+    support::tree_fixture::convert(&home.join("config"));
 }
 
 fn sandbox(prefix: &str) -> PathBuf {
@@ -110,9 +100,7 @@ fn sandbox(prefix: &str) -> PathBuf {
     tmp
 }
 
-/// Run `tm` to completion (the fake harness exits on its own), returning
-/// its captured stderr for diagnostics. Bounded so a wedged child can't hang
-/// the suite.
+/// bounded so a wedged child cannot hang the suite.
 fn run_tm(args: &[&str], cwd: &Path, home: &Path, extra_path: Option<&Path>) -> String {
     assert_eq!(args.first().copied(), Some("_session"));
     support::install_local_operator_authority(home, "resume");
@@ -166,7 +154,6 @@ fn run_tm(args: &[&str], cwd: &Path, home: &Path, extra_path: Option<&Path>) -> 
     buf
 }
 
-/// Every session record JSON under `home` (live dir + per-scope archive).
 fn all_record_paths(home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let live = home.join("sessions");
@@ -193,7 +180,6 @@ fn all_record_paths(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Worker session records (id, parsed JSON), excluding summarizer sidecars.
 fn worker_records(home: &Path) -> Vec<(String, Value)> {
     all_record_paths(home)
         .into_iter()
@@ -209,10 +195,7 @@ fn worker_records(home: &Path) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Poll until a new archived-and-exited worker appears beyond `exclude`
-/// (whose id must differ), returning its `(id, exited_at_ms)`. Setup-side
-/// archiving lags process exit on a loaded box, so starting the next run on a
-/// fixed sleep races it and the latest-closed ordering goes nondeterministic.
+/// archiving lags process exit on a loaded box; a fixed sleep races it and makes the latest-closed ordering nondeterministic.
 fn wait_for_new_archived_exited(
     home: &Path,
     exclude: Option<&(String, u64)>,
@@ -263,15 +246,11 @@ fn native_resume_adopts_the_same_team_machine_session() {
     fs::create_dir_all(&bin).unwrap();
     install_resume_pi_runner(&home);
 
-    // a fake `pi` that ignores every flag (incl. the injected `--session …`)
-    // and exits cleanly — stands in for the real harness on resume.
     write_exec(
         &bin.join("pi"),
         "#!/bin/sh\necho 'fake pi resumed'\nexit 0\n",
     );
 
-    // 1) first session: a plain command tagged as the `pi` harness, run to
-    //    exit so it archives. (bash ignores any extra args Team Machine appends.)
     let script = tmp.join("first.sh");
     write_exec(&script, "#!/bin/sh\necho first-run\nexit 0\n");
     let stderr = run_tm(
@@ -301,8 +280,7 @@ fn native_resume_adopts_the_same_team_machine_session() {
         .expect("archived record path");
     let events_path = PathBuf::from(record.get("events_path").and_then(|v| v.as_str()).unwrap());
 
-    // pretend the harness reported a native session id (a `bash` worker can't,
-    // so stamp it the way claude/codex/pi capture would) and persist it.
+    // a `bash` worker cannot report a native session id, so stamp one as claude/codex/pi capture would.
     let mut patched = record.clone();
     patched["harness_session_id"] = Value::String("pi-sess-A".to_string());
     fs::write(&record_path, serde_json::to_vec_pretty(&patched).unwrap()).unwrap();
@@ -310,9 +288,6 @@ fn native_resume_adopts_the_same_team_machine_session() {
     let starts_before = count_session_starts(&events_path);
     assert_eq!(starts_before, 1, "first run should write one session_start");
 
-    // 2) resume it the way the harness does — `pi --session <native>` — with
-    //    the fake `pi` on PATH. pty::run should adopt `orig_id`, not mint a new
-    //    one.
     let stderr2 = run_tm(
         &[
             "_session",
@@ -327,7 +302,6 @@ fn native_resume_adopts_the_same_team_machine_session() {
         Some(&bin),
     );
 
-    // continuity: still exactly one session id, and it's the original.
     let after = worker_records(&home);
     let ids: Vec<&str> = after.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(
@@ -338,8 +312,6 @@ fn native_resume_adopts_the_same_team_machine_session() {
     let (resumed_id, resumed_record) = after.into_iter().next().unwrap();
     assert_eq!(resumed_id, orig_id, "resumed session kept the original id");
 
-    // the re-archived record reflects the resume launch (proves the second run
-    // is what now owns this id), and the native id carried forward.
     let command = resumed_record
         .get("command")
         .and_then(|c| c.as_array())
@@ -355,7 +327,6 @@ fn native_resume_adopts_the_same_team_machine_session() {
         "adopted record should carry the resume command, got {command:?}"
     );
 
-    // history appended in place rather than starting over.
     let starts_after = count_session_starts(&events_path);
     assert!(
         starts_after >= 2,
@@ -402,11 +373,7 @@ fn resume_last_selects_latest_closed_and_ignores_newer_live_session() {
         &home,
         None,
     );
-    // wait for the first run to be fully archived before starting the second,
-    // so the two closed sessions have distinct exited_at_ms and the latest
-    // selection is deterministic. a fixed sleep assumes archiving keeps up;
-    // on a loaded box it lags and the ordering (and everything downstream of
-    // it) goes flaky.
+    // wait for the first run to be archived so the two closed sessions have distinct exited_at_ms; a fixed sleep goes flaky on a loaded box.
     let first_exited = wait_for_new_archived_exited(&home, None, Duration::from_secs(10));
     run_tm(
         &[
@@ -452,7 +419,6 @@ fn resume_last_selects_latest_closed_and_ignores_newer_live_session() {
     )
     .unwrap();
 
-    // A newer ordinary live session must not shadow "last closed".
     let live_script = tmp.join("live.sh");
     write_exec(&live_script, "#!/bin/sh\nsleep 30\n");
     let mut live = Command::new(tm_exe())
@@ -557,10 +523,7 @@ fn resume_last_selects_latest_closed_and_ignores_newer_live_session() {
         "resume must retain the original Team Machine summary"
     );
 
-    // the live decoy has served its purpose (both selections ignored it).
-    // reap it before measuring the resumed session's exit so its sleep-30
-    // hold on the daemon does not stretch the archiving the exit poll reads.
-    // the exit assertion itself is unchanged: same condition, same deadline.
+    // reap the live decoy so its sleep-30 hold on the daemon does not stretch the archiving the exit poll reads.
     unsafe { libc::kill(live.id() as i32, libc::SIGTERM) };
     let _ = live.wait();
 
@@ -595,7 +558,6 @@ fn resume_never_prompted_session_relaunches_fresh_under_same_slug_and_parent() {
 
     write_exec(&bin.join("pi"), "#!/bin/sh\necho 'fake pi fresh'\nexit 0\n");
 
-    // 1) First session: never prompted, exits immediately without turns or harness ID.
     let script = tmp.join("first.sh");
     write_exec(&script, "#!/bin/sh\nexit 0\n");
     let stderr = run_tm(
@@ -640,7 +602,6 @@ fn resume_never_prompted_session_relaunches_fresh_under_same_slug_and_parent() {
     let starts_before = count_session_starts(&events_path);
     assert_eq!(starts_before, 1);
 
-    // 2) Relaunch fresh with `_session` adopting `orig_id`, preserving slug and parent
     let stderr2 = run_tm(
         &[
             "_session",
@@ -685,8 +646,6 @@ fn resume_never_prompted_session_relaunches_fresh_under_same_slug_and_parent() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A person's send to a finished session resumes it and delivers the message
-/// once. A retry of the same message id resumes and delivers nothing more.
 #[test]
 fn person_send_to_a_closed_session_resumes_it_and_delivers_once() {
     let tmp = sandbox("resume-send");
@@ -700,7 +659,6 @@ fn person_send_to_a_closed_session_resumes_it_and_delivers_once() {
     support::install_fixture_executables(&tm_exe(), &home);
     support::install_fixture_contract(&home.join("bin/tm"), &home);
     let received = tmp.join("received.log");
-    // a harness that would record anything it received, were it relaunched.
     write_exec(
         &bin.join("pi"),
         &format!(
@@ -729,9 +687,7 @@ fn person_send_to_a_closed_session_resumes_it_and_delivers_once() {
         &home,
         None,
     );
-    // the tokenless loopback caller resolves to the launcher set; give it the
-    // send and human-input grants a person's app holds (after `run_tm`, which
-    // narrows the set to spawning).
+    // the tokenless loopback caller resolves to the launcher set; give it the send and human-input grants a person's app holds (after `run_tm`, which narrows it to spawning).
     support::install_local_operator_authority(&home, "resume");
     let (id, _) = wait_for_new_archived_exited(&home, None, Duration::from_secs(10));
     let record_path = all_record_paths(&home)

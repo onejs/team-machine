@@ -71,13 +71,13 @@ tm session respawn <session> --resume --machine desk
 ```
 
 - `--handoff <file>` starts a fresh run from your short handoff note. The session keeps its lineage, tasks and slug.
-- `--resume --machine <host>` moves an idle, detached session to another machine with the same ID and parent. Add `--tree` to move its children too.
+- `--resume --machine <host>` moves an idle, detached session to another machine, recreating its managed Git worktree (branch, commit, and staged, unstaged and untracked files) and keeping its ID, parent and warm prompt cache when the account and provider version match. Add `--tree` to move its children too.
 
 Switching back to a provider the session used earlier picks up where that provider left off. Team Machine remembers each provider's native thread, so a session that goes Claude, then Codex, then Claude again resumes the first Claude thread and passes it only the Codex turns in between.
 
-## Remote shell routing (execution targets)
+## Run shell commands on another machine
 
-An agent can run on one machine while its shell commands run on another. Pass `--execution-target <host>` at launch, or switch a live session with `tm session shell <host>`, and every shell command runs on that host. A common setup is a lead on a Mac whose builds and tests run on a Linux box.
+Keep the agent, provider login and file tools on your launch machine while running its shell commands on another host. Pass `--execution-target <host>` at launch, or switch a live session with `tm session shell <host>`, and every shell command runs on that builder against a synced worktree. Use `tm session shell local` to switch back.
 
 ## Parent sessions and finishing cleanly
 
@@ -85,9 +85,9 @@ A session launched by another session becomes its child, and `tm stop <lead>` st
 
 When a worker is done, `tm finish --handoff <file>` records its final summary, releases its claims and tells its parent.
 
-## Detached waits (no polling loops)
+## Wait without polling
 
-Rather than polling a build, another agent or a task board, arm a wait and end the turn. Team Machine wakes the session when the condition is met:
+To follow a build, another agent or a task board, arm a wait and end the turn. Team Machine wakes the session when the condition is met:
 
 ```sh
 tm wait --exec 'bun test'                # wake when a command exits

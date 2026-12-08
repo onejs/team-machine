@@ -1,36 +1,14 @@
 use super::*;
 
-// --- WS /federation (coordinator side) -------------------------------------
-
 pub(super) const FEDERATION_WS_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-/// How many coordinator data reads (`DataRequest`/`MachineRequest`/`Spawn`/
-/// `Lifecycle`) a participant executes concurrently. Reads used to run inline
-/// in the federation select loop, so one slow transcript render stalled every
-/// other request AND the outbound live-event stream (head-of-line blocking —
-/// the "remote machine feels frozen" failure). Bounded so a request storm
-/// can't exhaust the blocking pool.
+/// caps concurrent coordinator reads per participant to avoid head-of-line blocking and pool exhaustion
 pub(super) const FED_DATA_CONCURRENCY: usize = 8;
-// observation and placement need metadata while large transcript and share
-// reads fill the bulk pool.
 pub(super) const FED_METADATA_CONCURRENCY: usize = 2;
-// raw exec output used to take a metadata permit. inventory builds hold those
-// two slots for seconds, and the finished command then hit the federation
-// timeout before the client could report the exit.
+/// separate permit pools isolate fast command outputs and session views from slower metadata inventory scans
 pub(super) const FED_COMMAND_OUTPUT_CONCURRENCY: usize = 8;
-// one session's view is a bounded read of that session's own log. it gets its
-// own pool so a slow fleet inventory or endpoints refresh holding the metadata
-// permits cannot queue it behind them: queued views hold their per-session
-// in-flight slots while the coordinator times out and retries, which fills the
-// cap and turns every later read of a completed session into a busy refusal.
 pub(super) const FED_SESSION_VIEW_CONCURRENCY: usize = 4;
-/// a view compute reads the session's worktree policy and state; a stalled
-/// volume under that path blocks the read forever and, with it, a view permit.
-/// the compute wait is abandoned past this deadline so the caller gets a typed
-/// error, but the permit and the per-session in-flight slot move to a reaper
-/// that holds them until the still-running blocking read exits. releasing them
-/// at the deadline lets timed-out reads accumulate past the caps and exhaust
-/// the blocking pool, so the caps keep counting live work instead.
+/// view permits move to a reaper on timeout rather than releasing early to bound stuck volume reads
 pub(super) const FED_SESSION_VIEW_COMPUTE_DEADLINE: Duration = Duration::from_secs(20);
 
 pub(super) struct FederatedReadLimits {
@@ -41,33 +19,16 @@ pub(super) struct FederatedReadLimits {
     pub(super) inflight: Arc<std::sync::Mutex<HashMap<String, u32>>>,
 }
 
-/// How many frames from a peer the coordinator may have read but not yet
-/// handled. Acks are routed on the read task itself, so this only bounds how
-/// far the (heavier, ordered) mirroring worker may fall behind before the read
-/// task applies backpressure. Mirrored events are idempotent per
-/// (session, seq), so a queue is safe: nothing is lost, only delayed — and a
-/// bounded one is what keeps a wedged mirror write from growing memory
-/// without limit.
+/// backpressure bound between the socket read task and the ordered mirror worker
 const FED_INBOUND_QUEUE: usize = 256;
 
-/// How often a peer connection flushes its resume cursor. The cursor only has
-/// to be durable enough to replay from, and replay is idempotent, so ten
-/// seconds of coalescing costs ten seconds of re-delivery on a hard crash. each
-/// flush rewrites the peer's whole cursor map (200+ KB on a busy peer), so a
-/// 1s flush on a steady event stream was that much disk every second.
+/// coalesces peer cursor disk rewrites; replay is idempotent across reconnects
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How long a remote session's chat rows may wait for their Zero write, the
-/// same window a local session's live mirror uses. A busy remote session sends
-/// one frame per tool call, and writing each one rewrote its activity row (and
-/// that row's transcript part) hundreds of times in a few minutes, most of the
-/// coordinator's Zero change log. Live views never wait on this: they read the
-/// forwarded frames.
+/// coalescing window before writing remote session chat rows to Zero
 pub(super) const FEDERATED_MIRROR_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Remote sessions' chat rows between Zero writes, owned by one peer's ordered
-/// frame worker. The resume cursor only moves past rows that were written, so
-/// a crash or a dropped link replays what was still waiting.
+/// per-peer batched remote chat rows awaiting Zero write before cursor advances
 #[derive(Default)]
 pub(super) struct FederatedMirrorBatch {
     pending: HashMap<String, PendingFederatedMirror>,
@@ -85,8 +46,7 @@ impl FederatedMirrorBatch {
         self.pending.values().map(|pending| pending.due_at).min()
     }
 
-    /// Queue one event's rows, writing at once when the session has not been
-    /// written within the interval. `false` means a write failed.
+    /// queues event rows and writes immediately when the session's interval has elapsed
     async fn stage(
         &mut self,
         state: &AppState,
@@ -97,7 +57,6 @@ impl FederatedMirrorBatch {
     ) -> bool {
         let entries = timeline_entries_for_federated_event(seq, event);
         if entries.is_empty() && !self.pending.contains_key(session_id) {
-            // nothing earlier is waiting, so the cursor may move now.
             peer.note_seq(session_id, seq).await;
             return true;
         }
@@ -122,7 +81,6 @@ impl FederatedMirrorBatch {
         true
     }
 
-    /// Write one session's waiting rows, then advance its cursor.
     pub(super) async fn write(
         &mut self,
         state: &AppState,
@@ -166,7 +124,6 @@ impl FederatedMirrorBatch {
         true
     }
 
-    /// Write every session whose window has passed.
     async fn write_due(&mut self, state: &AppState, peer: &PeerFanout) -> bool {
         let now = Instant::now();
         let due: Vec<String> = self
@@ -186,17 +143,9 @@ impl FederatedMirrorBatch {
     }
 }
 
-/// Max concurrent federated reads the coordinator will hold open for a single
-/// (remote session, data kind) pair. Mobile + GUI poll a remote terminal ~once
-/// a second; when the owning peer is slow each poll would otherwise stack and
-/// pin a client HTTP connection, starving the shared :7777 pool. Beyond this we
-/// shed the redundant read immediately — it is an idempotent poll, so the next
-/// tick (or a healthier path) picks it up. Paired with the tighter
-/// TerminalSnapshot timeout in `peer_data_request`.
+/// caps concurrent idempotent remote reads per (session, kind) to avoid starving the HTTP pool
 pub(super) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
 
-/// Decrements the per-(session, kind) in-flight count when a federated read
-/// finishes, whatever the outcome (success, timeout, peer drop, or shed).
 pub(super) struct RemoteDataInflightGuard {
     pub(super) map: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     pub(super) key: String,
@@ -217,9 +166,6 @@ impl Drop for RemoteDataInflightGuard {
     }
 }
 
-/// Reserve one in-flight slot for `key`, or `None` if the pair is already at
-/// `MAX_INFLIGHT_REMOTE_DATA_PER_SESSION`. The returned guard releases the slot
-/// on drop.
 pub(super) fn try_acquire_remote_data_slot(
     map: &Arc<std::sync::Mutex<HashMap<String, u32>>>,
     key: String,
@@ -244,32 +190,14 @@ pub(super) fn try_acquire_remote_data_slot_with_limit(
     })
 }
 
-/// How long a single outbound federation frame may take to flush before the
-/// participant treats the coordinator link as dead and reconnects. A coordinator
-/// whose read side stalls (its process alive, the TCP socket still ESTABLISHED,
-/// but no longer draining our writes) fills our OS send buffer; `tx.send` then
-/// pends forever, the writer never errors, the connection is never torn down,
-/// and every federated spawn/command to this machine times out at the
-/// coordinator (surfacing in the app as a "Creating…" that never resolves).
-/// Bounding the flush turns that silent half-open stall into a reconnect. Set
-/// above the 15s heartbeat so a merely-slow-but-alive link is never torn down.
+/// exceeds the 15s heartbeat so half-open silent links reconnect without dropping slow ones
 pub(super) const FED_WRITE_STALL: Duration = Duration::from_secs(20);
 const FED_WRITE_MIN_BYTES_PER_SECOND: usize = 512 * 1024;
 
-/// How long a participant waits for a dial, and then for `hello_ack`, before
-/// it abandons the attempt and redials. The write bound above never covers a
-/// connection that has nothing left to write: a hello the coordinator's kernel
-/// acked, answered by a `hello_ack` that Wi-Fi loss never delivered, leaves the
-/// socket ESTABLISHED with empty queues on this side while the coordinator has
-/// already timed out and forgotten it. Unbounded, these waits held primary-64 off
-/// the fleet for hours at a time.
+/// caps dial and `hello_ack` wait so lost Wi-Fi handshake packets still reconnect
 pub(super) const FED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long a connected participant tolerates hearing nothing from the
-/// coordinator. The coordinator answers every 15s heartbeat with a pong, so
-/// silence this long means the coordinator side is gone (half-open), which the
-/// kernel alone would not report for hours. Same bound the coordinator uses to
-/// call a silent peer offline.
+/// half-open silence cutoff matching the coordinator's offline peer timeout
 pub(super) const FED_COORDINATOR_SILENCE: Duration =
     Duration::from_millis(federation::PEER_OFFLINE_MS);
 
@@ -278,23 +206,13 @@ fn federation_write_stall(frame_bytes: usize) -> Duration {
     FED_WRITE_STALL.max(Duration::from_secs(transfer_seconds))
 }
 
-/// Which way one bounded federation flush failed. A reset socket and a
-/// stalled drain both used to surface as the same generic close reason, which
-/// hid whether the peer went away or just stopped reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FedFlushFault {
-    /// The sink rejected the frame: reset, closed, or otherwise broken.
     SendError,
-    /// The sink stayed open but never accepted the frame inside its
-    /// [`federation_write_stall`] budget: the far side stopped draining.
     Stalled,
 }
 
-/// Metadata for one failed bounded federation flush. Built only on the
-/// failure path, so the success path allocates nothing: no payloads, headers,
-/// credentials, tokens, or frame bytes are ever recorded — only the frame's
-/// size, kind, timing, and (for send errors) the sink's own error text,
-/// truncated to a bound.
+/// metadata only for failed bounded flushes (never records payloads or credentials)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FedWriteFault {
     fault: FedFlushFault,
@@ -302,12 +220,10 @@ pub(super) struct FedWriteFault {
     pub(super) frame_bytes: usize,
     pub(super) elapsed: Duration,
     pub(super) budget: Duration,
-    /// Sink error text, truncated; empty for stalls, which have no error.
     pub(super) error: String,
 }
 
 impl FedWriteFault {
-    /// Stable machine-readable class for logs: `send-error` vs `write-timeout`.
     pub(super) fn label(&self) -> &'static str {
         match self.fault {
             FedFlushFault::SendError => "send-error",
@@ -315,8 +231,6 @@ impl FedWriteFault {
         }
     }
 
-    /// Human close reason for the connection teardown. Carries only the
-    /// metadata above, never frame contents.
     pub(super) fn close_reason(&self, prefix: &str) -> String {
         match self.fault {
             FedFlushFault::SendError => format!(
@@ -331,15 +245,10 @@ impl FedWriteFault {
     }
 }
 
-/// Why a federation socket writer task ended. The connection loops use this to
-/// name the teardown instead of collapsing every end into one string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FedWriterClose {
-    /// Both queues closed with nothing left to flush.
     Drained,
-    /// A frame could not be serialized; nothing reached the socket.
     EncodeFailed,
-    /// One bounded flush failed; carries which way plus its metadata.
     Flush(FedWriteFault),
 }
 
@@ -353,7 +262,6 @@ impl FedWriterClose {
     }
 }
 
-/// Bound a transport error for diagnostics. Failure path only.
 fn bound_fed_transport_error(text: &str) -> String {
     const MAX_CHARS: usize = 256;
     if text.chars().count() <= MAX_CHARS {
@@ -362,12 +270,7 @@ fn bound_fed_transport_error(text: &str) -> String {
     text.chars().take(MAX_CHARS).collect()
 }
 
-/// Flush one frame to a federation socket under its
-/// [`federation_write_stall`] budget. Shared by the coordinator-to-peer and
-/// participant-to-coordinator writer loops so both classify the same way:
-/// `Ok` carries the flush latency, `Err` names send-error vs write-timeout
-/// with the frame's size/kind, the elapsed/budget timing, and (send errors
-/// only) the sink's truncated error text.
+/// flushes one federation frame within `federation_write_stall`
 pub(super) async fn federation_sink_send<S, Item>(
     sink: &mut S,
     frame: Item,
@@ -401,48 +304,28 @@ where
     }
 }
 
-/// How long the coordinator waits for a `CommandAck` before retrying.
-///
-/// Deliberately shorter than [`FED_WRITE_STALL`]: the transport keeps a
-/// merely-slow-but-alive link for 20s, so an ack can legitimately arrive long
-/// after this fires. That used to manufacture a false failure *and* a duplicate
-/// injection, because the retry was a second side effect. Retries now carry the
-/// original `command_id` and the owning peer replays the first ack instead of
-/// re-applying, so expiring early is free: the retry collects the real result
-/// of the delivery that already landed rather than causing another one.
+/// shorter than `FED_WRITE_STALL`; retries keep the same `command_id` so peers replay the first ack
 pub(super) const REMOTE_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How many recently applied federated commands a participant remembers for
-/// [`AppliedCommands`]. Commands are rare next to events and terminal traffic,
-/// and an entry is a few dozen bytes, so this holds far more history than the
-/// seconds-long window a retry actually needs.
 const APPLIED_COMMAND_HISTORY: usize = 1024;
 
-/// Structured success fields carried by a federated `CommandAck`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct RequestAck {
     pub(super) session_id: Option<String>,
     pub(super) payload: Option<Json>,
 }
 
-/// Why a federated request did not return an ack. The peer answering
-/// `ok: false` is a different thing from never reaching the peer: the first is
-/// the caller's request being refused (a wrong account name, an account that is
-/// signed out), the second is a transport failure. Collapsing both into one
-/// string made every refusal surface as `502 Bad Gateway`, which reads as an
-/// infrastructure outage and sends the operator looking in the wrong place.
+/// distinguishes peer refusals (non-retryable) from transport failures (retryable)
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PeerRequestError {
-    /// The peer received the request, processed it, and refused it.
     Rejected(String),
-    /// The peer answered a failed request with its handler's HTTP status. A
-    /// 4xx started nothing; a 5xx may have, so it is never resent or dropped.
-    Answered { status: u16, message: String },
-    /// The peer could not be reached, answered malformed, or timed out.
+    /// 4xx started nothing; 5xx may have started work
+    Answered {
+        status: u16,
+        message: String,
+    },
     Unreachable(String),
-    /// The target accepted the spawn and is still preparing after the
-    /// reconcile window. This is a terminal pending receipt, not a refusal
-    /// and not a transport failure: retrying would duplicate the launch.
+    /// accepted spawn still preparing; retrying would duplicate the launch
     StillPreparing {
         machine_id: String,
         launch_token: String,
@@ -450,9 +333,6 @@ pub(super) enum PeerRequestError {
 }
 
 impl PeerRequestError {
-    /// Only a transport failure is worth resending; a refusal is deterministic
-    /// and would be refused identically on every attempt. A launch that is
-    /// still preparing must not be sent again.
     pub(super) fn is_retryable(&self) -> bool {
         matches!(self, Self::Unreachable(_))
     }
@@ -484,24 +364,9 @@ impl From<PeerRequestError> for String {
     }
 }
 
-/// The result of applying one federated command, in the shape
-/// [`send_request_ack`] needs. The error is already rendered because later
-/// retries replay it verbatim.
 pub(super) type AppliedCommandResult = Result<RequestAck, String>;
 
-/// Participant-side memory of federated commands already applied, keyed by the
-/// coordinator's stable `command_id`.
-///
-/// Every federated command is a side effect, so a retry must never re-apply
-/// one. This lives on `AppState` rather than on a connection because the case
-/// it exists for *is* the reconnect: the command lands, the link drops before
-/// its ack, and the coordinator redelivers on a brand new connection. Per
-/// connection, this would forget exactly when it is needed.
-///
-/// Each slot is a `OnceCell`, which makes the map single-flight: if a retry
-/// arrives while the original is still injecting (two connections can overlap
-/// mid-reconnect), the second waits for the first's result instead of racing it
-/// into a second injection.
+/// single-flight participant dedupe table across reconnects, keyed by `command_id`
 #[derive(Default)]
 pub(super) struct AppliedCommands {
     pub(super) slots: HashMap<String, Arc<tokio::sync::OnceCell<AppliedCommandResult>>>,
@@ -509,8 +374,6 @@ pub(super) struct AppliedCommands {
 }
 
 impl AppliedCommands {
-    /// The slot for `command_id`, plus whether this caller is the first to
-    /// claim it (and so the one that must actually apply the command).
     pub(super) fn slot(
         &mut self,
         command_id: &str,
@@ -544,26 +407,12 @@ pub(super) async fn federation_terminal_ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Authenticate here rather than inheriting the actor `auth_middleware`
-    // minted. This route is exempt from the UI bearer precisely because it
-    // carries its own credential, but omitting that credential was not a
-    // refusal: with no paired-machine headers the middleware falls through to
-    // the tokenless-loopback branch and mints a `daemon-client@` actor holding
-    // machine-owner capabilities, which passes the check below. Any reverse
-    // proxy in front of the daemon connects from 127.0.0.1, so that made the
-    // route anonymous to whatever the proxy is exposed to. Measured through the
-    // named tunnel on 2026-08-04: an unauthenticated `curl` from the public
-    // internet answered `101 Switching Protocols` on this path, which is a
-    // terminal socket into any session on the fleet. The gate belongs in the
-    // handler so it cannot be undone by a routing change somewhere else.
+    // authenticate paired machine here; this route is exempt from UI bearer so auth_middleware cannot fall back to loopback actor
     let actor = terminal_paired_actor(&headers).await?;
     Ok(ws.on_upgrade(move |socket| ws_connection(state, actor, socket, WebSocketScope::Terminal)))
 }
 
-/// Terminal-socket credential. A sibling published in `direct-peers.json`
-/// may open this socket and nothing else: the general paired-machine path
-/// still requires a `peers/` record, so a direct dial cannot become a
-/// federation peer or a REST caller.
+/// allows direct-peers siblings to open terminal sockets without granting REST/federation access
 async fn terminal_paired_actor(
     headers: &HeaderMap,
 ) -> Result<crate::authorization::Actor, ApiError> {
@@ -612,10 +461,7 @@ async fn terminal_paired_actor(
     Ok(actor)
 }
 
-/// Verify the paired-machine credential in `headers` and mint its actor.
-///
-/// `request_actor` and `federation_terminal_ws_handler` both route through
-/// here, so a caller can never end up trusting an unverified machine identity.
+/// verifies paired-machine credential in `headers` and mints its actor
 pub(super) async fn paired_machine_actor(
     headers: &HeaderMap,
 ) -> Result<crate::authorization::Actor, ApiError> {
@@ -657,14 +503,9 @@ pub(super) async fn authenticate_paired_machine_headers(
     Ok(machine_id)
 }
 
-/// Handle one inbound `/federation` peer connection. The first frame must
-/// be a `hello`; it authenticates the peer (machine_token hash match),
-/// registers a [`PeerFanout`], then forwards every `event` into the
-/// coordinator's `RemoteFanout` bus and routes outbound `command` frames.
 async fn federation_connection(state: AppState, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // --- handshake: the first frame must be `hello` -----------------------
     let hello = match ws_rx.next().await {
         Some(Ok(Message::Text(t))) => serde_json::from_str::<FedClientMsg>(&t),
         _ => {
@@ -738,14 +579,8 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         return;
     }
 
-    // Authenticate against the peers directory: verify the ed25519
-    // signature over the canonical challenge, the timestamp window, and
-    // the bearer hash (R6 — `federation::authenticate_hello`).
     let machine_id = machine.id.clone();
-    // Keep authentication and live registration in one per-peer transaction.
-    // Otherwise rotation can invalidate the authenticated bearer before this
-    // connection becomes current, or a stale prefix snapshot can overwrite a
-    // concurrent rename/re-pair.
+    // keep auth, registration, token rotation settle, and prefix checks in one per-peer transaction
     let peer_record_guard = lock_peer_record(&state, &machine_id).await;
     let mid = machine_id.clone();
     let tok = token.clone();
@@ -772,15 +607,11 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             return;
         }
     };
-    // still under the per-peer lock: confirm a rotation, or re-arm it when
-    // the peer came back with the bearer the lost `rotate` should have replaced
     if let Err(error) = peer_record.settle_presented_token(&token) {
         tracing::warn!("federation: settle presented token for {machine_id} failed: {error:#}");
     }
 
-    // prefix ownership is negotiated once per machine, never once per spawn.
-    // older peers omit it and keep minting legacy ids; a compact-id peer must
-    // match the permanent coordinator registry before any session is mirrored.
+    // verify compact session prefix matches permanent registry before mirroring
     if !machine.session_prefix.is_empty() {
         if let Err(error) = crate::session_id::claim_machine_prefix(
             state.machine.id(),
@@ -846,10 +677,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         }
     }
 
-    // Build the PeerFanout + split outbound lanes. Control (stop/move/spawn)
-    // must not sit behind bulk data reads: a single FIFO made remote stop wait
-    // on the current bulk flush, so the CLI hung past its ack timeout while
-    // the owner had not even received the frame.
+    // separate control lane keeps stop/move/spawn ahead of bulk data traffic
     let (bulk_tx, bulk_rx) = tokio::sync::mpsc::channel::<FedServerMsg>(256);
     let (control_tx, control_rx) = tokio::sync::mpsc::channel::<FedServerMsg>(64);
     let peer = Arc::new(PeerFanout::with_lanes(
@@ -908,10 +736,9 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         machine.label
     );
 
-    // ACK with the coordinator's authoritative resume cursors. The peer's
-    // own `resume_from` is advisory; the coordinator's stored cursors win.
+    // coordinator's stored resume cursors win over the peer's advisory resume_from
     let coord_cursors = peer.cursors.lock().await.sessions.clone();
-    let _ = peer_resume; // peer's view is informational for R5.
+    let _ = peer_resume;
     let network_id = federation::sha256_hex(state.machine.id().as_bytes());
     let _ = send_fed(
         &mut ws_tx,
@@ -928,10 +755,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     )
     .await;
     if peer.supports_fleet_endpoints() {
-        // Send the last complete snapshot immediately after hello_ack. Do not
-        // query this just-registered peer yet: its outbound pump starts below.
-        // The immediate refresh after the pump starts will add/update it and
-        // publish the changed catalog to every v3 participant.
+        // send last cached snapshot before querying the newly connected peer whose outbound pump starts below
         let catalog = cached_or_local_fleet_catalog(&state).await;
         let _ = send_fed(
             &mut ws_tx,
@@ -948,21 +772,11 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         let _ = send_fed(&mut ws_tx, &FedServerMsg::FleetPolicies { summary }).await;
     }
     if state.coordinator && !state.participant {
-        // Every sibling has to learn a newly paired machine, and this peer
-        // has to learn the machines that paired before it.
         broadcast_direct_peers(&state).await;
     }
     issue_and_broadcast_fleet_membership(&state).await;
 
-    // --- outbound pump: PeerFanout -> peer WS -----------------------------
-    // Bound each flush (FED_WRITE_STALL) like the participant side: a peer that
-    // stops draining our writes fills the OS send buffer, after which `send_fed`
-    // pends forever on an ESTABLISHED-but-dead socket. Without the bound the
-    // coordinator holds a dead peer — its acks never arrive and federated
-    // spawns/commands to it time out — and (unlike the participant→coordinator
-    // direction) the peer can't detect this itself, since its own writes still
-    // flush. On the stall the writer returns and the inbound loop below tears the
-    // connection down so a reconnect replaces it.
+    // bound each flush (FED_WRITE_STALL) so dead peer readers trigger teardown and reconnect
     let mut writer = tokio::spawn(federation_peer_writer_loop(control_rx, bulk_rx, ws_tx));
     if peer.supports_fleet_endpoints() && !state.participant {
         tokio::spawn({
@@ -973,25 +787,9 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         });
     }
 
-    // --- token rotation: issue a fresh bearer when this one ages out ------
-    // The coordinator owns the bearer lifecycle (R6). While the peer is
-    // connected, periodically check whether its stored token is stale; if
-    // so mint a new one, persist its hash, and push a `rotate` frame. The
-    // peer adopts it and presents it on its next reconnect, which retires
-    // the old bearer (`PeerRecord::settle_presented_token`).
     let rotation = tokio::spawn(token_rotation_loop(state.clone(), Arc::clone(&peer)));
 
-    // --- inbound loop: peer WS -> coordinator bus -------------------------
-    // Reading this socket and routing the peer's acks must never wait on frame
-    // *handling*. Every frame used to run `handle_fed_client_frame` inline, and
-    // that path awaits durable work per event (the Zero chat projection, the
-    // resume-cursor write). While it was busy, this same loop was the only
-    // place a peer's `CommandAck`/`DataAck` could be routed — so a send, stop,
-    // or read to this peer missed its ack budget and surfaced as "remote
-    // request timed out" even though the peer was healthy and still looked
-    // online (`touch()` runs at read time, not at handle time). Read on this
-    // task, hand acks straight to their waiter, and let one ordered worker do
-    // the mirroring; `frame_tx` bounds how far behind it may fall.
+    // dispatch peer acks on the socket read task so slow mirror writes never stall ack delivery
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<FedClientMsg>(FED_INBOUND_QUEUE);
     let (handler_failed_tx, mut handler_failed_rx) = tokio::sync::mpsc::channel::<()>(1);
     let handler = tokio::spawn({
@@ -1014,9 +812,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
                     None => frame_rx.recv().await,
                 };
                 let Some(frame) = frame else { break };
-                // `false` means this connection can no longer be trusted to
-                // advance safely (a mirror write failed): tear it down and
-                // replay from the last durable cursor.
+                // tear down on mirror write failure so reconnect replays from last durable cursor
                 if !handle_fed_client_frame(&state, &peer, &mut mirror, frame).await {
                     let _ = handler_failed_tx.send(()).await;
                     break;
@@ -1025,10 +821,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         }
     });
 
-    // The resume cursor is a hint, not a record: peers replay from the last
-    // value they see, and the mirror is idempotent per (session, seq). Writing
-    // the whole per-peer map on every event put a synchronous fs::write of the
-    // entire 10k-session map inside the read loop for every frame; batch it.
+    // batch resume-cursor writes off the frame hot path; replay is idempotent
     let cursor_flush = tokio::spawn({
         let peer = Arc::clone(&peer);
         async move {
@@ -1043,16 +836,12 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
 
     let mut rx_tally = federation::RxTally::default();
     let mut shutdown_rx = state.shutdown_rx.clone();
-    // every requester waiting on this peer fails with "peer connection closed"
-    // when the link goes; name why, or the failure leaves no trace.
     let closed_because: String = loop {
         if *shutdown_rx.borrow() {
             break "daemon shutdown".into();
         }
         let msg = tokio::select! {
-            // Prefer teardown: if the outbound pump gave up (send error or a
-            // stalled flush) the peer socket is dead, so break instead of
-            // blocking on inbound that may never arrive.
+            // exit promptly when the outbound pump stops
             biased;
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
@@ -1097,8 +886,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         if !peer_connection_is_current(&state, &peer).await {
             break "a newer connection replaced it".into();
         }
-        // classify the envelope before decoding the body: probing the tagged
-        // server enum buffered every event and session sync before rejecting it.
+        // classify ack envelopes before full enum decode to avoid buffering large event payloads
         if federation::is_peer_ack(&msg) {
             let ack_parse_started = Instant::now();
             let ack: FedServerMsg = match serde_json::from_str(&msg) {
@@ -1135,10 +923,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
                 continue;
             }
         };
-        // the pong is the participant's only proof this side is alive, so it
-        // answers from the read loop on the control lane. behind the ordered
-        // mirror worker and bulk snapshots it could miss the participant's
-        // silence deadline on a busy coordinator and cause the drop it guards.
+        // answer ping from the read loop on the control lane so mirror backpressure never trips silence timeouts
         if let FedClientMsg::Ping {
             ts_ms,
             load,
@@ -1166,10 +951,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     let peer_record_guard = lock_peer_record(&state, &peer.machine_id).await;
     let was_current = deregister_peer_connection(&state, &peer).await;
     drop(peer_record_guard);
-    // drop the remote fanouts owned by this peer, but only when this connection
-    // is still the active registry entry. reconnects can overlap: if an older
-    // socket finally closes after a newer one has registered, removing by
-    // machine id would orphan the live peer from /api/machines and zero.
+    // only drop remote fanouts if a newer connection has not already replaced this entry
     if was_current {
         let mirror = peer.sessions.read().await;
         let ids: Vec<String> = mirror.keys().cloned().collect();
@@ -1225,9 +1007,7 @@ pub(super) async fn register_peer_connection(
     previous
 }
 
-/// A peer that connects missed every routing hold and clear shared while it
-/// was away, and may hold ones the fleet never heard. Exchange tables with it;
-/// anything new to this machine goes on to the other peers.
+/// exchanges routing holds/clears with a newly connected peer and propagates updates
 async fn reconcile_quota_state_for_peer(state: AppState, peer: Arc<PeerFanout>) {
     let machine_id = peer.machine_id.clone();
     let actor = match configured_principal_actor(
@@ -1280,8 +1060,7 @@ async fn reconcile_quota_state_for_peer(state: AppState, peer: Arc<PeerFanout>) 
     }
 }
 
-/// A peer that connects missed every pause and unpause broadcast while it was
-/// offline. Exchange decisions with it; the newest per account wins.
+/// exchanges pause/unpause decisions with a newly connected peer (newest per account wins)
 async fn reconcile_account_pauses_for_peer(state: AppState, peer: Arc<PeerFanout>) {
     let machine_id = peer.machine_id.clone();
     let actor = match configured_principal_actor(
@@ -1373,10 +1152,7 @@ pub(super) async fn reconcile_pending_context_for_peer(state: AppState, peer: Ar
             })
             .await;
         }
-        // the peer processed the bundle and refused it. leaving it pending
-        // would re-push megabytes it will refuse identically on every single
-        // connect (this loop stalled one peer's link past its write bound and
-        // dropped it hourly), so park it; the next publish retries once.
+        // park rejected bundles instead of re-pushing on every reconnect; next publish retries once
         Err(
             PeerRequestError::Rejected(reason)
             | PeerRequestError::Answered {
@@ -1478,20 +1254,12 @@ pub(super) async fn deregister_peer_connection(state: &AppState, peer: &Arc<Peer
             (peer.session_prefix.clone(), crate::session::now_ms()),
         );
     }
-    // The live entry is gone but the shares stay: the list reflects what the
-    // fleet shared, not which links are up. The grace TTL bounds the stale.
+    // preserve shared metadata across peer disconnects until retention TTL expires
     mark_retained_peer_shares_disconnected(state, &machine_id, crate::session::now_ms()).await;
     true
 }
 
-/// While a peer is connected, rotate its short-lived bearer once it ages
-/// past its configured rotation age (`plans/remote.md` §8, R6).
-///
-/// On each tick it reloads the on-disk `PeerRecord` (the source of truth —
-/// a `kick` may have deleted it, in which case the loop ends), and if the
-/// token is stale mints a fresh one, persists the new hash via
-/// `rotate_token`, and pushes a `rotate` frame to the peer. The peer
-/// adopts the new token and presents it on its next reconnect.
+/// rotates a connected peer's short-lived bearer token when past rotation age
 async fn token_rotation_loop(state: AppState, peer: Arc<PeerFanout>) {
     let rotate_after_ms = crate::config_engine::runtime_global_snapshot()
         .ok()
@@ -1499,16 +1267,11 @@ async fn token_rotation_loop(state: AppState, peer: Arc<PeerFanout>) {
         .map_or(federation::MAX_PEER_TOKEN_AGE_MS, |age| {
             age.get().min(federation::MAX_PEER_TOKEN_AGE_MS)
         });
-    // Check often enough that a short test rotation window still fires;
-    // the rotation *decision* is gated on `token_is_stale`, not the tick.
+    // poll often so short test windows fire promptly; decision gates on token_is_stale
     let mut interval = time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        // Reserve delivery capacity before changing the only bearer that can
-        // authenticate this peer. The per-peer lock also covers reconnect,
-        // rename, re-pair, prefix persistence, and revoke, so no stale record
-        // snapshot can overwrite the new hash.
         let Ok(permit) = peer.control.reserve().await else {
             return;
         };
@@ -1520,7 +1283,6 @@ async fn token_rotation_loop(state: AppState, peer: Arc<PeerFanout>) {
         let new_token = federation::random_hex(32);
         let token_for_disk = new_token.clone();
         let rotated = tokio::task::spawn_blocking(move || -> Result<Option<bool>> {
-            // only a due rotation loads the labelled record.
             match PeerRecord::stored_token_is_stale(&machine_id, events::now_ms(), rotate_after_ms)?
             {
                 None => return Ok(None),
@@ -1602,17 +1364,7 @@ async fn broadcast_direct_peers(state: &AppState) {
     }
 }
 
-/// Retire a mirrored peer session locally: flip its record to `Exited` and
-/// broadcast a synthetic `session_end` to UI subscribers, so the next Zero
-/// mirror tick writes `state=exited` and the overview card drops. Idempotent and
-/// no-op when the session is unknown.
-///
-/// Two callers, one path (DRY): the owning peer's `SessionExit` frame carries a
-/// real exit `code`; a user-initiated stop of a remote session (`stop_handler`)
-/// passes `None` — the coordinator's stop is authoritative and must retire the
-/// mirror even when the peer's agent is already dead and never sends its own
-/// `SessionExit` (the "peer session stuck forever" bug). `None` leaves the
-/// existing `exit_code` untouched, mirroring the peer-offline force path.
+/// marks a mirrored peer session Exited and broadcasts a synthetic `session_end` (`exit_code: None` preserves prior code)
 pub(super) async fn mark_remote_session_exited(
     state: &AppState,
     peer: &Arc<PeerFanout>,
@@ -1634,10 +1386,7 @@ pub(super) async fn mark_remote_session_exited(
         rec.exited_at_ms = Some(now);
         rec.last_state_change_ms = now;
     }
-    // The session's shares deliberately survive it. The owner retires them on
-    // its own retention clock and resends the snapshot; dropping them here
-    // made every artifact a session produced unreadable the moment it exited.
-    // Broadcast a synthetic exit event to any UI subscriber.
+    // shares outlive the session and are retired by the owner's retention clock
     if let Some(rf) = state.remote_fanouts.read().await.get(session_id) {
         rf.publish(Arc::new(WsEvent::Event {
             seq: 0,
@@ -1665,9 +1414,7 @@ pub(super) fn dismiss_session_in_background(state: &AppState, session_id: String
 pub(super) async fn remote_session_already_stopped(peer: &PeerFanout, session_id: &str) -> bool {
     let sessions = peer.sessions.read().await;
     match sessions.get(session_id) {
-        // Mirror liveness is owner-reported state, never the control socket:
-        // the socket probe always fails on a peer's path and made every
-        // failed remote stop answer 204 for a session that was still up.
+        // use owner-reported state because local probes cannot reach peer sockets
         Some(record) => !session::is_mirror_record_live(record),
         None => false,
     }
@@ -1684,35 +1431,21 @@ pub(super) async fn mirrored_parent_is(
     record.parent_id.as_deref() == Some(parent_id)
 }
 
-/// How long a lost Spawn reply waits for its launch token to be confirmed on
-/// the target before the coordinator admits it does not know the outcome.
 const SPAWN_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Poll cadence while waiting for a peer to come back so it can be asked.
 const SPAWN_RECONCILE_POLL: Duration = Duration::from_millis(500);
-/// Budget for one launch-token lookup. A peer that answers at all answers from
-/// its own session directory, so this only has to outlast a slow disk.
 pub(super) const SPAWN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Budget for an operator-requested `tm show <launch-token>` lookup. The
-/// absence proof walks the session archive, which took 20-30s on a primary-64 at
-/// load 170, so the 10s reconcile budget answered "timed out" for a token the
-/// target had simply not finished scanning. The client waits slightly longer.
+/// longer than reconcile timeout because absence proof scans the session archive
 pub(crate) const MACHINE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the target may take to ack a Spawn: the peer acks once the start
-/// resolves, which a slow boot stretches to the start ceiling.
 pub(super) const REMOTE_SPAWN_ACK_BUDGET: Duration =
     Duration::from_secs(crate::commands::spawn::SESSION_START_CEILING.as_secs() + 30);
-/// The longest `POST /api/machines/<id>/spawn` can take to answer: the ack
-/// budget, then a reconcile window whose last lookup may start just before it
-/// closes. A caller that gives up sooner turns a reconciled verdict into a
-/// bare transport timeout.
+/// worst-case ack budget plus reconcile window and final lookup
 pub(crate) const REMOTE_SPAWN_ANSWER_WORST_CASE: Duration = Duration::from_secs(
     REMOTE_SPAWN_ACK_BUDGET.as_secs()
         + SPAWN_RECONCILE_TIMEOUT.as_secs()
         + SPAWN_LOOKUP_TIMEOUT.as_secs(),
 );
 
-/// a known respawn request answers from its operation receipt before any
-/// generic attempt, which a request id never has. `None` means no receipt.
+/// answers a respawn request from its operation receipt before any generic launch attempt
 fn respawn_request_ack(launch_token: &str) -> anyhow::Result<Option<RequestAck>> {
     use crate::commands::respawn::RespawnRequestOutcome;
     Ok(Some(
@@ -1723,8 +1456,7 @@ fn respawn_request_ack(launch_token: &str) -> anyhow::Result<Option<RequestAck>>
                 session_id: None,
                 payload: Some(serde_json::json!({ "pending": true })),
             },
-            // an abandoned request never continues, so its caller settles like
-            // a failure; the message keeps its outcome unknown.
+            // abandoned requests keep their unknown message so callers settle like a failure
             RespawnRequestOutcome::Absent { error }
             | RespawnRequestOutcome::Abandoned { error } => RequestAck {
                 session_id: None,
@@ -1735,15 +1467,7 @@ fn respawn_request_ack(launch_token: &str) -> anyhow::Result<Option<RequestAck>>
     ))
 }
 
-/// Answer a federated launch-token lookup from this machine's own session
-/// records and launch-attempt receipts.
-///
-/// A session record is authoritative when it exists, but a spawn that is
-/// still resolving has none yet: the `Spawn` handler pre-records its attempt
-/// under the same token, so the receipt answers for the window before the
-/// record lands. Only an abandoned attempt (which the handler can no longer
-/// begin) proves the spawn never landed; a pending one answers "preparing"
-/// so the coordinator keeps asking instead of retrying into a duplicate.
+/// answers a launch-token lookup from local records or in-flight attempt receipts
 pub(super) fn answer_spawn_lookup(launch_token: &str) -> anyhow::Result<RequestAck> {
     execution_lookup_ack(launch_token, answer_spawn_lookup_inner(launch_token)?)
 }
@@ -1766,8 +1490,6 @@ pub(super) fn execution_lookup_ack(
 
 fn answer_spawn_lookup_inner(launch_token: &str) -> anyhow::Result<RequestAck> {
     if crate::launch_attempt::requires_reservation(launch_token) {
-        // only this authorized settling path may establish target custody.
-        // reserve also refuses missing or corrupt prior reservation evidence.
         let attempt = crate::launch_attempt::settle(launch_token, Duration::ZERO)?;
         if crate::launch_attempt::is_reserved(launch_token)? {
             return attempt_lookup_ack(launch_token, Some(attempt));
@@ -1795,7 +1517,6 @@ fn answer_spawn_lookup_inner(launch_token: &str) -> anyhow::Result<RequestAck> {
     attempt_lookup_ack(launch_token, Some(attempt))
 }
 
-// inspecting a token never creates or ages an attempt.
 pub(super) fn answer_spawn_lookup_readonly(launch_token: &str) -> anyhow::Result<RequestAck> {
     execution_lookup_ack(
         launch_token,
@@ -1824,8 +1545,7 @@ fn active_launch_lookup_ack(launch_token: &str) -> anyhow::Result<Option<Request
         if let Some(record) = crate::session::find_live_by_launch_token(launch_token)? {
             return record_lookup_ack(&record).map(Some);
         }
-        // the executor owns the outcome until it completes. a history scan
-        // cannot establish absence while that owner can still publish.
+        // executor still owns the outcome; history scans cannot prove absence yet
         return attempt_lookup_ack(launch_token, Some(attempt)).map(Some);
     }
     Ok(None)
@@ -1837,8 +1557,7 @@ fn attempt_lookup_ack(
 ) -> anyhow::Result<RequestAck> {
     use crate::launch_attempt::Attempt;
     match attempt {
-        // an older target may have settled this after pruning the original
-        // receipt. that fence cannot prove the logical request never launched.
+        // pruned request fences cannot prove the logical request never launched
         Some(Attempt::Abandoned) if crate::launch_attempt::is_request_token(launch_token) => {
             anyhow::bail!(
                 "launch request `{launch_token}` outcome is unknown: its target receipt may have expired"
@@ -1879,15 +1598,7 @@ fn attempt_lookup_ack(
     }
 }
 
-/// The truthful receipt for a federated `Spawn` whose launch token already
-/// has a receipt: when its session already exists, hand back that session
-/// instead of refusing, so a retried spawn resolves instead of reporting a
-/// false failure (t-mv6dh40j-1l9b0). A pending attempt acknowledges the
-/// original launch without inventing a session or refusing a duplicate frame.
-/// Returns `None` for failed, abandoned, unknown, or startup-failed outcomes.
-/// A terminal command that finished has no start-failure reason and is
-/// still that session. A canonical started identity may carry pending delivery;
-/// callers must reconcile that delivery before acknowledging startup.
+/// returns an existing receipt for started/pending retried spawns, or None for terminal failures
 pub(super) async fn duplicate_spawn_receipt(launch_token: &str) -> Option<RequestAck> {
     let owned = launch_token.to_owned();
     tokio::task::spawn_blocking(move || already_used_spawn_receipt(&owned))
@@ -1896,10 +1607,7 @@ pub(super) async fn duplicate_spawn_receipt(launch_token: &str) -> Option<Reques
         .flatten()
 }
 
-/// the refusal for a launch token that already has a receipt and no session
-/// to hand back. a saved failure is replayed as the original failure, so the
-/// caller sees why the one launch failed; the token stays spent, so no second
-/// launch ever starts under it.
+/// builds refusal message for a spent launch token, replaying any saved failure
 pub(super) fn used_launch_token_message(token: &str, begin_error: &anyhow::Error) -> String {
     match crate::launch_attempt::peek(token) {
         Ok(Some(crate::launch_attempt::Attempt::Failed { error, .. })) => format!(
@@ -1933,7 +1641,6 @@ pub(super) fn already_used_spawn_receipt(launch_token: &str) -> Option<RequestAc
         if record.id != session_id || record.failed_to_start() {
             return None;
         }
-        // identity is already canonical; delivery remains pending in the payload.
         ack.session_id = Some(session_id);
     }
     if ack.session_id.is_none() || startup_failure_receipt(&ack) {
@@ -1942,10 +1649,7 @@ pub(super) fn already_used_spawn_receipt(launch_token: &str) -> Option<RequestAc
     Some(ack)
 }
 
-/// The record exists because the process started, then the startup failed.
-/// `startup_failed` is the record's own startup outcome; `exit_reason` also
-/// carries post-start notes (daemon restart, closed terminal window) that
-/// leave the session a started one.
+/// distinguishes startup failures from post-start `exit_reason` notes
 fn startup_failure_receipt(ack: &RequestAck) -> bool {
     ack.payload
         .as_ref()
@@ -1954,18 +1658,9 @@ fn startup_failure_receipt(ack: &RequestAck) -> bool {
         .unwrap_or(false)
 }
 
-/// The authoritative answer for a launch token whose session record exists.
-/// Owner state, not a socket probe: the caller only needs to tell a spawn
-/// that is up from one that failed, and a socket that is not listening yet
-/// must not read as failure. Carries the redacted record so an HTTP caller
-/// renders the session without rediscovering it through the fleet view;
-/// reconcile only reads the verdict keys.
+/// builds an authoritative lookup ack from a session record's owner state (not socket probes)
 fn record_lookup_ack(record: &crate::session::SessionRecord) -> anyhow::Result<RequestAck> {
-    // read delivery ownership before the outcome, as normal spawn acknowledgement does.
-    // an exited session's leftover first-prompt gate (its delivery worker died
-    // with it, so nothing will ever clear it) must not hold the launch pending
-    // forever: release it and report the exit. a live delivery worker still
-    // owns the outcome and keeps the lookup pending.
+    // release leftover first-prompt gate on exited sessions so lookups do not stay pending forever
     let exited = record.state == crate::state::State::Exited;
     if exited && !crate::session::spawn_delivery_pending(&record.id)? {
         crate::session::clear_startup_prompt(&record.id)?;
@@ -1998,20 +1693,7 @@ fn record_lookup_ack(record: &crate::session::SessionRecord) -> anyhow::Result<R
     })
 }
 
-/// Resolve what a Spawn actually did after its reply was lost, before answering.
-///
-/// A transport failure after the frame went out means "unknown", and answering
-/// 502 for a spawn that landed makes the caller retry into a duplicate session.
-/// The target stamped our launch token on the record it started, so ask the
-/// target: the mirror cannot answer, because a federated session payload is
-/// redacted and arrives without the token. Only an answer from the machine that
-/// ran the spawn may say the session does not exist there — a target that never
-/// comes back stays "could not confirm" rather than inviting a retry.
-///
-/// `exit_completes` is set for a terminal-mode command (`tm exec`): its exit is
-/// how it finishes, so a record that already exited without a start failure is
-/// the command having run, and the caller reads its output and exit code from
-/// the session instead of hearing that it failed to start.
+/// reconciles a spawn outcome with the target machine after its reply is lost (`exit_completes` treats non-failed exits as started)
 pub(super) async fn reconcile_lost_spawn_token(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -2030,7 +1712,6 @@ pub(super) async fn reconcile_lost_spawn_token(
     .await
 }
 
-/// one authenticated target lookup; no peer is distinct from a target answer.
 pub(super) async fn remote_spawn_token_lookup(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -2082,8 +1763,6 @@ pub(super) async fn remote_spawn_token_lookup(
     }
 }
 
-/// the verdict text of a spawn the target fenced as never received; the
-/// spawning CLI re-submits on it with a fresh token.
 pub(crate) const SPAWN_NEVER_REACHED: &str = "the spawn never reached";
 
 pub(super) async fn reconcile_lost_spawn_token_until(
@@ -2120,8 +1799,7 @@ pub(super) async fn reconcile_lost_spawn_token_until(
         let Some(lookup) =
             remote_spawn_token_lookup(state, actor, machine_id, launch_token, deadline).await
         else {
-            // The flap that lost the reply usually takes the link with it: wait
-            // for the reconnect the lookup needs instead of guessing.
+            // wait for peer reconnect instead of guessing when link flapped
             let registered = state.peer_registered.notified();
             tokio::pin!(registered);
             registered.as_mut().enable();
@@ -2135,10 +1813,7 @@ pub(super) async fn reconcile_lost_spawn_token_until(
         match lookup {
             Ok(ack) => {
                 let payload = ack.payload.unwrap_or(Json::Null);
-                // The target accepted the spawn but has not resolved it to a
-                // session yet: keep asking inside the reconcile window. This
-                // is never absence, and answering it as such would retry into
-                // a duplicate session.
+                // keep polling while target reports pending preparation
                 if payload.get("pending").and_then(Json::as_bool) == Some(true) {
                     saw_pending = true;
                     let sleep_until =
@@ -2146,12 +1821,7 @@ pub(super) async fn reconcile_lost_spawn_token_until(
                     tokio::time::sleep_until(sleep_until).await;
                     continue;
                 }
-                // record-only negatives from old peers cannot prove absence.
-                // only a settled receipt also prevents a late spawn beginning;
-                // an attempt failure still carries its own verdict.
-                // an unproved negative also races a slow start: the record
-                // lands after the lookup, so keep asking inside the window
-                // instead of failing immediately and retrying into a duplicate.
+                // keep polling on unproved negatives (record may still be racing) unless an attempt failure is authoritative
                 if payload.get("found").and_then(Json::as_bool) == Some(false) {
                     if let Some(reason) = payload.get("failed").and_then(Json::as_str) {
                         return Err(PeerRequestError::Rejected(format!(
@@ -2199,10 +1869,7 @@ pub(super) async fn reconcile_lost_spawn_token_until(
                 );
                 return Ok(session_id);
             }
-            // The target refused to look (a failed read of its session
-            // directory, a build that does not know the frame): that is not an
-            // answer about the token, so the outcome stays unknown and the
-            // refusal's own reason is what the caller sees.
+            // target refusal to inspect leaves outcome unknown rather than absent
             Err(
                 PeerRequestError::Rejected(reason)
                 | PeerRequestError::Answered {
@@ -2214,8 +1881,7 @@ pub(super) async fn reconcile_lost_spawn_token_until(
                      token `{launch_token}`: {reason}"
                 )));
             }
-            // The lookup itself was lost — the peer may be flapping. Take the
-            // next connection and ask again, but never spin on a dead one.
+            // wait briefly on transient link drop without busy-spinning
             Err(PeerRequestError::Unreachable(_) | PeerRequestError::StillPreparing { .. }) => {
                 let sleep_until =
                     std::cmp::min(deadline, tokio::time::Instant::now() + SPAWN_RECONCILE_POLL);
@@ -2225,16 +1891,7 @@ pub(super) async fn reconcile_lost_spawn_token_until(
     }
 }
 
-/// Pick the sessions from a peer's `SessionSync` snapshot that the coordinator
-/// should mirror: the ones it is missing entirely.
-///
-/// Backfill only, never overwrite. A session already in the mirror can carry
-/// coordinator-authoritative state the peer's snapshot cannot know about —
-/// `mark_remote_session_exited` retires a mirror on a coordinator-driven stop
-/// even when the peer never sends its own `SessionExit`, and inbound `Event`
-/// frames mutate mirrored records in place. Overwriting from a snapshot would
-/// revive those retired mirrors ("peer session stuck forever") and regress
-/// event-applied state, trading one bug for two.
+/// selects missing sessions from a `SessionSync` snapshot (backfill only, never overwrites live/retired mirror state)
 pub(super) fn sessions_to_backfill(
     snapshot: Vec<SessionRecord>,
     mirrored: &HashMap<String, SessionRecord>,
@@ -2245,14 +1902,7 @@ pub(super) fn sessions_to_backfill(
         .collect()
 }
 
-/// Mirror one peer session into the coordinator's map, attributing it to the
-/// peer and making it subscribable. Shared by the `SessionStart` fast path and
-/// the `SessionSync` backfill so both enforce the same id validation and
-/// ownership checks. Returns whether the session is now mirrored.
-/// what only a session's owner sets on its record and the coordinator projects
-/// from its mirror: pause, chat controls and the runner settings. events never
-/// carry these, so the owner announces any change and the mirror takes it whole.
-/// the model and effort resolve at runtime and travel as runtime identity.
+/// owner-set settings synced whole across snapshots because events never carry them
 #[derive(PartialEq)]
 pub(super) struct OwnerSettings {
     pub(super) pause: Option<crate::pause::PauseState>,
@@ -2300,8 +1950,7 @@ pub(super) async fn mirror_remote_session(
     if paths::validate_session_id(&record.id).is_err() {
         return false;
     }
-    // a session `tm session respawn --resume --machine` carried here keeps the id its first owner
-    // minted; the coordinator's move record is the proof this peer owns it.
+    // migrated sessions keep their original owner's prefix; move record proves ownership
     if let Some(compact) = crate::session_id::parse(&record.id)
         && compact.machine_prefix != peer.session_prefix
         && crate::session_move::moved_owner(&record.id).as_deref() != Some(peer.machine_id.as_str())
@@ -2317,7 +1966,6 @@ pub(super) async fn mirror_remote_session(
     if !remote_session_id_available_for_peer(state, peer, &record.id).await {
         return false;
     }
-    // Make sure the mirror is attributed to the peer machine.
     record.machine_id = Some(peer.machine_id.clone());
     let id = record.id.clone();
     let (identity_changed, published_record) = {
@@ -2337,7 +1985,6 @@ pub(super) async fn mirror_remote_session(
     if identity_changed {
         publish_session_identity(state, &published_record, Some(peer.machine_id.clone())).await;
     }
-    // Ensure a RemoteFanout exists so `/ws` can subscribe.
     state
         .remote_fanouts
         .write()
@@ -2347,18 +1994,10 @@ pub(super) async fn mirror_remote_session(
     true
 }
 
-/// Process one inbound federation frame from a connected peer.
-/// Minimum gap between `Detach` nudges for the same streaming client.
-/// One nudge tells a well-behaved peer to stop; repeats inside the gap are
-/// a peer that missed it (or never will), and each one used to cost a full
-/// config refresh plus a send — milliseconds per `TermStream` frame.
+/// minimum gap between redundant `Detach` nudges per client
 const TERM_DETACH_RESEND_GAP: Duration = Duration::from_secs(30);
 
-/// True when a `Detach` for this client is due: first sighting, or the last
-/// nudge is older than the gap. Records the send time on true, so frames
-/// inside the gap drop without an actor rebuild or a send. Prunes entries
-/// that can never suppress again, so ids from authenticated peers cannot
-/// grow the map without bound.
+/// throttles `Detach` nudges per client and prunes stale ids so peer maps stay bounded
 fn term_detach_due(sent: &mut HashMap<String, Instant>, client_id: &str, now: Instant) -> bool {
     if let Some(last) = sent.get(client_id)
         && now.duration_since(*last) < TERM_DETACH_RESEND_GAP
@@ -2382,11 +2021,9 @@ mod term_detach_tests {
         let start = Instant::now();
         assert!(term_detach_due(&mut sent, "tc-1", start));
         assert!(term_detach_due(&mut sent, "tc-2", start));
-        // Just before expiry neither resends, whatever the other did.
         let almost = start + TERM_DETACH_RESEND_GAP - Duration::from_secs(1);
         assert!(!term_detach_due(&mut sent, "tc-1", almost));
         assert!(!term_detach_due(&mut sent, "tc-2", almost));
-        // At expiry the gap lapses and the client resends.
         assert!(term_detach_due(
             &mut sent,
             "tc-1",
@@ -2402,9 +2039,7 @@ pub(super) async fn handle_fed_client_frame(
     frame: FedClientMsg,
 ) -> bool {
     match frame {
-        FedClientMsg::Hello { .. } => {
-            // A second hello mid-stream is ignored — the handshake is done.
-        }
+        FedClientMsg::Hello { .. } => {}
         FedClientMsg::SessionStart { session, .. } => {
             mirror_remote_session(state, peer, *session).await;
         }
@@ -2425,7 +2060,7 @@ pub(super) async fn handle_fed_client_frame(
                             || existing.slug_pinned != incoming.slug_pinned
                             || existing.parent_id != incoming.parent_id;
                         if changed {
-                            // snapshots refresh identity without undoing event-applied state.
+                            // refresh identity without clobbering event-applied state
                             let mut inc = existing.clone();
                             inc.slug = incoming.slug.clone();
                             inc.title = incoming.title.clone();
@@ -2435,7 +2070,6 @@ pub(super) async fn handle_fed_client_frame(
                             updated_identities.push(inc);
                         }
                     }
-                    // only the owner sets its settings, so its snapshot is current.
                     if let Some(existing) = mirrored.get_mut(&incoming.id) {
                         OwnerSettings::of(incoming).apply(existing);
                     }
@@ -2459,7 +2093,7 @@ pub(super) async fn handle_fed_client_frame(
             if !peer.sessions.read().await.contains_key(&session_id) {
                 return true;
             }
-            // the session's last rows land before it reads as exited.
+            // flush remaining chat rows before marking exited
             if !mirror.write(state, peer, &session_id).await {
                 return false;
             }
@@ -2479,8 +2113,7 @@ pub(super) async fn handle_fed_client_frame(
             {
                 return true;
             }
-            // Forward into the coordinator's broadcast bus tagged with the
-            // peer machine id (remote.md §7 — `machine_id != self`).
+            // tag forwarded events with peer machine_id
             let mut tagged = event;
             if let Some(obj) = tagged.as_object_mut() {
                 obj.entry("machine_id")
@@ -2507,8 +2140,7 @@ pub(super) async fn handle_fed_client_frame(
             let advances_cursor = peer.event_seq_mode == FedEventSeqMode::RawEventLine
                 && seq > 0
                 && !is_summary_preview;
-            // the cursor moves only once this event's chat rows are written,
-            // so a failed or pending write replays after a reconnect.
+            // advance cursor only after rows commit so disconnects replay safely
             if advances_cursor && !mirror.stage(state, peer, &session_id, seq, &tagged).await {
                 return false;
             }
@@ -2566,23 +2198,12 @@ pub(super) async fn handle_fed_client_frame(
                 .await
                 .insert(dedupe_key.clone());
             let delivered = if first_delivery {
-                // The participant stamped the origin where the session record
-                // and machine label actually live, so re-deriving it here would
-                // only relabel alpha-24's alert with the coordinator's own name.
+                // keep participant-stamped origin instead of overwriting with coordinator identity
                 let digest = request.content_digest();
-                // A peer's alert becomes an item in the reader's inbox and
-                // obeys the reader's policy, exactly like a local one. It used
-                // to be addressed straight to whichever agent managed the lane,
-                // on every single occurrence, and that agent had no say in
-                // becoming the fleet's mailbox.
                 let (posted, decided) = record_then_decide(state, &request).await;
                 let repeat = match decided {
                     AlertDecision::Suppress => {
-                        // Identical content already reached the owner. Ack it so
-                        // the participant drops its pending copy instead of
-                        // retrying content nobody needs to see twice. The ack
-                        // means "durably in the inbox", so a failed write is
-                        // rolled back and left for the retry rather than acked.
+                        // ack duplicate only after durable inbox write succeeds
                         let stored = posted.is_some();
                         if !stored {
                             state.seen_federated_alerts.lock().await.remove(&dedupe_key);
@@ -2616,11 +2237,7 @@ pub(super) async fn handle_fed_client_frame(
                         }
                     });
                 }
-                // Broadcast first, then sound/notify on a blocking thread: this
-                // loop owns every other frame on the peer's connection, and
-                // `afplay` runs for the length of the sound. Blocking here held
-                // up the alerts' own acks AND every other frame behind them —
-                // including the inbox ack a parked `tm session inbox ask` was waiting on.
+                // sound/notify off-loop so afplay does not block acks for other frames
                 if let Some(repeat) = repeat {
                     let request = annotate_suppressed(&request, repeat);
                     let local_delivery = request.clone();
@@ -2629,17 +2246,11 @@ pub(super) async fn handle_fed_client_frame(
                         crate::commands::alert::deliver_on_this_machine(&local_delivery);
                     });
                 }
-                // Delivered now means it is durably in the inbox, which is what
-                // the participant needs to know to drop its copy. Tying the ack
-                // to a live listener would make a silent alert look lost and
-                // the participant would retry it until it gave up.
+                // durable inbox write satisfies delivery even if no UI listener is attached
                 let delivered = posted.is_some();
                 if !delivered {
                     state.seen_federated_alerts.lock().await.remove(&dedupe_key);
-                    // The digest was recorded before we knew this would fail.
-                    // Leaving it would mark content "recently delivered" that
-                    // nobody actually saw, so every retry would suppress and be
-                    // acked — losing the alert instead of redelivering it.
+                    // roll back digest so retries are not suppressed by a failed write
                     state.recent_alerts.lock().await.remove(&digest);
                 }
                 delivered
@@ -2666,11 +2277,7 @@ pub(super) async fn handle_fed_client_frame(
                 .ok()
                 .and_then(|result| result.ok());
             let delivered = posted.is_some();
-            // Ack on the durable write alone, before the reader's local sound
-            // and notification run. The origin's `tm session inbox ask` is parked on this
-            // confirmation, and those two can take seconds (afplay plays the
-            // whole file). Confirming late is what made a federated ask look
-            // like a broken route.
+            // ack on durable write before afplay/notification so asks do not wait seconds
             let _ = peer
                 .outbound
                 .send(FedServerMsg::InboxItemAck {
@@ -2751,9 +2358,7 @@ pub(super) async fn handle_fed_client_frame(
                 return true;
             }
             let next = accepted_peer_shares(shares);
-            // Name the owning machine on the row. Without it the app has only
-            // the share's session to resolve a read against, and that session
-            // is usually gone long before the share is opened.
+            // stamp machine_id so shares remain readable after their session exits
             let upserts: Vec<(ShareItem, Option<String>)> = next
                 .values()
                 .cloned()
@@ -2770,9 +2375,6 @@ pub(super) async fn handle_fed_client_frame(
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            // Make newly shared metadata visible through Zero immediately.
-            // The periodic full reconcile below owns pruning and reconnect /
-            // disconnect convergence.
             let sync_writer = Arc::clone(&state.sync_writer);
             tokio::spawn(async move {
                 sync_writer.write_share_items_upsert(&upserts).await;
@@ -2790,10 +2392,7 @@ pub(super) async fn handle_fed_client_frame(
                 .get(&client_id)
                 .cloned();
             let Some(sender) = sender else {
-                // No such client (already detached) — tell the peer to stop
-                // streaming for it, at most once per resend gap. Without
-                // the gap every frame of a peer that never stops costs a
-                // full config refresh plus a send.
+                // rate-limit detach nudges per client so redundant frames do not rebuild actors
                 if !term_detach_due(
                     &mut state
                         .term_detach_sent
@@ -2823,12 +2422,8 @@ pub(super) async fn handle_fed_client_frame(
                 return true;
             };
             if sender.try_send(Arc::new(WsEvent::Raw(frame))).is_err() {
-                // The ws client is gone or drowning — same policy as a local
-                // subscription: drop this client, never the stream source.
+                // drop slow client without tearing down the stream source
                 state.remote_term_clients.write().await.remove(&client_id);
-                // Same resend gap as the detached arm above: a drowning
-                // client is gone, and the peer's following frames must not
-                // each rebuild the actor.
                 if !term_detach_due(
                     &mut state
                         .term_detach_sent
@@ -2857,17 +2452,13 @@ pub(super) async fn handle_fed_client_frame(
                     .await;
             }
         }
-        // applied at read time (`apply_peer_ping`): a load sample and health
-        // reports are snapshots with no ordering against the mirror.
+        // applied at read time in `apply_peer_ping` to stay ahead of mirror backpressure
         FedClientMsg::Ping { .. } => {}
     }
     true
 }
 
-/// A peer's ping carries its load sample and health reports. Placement reads
-/// the load, so it is applied where the frame is read, never behind the
-/// ordered mirror worker: when Zero writes back that worker up, every peer's
-/// load went stale past placement's cutoff and no launch could place.
+/// updates peer load/health snapshots at read time instead of queueing behind ordered mirror writes
 pub(super) fn apply_peer_ping(
     peer: &Arc<federation::PeerFanout>,
     fleet_samples: &machine_sample::FleetSamples,
@@ -2906,14 +2497,7 @@ pub(super) fn preserve_resolved_runtime_identity(
     }
 }
 
-/// A share outlives the session that created it. The owner keeps file and
-/// folder records for the configured retention window past session exit
-/// and its own reconcile is the only thing that retires them, so the
-/// coordinator mirrors the peer's snapshot as sent. Gating this on session
-/// liveness made a peer's share unresolvable as soon as its session ended,
-/// which is within hours, while the `share_item` row lived on in Zero — the
-/// app listed a share nothing could serve. Session-kind rows are still
-/// dropped: those are a live pointer at the session itself, not an artifact.
+/// mirrors peer file/folder shares across session exits; drops session-kind pointers
 pub(super) fn accepted_peer_shares(shares: Vec<ShareItem>) -> HashMap<String, ShareItem> {
     shares
         .into_iter()
@@ -2937,8 +2521,7 @@ pub(super) async fn remote_session_id_available_for_peer(
     peer: &Arc<PeerFanout>,
     session_id: &str,
 ) -> bool {
-    // the machine a session moved from still holds it until the move
-    // finalizes; the coordinator's move record settles who owns it.
+    // source machine retains ownership until move finalizes
     if crate::session_move::moved_owner(session_id).as_deref() == Some(peer.machine_id.as_str()) {
         return true;
     }
@@ -3038,8 +2621,7 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
             record.last_state_change_ms = ts_ms;
         }
         "summary_preview" => {
-            // the rolling summary is live status, not identity — it updates
-            // `latest_summary` only and never touches the pinned title/slug.
+            // rolling summary never modifies pinned title or slug
             if let Some(value) = event.get("latest_summary") {
                 record.latest_summary = if value.is_null() {
                     None
@@ -3049,10 +2631,7 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
             }
         }
         "activity" if event.get("type").and_then(Json::as_str) == Some("assistant_message") => {
-            // Models can change while a session is live (for example after a
-            // harness capacity downgrade or /model switch). Keep the mirrored
-            // record current from the same event the local read path uses, and
-            // never erase the last known value on model-less assistant rows.
+            // update live model switches while preserving last known model on model-less rows
             if let Some(model) = event
                 .get("model")
                 .and_then(Json::as_str)
@@ -3074,14 +2653,9 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
             if event.get("type").and_then(Json::as_str) == Some("user_message")
                 && record.title.is_none() =>
         {
-            // pin remote identity from the first forwarded prompt that yields a
-            // title — the same first-substantive rule local sessions derive from
-            // their event-log head, applied incrementally as rows arrive.
             if let Some(text) = event.get("text").and_then(Json::as_str)
                 && let Some(title) = crate::title::title_from_prompt(text)
             {
-                // an explicit `--slug` is pinned identity — never let a forwarded
-                // prompt's derived slug overwrite it.
                 if !record.slug_pinned {
                     record.slug = crate::title::session_slug_from_prompt_title(&title);
                     record.slug_pinned = record.slug.is_some();
@@ -3093,7 +2667,6 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
     }
 }
 
-/// Serialize + send one `FedServerMsg` over a peer WS.
 async fn send_fed(
     ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
     msg: &FedServerMsg,

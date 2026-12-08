@@ -1,5 +1,5 @@
 use super::*;
-use crate::home_layout::{HISTORY_INDEX, LivePaths};
+use crate::home_layout::HISTORY_INDEX;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::os::unix::fs::{DirEntryExt, MetadataExt};
 
@@ -567,14 +567,8 @@ fn with_index<T>(
     read_budget: Option<usize>,
     read: impl FnOnce(&mut HistoryIndex) -> Result<T>,
 ) -> Result<T> {
-    let layout = LivePaths::acquire()?;
-    let path = layout.path(HISTORY_INDEX)?;
+    let path = HISTORY_INDEX.prepare()?;
     let mut cached = INDEX.lock().expect("history index lock poisoned");
-    if !layout.can_cache_database() {
-        let mut index = HistoryIndex::open(&path)?;
-        index.sync(read_budget)?;
-        return read(&mut index);
-    }
     if cached.as_ref().is_none_or(|(opened, _)| *opened != path) {
         *cached = Some((path.clone(), HistoryIndex::open(&path)?));
     }

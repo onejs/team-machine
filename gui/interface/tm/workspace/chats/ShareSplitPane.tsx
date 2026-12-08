@@ -65,7 +65,6 @@ const topHeaderOverlay = style(row, {
 const webTopHeader = style(topHeaderOverlay, {
   height: WEB_HEADER_HEIGHT,
   backgroundColor: HEADER_BACKGROUND,
-  borderBottom: '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08))',
 })
 
 const headerTitles = style(column, fill, { minWidth: 0, gap: 1 })

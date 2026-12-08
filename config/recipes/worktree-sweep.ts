@@ -115,7 +115,9 @@ export default (async ({ ctx, args, state, events }) => {
   const defaultState = join(ctx.loginHome, '.team-machine')
 
   async function roots(): Promise<{ roots: string[]; floorGib: number | null }> {
-    const policy = JSON.parse((await tm(['machine', 'policy', '--json'], 30 * second)).stdout) as Policy
+    const run = await tm(['machine', 'policy', '--json'], 30 * second)
+    if (run.code !== 0) throw new Error(`machine policy failed (${run.code}): ${run.stderr.trim().split('\n').at(-1)}`)
+    const policy = JSON.parse(run.stdout) as Policy
     const found = [ctx.stateDir === defaultState ? join(ctx.loginHome, '.worktrees') : join(ctx.stateDir, 'worktrees')]
     if (policy.worktree_root) found.push(expand(policy.worktree_root))
     if (policy.storage_fallback_root) found.push(join(expand(policy.storage_fallback_root), 'worktrees'))
@@ -178,6 +180,7 @@ export default (async ({ ctx, args, state, events }) => {
     const run = await tm(['git', 'worktree', 'prune', '--apply', '--scheduled', discover ? 'discover' : 'resume',
       '--drain-width', String(width), '--json'], 10 * 60 * second)
     if (run.code !== 0) throw new Error(`worktree prune failed (${run.code}): ${run.stderr.trim().split('\n').at(-1)}`)
+    if (run.stderr.trim()) console.error('worktree sweep:', run.stderr.trim())
     if (!discover) return
     state.put('discovered_at', now)
     if (alertMs) await alertBacklog(found, Date.now())

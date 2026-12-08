@@ -4,7 +4,7 @@ description: Pair another Mac or Linux box so agents, builds and remote shells s
 order: 2
 ---
 
-Pairing a second Mac or a Linux build server gives your agents more CPU and RAM than one laptop has. Both machines then share one session list, task board, share catalog and phone app.
+Pairing a second Mac or a Linux build server gives your agents more CPU and RAM than one laptop has. Both machines then share one session list, task board, share catalogue and phone app.
 
 Install Team Machine on the second machine first and sign in to your providers there, or let synced encrypted accounts carry the credentials over.
 
@@ -49,7 +49,7 @@ tm session respawn <session> --resume --machine desk
 
 - Automatic placement sends new work to a machine with CPU, memory and disk to spare.
 - `--execution-target` keeps the session's UI or Mac context local and runs its shell commands, such as compiles and test suites, on the other machine.
-- `--resume --machine` moves an idle, detached session to another host and keeps its ID and parent. Add `--tree` to move its child workers too.
+- `--resume --machine` moves an idle, detached session to another host, bringing its managed Git worktree, uncommitted edits, ID, parent and warm prompt cache along. Add `--tree` to move its child workers too.
 - If a paired machine goes offline, events and mail for it queue and catch up when it reconnects.
 
 ## Update or remove a machine

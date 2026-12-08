@@ -8,6 +8,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,7 @@ import {
 import { column, row, scrollX, singleLine, textSize } from '~/interface/layout'
 import { useShadowScheme } from '~/interface/tm/style'
 import { resolveMetricGridColumns } from './formModel'
+import { useBlockStreaming, useStreamFade } from './streaming'
 
 type ChartTone = 'accent' | 'positive' | 'warning' | 'danger' | 'muted'
 type FlowStatus = 'default' | 'active' | 'ok' | 'warn' | 'error'
@@ -496,42 +498,36 @@ export type ChartProps = {
   children?: ReactNode
 }
 
-function drawDashedLine(
-  ctx: Parameters<NonNullable<Parameters<typeof UI.Canvas>[0]['draw']>>[0],
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  dash: number,
-  gap: number,
-  paint: ReturnType<typeof UI.Drawing.Paint>,
-) {
-  const dx = x1 - x0
-  const dy = y1 - y0
-  const length = Math.hypot(dx, dy)
-  if (length <= 0.01) return
-  const ux = dx / length
-  const uy = dy / length
-  let d = 0
-  while (d < length) {
-    const end = Math.min(d + dash, length)
-    ctx.drawLine(x0 + ux * d, y0 + uy * d, x0 + ux * end, y0 + uy * end, paint)
-    d += dash + gap
+function smoothLinePath(pts: ReadonlyArray<{ x: number; y: number }>): string {
+  if (pts.length === 0) return ''
+  let d = `M ${pts[0]!.x.toFixed(2)} ${pts[0]!.y.toFixed(2)}`
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1]!
+    const curr = pts[i]!
+    const cx = ((prev.x + curr.x) / 2).toFixed(2)
+    d += ` C ${cx} ${prev.y.toFixed(2)}, ${cx} ${curr.y.toFixed(2)}, ${curr.x.toFixed(2)} ${curr.y.toFixed(2)}`
   }
+  return d
 }
+
+const NO_CHART_DATA: { bars: ParsedBar[]; series: ParsedSeries[] } = { bars: [], series: [] }
 
 export const Chart = memo(function MarkdownChart({
   type,
   title,
   unit,
-  budget,
+  budget: budgetProp,
   height = 156,
   children,
 }: ChartProps) {
   const dark = useShadowScheme() === 'dark'
   const palette = useMemo(() => visualPalette(dark), [dark])
   const [scrubIndex, setScrubIndex] = useState<number | null>(null)
-  const { bars, series } = useMemo(() => {
+  const gradientBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+  // a streaming chart holds its data until it closes, so the scale never changes under it
+  const holding = useBlockStreaming()
+  const fade = useStreamFade(!holding)
+  const parsed = useMemo(() => {
     const bars: ParsedBar[] = []
     const series: ParsedSeries[] = []
     visitVisualChildren(children, Chart, (child) => {
@@ -546,12 +542,13 @@ export const Chart = memo(function MarkdownChart({
     })
     return { bars, series }
   }, [children])
+  const { bars, series } = holding ? NO_CHART_DATA : parsed
+  const budget = holding ? undefined : budgetProp
 
-  const resolvedType = type ?? (series.length > 0 ? 'line' : 'bar')
-  const barChart = resolvedType === 'bar' || (series.length === 0 && bars.length > 0)
-  const { ref, width: containerWidth } = useMeasuredWidth(520, !barChart)
+  const resolvedType = type ?? (parsed.series.length > 0 ? 'line' : 'bar')
+  const barChart = resolvedType === 'bar' || (parsed.series.length === 0 && parsed.bars.length > 0)
 
-  // Line / Area chart rendered via GPU Skia UI.Canvas
+  // Line / Area chart rendered synchronously via native SVG so streaming chats paint on frame 1 with zero canvas lag
   const maxPoints = Math.max(2, ...series.map((s) => s.points.length))
   const allValues = [
     ...series.flatMap((s) => s.points),
@@ -565,158 +562,45 @@ export const Chart = memo(function MarkdownChart({
   const yMin = minVal >= 0 ? Math.max(0, minVal - span * 0.08) : minVal - span * 0.08
   const ySpan = Math.max(1e-6, yMax - yMin)
 
-  const canvasWidth = Math.max(180, containerWidth - 72)
+  const viewWidth = 640
   const canvasHeight = Math.max(96, Math.min(320, height))
-  const padX = 8
+  const padX = 6
   const padTop = 10
   const padBottom = 10
-  const plotW = Math.max(1, canvasWidth - padX * 2)
+  const plotW = viewWidth - padX * 2
   const plotH = Math.max(1, canvasHeight - padTop - padBottom)
 
   const handlePointer = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
       const rect = event.currentTarget.getBoundingClientRect()
-      const relX = event.clientX - rect.left - padX
-      const ratio = Math.max(0, Math.min(1, relX / plotW))
+      if (rect.width <= 0) return
+      const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
       setScrubIndex(Math.round(ratio * (maxPoints - 1)))
     },
-    [maxPoints, plotW],
+    [maxPoints],
   )
 
-  const draw = useCallback(
-    (ctx: Parameters<NonNullable<Parameters<typeof UI.Canvas>[0]['draw']>>[0]) => {
-      const D = UI.Drawing
-      const gridPaint = D.Paint()
-      gridPaint.setAntiAlias(true)
-      gridPaint.setStyle(D.PaintStyle.Stroke)
-      gridPaint.setStrokeWidth(1)
-      gridPaint.setColor(D.Color(palette.grid))
+  const budgetY =
+    typeof budget === 'number'
+      ? padTop + plotH - ((budget - yMin) / ySpan) * plotH
+      : null
 
-      try {
-        for (let i = 0; i <= 3; i++) {
-          const y = padTop + (plotH * i) / 3
-          ctx.drawLine(padX, y, padX + plotW, y, gridPaint)
-        }
-
-        if (typeof budget === 'number') {
-          const by = padTop + plotH - ((budget - yMin) / ySpan) * plotH
-          if (by >= padTop && by <= padTop + plotH) {
-            const budgetPaint = D.Paint()
-            budgetPaint.setAntiAlias(true)
-            budgetPaint.setStyle(D.PaintStyle.Stroke)
-            budgetPaint.setStrokeWidth(1.25)
-            budgetPaint.setColor(D.Color(withAlpha(palette.warning, 0.85)))
-            try {
-              drawDashedLine(ctx, padX, by, padX + plotW, by, 5, 4, budgetPaint)
-            } finally {
-              budgetPaint.dispose()
-            }
-          }
-        }
-
-        series.forEach((s, sIdx) => {
-          const hex = toneHex(palette, s.color, sIdx)
-          const pts = s.points.map((v, i) => ({
-            x: padX + (s.points.length <= 1 ? plotW / 2 : (i / (maxPoints - 1)) * plotW),
-            y: padTop + plotH - ((v - yMin) / ySpan) * plotH,
-          }))
-          if (pts.length === 0) return
-
-          const lineBuilder = D.PathBuilder.Make()
-          try {
-            lineBuilder.moveTo(pts[0]!.x, pts[0]!.y)
-            for (let i = 1; i < pts.length; i++) {
-              const prev = pts[i - 1]!
-              const curr = pts[i]!
-              const cx = (prev.x + curr.x) / 2
-              lineBuilder.cubicTo(cx, prev.y, cx, curr.y, curr.x, curr.y)
-            }
-            const linePath = lineBuilder.build()
-
-            if (resolvedType === 'area' && pts.length > 1) {
-              const areaBuilder = D.PathBuilder.Make()
-              const areaPaint = D.Paint()
-              const gradient = D.Shader.MakeLinearGradient(
-                { x: 0, y: padTop },
-                { x: 0, y: padTop + plotH },
-                [D.Color(withAlpha(hex, dark ? 0.30 : 0.22)), D.Color(withAlpha(hex, 0.0))],
-                [0, 1],
-                D.TileMode.Clamp,
-              )
-              try {
-                areaBuilder.addPath(linePath)
-                areaBuilder.lineTo(pts[pts.length - 1]!.x, padTop + plotH)
-                areaBuilder.lineTo(pts[0]!.x, padTop + plotH)
-                areaBuilder.close()
-                const areaPath = areaBuilder.build()
-                areaPaint.setAntiAlias(true)
-                areaPaint.setStyle(D.PaintStyle.Fill)
-                areaPaint.setShader(gradient)
-                try {
-                  ctx.drawPath(areaPath, areaPaint)
-                } finally {
-                  areaPath.dispose()
-                }
-              } finally {
-                gradient.dispose()
-                areaPaint.dispose()
-                areaBuilder.dispose()
-              }
-            }
-
-            const strokePaint = D.Paint()
-            strokePaint.setAntiAlias(true)
-            strokePaint.setStyle(D.PaintStyle.Stroke)
-            strokePaint.setStrokeWidth(2)
-            strokePaint.setStrokeCap(D.StrokeCap.Round)
-            strokePaint.setStrokeJoin(D.StrokeJoin.Round)
-            strokePaint.setColor(D.Color(hex))
-            try {
-              ctx.drawPath(linePath, strokePaint)
-            } finally {
-              strokePaint.dispose()
-              linePath.dispose()
-            }
-
-            if (scrubIndex !== null && scrubIndex < pts.length) {
-              const active = pts[scrubIndex]!
-              const haloPaint = D.Paint()
-              const dotPaint = D.Paint()
-              haloPaint.setAntiAlias(true)
-              haloPaint.setColor(D.Color(withAlpha(hex, 0.25)))
-              dotPaint.setAntiAlias(true)
-              dotPaint.setColor(D.Color(hex))
-              try {
-                ctx.drawCircle(active.x, active.y, 6.5, haloPaint)
-                ctx.drawCircle(active.x, active.y, 3.5, dotPaint)
-              } finally {
-                haloPaint.dispose()
-                dotPaint.dispose()
-              }
-            }
-          } finally {
-            lineBuilder.dispose()
-          }
-        })
-
-        if (scrubIndex !== null) {
-          const sx = padX + (scrubIndex / Math.max(1, maxPoints - 1)) * plotW
-          const scrubPaint = D.Paint()
-          scrubPaint.setAntiAlias(true)
-          scrubPaint.setStyle(D.PaintStyle.Stroke)
-          scrubPaint.setStrokeWidth(1)
-          scrubPaint.setColor(D.Color(palette.edge))
-          try {
-            drawDashedLine(ctx, sx, padTop, sx, padTop + plotH, 3, 3, scrubPaint)
-          } finally {
-            scrubPaint.dispose()
-          }
-        }
-      } finally {
-        gridPaint.dispose()
-      }
-    },
-    [budget, dark, maxPoints, palette, plotH, plotW, resolvedType, scrubIndex, series, yMin, ySpan],
+  const plottedSeries = useMemo(
+    () =>
+      series.map((s, sIdx) => {
+        const hex = toneHex(palette, s.color, sIdx)
+        const pts = s.points.map((v, i) => ({
+          x: padX + (s.points.length <= 1 ? plotW / 2 : (i / (maxPoints - 1)) * plotW),
+          y: padTop + plotH - ((v - yMin) / ySpan) * plotH,
+        }))
+        const lineD = smoothLinePath(pts)
+        const areaD =
+          resolvedType === 'area' && pts.length > 1
+            ? `${lineD} L ${pts[pts.length - 1]!.x.toFixed(2)} ${(padTop + plotH).toFixed(2)} L ${pts[0]!.x.toFixed(2)} ${(padTop + plotH).toFixed(2)} Z`
+            : null
+        return { s, sIdx, hex, pts, lineD, areaD }
+      }),
+    [maxPoints, padTop, padX, palette, plotH, plotW, resolvedType, series, yMin, ySpan],
   )
 
   if (barChart) {
@@ -732,7 +616,6 @@ export const Chart = memo(function MarkdownChart({
       <>
         {children}
         <div
-          ref={ref}
           {...visualCard}
           style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}
         >
@@ -744,7 +627,7 @@ export const Chart = memo(function MarkdownChart({
               )}
             </div>
           )}
-          <div {...barList}>
+          <div {...barList} motion={fade}>
             {bars.map((bar, index) => {
               const pct = Math.max(2, Math.min(100, (Math.max(0, bar.value) / maxVal) * 100))
               const fillColor = bar.highlight ? palette.accent : withAlpha(palette.muted, 0.55)
@@ -800,14 +683,13 @@ export const Chart = memo(function MarkdownChart({
     <>
       {children}
       <div
-        ref={ref}
         {...visualCard}
         style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}
       >
         {(title || series.length > 0) && (
           <div {...visualHeader}>
             {title ? <span {...visualTitle}>{title}</span> : <span />}
-            <div {...legendRow}>
+            <div {...legendRow} motion={fade}>
               {series.map((s, idx) => {
                 const hex = toneHex(palette, s.color, idx)
                 const activeVal =
@@ -834,7 +716,7 @@ export const Chart = memo(function MarkdownChart({
           </div>
         )}
         <div {...canvasRow}>
-          <div {...yAxisCol}>
+          <div {...yAxisCol} motion={fade}>
             <span {...axisLabel}>{formatNumber(yMax, unit)}</span>
             <span {...axisLabel}>{formatNumber(midVal)}</span>
             <span {...axisLabel}>{formatNumber(yMin)}</span>
@@ -846,7 +728,87 @@ export const Chart = memo(function MarkdownChart({
             onClick={handlePointer}
             onMouseLeave={() => setScrubIndex(null)}
           >
-            <UI.Canvas width={canvasWidth} height={canvasHeight} draw={draw} />
+            <svg
+              viewBox={`0 0 ${viewWidth} ${canvasHeight}`}
+              preserveAspectRatio="none"
+              style={{ width: '100%', height: canvasHeight, display: 'block' }}
+            >
+              {[0, 1, 2, 3].map((i) => {
+                const y = padTop + (plotH * i) / 3
+                return (
+                  <line
+                    key={`grid:${i}`}
+                    x1={padX}
+                    y1={y}
+                    x2={padX + plotW}
+                    y2={y}
+                    stroke={palette.grid}
+                    strokeWidth={1}
+                  />
+                )
+              })}
+            </svg>
+            <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} motion={fade}>
+              <svg
+                viewBox={`0 0 ${viewWidth} ${canvasHeight}`}
+                preserveAspectRatio="none"
+                style={{ width: '100%', height: canvasHeight, display: 'block' }}
+              >
+                <defs>
+                  {plottedSeries.map(({ sIdx, hex, areaD }) =>
+                    areaD ? (
+                      <linearGradient key={`g:${sIdx}`} id={`${gradientBaseId}-area-${sIdx}`} x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor={hex} stopOpacity={dark ? 0.30 : 0.22} />
+                        <stop offset="100%" stopColor={hex} stopOpacity={0} />
+                      </linearGradient>
+                    ) : null,
+                  )}
+                </defs>
+                {budgetY !== null && budgetY >= padTop && budgetY <= padTop + plotH ? (
+                  <line
+                    x1={padX}
+                    y1={budgetY}
+                    x2={padX + plotW}
+                    y2={budgetY}
+                    stroke={withAlpha(palette.warning, 0.85)}
+                    strokeWidth={1.25}
+                    strokeDasharray="5 4"
+                  />
+                ) : null}
+                {plottedSeries.map(({ sIdx, hex, pts, lineD, areaD }) => (
+                  <g key={`s:${sIdx}`}>
+                    {areaD ? <path d={areaD} fill={`url(#${gradientBaseId}-area-${sIdx})`} /> : null}
+                    {lineD ? (
+                      <path
+                        d={lineD}
+                        fill="none"
+                        stroke={hex}
+                        strokeWidth={2}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    ) : null}
+                    {scrubIndex !== null && scrubIndex < pts.length ? (
+                      <>
+                        <circle cx={pts[scrubIndex]!.x} cy={pts[scrubIndex]!.y} r={6.5} fill={withAlpha(hex, 0.25)} />
+                        <circle cx={pts[scrubIndex]!.x} cy={pts[scrubIndex]!.y} r={3.5} fill={hex} />
+                      </>
+                    ) : null}
+                  </g>
+                ))}
+                {scrubIndex !== null ? (
+                  <line
+                    x1={padX + (scrubIndex / Math.max(1, maxPoints - 1)) * plotW}
+                    y1={padTop}
+                    x2={padX + (scrubIndex / Math.max(1, maxPoints - 1)) * plotW}
+                    y2={padTop + plotH}
+                    stroke={palette.edge}
+                    strokeWidth={1}
+                    strokeDasharray="3 3"
+                  />
+                ) : null}
+              </svg>
+            </div>
           </div>
         </div>
       </div>
@@ -1305,6 +1267,7 @@ export const Metric = memo(function Metric({
   const dark = useShadowScheme() === 'dark'
   const palette = useMemo(() => visualPalette(dark), [dark])
   const points = useMemo(() => parsePoints(sparkline), [sparkline])
+  const fade = useStreamFade(true)
 
   const toneColor =
     tone === 'positive'
@@ -1315,49 +1278,25 @@ export const Metric = memo(function Metric({
           ? palette.danger
           : palette.accent
 
-  const drawSparkline = useCallback(
-    (ctx: Parameters<NonNullable<Parameters<typeof UI.Canvas>[0]['draw']>>[0]) => {
-      if (points.length < 2) return
-      const D = UI.Drawing
-      const w = 120
-      const h = 24
-      const pad = 2
-      const min = Math.min(...points)
-      const max = Math.max(...points)
-      const span = Math.max(1e-6, max - min)
-
-      const pb = D.PathBuilder.Make()
-      const paint = D.Paint()
-      paint.setAntiAlias(true)
-      paint.setStyle(D.PaintStyle.Stroke)
-      paint.setStrokeWidth(1.75)
-      paint.setStrokeCap(D.StrokeCap.Round)
-      paint.setStrokeJoin(D.StrokeJoin.Round)
-      paint.setColor(D.Color(toneColor))
-
-      try {
-        points.forEach((v, i) => {
-          const x = pad + (i / (points.length - 1)) * (w - pad * 2)
-          const y = pad + (h - pad * 2) - ((v - min) / span) * (h - pad * 2)
-          if (i === 0) pb.moveTo(x, y)
-          else pb.lineTo(x, y)
-        })
-        const path = pb.build()
-        try {
-          ctx.drawPath(path, paint)
-        } finally {
-          path.dispose()
-        }
-      } finally {
-        paint.dispose()
-        pb.dispose()
-      }
-    },
-    [points, toneColor],
-  )
+  const sparklinePath = useMemo(() => {
+    if (points.length < 2) return ''
+    const w = 120
+    const h = 24
+    const pad = 2
+    const min = Math.min(...points)
+    const max = Math.max(...points)
+    const span = Math.max(1e-6, max - min)
+    return points
+      .map((v, i) => {
+        const x = pad + (i / (points.length - 1)) * (w - pad * 2)
+        const y = pad + (h - pad * 2) - ((v - min) / span) * (h - pad * 2)
+        return `${i === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`
+      })
+      .join(' ')
+  }, [points])
 
   return (
-    <div {...metricCard} style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}>
+    <div {...metricCard} style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }} motion={fade}>
       <span {...metricLabelStyle}>{label}</span>
       <div {...metricValueRow}>
         <span {...metricValueStyle}>{value}</span>
@@ -1373,9 +1312,18 @@ export const Metric = memo(function Metric({
           </span>
         ) : null}
       </div>
-      {points.length >= 2 ? (
+      {sparklinePath ? (
         <div style={{ marginTop: 4 }}>
-          <UI.Canvas width={120} height={24} draw={drawSparkline} />
+          <svg viewBox="0 0 120 24" style={{ width: 120, height: 24, display: 'block' }}>
+            <path
+              d={sparklinePath}
+              fill="none"
+              stroke={toneColor}
+              strokeWidth={1.75}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </div>
       ) : null}
     </div>
@@ -1401,20 +1349,21 @@ export const Diff = memo(function Diff({
 }: MarkdownDiffProps) {
   const scheme = useShadowScheme()
   const palette = useMemo(() => visualPalette(scheme === 'dark'), [scheme])
-  const name = file ?? 'snippet.ts'
+  // UI.Diff titles before/after with their path; only a patch needs our own file header
+  const path = file ?? ''
 
   return (
     <div {...diffCard} style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}>
-      {file ? (
+      {file && patch ? (
         <div {...diffFileHeader} style={{ borderBottomColor: palette.cardBorder }}>
           <span {...diffFileName}>{file}</span>
         </div>
       ) : null}
       <UI.Diff
         patch={patch}
-        oldFile={!patch && before !== undefined ? { path: name, content: before } : undefined}
-        newFile={!patch && after !== undefined ? { path: name, content: after } : undefined}
-        language={language}
+        oldFile={!patch && before !== undefined ? { path, content: before } : undefined}
+        newFile={!patch && after !== undefined ? { path, content: after } : undefined}
+        language={language ?? (file ? undefined : 'ts')}
         layout="stacked"
         theme={scheme}
         showLineNumbers

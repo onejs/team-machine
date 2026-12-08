@@ -7,11 +7,15 @@ use anyhow::{Context, Result};
 use super::federated::DaemonClient;
 use crate::governor::LoadGovernorStatus;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct LoadRequest {
+    #[arg(long, help = "Output machine and governor state as JSON")]
     pub json: bool,
+    #[arg(long, help = "Inspect local machine directly without calling daemon")]
     pub local: bool,
+    #[arg(long, conflicts_with_all = ["json", "local"], help = "Read only local VM memory pressure")]
     pub memory_pressure: bool,
+    #[arg(long, hide = true, conflicts_with_all = ["json", "local", "memory_pressure"])]
     pub agent_screen_recording: bool,
 }
 

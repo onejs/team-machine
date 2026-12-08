@@ -1,8 +1,4 @@
-//! Non-urgent notes to live agents when a context deploy changes a managed
-//! file. Off unless policy `[context_notice]` enables it. The note rides the
-//! recipient's next-wake mail: it never becomes due on the clock, so an idle
-//! agent is not woken for it; the next human turn or incoming message carries
-//! it (see `mailbox::claim_ride_along`).
+//! non-urgent notes to live agents when a context deploy changes a managed file. off unless policy `[context_notice]` enables it. the note rides the recipient's next-wake mail and never makes it due, so an idle agent is not woken (see `mailbox::claim_ride_along`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -11,18 +7,16 @@ use anyhow::Result;
 use crate::mailbox;
 
 const DEFAULT_MAX_DIFF_LINES: usize = 10;
-// the line-level diff is quadratic; a larger changed region reads as a rewrite.
+// the line diff is quadratic; a larger changed region reads as a rewrite.
 const MAX_DIFF_CELLS: usize = 4_000_000;
-// every live agent reads the note; past this the rest only names the file.
+// every live agent reads the note; past this it only names the file.
 const MAX_NOTICE_BYTES: usize = 1024;
 const DEFAULT_CONTEXT_WORDS: usize = 1;
 
 pub(crate) struct ContextChange {
     pub path: String,
     pub target_harness: String,
-    /// local projections serve every conversation harness: the global
-    /// contract is projected to each native path even when that harness has
-    /// no configured target.
+    /// the global contract is projected to every harness's native path even without a configured target.
     pub broadcast: bool,
     pub kind: String,
     pub item: String,
@@ -30,8 +24,7 @@ pub(crate) struct ContextChange {
     pub after: Option<Vec<u8>>,
 }
 
-/// live spellings of target harness names. `gemini-global` keeps the legacy
-/// spelling while its sessions run as agy and read the same home.
+/// `gemini-global` keeps its legacy spelling while sessions run as agy and read the same home.
 fn normalize_harness(harness: &str) -> &str {
     match harness {
         "gemini" => "agy",
@@ -39,17 +32,13 @@ fn normalize_harness(harness: &str) -> &str {
     }
 }
 
-/// changes that reach one harness: its targeted changes first, then
-/// projections when it runs conversations, deduplicated by content so several
-/// account targets of one harness report once.
 fn select_for_harness<'a>(
     changes: &[&'a ContextChange],
     harness: crate::harness::Harness,
 ) -> Vec<&'a ContextChange> {
     let targeted =
         |change: &ContextChange| normalize_harness(&change.target_harness) == harness.as_str();
-    // targeted changes first, so the note names a configured target path
-    // rather than an account projection carrying the same bytes.
+    // so the note names a configured target path, not an account projection with the same bytes.
     let ordered = changes
         .iter()
         .copied()
@@ -73,9 +62,7 @@ fn select_for_harness<'a>(
     selected
 }
 
-/// changed lines of `before` to `after`, or `None` when the change is too
-/// large to quote. a replaced line shows only its changed words with minimal
-/// context (`~ … a [-b-] {+c+} d …`); added or removed lines appear once.
+/// a replaced line shows only its changed words (`~ … a [-b-] {+c+} d …`); `None` when too large to quote.
 pub(crate) fn changed_lines(before: &str, after: &str, max_lines: usize) -> Option<Vec<String>> {
     changed_lines_with_context(before, after, max_lines, DEFAULT_CONTEXT_WORDS)
 }
@@ -101,7 +88,6 @@ fn changed_lines_with_context(
     {
         return None;
     }
-    // longest common subsequence of the differing middle.
     let mut lcs = vec![vec![0u32; new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
@@ -142,7 +128,6 @@ fn changed_lines_with_context(
     (rows.len() <= max_lines).then_some(rows)
 }
 
-/// the changed words of one replaced line, or `None` when only spacing moved.
 fn word_change(old: &str, new: &str, context_words: usize) -> Option<String> {
     let a: Vec<&str> = old.split_whitespace().collect();
     let b: Vec<&str> = new.split_whitespace().collect();
@@ -204,8 +189,6 @@ fn describe(
     }
 }
 
-/// queue one note per live local session whose harness the change targets.
-/// returns how many sessions were queued.
 pub(crate) fn notify(
     commit: &str,
     summary: Option<&str>,

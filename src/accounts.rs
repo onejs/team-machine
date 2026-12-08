@@ -33,7 +33,6 @@ pub(crate) trait AccountConfiguration {
     fn usage_credits_enabled(&self, _provider: &AccountProvider) -> bool {
         false
     }
-    /// Every provider with an `accounts.providers` entry, in config order.
     fn configured_provider_names(&self) -> Vec<String>;
     fn configured_account_names(&self, provider: &AccountProvider) -> Vec<String>;
     fn account_home(&self, provider: &AccountProvider, account: &str) -> Result<String>;
@@ -41,10 +40,7 @@ pub(crate) trait AccountConfiguration {
     fn default_routing_strategy(&self) -> Option<AccountRoutingStrategy> {
         None
     }
-    /// Whether a real launch may probe a pool whose cached readings are stale
-    /// before falling back to the least-exhausted account. Probing spends
-    /// provider turns (muse spends one per account), so only production
-    /// launches opt in; dry runs, manual bindings, and tests never probe.
+    /// probing spends provider turns (muse spends one per account), so only production launches opt in.
     fn refresh_stale_pool_on_launch(&self) -> bool {
         false
     }
@@ -238,8 +234,6 @@ impl AccountConfiguration for crate::config_engine::EffectiveConfigSnapshot {
         if settings.default_account.is_some() {
             return Ok(settings.default_account.clone());
         }
-        // a provider with one account has no ambiguity to resolve, so that
-        // account is the default without a pointer naming it.
         Ok(
             match settings.accounts.keys().collect::<Vec<_>>().as_slice() {
                 [only] => Some((*only).clone()),
@@ -260,31 +254,18 @@ impl AccountConfiguration for crate::config_engine::EffectiveConfigSnapshot {
 }
 
 pub(crate) const LAUNCH_ACCOUNT_ENV: &str = "TM_LAUNCH_ACCOUNT_JSON";
-/// The source of a status row the account harness's local sign-in check wrote.
 pub(crate) const LOCAL_SIGN_IN_SOURCE: &str = "harness_sign_in";
 const LEAST_EXHAUSTED_FALLBACK_REASON: &str = "all accounts exhausted; least-exhausted";
 
-/// An account provider, named the way the engine config names it.
-///
-/// The name is data. `accounts.providers` decides which providers have accounts
-/// on this machine, and a runner or provider route points at one of them by
-/// name. What stays compiled is the adapter half, in [`AccountAdapter`]: the
-/// harnesses whose account homes, credential files, and usage panels Team
-/// Machine knows how to read. A provider the config names with no adapter still
-/// has accounts, routing, pauses, and a status row; only its usage probe and
-/// its credential-vault snapshot are unavailable.
+/// an account provider named by `accounts.providers`; the compiled half is [`AccountAdapter`].
+/// a configured provider with no adapter still has accounts and routing, but no usage probe or vault snapshot.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
 )]
 #[serde(transparent)]
 pub struct AccountProvider(String);
 
-/// The compiled shape behind an [`AccountProvider`] name.
-///
-/// A known adapter's home is resolved through that harness's own rules and it
-/// can be probed for usage. [`AccountAdapter::Unsupported`] is a provider the
-/// config names that no compiled adapter knows: its home is the configured path
-/// with `~` expanded, and it reports status without a probe.
+/// [`AccountAdapter::Unsupported`] is a configured provider no compiled adapter knows: its home is the configured path with `~` expanded, with no probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountAdapter {
     Agy,
@@ -315,10 +296,7 @@ impl AccountProvider {
         &self.0
     }
 
-    /// Name a provider directly, for code that is already about one harness:
-    /// claude's keychain items, codex's service tier. Anything that came from a
-    /// person or a config file goes through [`AccountProvider::parse`], which
-    /// rejects a name that could not be a config key.
+    /// for code already about one harness; names from people or config go through [`AccountProvider::parse`], which validates.
     pub(crate) fn named(name: &str) -> Self {
         Self(name.to_string())
     }
@@ -335,12 +313,7 @@ impl AccountProvider {
         }
     }
 
-    /// Whether the daemon's timed health refresh runs this provider's probe.
-    /// A provider the config names that no adapter knows still routes, pauses,
-    /// and reports; nothing polls it. Muse's probe spends one minimal
-    /// subscription turn per account, so only an explicit `tm account refresh`
-    /// runs it; polling it on a timer would spend the window it exists to
-    /// measure.
+    /// muse's probe spends a subscription turn per account, so only `tm account refresh` runs it, never the timer.
     pub(crate) fn probe_on_timer(&self) -> bool {
         matches!(
             self.adapter(),
@@ -351,21 +324,15 @@ impl AccountProvider {
         )
     }
 
-    /// whether this provider's limits are set per model. Antigravity's are: a
-    /// model that hits its weekly limit leaves the login's other models
-    /// working. Every other provider's limit covers the whole account.
+    /// antigravity limits are per model; every other provider's limit covers the whole account.
     pub(crate) fn quota_is_per_model(&self) -> bool {
         self.adapter() == AccountAdapter::Agy
     }
 
-    /// The provider name as an environment-variable stem, so a provider the
-    /// config adds tomorrow gets `TM_<NAME>_ACCOUNT` and `<NAME>_HOME` without
-    /// a code change. That is the shape `grok` already uses.
     fn env_stem(&self) -> String {
         self.0.to_ascii_uppercase().replace('-', "_")
     }
 
-    /// Team Machine's own selector for this provider, set on every launch.
     fn account_env_key(&self) -> String {
         match self.adapter() {
             AccountAdapter::Claude => "TM_CLAUDE_ACCOUNT".to_string(),
@@ -378,12 +345,10 @@ impl AccountProvider {
         }
     }
 
-    /// The provider-native active-account variable read back on launch.
     fn active_account_env_key(&self) -> String {
         format!("{}_ACTIVE_ACCOUNT", self.env_stem())
     }
 
-    /// The variable that pins an account's home for a direct launch.
     pub(crate) fn direct_path_env(&self) -> String {
         match self.adapter() {
             AccountAdapter::Claude => "TM_CLAUDE_CONFIG".to_string(),
@@ -398,12 +363,7 @@ impl AccountProvider {
         }
     }
 
-    /// The variable that carries an account's home. For harnesses with a
-    /// native home variable this is that variable. Muse Code has none: it
-    /// derives its config and data roots from `XDG_CONFIG_HOME` and
-    /// `XDG_DATA_HOME`, so an account's home is a profile directory Team
-    /// Machine owns (`config/` and `data/` inside it) and `TM_MUSE_HOME` is
-    /// the only variable that names it end to end.
+    /// muse has no native home variable: it derives roots from `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, so an account's home is a profile dir (`config/`, `data/`) named by `TM_MUSE_HOME`.
     pub(crate) fn home_env(&self) -> String {
         match self.adapter() {
             AccountAdapter::Claude => "CLAUDE_CONFIG_DIR".to_string(),
@@ -416,8 +376,6 @@ impl AccountProvider {
         }
     }
 
-    /// Resolve a configured account home the way this provider's harness
-    /// expects it.
     pub(crate) fn resolve_home(&self, raw: &str) -> Result<String> {
         match self.adapter() {
             AccountAdapter::Claude => crate::config::resolve_claude_config_dir_path(raw),
@@ -433,21 +391,8 @@ impl AccountProvider {
     }
 }
 
-/// The environment that points Muse Code at one account profile.
-///
-/// The CLI reads `$XDG_CONFIG_HOME/muse` for settings and credentials and
-/// `$XDG_DATA_HOME/muse` for sessions, and stores exactly one account per
-/// pair. `MUSE_HOME` is what Team Machine's session-log decoder tails;
-/// `MUSE_AUTH_PATH` is what the launcher reads to download the binary, since
-/// it cannot see `TBH_CREDENTIAL_BACKEND`.
-///
-/// `TBH_CREDENTIAL_BACKEND=file` is not optional. The macOS keychain holds one
-/// credential per user, and a profile run with the default backend reads its
-/// `auth.json` token only to MIGRATE it into that shared item, silently making
-/// every profile the same account. Measured: an auth.json with
-/// `storage: file` and a live token still migrated on a run without the
-/// variable. With it, the token stays in the profile and the keychain is
-/// untouched.
+/// muse reads `$XDG_CONFIG_HOME/muse` and `$XDG_DATA_HOME/muse`, one account per pair.
+/// `TBH_CREDENTIAL_BACKEND=file` is required: with the default backend a profile migrates its auth.json token into the one shared keychain item, making every profile the same account.
 pub(crate) fn muse_profile_env(home: &str) -> BTreeMap<String, String> {
     let root = Path::new(home);
     let config = root.join("config");
@@ -495,7 +440,6 @@ pub(crate) fn muse_profile_env(home: &str) -> BTreeMap<String, String> {
     env
 }
 
-/// Insert an account's static home environment without invoking harness scripts.
 fn insert_home_env_base(
     provider: &AccountProvider,
     home: &str,
@@ -510,8 +454,6 @@ fn insert_home_env_base(
     }
 }
 
-/// Insert an account's home and derived harness environment (via its harness
-/// script in readonly mode when one is defined).
 fn insert_home_env(provider: &AccountProvider, home: &str, env: &mut BTreeMap<String, String>) {
     insert_home_env_base(provider, home, env);
     if crate::scripts::has_account_harness(provider.as_str())
@@ -576,11 +518,7 @@ impl AccountRoutingStrategy {
         }
     }
 
-    /// Whether this strategy picks by health rather than by operator pin.
-    /// Automatic routing never hands back a signed-out or paused account: a
-    /// pin the operator chose may still launch (see
-    /// [`ensure_explicit_account_usable`]), but rotation must refuse instead
-    /// of booting a session that greets with "Not logged in".
+    /// automatic routing never hands back a signed-out or paused account; an operator pin may still launch (see [`ensure_explicit_account_usable`]).
     pub(crate) fn is_automatic(self) -> bool {
         matches!(
             self,
@@ -621,23 +559,13 @@ pub enum AccountStatus {
     Active,
     /// available on approved usage credits after an included window is spent.
     Credits,
-    /// Usable, but under [`ROUTING_MIN_AVAILABLE_PERCENT`] — routing keeps a
-    /// reserve and prefers a healthier account, yet this one still works. Kept
-    /// distinct from `RateLimited`/`QuotaExceeded`, which mean the provider
-    /// actually turned us away: reporting a 9%-remaining account as "exceeded"
-    /// reads as "unusable" and is simply false.
+    /// usable but under [`ROUTING_MIN_AVAILABLE_PERCENT`]: routing prefers a healthier account. Not `QuotaExceeded`, which means the provider turned us away.
     Low,
     RateLimited,
     QuotaExceeded,
     Paused,
-    /// No usable credentials for this account **on this machine**. The account
-    /// itself may be perfectly healthy and signed in elsewhere — this is a
-    /// local-auth fact, not a statement about the account.
-    ///
-    /// `alias` reads state.json files written before the rename. Health is a
-    /// refreshed cache, so this only has to bridge the window between a binary
-    /// upgrade and the next probe — without it every account reads `unknown`
-    /// and loses its percentages until something forces a refresh.
+    /// no usable credentials on this machine; the account may be signed in elsewhere.
+    /// `alias` reads state.json files written before the rename.
     #[serde(alias = "deactivated")]
     SignedOut,
     #[default]
@@ -674,8 +602,6 @@ impl AccountStatus {
         }
     }
 
-    /// Human-facing explanation, so callers never have to interpret the enum
-    /// themselves and drift from what it actually means.
     pub(crate) fn describe(self) -> &'static str {
         match self {
             AccountStatus::Active => "healthy",
@@ -693,8 +619,7 @@ impl AccountStatus {
         matches!(self, Self::Active | Self::Credits)
     }
 
-    /// The provider will not serve this account right now. `Low` is
-    /// deliberately absent: it still works, it just isn't the first pick.
+    /// `Low` is deliberately absent: it still works.
     pub(crate) fn is_unusable(self) -> bool {
         matches!(
             self,
@@ -708,10 +633,7 @@ pub(crate) fn ensure_explicit_account_usable(
     allow_signed_out_login: bool,
     allow_paused: bool,
 ) -> Result<()> {
-    // a direct `tm run grok` or respawn bypasses group admission, so fail fast when
-    // the target home has no grok login instead of dying at ACP initialize
-    // with `did not advertise cached_token authentication`. a promptless
-    // bare-runner session stays a login path and may proceed to sign in.
+    // a direct `tm run grok` or respawn bypasses group admission; fail fast on a missing login instead of dying at ACP initialize.
     if metadata.provider == "grok"
         && !allow_signed_out_login
         && !allow_paused
@@ -729,8 +651,7 @@ pub(crate) fn ensure_explicit_account_usable(
     if allow_paused {
         return Ok(());
     }
-    // A promptless bare-runner session is how an operator reaches the
-    // provider's interactive login. Automated launches still fail closed.
+    // a promptless bare-runner session is the interactive login path; automated launches fail closed.
     if allow_signed_out_login && metadata.status_at_start == AccountStatus::SignedOut {
         return Ok(());
     }
@@ -794,16 +715,10 @@ pub struct AccountStatusSnapshot {
     pub available_primary_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_secondary_percent: Option<f64>,
-    /// Per-model weekly windows, keyed by the label the provider uses for them
-    /// (Claude's `/usage` panel prints one row per capped model). The account's
-    /// headline percentages say nothing about these, so an account with plenty
-    /// of general headroom can still refuse one model. Empty when the provider
-    /// reports no per-model window.
+    /// per-model weekly windows keyed by the provider's label; the headline percentages say nothing about them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub available_model_week_percent: BTreeMap<String, f64>,
-    /// Codex usage-credit balance when the provider reports one. Codex keeps
-    /// serving requests from credits after the included window reaches 0%, so
-    /// a used-up window with a balance is billing credits, not stopped.
+    /// codex keeps serving from credits after the window hits 0%, so a used-up window with a balance is billing, not stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,8 +731,7 @@ pub struct AccountStatusSnapshot {
     pub primary_reset_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_reset_at_ms: Option<u64>,
-    /// length of the weekly window, which model selection needs to turn a used
-    /// fraction into a burn rate. Absent on readings stored before it existed.
+    /// weekly window length, which model selection needs to turn a used fraction into a burn rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_window_ms: Option<u64>,
     // routing's selected relief timestamp is separate from each observed window.
@@ -860,7 +774,6 @@ impl AccountStatusSnapshot {
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AccountModelQuotaRefusal {
-    /// null identifies the provider's default model.
     pub model: Option<String>,
     pub observed_at_ms: u64,
     pub reset_at_ms: Option<u64>,
@@ -952,15 +865,9 @@ struct AccountState {
     pause_decisions: BTreeMap<String, PauseDecision>,
     #[serde(default)]
     round_robin: BTreeMap<String, usize>,
-    // committed picks per route key; indexes the usage-weighted cycle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     round_robin_turns: BTreeMap<String, u64>,
-    /// Accounts whose own session was just refused for quota, keyed like
-    /// `statuses`. Deliberately NOT a status snapshot: a refusal observed by
-    /// one session is evidence about one request, and 9672c83d4 established
-    /// that only a probe or an operator may state an account's stored health.
-    /// Routing reads a live one as exhausted until its reset, which is a view
-    /// over this map, never a measurement.
+    /// accounts whose own session was just refused for quota. Not a status: one refusal is evidence about one request, so routing reads it as exhausted until reset without storing it as health.
     #[serde(default)]
     quota_refusals: BTreeMap<String, QuotaRefusal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1011,10 +918,7 @@ pub(crate) struct QuotaRefusal {
     /// hold; explicit installed-credential refresh may clear an older refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reset_at_ms: Option<u64>,
-    /// the model this refusal covers, for a provider whose limits are per model
-    /// (agy). `None` is the default model, which is what a launch without
-    /// `--model` runs, and every refusal of a provider whose limit covers the
-    /// whole account.
+    /// the model this refusal covers for per-model providers (agy); `None` is the default model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
 }
@@ -1059,14 +963,11 @@ pub(crate) struct LaunchAccountRequest {
     pub selector: Option<String>,
     pub strategy: Option<AccountRoutingStrategy>,
     pub pool: Vec<String>,
-    /// Home of an unnamed account a resume must keep. An agent pool must not
-    /// route that launch onto a different account.
+    /// home of an unnamed account a resume must keep; a pool must not route it elsewhere.
     pub pinned_home: Option<String>,
     /// a refusal reroute excludes this login only within its provider.
     pub excluded_account: Option<AccountExclusion>,
-    /// the model the launch runs, read from its final command by the launch
-    /// plan. Only a per-model provider's refusals read it, and `None` is the
-    /// default model, so a bare launch leaves it unset.
+    /// the model the launch runs; only per-model providers' refusals read it.
     pub model: Option<String>,
     /// the agent id launching this session (e.g. `worker`, `lead`), so
     /// automatic routing skips accounts disabled for that agent.
@@ -1204,11 +1105,7 @@ pub(crate) fn resolve_launch_account_with_prepare<C: AccountConfiguration + ?Siz
         return Ok(Some(direct));
     }
 
-    // One canonical switch: the active pointer `tm account use` writes. A
-    // per-project policy used to override it here, so `use` silently did
-    // nothing in pinned projects while `show` claimed the switch had landed
-    // (and daemon spawns kept the pin). That second knob is gone: every
-    // selector-less launch routes from the active pointer by health and usage.
+    // one canonical switch: the active pointer `tm account use` writes; every selector-less launch routes from it by health and usage.
     let explicit_active = request.selector.as_deref().map(str::trim) == Some("active");
     let Some(active) = active_account_name(cfg, provider)? else {
         if explicit_active {
@@ -1421,11 +1318,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             provider.as_str()
         );
     }
-    // Drop pool members whose home can't be resolved on THIS machine (e.g. a
-    // fallback account whose config dir isn't present here). A broken fallback
-    // must never block launching a healthy preferred account; it just can't be
-    // selected. Keep the first error so an entirely-unresolvable pool still
-    // reports something actionable instead of a bare "no account" message.
+    // drop pool members whose home can't resolve on this machine so a broken fallback never blocks a healthy account; keep the first error so an all-unresolvable pool reports something actionable.
     let mut first_pool_error = None;
     pool.retain(|account| match cfg.account_home(provider, account) {
         Ok(_) => true,
@@ -1446,9 +1339,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
         }));
     }
     let mut state = AccountState::load()?;
-    // If the preferred account itself was unresolvable and got dropped, retarget
-    // the sticky preference at the first resolvable pool member so downstream
-    // selection can't hand back an account we can't launch.
+    // retarget the sticky preference at the first resolvable member if the preferred account was dropped.
     if !pool.iter().any(|account| account == policy.account.trim())
         && let Some(first) = pool
             .iter()
@@ -1461,17 +1352,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
     pool = dedupe_pool_by_identity(cfg, provider, &pool);
     let reserve = cfg.routing_reserve_percent();
     let allow_credits = cfg.usage_credits_enabled(provider);
-    // A muse launch about to fall back to the least-exhausted account on stale
-    // readings re-probes the stale members first: picking the least-bad account
-    // from days-old data boots sessions onto spent accounts. Only real automatic
-    // muse launches probe — dry runs and manual bindings never spend turns —
-    // and only when no member has routing capacity on the cached data. Only
-    // members with no fresh hold are probed: pauses, local sign-outs, live
-    // refusals, and exhaustion until a reset still ahead never spend a turn.
-    // A failed refresh keeps the cached rows, so the launch proceeds as
-    // before. A failed state reload after a successful refresh fails the
-    // launch closed: a pause or refusal may have landed while the probes
-    // ran, and the pre-probe snapshot cannot prove it did not.
+    // a muse launch about to fall back to the least-exhausted account on stale readings re-probes stale members first, since days-old data boots sessions onto spent accounts. only real automatic launches probe, and only members with no fresh hold. a failed refresh keeps cached rows; a failed state reload after a refresh fails the launch closed, since a pause or refusal may have landed meanwhile.
     if commit_round_robin
         && !allow_paused
         && provider.adapter() == AccountAdapter::Muse
@@ -1495,14 +1376,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
                 AccountState::load().context("reload account state after stale-pool refresh")?;
         }
     }
-    // A quota refusal, or a probe that read the account out until a reset
-    // still ahead, deprioritizes; it must never be able to make a launch
-    // impossible, which is also why it is not a status. Prefer members that
-    // are neither refused, paused, nor signed out — but when every member is
-    // refused or worse, refused accounts stay as last resort: a stale refusal
-    // must not force a launch onto a signed-out account, nor refuse a launch
-    // a merely-refused account could serve. Paused members stay dropped (an
-    // operator exclusion), so an all-paused pool still fails closed below.
+    // a quota refusal deprioritizes but must never make a launch impossible, which is why it is not a status. prefer members neither refused, paused nor signed out; when all are refused, refused accounts stay as last resort. paused members stay dropped, so an all-paused pool still fails closed.
     {
         let fresh: Vec<String> = pool
             .iter()
@@ -1533,10 +1407,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
                 .filter(|account| !is_operator_excluded(&state, provider, account, agent))
                 .cloned()
                 .collect();
-            // a refusal is only possibly stale when nothing says when it
-            // ends. every member out until a reset still ahead is proven
-            // exhausted, and a launch there only sits limit-wedged (a6764:
-            // r49020 booted on codex accounts at 0% until a reset 3d20h out).
+            // a refusal is only possibly stale when nothing says when it ends. every member out until a reset still ahead is proven exhausted, and a launch there only sits limit-wedged.
             let exhausted: Vec<&String> = last_resort
                 .iter()
                 .filter(|account| exhausted_until(&state, provider, account, model).is_some())
@@ -1593,10 +1464,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
     {
         policy.account = first;
     }
-    // cursor rotation is a cross-process read/modify/write of state.json —
-    // it must run under the state lock or concurrent launches lose rotation
-    // updates and can overwrite a concurrent refresh's health data with a
-    // stale snapshot. unreadable state must fail closed because it holds pauses.
+    // cursor rotation is a cross-process read/modify/write of state.json: run it under the state lock so concurrent launches don't lose updates or overwrite a refresh with a stale snapshot. unreadable state fails closed because it holds pauses.
     let usage = RoutingUsage {
         freshness_ms: cfg.usage_freshness_ms().unwrap_or(0),
         bias: cfg.usage_bias(),
@@ -1632,13 +1500,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             usage,
         )
     };
-    // automatic routing never hands back a signed-out or paused account.
-    // agent launches (`tm run`, daemon, sidecar) fail closed, naming the pool
-    // and every member's status, instead of booting a session that greets
-    // with "not logged in". fixed/manual pins still return the operator's
-    // choice, and the manual `tm account env` binding still emits a paused
-    // choice so an owner at a terminal is never locked out of their own
-    // account.
+    // automatic routing never hands back a signed-out or paused account: agent launches fail closed naming the pool and member statuses. fixed pins and the manual `tm account env` binding still return the operator's choice so an owner is never locked out.
     if policy.strategy.is_automatic() && !allow_paused {
         let disabled_for_agent =
             account_disabled_for_agent(&state, provider, &choice.account, agent);
@@ -1698,9 +1560,6 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
     Ok(ResolvedLaunchAccount { env, metadata })
 }
 
-/// Refusal text when automatic routing has no signed-in, unpaused account to
-/// hand back. Names the pool and every member's routing status so the operator
-/// sees why without re-running `tm account status`.
 #[allow(clippy::too_many_arguments)]
 fn automatic_routing_refusal(
     provider: &AccountProvider,
@@ -1733,10 +1592,7 @@ fn automatic_routing_refusal(
     )
 }
 
-/// Whether `message` is the refusal automatic routing returns when its own
-/// pool cannot launch. Placement reads this off a catalog built with the
-/// default account request, so an explicit selector can be told apart from
-/// an executable or machine-policy block that uses different text.
+/// placement reads this off a catalog built with the default request, to tell an explicit selector from an executable or machine-policy block.
 pub(crate) fn is_automatic_routing_refusal(message: &str) -> bool {
     let line = message.lines().next().unwrap_or(message);
     line.contains("no unpaused account can replace it")
@@ -1747,8 +1603,6 @@ pub(crate) fn is_automatic_routing_refusal(message: &str) -> bool {
         || line.contains("has no resolvable account")
 }
 
-/// One `name(status)` cell per pool member, from the same routing statuses
-/// selection used, so the refusal names exactly what was skipped.
 fn pool_status_detail(
     provider: &AccountProvider,
     pool: &[String],
@@ -1998,10 +1852,7 @@ fn best_available(
 
 const WEEK_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
-/// One window's remaining percent, or None when it cannot steer routing: the
-/// reading is stale, or the window reset after it was taken. A post-reset
-/// reading says nothing about the new window, so it counts as unknown (neither
-/// full nor empty) until a probe reads it again.
+/// a post-reset reading says nothing about the new window, so it counts as unknown until a probe reads it again.
 fn fresh_window(
     snapshot: &AccountStatusSnapshot,
     available: Option<f64>,
@@ -2025,8 +1876,7 @@ struct UsageCandidate {
     primary: Option<f64>,
 }
 
-/// Accounts with routing capacity and their fresh weekly (boosted as its reset
-/// nears, since unspent quota is lost) and 5h remainders.
+/// the weekly remainder is boosted as its reset nears, since unspent quota is lost.
 fn usage_candidates(
     state: &AccountState,
     provider: &AccountProvider,
@@ -2074,21 +1924,14 @@ fn usage_candidates(
         .collect()
 }
 
-/// How far a provider's pool is ahead of its own pace, for model selection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PoolPace {
-    /// no fresh weekly reading, no account, or credits are routed: the pool
-    /// draws as fully available until a refusal says otherwise.
     Unmeasured,
-    /// every account in the pool is paused or signed out.
     Paused,
     Measured {
-        /// 1 when the pool will outlast its next return of capacity, falling
-        /// toward 0 as it runs dry sooner.
+        /// 1 when the pool outlasts its next return of capacity, falling toward 0 as it runs dry sooner.
         headroom: f64,
-        /// F: when capacity returns, over when the pool runs dry at its burn.
         ratio: f64,
-        /// H: milliseconds until capacity returns.
         horizon_ms: u64,
     },
 }
@@ -2103,7 +1946,6 @@ impl PoolPace {
     }
 }
 
-/// `pool_headroom` against the stored account state at the current time.
 pub(crate) fn pool_pace_now<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
@@ -2112,9 +1954,6 @@ pub(crate) fn pool_pace_now<C: AccountConfiguration + ?Sized>(
     pool_headroom(cfg, provider, &state, crate::events::now_ms())
 }
 
-/// The weekly pace of `provider`'s pool: the accounts this machine may route
-/// to, read from `accounts/state.json` with no network call. Only fresh weekly
-/// readings count: newer than 1/48 of the window and not past their own reset.
 fn pool_headroom<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
@@ -2182,9 +2021,7 @@ fn pool_headroom<C: AccountConfiguration + ?Sized>(
         .filter(|reset| *reset > now && readings > 0)
         .map(|reset| reset - now)
     else {
-        // a pool whose every account is out of quota or rate limited, with no
-        // weekly reading to say when it returns, has no headroom: counting it
-        // as unmeasured sent launches to a spent provider.
+        // a pool with every account out of quota and no weekly reading has no headroom; counting it unmeasured sent launches to a spent provider.
         return if any_serving {
             PoolPace::Unmeasured
         } else {
@@ -2206,11 +2043,7 @@ fn pool_headroom<C: AccountConfiguration + ?Sized>(
     }
 }
 
-/// The one usage score both strategies share: the weekly remainder lightly
-/// blended with the 5h remainder, scaled down once the 5h window is under the
-/// short-window threshold. Returns (score, throttled) per candidate; unknown
-/// readings take the pool mean so they stay neutral. None when no candidate
-/// has a fresh weekly reading, leaving the strategy's plain order in charge.
+/// unknown readings take the pool mean so they stay neutral; `None` when no candidate has a fresh weekly reading.
 fn usage_scores(
     candidates: &[UsageCandidate],
     reserve: f64,
@@ -2241,13 +2074,7 @@ fn usage_scores(
     )
 }
 
-/// Round-robin with a modest catch-up for accounts with more weekly headroom.
-/// Eligible accounts cycle in pool order (a stable order, so the turn counter
-/// means the same account each call) but the lesser-used ones get up to
-/// the configured maximum picks per cycle. An account under the short-window
-/// threshold is never favored. Returns None when nothing skews, leaving plain
-/// rotation in charge. Live sessions are untouched: this only chooses where a
-/// new launch goes.
+/// eligible accounts cycle in pool order (stable, so the turn counter means the same account each call), with lesser-used ones getting up to the configured maximum picks per cycle. `None` when nothing skews.
 #[allow(clippy::too_many_arguments)]
 fn usage_weighted_pick(
     state: &AccountState,
@@ -2355,9 +2182,7 @@ fn least_exhausted(
         if matches!(status, AccountStatus::Paused | AccountStatus::SignedOut) {
             continue;
         }
-        // Rank measured health before raw percentages. This keeps a measured
-        // usable account ahead of uncertainty, and uncertainty ahead of a
-        // measured refusal.
+        // rank measured health before raw percentages: measured usable beats uncertain beats measured refusal.
         let preference = routing_preference(status);
         let secondary = snapshot.available_secondary_percent.unwrap_or(-1.0);
         let primary = snapshot.available_primary_percent.unwrap_or(-1.0);
@@ -2449,42 +2274,18 @@ fn account_has_routing_capacity(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccountStatusEvidence {
-    /// An explicit operator choice. Routing may enforce it until unpaused.
     Manual,
-    /// A provider probe returned a successful auth or quota reading.
     Measured,
-    /// A provider probe ran but did not return a usable reading.
     ProbeFailure,
-    /// A local credential check answered: the profile's own `auth.json` was
-    /// read and its storage field is the fact. It can prove the profile holds
-    /// no usable file credential (a keychain migration), but no provider was
-    /// asked, so it may state sign-in while never expiring a quota refusal.
+    /// a local check of the profile's own `auth.json`: can prove the profile holds no usable file credential (a keychain migration), but never expires a quota refusal.
     LocalCredential,
-    /// Text was recognized in a session PTY. It is diagnostic, not a probe.
     SessionOutput,
-    /// An operator installed a long-lived credential at a time when no probe
-    /// could read it, so the row is provenance without a measurement. Only
-    /// stored rows from before the status line probe carry this; refresh
-    /// overwrites them with a measurement on its next tick.
+    /// an operator-installed long-lived credential no probe could read: provenance without a measurement.
     InstalledCredential,
-    /// Legacy or malformed state whose provenance cannot be established.
     Unknown,
 }
 
-/// Define the trust contract for every persisted source in one place.
-///
-/// `manual` is an explicit routing instruction. `claude_auth_status`,
-/// `claude_statusline`, `codex_app_server`, and `muse_subscription` are
-/// measured only when they carry `last_success_ms`; without it they are
-/// failed probes. `claude_usage_ax` is the retired /usage screen scraper's
-/// source, still honored so stored rows keep their measurement until the next
-/// refresh overwrites them. `muse_profile` is a local credential check: a
-/// successful read of the profile's own file, which can state that no usable
-/// file credential exists but never speaks for the provider. `refresh` is the
-/// outer probe failure path. `session_output` is scraped terminal text and can
-/// never establish account health. `claude_oauth_token` is a legacy
-/// unmeasured installed credential: routable on provenance, but never a
-/// measurement. Missing or unrecognized sources are also untrusted.
+/// the trust contract for persisted sources. `claude_auth_status`, `claude_statusline`, `codex_app_server` and `muse_subscription` are measured only with `last_success_ms`. `claude_usage_ax` is a retired source still honored until refresh overwrites it. `muse_profile` is a local credential check that can state no usable file credential exists but never speaks for the provider. `session_output` is scraped text and never establishes health. `claude_oauth_token` is routable on provenance, never a measurement. unrecognized sources are untrusted.
 fn status_evidence(snapshot: &AccountStatusSnapshot) -> AccountStatusEvidence {
     match snapshot.source.as_deref() {
         Some("manual") => AccountStatusEvidence::Manual,
@@ -2508,10 +2309,7 @@ fn status_evidence(snapshot: &AccountStatusSnapshot) -> AccountStatusEvidence {
     }
 }
 
-/// What the stored evidence says about sign-in specifically, for display.
-/// `None` means nothing measured it, which is deliberately distinct from a
-/// measured "no" — the difference is exactly what made a stale cached
-/// `signed_out` read as a real logout while the account was in fact live.
+/// `None` means nothing measured sign-in, which is distinct from a measured "no": a stale cached `signed_out` must not read as a real logout.
 pub(crate) fn snapshot_signed_in(snapshot: &AccountStatusSnapshot) -> Option<bool> {
     // a pause hides provider health in this view; it cannot establish sign-in.
     if snapshot.status == AccountStatus::Paused {
@@ -2521,22 +2319,13 @@ pub(crate) fn snapshot_signed_in(snapshot: &AccountStatusSnapshot) -> Option<boo
         AccountStatusEvidence::Measured | AccountStatusEvidence::LocalCredential => {
             Some(snapshot.status != AccountStatus::SignedOut)
         }
-        // an operator marking an account signed out says so; a pause or an
-        // unpause says nothing about sign-in (compute-64 oss read LOGIN yes while
-        // its config dir did not exist).
+        // an operator marking an account signed out says so; a pause or unpause says nothing about sign-in.
         AccountStatusEvidence::Manual if snapshot.status == AccountStatus::SignedOut => Some(false),
         _ => None,
     }
 }
 
-/// Whether something actually asked the provider about this account.
-///
-/// Deliberately narrower than [`status_is_authoritative`], which also trusts a
-/// legacy installed credential's provenance. Nothing measured that token, and
-/// two callers need that distinction: the sign-in display must not claim a
-/// sign-in nobody verified, and a quota refusal a real session observed must
-/// not be expired by a row that gets a fresh `last_success_ms` every tick
-/// without the provider having been asked.
+/// narrower than [`status_is_authoritative`]: a legacy installed credential was never measured, and a quota refusal a real session saw must not be expired by a row whose `last_success_ms` refreshes every tick without the provider being asked.
 fn status_is_measured(snapshot: &AccountStatusSnapshot) -> bool {
     matches!(
         status_evidence(snapshot),
@@ -2544,14 +2333,7 @@ fn status_is_measured(snapshot: &AccountStatusSnapshot) -> bool {
     )
 }
 
-/// Whether this row's provenance may drive routing. A legacy installed
-/// credential qualifies without ever having been measured: not probing it was
-/// a choice we made, so demoting it would punish the account for our old
-/// policy. A local credential check qualifies the same way: the profile's own
-/// file is this machine's credential store, and its keychain mark proves the
-/// profile holds no usable file credential. Demoting that to Unknown would
-/// leave the row routable and print LOGIN `yes` for a profile that is not the
-/// account it is named for.
+/// a legacy installed credential qualifies without a measurement (not probing it was our choice), and so does a local credential check: demoting it to Unknown would leave the row routable and print LOGIN `yes` for a profile that is not the account it is named for.
 fn status_is_authoritative(snapshot: &AccountStatusSnapshot) -> bool {
     matches!(
         status_evidence(snapshot),
@@ -2577,12 +2359,7 @@ fn has_approved_usage_credits(snapshot: &AccountStatusSnapshot, enabled: bool) -
         .any(|left| left == 0.0)
 }
 
-/// Whether this account's cached reading is too old to choose the
-/// least-exhausted fallback from. A reading older than the health timer would
-/// ever leave behind, or older than the reset it names, must be re-probed
-/// first. Pauses, sign-outs, live session refusals, and exhaustion until a
-/// reset still ahead are fresh evidence, not stale readings, so they never
-/// trigger a probe.
+/// a reading older than the health timer would leave, or older than the reset it names, must be re-probed first. pauses, sign-outs, live refusals and exhaustion until a reset still ahead are fresh evidence, never stale.
 fn pool_reading_is_stale(
     state: &AccountState,
     provider: &AccountProvider,
@@ -2614,9 +2391,7 @@ fn pool_reading_is_stale(
     }
 }
 
-/// Whether the measurement predates the reset it names and that reset has
-/// since passed: the reading describes a window that turned over, so a limit
-/// it reports no longer proves the account is limited now.
+/// the reading describes a window that turned over, so a limit it reports no longer proves the account is limited.
 fn reading_superseded_by_reset(snapshot: &AccountStatusSnapshot) -> bool {
     let now = crate::events::now_ms();
     match (snapshot.last_success_ms, snapshot.reset_at_ms) {
@@ -2634,28 +2409,16 @@ fn routing_status_for_snapshot(
     if snapshot.status == AccountStatus::Paused {
         return AccountStatus::Paused;
     }
-    // Any health claim is routable only when an operator set it, a successful
-    // provider probe measured it, or a legacy installed credential row predates
-    // the probe that measures it now. Scraped banners, probe errors, and
-    // unknown provenance mean Unknown. Unknown remains an optimistic fallback
-    // behind measured Active accounts, so inability to measure cannot
-    // masquerade as inability to serve.
+    // a health claim is routable only when an operator set it, a successful probe measured it, or a legacy installed credential predates the probe. everything else is Unknown, an optimistic fallback behind measured Active accounts, so inability to measure never masquerades as inability to serve.
     if snapshot.status != AccountStatus::Unknown && !status_is_authoritative(snapshot) {
-        // Unmeasured health demotes to Unknown — unless a session just saw
-        // the provider refuse the account, which is positive evidence either
-        // way.
+        // unmeasured health demotes to Unknown unless a session just saw the provider refuse the account.
         return if quota_refused {
             AccountStatus::QuotaExceeded
         } else {
             AccountStatus::Unknown
         };
     }
-    // A limit reading older than the reset it names is void: the window it
-    // measured turned over, so the exhaustion proves nothing now. A live
-    // session refusal still wins — it is newer evidence than the reading.
-    // Low is deliberately not voided: a stale low reading keeps the launch on
-    // the refresh-before-fallback path, which re-probes instead of launching
-    // optimistically into a possibly spent account.
+    // a limit reading older than the reset it names is void; a live session refusal still wins as newer evidence. Low is not voided: a stale low reading keeps the launch on the refresh-before-fallback path rather than launching optimistically into a possibly spent account.
     if matches!(
         snapshot.status,
         AccountStatus::QuotaExceeded | AccountStatus::RateLimited
@@ -2670,10 +2433,7 @@ fn routing_status_for_snapshot(
     if snapshot.status.is_unusable() {
         return snapshot.status;
     }
-    // A live session-observed refusal overrides any usable or unknown view
-    // until its reset. It never overrides an operator pause, a measured auth
-    // failure, or a measured limit (returned above), and it is a view only:
-    // the stored status is untouched.
+    // a live session-observed refusal overrides any usable or unknown view until its reset, but never an operator pause, a measured auth failure or a measured limit; it is a view only, the stored status is untouched.
     if quota_refused {
         return AccountStatus::QuotaExceeded;
     }
@@ -2691,11 +2451,7 @@ fn routing_status_for_snapshot(
         return AccountStatus::Low;
     }
     if matches!(snapshot.status, AccountStatus::Low | AccountStatus::Credits) {
-        // `Low` is derived here and nowhere else, so a stored `Low` only ever
-        // means "the provider was serving this account when we probed it".
-        // Above the reserve that is exactly Active — without this, a row
-        // written under a higher reserve would pin the account as Low until
-        // something happened to re-probe it.
+        // `Low` is derived here only, so a stored `Low` means just "serving when probed"; above the reserve it is Active, otherwise a row written under a higher reserve would stay Low until re-probed.
         return AccountStatus::Active;
     }
     snapshot.status
@@ -2709,9 +2465,7 @@ fn account_unavailable_reason(
     allow_credits: bool,
 ) -> String {
     let status = routing_status_for_snapshot(snapshot, reserve, quota_refused, allow_credits);
-    // A pause is the one unusable status the operator can clear on the spot: it
-    // is their own earlier choice, not a provider limit they have to wait out.
-    // Saying only "was paused" sent them looking for the command, so name it.
+    // a pause is the one unusable status the operator can clear on the spot, so name the command.
     if status == AccountStatus::Paused {
         return format!(
             "{account} was paused — clear it with `tm account unpause {} {account}`, or `tm account unpause --all` for every paused account",
@@ -2800,15 +2554,12 @@ fn status_key(provider: &AccountProvider, account: &str) -> String {
     format!("{}:{account}", provider.as_str())
 }
 
-/// the model a refusal is scoped to. Only a provider whose limits are per model
-/// keeps one; for every other provider the model is dropped, so its refusals
-/// stay account-wide.
+/// only a per-model provider keeps the model; every other provider's refusals stay account-wide.
 fn refusal_model<'a>(provider: &AccountProvider, model: Option<&'a str>) -> Option<&'a str> {
     model.filter(|_| provider.quota_is_per_model())
 }
 
-/// where a login's refusal is kept. A refusal scoped to a model lives apart
-/// from the login's own, so one model's limit never refuses another model.
+/// a model-scoped refusal lives apart from the login's own, so one model's limit never refuses another.
 fn refusal_key(provider: &AccountProvider, account: &str, model: Option<&str>) -> String {
     match refusal_model(provider, model) {
         Some(model) => format!("{}:{model}", status_key(provider, account)),
@@ -2816,16 +2567,11 @@ fn refusal_key(provider: &AccountProvider, account: &str, model: Option<&str>) -
     }
 }
 
-/// the account's status row is keyed by the login, not the model. a named
-/// model's quota reads only its own refusal, never the row's quota status; the
-/// row still decides account-level state, such as an operator pause or a
-/// sign-in.
+/// the status row is keyed by the login, not the model: a named model's quota reads only its own refusal, while the row still decides account-level state such as a pause or sign-in.
 fn status_row_covers(provider: &AccountProvider, model: Option<&str>) -> bool {
     refusal_model(provider, model).is_none()
 }
 
-/// ` for model `x`` when a refusal is scoped to one model, empty otherwise, so a
-/// message names the model that was refused.
 fn refusal_scope(provider: &AccountProvider, model: Option<&str>) -> String {
     refusal_model(provider, model)
         .map(|model| format!(" for model `{model}`"))
@@ -2874,8 +2620,7 @@ impl AccountState {
             Ok(bytes) => {
                 let mut state: Self = serde_json::from_slice(&bytes)
                     .with_context(|| format!("parse {}", path.display()))?;
-                // older pauses erased the measurement and stamped manual
-                // freshness. retain the pause without treating it as a probe.
+                // retain the pause without treating it as a probe; older pauses erased the measurement.
                 for (key, snapshot) in &mut state.statuses {
                     if snapshot.status == AccountStatus::Paused
                         && snapshot.source.as_deref() == Some("manual")
@@ -2890,9 +2635,7 @@ impl AccountState {
                         }
                     }
                 }
-                // old codex probes classified subscription usage as a request
-                // refusal. credits can still serve requests at 0%, so discard
-                // that classification while retaining usage and actual refusals.
+                // credits can still serve at 0%, so discard the old subscription-usage-as-refusal classification, keeping usage and actual refusals.
                 for snapshot in state.statuses.values_mut() {
                     if snapshot.source.as_deref() == Some("codex_app_server")
                         && matches!(
@@ -2910,14 +2653,7 @@ impl AccountState {
         }
     }
 
-    /// Run `f` against the on-disk state under an exclusive cross-process
-    /// lock, then persist atomically. Every WRITER goes through here —
-    /// unlocked load/modify/save loses concurrent updates (a launch's
-    /// rotation commit racing the daemon's health refresh clobbered
-    /// whichever saved first) and torn writes leave unparseable JSON that
-    /// `load().unwrap_or_default()` then misreads as "no accounts probed".
-    /// Long-running probes must run OUTSIDE `f`; the lock is for the fast
-    /// merge only.
+    /// every writer goes through here: an unlocked load/modify/save loses concurrent updates and torn writes leave unparseable JSON that `load().unwrap_or_default()` misreads as "no accounts probed". run long probes outside `f`.
     fn locked_update<T>(f: impl FnOnce(&mut AccountState) -> T) -> Result<T> {
         let path = state_path()?;
         if let Some(parent) = path.parent() {
@@ -2970,11 +2706,8 @@ impl AccountState {
             }
         }
         Ok(out)
-        // lock releases when `lock` drops.
     }
 
-    /// Atomic replace: serialize to an attempt-unique temp file and rename
-    /// into place, so readers never observe a torn state.json.
     fn save(&self) -> Result<()> {
         static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = state_path()?;
@@ -3008,9 +2741,7 @@ pub(crate) fn lock_exclusive(_file: &std::fs::File) -> Result<()> {
     Ok(())
 }
 
-/// Whether the account has no login on this machine right now. The stored
-/// status only learns this on a refresh, which can be days old, so rotation
-/// would otherwise land on a profile that never logged in here.
+/// the stored status only learns this on a refresh, so rotation would otherwise land on a profile that never logged in here.
 fn signed_out_here<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
@@ -3028,8 +2759,6 @@ fn signed_out_snapshot_here<C: AccountConfiguration + ?Sized>(
     signed_out_snapshot(provider, account, Path::new(&home))
 }
 
-/// The account harness's local sign-in answer for `home`, as a status row:
-/// it can state that no usable login exists here but never speaks for the provider.
 fn signed_out_snapshot(
     provider: &AccountProvider,
     account: &str,
@@ -3051,8 +2780,7 @@ fn signed_out_snapshot(
     ))
 }
 
-/// The child environment is the account the record names. A caller value for
-/// the provider home must not leave the process in a different directory.
+/// a caller value for the provider home must not leave the process in a different directory than the record names.
 pub(crate) fn apply_account_identity_env(
     env: &mut BTreeMap<String, String>,
     account: &LaunchAccountMetadata,
@@ -3143,19 +2871,13 @@ pub(crate) fn active_account_name<C: AccountConfiguration + ?Sized>(
     cfg.active_account_name(provider)
 }
 
-/// Every provider the engine config gives accounts to, sorted.
 pub(crate) fn configured_provider_names<C: AccountConfiguration + ?Sized>(cfg: &C) -> Vec<String> {
     let mut names = cfg.configured_provider_names();
     names.sort();
     names
 }
 
-/// The provider name as configuration spells it, or an error listing the ones
-/// this machine has.
-///
-/// Provider names are data, so naming one is a question for the config rather
-/// than a list compiled into the binary: a command that only knows how to work
-/// with accounts cannot guess that `gemini` was meant to be `agy`.
+/// provider names are data, so the config decides; a command can't guess that `gemini` meant `agy`.
 pub(crate) fn configured_provider<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     raw: &str,
@@ -3187,15 +2909,7 @@ pub(crate) fn configured_account_names<C: AccountConfiguration + ?Sized>(
     names
 }
 
-/// The trimmed name of a configured account, or an error naming it.
-///
-/// "Is this account configured" is not the question "does its home exist here".
-/// A config dir is machine-specific and can be absent while the account stays
-/// configured (a login that was removed, an engine entry that only ever existed
-/// on one box), and launching already treats that as "this account
-/// cannot be selected" rather than a hard failure. Callers that only need the
-/// name must not resolve the home: resolving it made a broken account
-/// impossible to pause, which is exactly when an operator reaches for pause.
+/// "configured" is not "its home exists here": a config dir is machine-specific and may be absent. callers that only need the name must not resolve the home, or a broken account becomes impossible to pause.
 pub(crate) fn configured_account<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
@@ -3217,9 +2931,6 @@ pub(crate) fn configured_account<C: AccountConfiguration + ?Sized>(
     Ok(account.to_string())
 }
 
-/// whether `account` has measured subscription quota above `floor`, no older
-/// than the probe cadence. unknown or stale quota, quota refusals, operator
-/// pauses, sign-outs, or exhausted windows all count as no capacity.
 #[allow(clippy::too_many_arguments)]
 fn account_has_measured_capacity<C: AccountConfiguration + ?Sized>(
     cfg: &C,
@@ -3270,12 +2981,7 @@ fn account_has_measured_capacity<C: AccountConfiguration + ?Sized>(
     {
         return false;
     }
-    // a measured secondary window must clear the floor. the codex app-server
-    // reports a single window when the plan has one (primary-128's accounts carry
-    // only a primary that resets in five days: the weekly budget), so an
-    // active codex measurement passes without a secondary. a claude usage
-    // panel always has a weekly row and muse always reports both, so a
-    // missing secondary there is a partial read and refuses.
+    // a measured secondary window must clear the floor. the codex app-server reports a single window when the plan has one, so an active codex measurement passes without a secondary; claude and muse always report both, so a missing secondary there is a partial read and refuses.
     match snapshot.available_secondary_percent {
         Some(secondary) => {
             if !secondary.is_finite()
@@ -3315,7 +3021,6 @@ fn account_has_measured_capacity<C: AccountConfiguration + ?Sized>(
     true
 }
 
-/// whether any configured subscription pool has fresh measured routing capacity.
 pub(crate) fn pools_have_routing_capacity<C: AccountConfiguration + ?Sized>(cfg: &C) -> bool {
     let Ok(state) = AccountState::load() else {
         return false;
@@ -3390,8 +3095,6 @@ fn dedupe_pool_by_identity<C: AccountConfiguration + ?Sized>(
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for account in pool {
-        // Keep the first configured name for a real identity; duplicate rows may
-        // have stale per-name health, but the underlying provider quota is shared.
         let key = account_identity(cfg, provider, account)
             .ok()
             .flatten()
@@ -3439,9 +3142,7 @@ fn codex_service_tier_from_home(provider: &AccountProvider, home: Option<&str>) 
         return None;
     }
     let path = Path::new(home?).join("config.toml");
-    // agent catalogs resolve every runner for every project, and a codex
-    // config.toml carries a table per trusted project (32 KB on the hub), so
-    // the parsed tier is kept per file version.
+    // catalogs resolve every runner for every project and codex config.toml carries a table per trusted project, so the parsed tier is kept per file version.
     type TierCache =
         std::sync::Mutex<std::collections::HashMap<PathBuf, ((u64, u128), Option<String>)>>;
     static CACHE: std::sync::OnceLock<TierCache> = std::sync::OnceLock::new();
@@ -3494,9 +3195,6 @@ fn account_statuses_inner<C: AccountConfiguration + ?Sized>(
 ) -> Result<Vec<AccountStatusSnapshot>> {
     let state = AccountState::load().unwrap_or_default();
     let names = match account {
-        // reading a recorded status is not launching: a home that is missing
-        // here must not hide the status the operator already set. see
-        // `configured_account`.
         Some(account) => vec![configured_account(cfg, provider, account)?],
         None => configured_account_names(cfg, provider),
     };
@@ -3523,9 +3221,7 @@ fn account_statuses_inner<C: AccountConfiguration + ?Sized>(
                 signed_out_snapshot_here(cfg, provider, &name).unwrap_or(stored)
             };
             let mut snapshot = with_routing_status(snapshot, reserve, live, allow_credits);
-            // A live refusal's reset is the capacity fact that matters: the
-            // stored stamp is an older probe reading from before the provider
-            // refused. An expired refusal contributes nothing.
+            // a live refusal's reset is the capacity fact that matters; an expired refusal contributes nothing.
             if live {
                 let key = status_key(provider, &name);
                 if let Some(reset_at_ms) =
@@ -3660,9 +3356,6 @@ pub(crate) fn launch_account_status(metadata: &LaunchAccountMetadata) -> Option<
         .map(|state| status_for(&state, &provider, account).status)
 }
 
-/// early quota recovery needs a newer usable measurement, not just an absent
-/// refusal. a refresh can clear that refusal while still measuring exhaustion,
-/// and a routing pause hides that health underneath the paused row.
 pub(crate) fn launch_account_quota_recovered(
     metadata: &LaunchAccountMetadata,
     model: Option<&str>,
@@ -3699,12 +3392,7 @@ pub(crate) fn launch_account_quota_recovered(
             || snapshot.subscription_usage_allowed == Some(true))
 }
 
-/// Stamp the reserve-derived status onto a snapshot before anything outside
-/// this module sees it, so `account status`, the GUI, and the launch warning
-/// all report exactly what routing decided rather than the cached provider
-/// fact. One derivation, one reserve, no way for the two to drift. A live
-/// session-observed refusal reads as exhausted here; the stored measurement
-/// underneath is untouched.
+/// stamp the reserve-derived status before anything outside this module sees it, so `account status`, the GUI and launch warnings all report what routing decided. a live session-observed refusal reads as exhausted; the stored measurement is untouched.
 fn with_routing_status(
     mut snapshot: AccountStatusSnapshot,
     reserve: f64,
@@ -3722,8 +3410,6 @@ pub(crate) fn set_account_status<C: AccountConfiguration + ?Sized>(
     status: AccountStatus,
     source: &str,
 ) -> Result<AccountStatusSnapshot> {
-    // only the name is needed from the config; see `configured_account` for why
-    // resolving the home here would make a broken account unpausable.
     if source == "manual" && matches!(status, AccountStatus::Paused | AccountStatus::Unknown) {
         return change_account_pause(
             cfg,
@@ -3764,18 +3450,7 @@ pub(crate) fn set_account_status<C: AccountConfiguration + ?Sized>(
     Ok(attach_snapshot_identity(cfg, provider, &account, stored))
 }
 
-/// Reset a stale sign-out row after `credentials restore` replaces the
-/// account's files. The stored health describes the previous credential: a
-/// stale `signed_out` would keep routing, published catalogs, and the
-/// coordinator refusing launches until a manual refresh or the 30-minute
-/// tick, which is what stranded a returning machine that had just restored
-/// valid credentials. Reset to Unknown — routable-optimistic, the same state
-/// an unpause lands in — so the restored login serves immediately; the next
-/// probe measures true health. Only a probe-measured sign-out resets: an
-/// operator pause or an operator's own signed-out mark is a routing
-/// instruction, not stale health, and healthy, limited, and already-unknown
-/// rows describe the same login the restore refreshed. Returns whether a row
-/// was reset.
+/// reset a probe-measured sign-out after `credentials restore` replaces the account's files: the stored health describes the previous credential. resets to Unknown (routable-optimistic, like an unpause) so the restored login serves immediately. operator pauses and signed-out marks are routing instructions and stay. returns whether a row was reset.
 pub(crate) fn invalidate_restored_account_status(
     provider: &AccountProvider,
     account: &str,
@@ -3868,8 +3543,6 @@ pub(crate) fn record_launch_account_status(
     Ok(Some(stored))
 }
 
-/// Record what a launch's output said about its account. A sign-out is also
-/// confirmed by a probe off-thread, so the launch that read it need not wait.
 pub(crate) fn record_launch_output_health(
     metadata: &LaunchAccountMetadata,
     status: AccountStatus,
@@ -3898,11 +3571,7 @@ pub(crate) fn record_launch_output_health(
     }
 }
 
-/// A session read an auth banner for its launch account. A scraped banner never
-/// routes (prose can quote one), so the account is probed here at once: the
-/// probe's answer is measured, and placement then stops sending this machine
-/// launches for that runner. Providers without a timed probe keep the banner
-/// as their only signal.
+/// a scraped banner never routes (prose can quote one), so the account is probed at once and placement stops sending this machine launches for that runner. providers without a timed probe keep the banner as their only signal.
 pub(crate) fn confirm_launch_sign_out(metadata: &LaunchAccountMetadata) -> Result<()> {
     let provider = AccountProvider::parse(&metadata.provider)?;
     let Some(account) = metadata.account_name() else {
@@ -3916,12 +3585,7 @@ pub(crate) fn confirm_launch_sign_out(metadata: &LaunchAccountMetadata) -> Resul
     Ok(())
 }
 
-/// `explicit` is true for an operator-run refresh (`tm account refresh`,
-/// `tm account status --refresh`, the daemon's refresh endpoint) and false
-/// for the timed health loop. Only an explicit refresh may spend a
-/// subscription turn: agy's per-model quota revalidation runs a minimal
-/// `agy --print` turn per unexpired model refusal, so the timer must never
-/// trigger it.
+/// `explicit` is true for an operator-run refresh and false for the timed loop. only an explicit refresh may spend a subscription turn: agy's per-model revalidation runs a minimal `agy --print` turn per unexpired refusal.
 pub(crate) fn refresh_account_statuses<C: AccountConfiguration + ?Sized + Sync>(
     cfg: &C,
     provider: &AccountProvider,
@@ -3929,18 +3593,13 @@ pub(crate) fn refresh_account_statuses<C: AccountConfiguration + ?Sized + Sync>(
     explicit: bool,
 ) -> Result<Vec<AccountStatusSnapshot>> {
     let names = match account {
-        // a probe against a home that is missing is a per-account failure, like
-        // any other probe failure, not a hard error that hides the account's
-        // recorded status. see `configured_account`.
         Some(account) => vec![configured_account(cfg, provider, account)?],
         None => configured_account_names(cfg, provider),
     };
     refresh_account_list(cfg, provider, names, explicit)
 }
 
-/// `only_signed_out` limits the pass to rows this machine reads as signed out:
-/// a machine that is not the probe owner still needs its own sign-in measured,
-/// because sign-in is per machine and the owner's readings never say it.
+/// a machine that is not the probe owner still needs its own sign-in measured, since sign-in is per machine.
 pub(crate) fn refresh_due_accounts<C: AccountConfiguration + ?Sized + Sync>(
     cfg: &C,
     provider: &AccountProvider,
@@ -3955,8 +3614,7 @@ pub(crate) fn refresh_due_accounts<C: AccountConfiguration + ?Sized + Sync>(
         .into_iter()
         .filter(|name| {
             let row = state.statuses.get(&status_key(provider, name));
-            // a fleet chain signs in or out everywhere at once; the owner's
-            // reading is this machine's too, so a peer probe only touches the account.
+            // a fleet chain signs in or out everywhere at once, so the owner's reading is this machine's too.
             (!only_signed_out
                 || (row.is_some_and(|row| row.status == AccountStatus::SignedOut)
                     && !crate::codex_refresh::fleet_chain(provider, name)))
@@ -3971,24 +3629,13 @@ pub(crate) fn refresh_due_accounts<C: AccountConfiguration + ?Sized + Sync>(
     refresh_account_list(cfg, provider, names, false)
 }
 
-/// Probe exactly `names` and merge the results. The launch-time pre-fallback
-/// refresh names its pool so it never spends turns on accounts outside it.
 fn refresh_account_list<C: AccountConfiguration + ?Sized + Sync>(
     cfg: &C,
     provider: &AccountProvider,
     names: Vec<String>,
     explicit: bool,
 ) -> Result<Vec<AccountStatusSnapshot>> {
-    // probe every account FIRST (a claude status line probe takes ~15s and
-    // budgets 90s), then merge the results under the state lock in one fast
-    // pass — holding the lock across probes would block every concurrent
-    // launch, and the old load-early/save-late window let the merge clobber
-    // anything written (rotation commits, rate-limit flips) while the probes
-    // ran.
-    //
-    // The probes are independent child processes against separate account
-    // homes, so they run concurrently: sequentially, refreshing six accounts
-    // cost the sum of six slow claude sessions and nobody waited for it.
+    // probe every account first (a claude status line probe takes ~15s, budget 90s), then merge under the state lock in one fast pass: holding the lock across probes would block every launch. probes are independent child processes against separate homes, so they run concurrently.
     let probed: Vec<(String, Result<AccountStatusSnapshot>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = names
             .into_iter()
@@ -4099,12 +3746,7 @@ fn account_snapshot(
     }
 }
 
-/// account errors surface provider and child-process text, which can carry
-/// terminal escapes and control bytes; `tm account status` prints them raw,
-/// so a dirty error writes garbage (or cursor motion) to the terminal. every
-/// snapshot funnels through `account_snapshot`, so scrub once here and the
-/// stored rows stay clean text. newlines survive: a multi-line probe error is
-/// layout, not garbage.
+/// provider and child-process error text can carry terminal escapes that `tm account status` would print raw; scrub once here so stored rows stay clean. newlines survive: a multi-line probe error is layout.
 fn sanitize_status_error(raw: Option<String>) -> Option<String> {
     raw.map(|raw| {
         let clean = crate::ansi::strip(&raw)
@@ -4116,13 +3758,9 @@ fn sanitize_status_error(raw: Option<String>) -> Option<String> {
     .filter(|clean| !clean.is_empty())
 }
 
-/// The longest reason a status row or refusal keeps.
 const SCREEN_REASON_CHARS: usize = 400;
 
-/// A reason scraped from a terminal can be a whole redrawn screen on one line:
-/// box cells, spinner frames and other panes' text (an opencode screen once
-/// carried another session's brief). Keep the cell that names the limit or
-/// sign-in failure, bounded, so status shows the reason and nothing else.
+/// a terminal-scraped reason can be a whole redrawn screen on one line; keep the bounded cell that names the limit or sign-in failure.
 fn screen_reason(text: &str) -> String {
     let names_reason = |cell: &str| {
         crate::harness_filter::is_usage_limit_banner(cell)
@@ -4144,36 +3782,21 @@ fn write_status_snapshot(
     mut snapshot: AccountStatusSnapshot,
 ) -> AccountStatusSnapshot {
     let key = status_key(provider, account);
-    // freshness guard: refresh probes run OUTSIDE the state lock, so their
-    // snapshots can be stale by the time the merge acquires it — a session
-    // flipping an account to rate_limited mid-refresh must not be clobbered
-    // by the refresh's older "active" probe result. An existing row that was
-    // checked more recently than the incoming snapshot wins outright.
-    // (Writers that build their snapshot under the lock always carry the
-    // newest timestamp, so this only bites genuinely stale merges.)
+    // freshness guard: probes run outside the state lock, so a snapshot can be stale by merge time (a session flipping an account to rate_limited mid-refresh must not be clobbered). an existing row checked more recently wins.
     if let Some(existing) = state.statuses.get(&key)
         && existing.last_checked_ms.unwrap_or(0) > snapshot.last_checked_ms.unwrap_or(0)
         && (status_is_authoritative(existing) || !status_is_authoritative(&snapshot))
     {
         return existing.clone();
     }
-    // A scraped banner is never allowed to replace a measured provider fact.
-    // The terminal already contains the diagnostic; persisting it is useful
-    // only when no authoritative snapshot exists yet.
+    // a scraped banner never replaces a measured provider fact; persist it only when no authoritative snapshot exists.
     if let Some(existing) = state.statuses.get(&key)
         && status_evidence(&snapshot) == AccountStatusEvidence::SessionOutput
         && status_is_authoritative(existing)
     {
         return existing.clone();
     }
-    // on a probe failure, keep the last good reading so a timeout or a parse
-    // miss cannot wipe measured percentages or resurrect an exhausted or
-    // signed-out account as routable Unknown. the failure stamps its own check
-    // time and error onto the kept row (the `!` in `tm account status`), never
-    // its status. only a fresh auth result establishes sign-in, but a failed
-    // probe is not one, so stale auth also stays until a probe measures it;
-    // `credentials restore` resets that case explicitly. an existing Unknown
-    // holds no reading worth keeping, so a new failure replaces it.
+    // on a probe failure keep the last good reading so a timeout or parse miss cannot wipe measured percentages or resurrect an exhausted or signed-out account as routable Unknown. the failure stamps its own check time and error, never status. a failed probe is not a fresh auth result, so stale auth stays until measured (`credentials restore` resets it). an existing Unknown has nothing worth keeping.
     if let Some(existing) = state.statuses.get_mut(&key)
         && snapshot.status == AccountStatus::Unknown
         && status_evidence(&snapshot) == AccountStatusEvidence::ProbeFailure
@@ -4216,10 +3839,7 @@ fn write_status_snapshot(
     {
         state.quota_refusals.remove(&key);
     }
-    // update the measurement under a pause without changing its routing
-    // policy. failures returned above retain the previous health and reading.
-    // the newest pause decision is the policy; a row paused before that
-    // decision arrived (the account was not configured here yet) follows it.
+    // update the measurement under a pause without changing routing policy; the newest pause decision wins over a row paused before it arrived.
     let paused = state.pause_decisions.get(&key).map_or_else(
         || {
             state
@@ -4242,13 +3862,7 @@ fn write_status_snapshot(
     snapshot
 }
 
-/// Record that this account's own session was refused for quota.
-///
-/// Deliberately not a status write. Routing reads a live refusal as exhausted
-/// until its reset (or a successful probe, or a day without a reset), while
-/// the stored measurement is untouched — which is what keeps a
-/// session-observed refusal from becoming the durable exhausted status
-/// 9672c83d4 forbids.
+/// not a status write: routing reads a live refusal as exhausted until its reset (or a successful probe, or a day without a reset), while the stored measurement stays untouched.
 pub(crate) fn record_quota_refusal(
     metadata: &LaunchAccountMetadata,
     message: &str,
@@ -4343,12 +3957,7 @@ fn is_operator_excluded(
         || account_disabled_for_agent(state, provider, account, agent)
 }
 
-/// One operator pause, unpause, or per-agent disable set as machines exchange
-/// it. The newest pause decision and newest disabled-agents set win
-/// independently per account, so a stale peer cannot re-pause after an unpause
-/// and an older peer without `disabled_agents` cannot wipe agent disables.
-/// `local` decisions (`--local`) bind this machine only: they win here against
-/// older fleet decisions and are never handed to a peer.
+/// the newest pause decision and newest disabled-agents set win independently per account, so a stale peer cannot re-pause after an unpause or wipe agent disables. `local` decisions bind this machine only and are never handed to a peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PauseDecision {
     pub(crate) provider: String,
@@ -4537,8 +4146,6 @@ fn adopt_pause_decision(
         None => decision,
     };
     let mut changed = state.pause_decisions.get(&key) != Some(&merged);
-    // a row can exist for an account configured here later or earlier than
-    // the decision; only a configured account gets a new row.
     if (configured || state.statuses.contains_key(&key)) && merged.at_ms > 0 {
         let snapshot = state
             .statuses
@@ -4563,7 +4170,6 @@ fn adopt_pause_decision(
     changed
 }
 
-/// This machine's fleet pause decisions, for a peer to merge.
 pub(crate) fn pause_decision_table() -> Result<Vec<PauseDecision>> {
     Ok(AccountState::load()?
         .pause_decisions
@@ -4572,8 +4178,6 @@ pub(crate) fn pause_decision_table() -> Result<Vec<PauseDecision>> {
         .collect())
 }
 
-/// Adopt every newer fleet decision and apply it to the accounts this machine
-/// configures. Returns whether anything changed here.
 pub(crate) fn merge_pause_decisions<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     incoming: Vec<PauseDecision>,
@@ -4587,7 +4191,6 @@ pub(crate) fn merge_pause_decisions<C: AccountConfiguration + ?Sized>(
             let Ok(provider) = AccountProvider::parse(&theirs.provider) else {
                 continue;
             };
-            // keep decisions for unconfigured accounts so they still reach peers.
             let configured = configured_account(cfg, &provider, &theirs.account).is_ok();
             changed |= adopt_pause_decision(state, &provider, theirs, configured);
         }
@@ -4595,15 +4198,10 @@ pub(crate) fn merge_pause_decisions<C: AccountConfiguration + ?Sized>(
     })
 }
 
-/// A paid API runner has no account pool, so its refusals key on the runner
-/// under this provider name. An empty balance holds the runner out of groups
-/// until a call on it succeeds or the unknown-reset hold lapses.
+/// a paid API runner has no account pool, so its refusals key on the runner under this provider name; an empty balance holds it out of groups until a call succeeds or the unknown-reset hold lapses.
 const RUNNER_REFUSAL_PROVIDER: &str = "runner";
 
-/// One runner's balance hold as machines exchange it: the newest refusal and
-/// the newest success that lifted a hold. The refusal stands only when it was
-/// observed after the clear, so merging in any order, any number of times,
-/// converges on the same answer on every machine.
+/// the refusal stands only when observed after the clear, so merging in any order converges on every machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunnerBalance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4643,8 +4241,6 @@ pub(crate) fn record_runner_quota_refusal(runner_id: &str, message: &str) -> Res
             },
         );
     })?;
-    // every refusal shares, not only the first: a peer that missed one
-    // is told again by the next session that dies on the same empty balance.
     crate::commands::account::share_quota_state(quota_state_table()?);
     Ok(())
 }
@@ -4689,8 +4285,6 @@ pub(crate) fn quota_state_table() -> Result<QuotaState> {
     })
 }
 
-/// Merge balance holds another machine holds. Returns whether this machine's
-/// view changed, which tells the caller its own peers may not have it yet.
 pub(crate) fn merge_quota_state(incoming: QuotaState) -> Result<bool> {
     let provider = AccountProvider::named(RUNNER_REFUSAL_PROVIDER);
     AccountState::locked_update(|state| {
@@ -4740,7 +4334,6 @@ pub(crate) fn merge_quota_state(incoming: QuotaState) -> Result<bool> {
     })
 }
 
-/// The refusal message while a runner's balance hold is in force.
 pub(crate) fn runner_quota_refusal(runner_id: &str) -> Option<String> {
     let provider = AccountProvider::named(RUNNER_REFUSAL_PROVIDER);
     let state = AccountState::load().ok()?;
@@ -4753,7 +4346,6 @@ pub(crate) fn runner_quota_refusal(runner_id: &str) -> Option<String> {
     })
 }
 
-/// [`record_quota_refusal`] for a caller that names the account directly.
 fn record_account_quota_refusal(
     provider: &AccountProvider,
     account: &str,
@@ -4762,17 +4354,13 @@ fn record_account_quota_refusal(
     model: Option<&str>,
     fallback_reset_at_ms: Option<u64>,
 ) -> Result<()> {
-    // codex and claude emit coded provider refusals. scraped assistant prose or
-    // terminal echoes that merely mention a limit cannot establish quota.
+    // only coded provider refusals count; scraped prose that merely mentions a limit cannot establish quota.
     if matches!(provider.as_str(), "codex" | "claude") && !provider_event {
         return Ok(());
     }
     let observed_at_ms = crate::events::now_ms();
     let message = message.trim();
-    // claude's banner says "resets 3pm" in its own shapes; muse says "resets
-    // at 2026-09-21T00:00:00Z". an unknown reset has a bounded hold; legacy
-    // unmeasured installed-credential rows keep a short retry window because
-    // no probe has measured them yet.
+    // an unknown reset has a bounded hold; legacy installed-credential rows keep a short retry window since no probe measured them.
     let reset_at_ms = parse_claude_reset_line(message, observed_at_ms)
         .or_else(|| parse_quota_reset_at(message, observed_at_ms))
         .or(fallback_reset_at_ms);
@@ -4800,7 +4388,6 @@ fn record_account_quota_refusal(
     Ok(())
 }
 
-/// Store a newer refusal, returning whether it started a hold.
 pub(crate) fn store_quota_refusal(
     provider: &AccountProvider,
     account: &str,
@@ -4830,10 +4417,7 @@ pub(crate) fn store_quota_refusal(
     })
 }
 
-/// This machine's provider measurement for one account when its last check
-/// succeeded, to hand to peers after a refresh. Quota belongs to the provider
-/// account, not the machine, so the reading holds everywhere; a pause is this
-/// machine's routing policy, so the shared row carries the health under it.
+/// quota belongs to the provider account, not the machine, so the reading holds everywhere; a pause is this machine's policy, so the shared row carries the health under it.
 pub(crate) fn shareable_measurement(
     provider: &AccountProvider,
     account: &str,
@@ -4850,11 +4434,7 @@ pub(crate) fn shareable_measurement(
         .then_some(snapshot)
 }
 
-/// Store a measurement another machine's refresh took, as if this machine had
-/// probed: a newer local row wins, a pause stays, and a measured reading drops
-/// the stale quota refusal it answers. Sign-in is per machine, so a row that
-/// says this machine's profile is signed out is left for a local probe.
-/// Returns whether the measurement was stored.
+/// a newer local row wins, a pause stays, and a measured reading drops the stale refusal it answers. sign-in is per machine, so a row saying this profile is signed out is left for a local probe.
 pub(crate) fn adopt_shared_measurement(
     provider: &AccountProvider,
     account: &str,
@@ -4868,15 +4448,13 @@ pub(crate) fn adopt_shared_measurement(
             provider.as_str()
         );
     }
-    // a vault-synced codex login is one credential on every machine, so its
-    // sign-in is fleet state rather than per machine.
+    // a vault-synced codex login is one credential on every machine, so its sign-in is fleet state.
     let shared_login = crate::codex_refresh::fleet_chain(provider, account);
     if status_evidence(&snapshot) != AccountStatusEvidence::Measured
         || (snapshot.status == AccountStatus::SignedOut && !shared_login)
     {
         return Ok(false);
     }
-    // identity is attached for display on read; the stored row never keeps it.
     snapshot.identity = None;
     let checked = snapshot.last_checked_ms;
     AccountState::locked_update(|state| {
@@ -4892,12 +4470,7 @@ pub(crate) fn adopt_shared_measurement(
     })
 }
 
-/// The `resets at <stamp>` the Meta API puts in a subscription quota banner,
-/// e.g. `... Your usage window resets at 2026-09-21T00:00:00Z.` A bare date
-/// means midnight UTC, matching the full stamps it sends otherwise.
-/// The reset a quota banner names: an absolute stamp (`resets at
-/// 2026-09-21T00:00:00Z`, or a bare date) or, as agy prints it, a countdown
-/// from when the banner was seen (`Resets in 36m53s`).
+/// the reset a quota banner names: an absolute stamp (`resets at 2026-09-21T00:00:00Z`, a bare date meaning midnight UTC) or agy's countdown from when the banner was seen (`Resets in 36m53s`).
 pub(crate) fn parse_quota_reset_at(message: &str, observed_at_ms: u64) -> Option<u64> {
     let lower = message.to_ascii_lowercase();
     if let Some(start) = lower.find("resets in ") {
@@ -4921,7 +4494,6 @@ pub(crate) fn parse_quota_reset_at(message: &str, observed_at_ms: u64) -> Option
     u64::try_from(reset).ok()
 }
 
-/// `1h58m25s`, `36m53s`, `45s`: every part a number and a unit, in order.
 fn countdown_ms(token: &str) -> Option<u64> {
     let mut total = 0u64;
     let mut digits = String::new();
@@ -4945,9 +4517,7 @@ fn countdown_ms(token: &str) -> Option<u64> {
     (digits.is_empty() && parts > 0).then_some(total)
 }
 
-/// A request refusal or an authoritative provider limit with a future reset.
-/// Codex usage probes do not establish limits. Without a reset time the
-/// refusal may be stale, so it answers `None`.
+/// a request refusal or authoritative provider limit with a future reset; without a reset it may be stale, so `None`.
 fn exhausted_until(
     state: &AccountState,
     provider: &AccountProvider,
@@ -4978,7 +4548,6 @@ fn exhausted_until(
         .max()
 }
 
-/// The configured active login, when the launch has no explicit account route.
 pub(crate) fn unrouted_login<C: AccountConfiguration + ?Sized>(
     cfg: Option<&C>,
     adapter: &str,
@@ -4988,9 +4557,7 @@ pub(crate) fn unrouted_login<C: AccountConfiguration + ?Sized>(
     Some((provider, name))
 }
 
-/// Why a launch on an unrouted login would be refused now: the login is out
-/// of quota until a known reset. Without a reset the refusal may be stale, so
-/// it does not block, the same rule automatic pool routing applies.
+/// without a known reset the refusal may be stale, so it does not block, same as automatic pool routing.
 pub(crate) fn unrouted_login_refusal<C: AccountConfiguration + ?Sized>(
     cfg: Option<&C>,
     adapter: &str,
@@ -5008,10 +4575,7 @@ pub(crate) fn unrouted_login_refusal<C: AccountConfiguration + ?Sized>(
 }
 
 fn quota_refusal_has_evidence(provider: &AccountProvider, refusal: &QuotaRefusal) -> bool {
-    // retain legacy codex refusals with a provider banner, while keeping
-    // untyped terminal noise out of routing. claude refusals need a provider
-    // event: a stored scrape of agent prose ("quota exceeded") was holding a
-    // healthy account. other harnesses keep their limits.
+    // keep legacy codex refusals with a provider banner but not untyped terminal noise; claude refusals need a provider event, since scraped agent prose ("quota exceeded") once held a healthy account.
     match provider.as_str() {
         "codex" => {
             refusal.provider_event
@@ -5074,10 +4638,7 @@ fn is_quota_refused_at(
         }
 }
 
-/// A profile whose credential a keychain migration took over is reported
-/// without probing: it would answer as whatever account the shared keychain
-/// item holds, not as the account it is named for. The probe itself spends
-/// one minimal turn in harness/muse.ts.
+/// a profile whose credential a keychain migration took over is reported without probing: it would answer as whatever account the shared keychain item holds.
 fn refresh_muse_account(
     account: &str,
     env: BTreeMap<String, String>,
@@ -5119,9 +4680,7 @@ fn refresh_one_account<C: AccountConfiguration + ?Sized>(
     }
 }
 
-/// The timed refresh checks local sign-in and reads the CLI's `/usage`
-/// without spending a turn. An explicit refresh also revalidates each live
-/// model refusal with one bounded turn on that model.
+/// the timed refresh checks local sign-in and reads `/usage` without spending a turn; an explicit one also revalidates each live model refusal with one bounded turn.
 fn refresh_agy_account(
     account: &str,
     mut env: BTreeMap<String, String>,
@@ -5170,12 +4729,7 @@ fn refresh_agy_account(
     )
 }
 
-/// Revalidate every unexpired refusal on this login with one bounded
-/// minimal turn on its own model, the default model included. A turn the
-/// provider serves clears that model's refusal; a provider refusal
-/// re-records it with the reset the provider names now. Anything else is a
-/// probe failure: the old refusal stands and the refresh reports the error
-/// the way a failed muse probe does.
+/// a served turn clears that model's refusal; a provider refusal re-records it with the reset named now; anything else is a probe failure and the old refusal stands.
 fn revalidate_agy_model_quotas(account: &str, env: &BTreeMap<String, String>) -> Result<()> {
     let provider = AccountProvider::named("agy");
     let now = crate::events::now_ms();
@@ -5197,8 +4751,7 @@ fn revalidate_agy_model_quotas(account: &str, env: &BTreeMap<String, String>) ->
         let started_at = crate::events::now_ms();
         match agy_probe::probe_model_turn(env, model.as_deref(), Duration::from_secs(180))? {
             agy_probe::AgyProbeOutcome::Available => {
-                // a session refused mid-probe is newer evidence than this
-                // turn, so clear only through the refusal the probe answered.
+                // a session refusal mid-probe is newer evidence, so clear only through the refusal the probe answered.
                 let key = status_key(&provider, account);
                 let mut clears = AccountQuotaClears::default();
                 match model {
@@ -5231,8 +4784,6 @@ fn revalidate_agy_model_quotas(account: &str, env: &BTreeMap<String, String>) ->
     Ok(())
 }
 
-/// Why the account harness says `home` cannot launch, or `None` when it is
-/// signed in or cannot tell.
 pub(crate) fn harness_sign_in_refusal(harness: &str, home: Option<&Path>) -> Option<String> {
     match crate::scripts::harness_signed_in(harness, home, None, false, None) {
         Ok(Some(status)) if status.signed_in == Some(false) => {
@@ -5246,7 +4797,6 @@ pub(crate) fn harness_sign_in_refusal(harness: &str, home: Option<&Path>) -> Opt
     }
 }
 
-/// One usage probe through the provider's harness script.
 fn refresh_by_harness(
     provider: &AccountProvider,
     harness: &str,
@@ -5254,11 +4804,9 @@ fn refresh_by_harness(
     env: BTreeMap<String, String>,
     explicit: bool,
 ) -> Result<AccountStatusSnapshot> {
-    // a request refused while this read is in flight is newer evidence.
     let now = crate::events::now_ms();
     let usage = crate::scripts::harness_usage(harness, account, &env, explicit)?
         .with_context(|| format!("{harness} has no account harness"))?;
-    // an unknown status is a probe that got no answer, not a measurement.
     let answered = (usage.status != AccountStatus::Unknown).then_some(now);
     Ok(account_snapshot(
         provider,
@@ -5321,7 +4869,6 @@ pub(crate) fn refresh_codex_account(
 ) -> Result<AccountStatusSnapshot> {
     let provider = AccountProvider::named("codex");
     let snapshot = refresh_by_harness(&provider, "codex", account, env.clone(), false)?;
-    // a revoked token restores the account's vaulted credential once, then rereads.
     if snapshot
         .last_error
         .as_deref()
@@ -5334,9 +4881,7 @@ pub(crate) fn refresh_codex_account(
     Ok(snapshot)
 }
 
-/// The refresh broker's provider refused the fleet chain: every machine holding
-/// it is signed out, so record and share that at once instead of leaving the
-/// cached `active` routing launches until each machine's next probe.
+/// the refresh broker's provider refused the fleet chain: every machine holding it is signed out, so record and share that at once.
 pub(crate) fn record_codex_chain_revoked(account: &str, provider_reply: &str) {
     let provider = AccountProvider::named("codex");
     let now = crate::events::now_ms();
@@ -5483,14 +5028,8 @@ fn parse_clock_time(clock: &str) -> Option<(u32, u32)> {
     Some((hour, minute))
 }
 
-/// Whether a provider's per-model window label (`Fable`) covers `model`. A
-/// launch names the exact catalog id (`claude-fable-5-1`) or a bare alias
-/// (`fable`): the label matches when the model's word segments are the label,
-/// optionally after the provider's own name. Version digits are ignored, and
-/// another word (`fable-next`) is another model.
+/// a launch names the catalog id (`claude-fable-5-1`) or an alias (`fable`): the label matches when the model's word segments are the label, optionally after the provider's name. version digits are ignored; `fable-next` is another model.
 fn model_window_matches(label: &str, model: &str) -> bool {
-    // a window label names the model's family word: `Fable` is the last word
-    // of `claude-fable-5-1`, never of `fable-next`.
     label.eq_ignore_ascii_case(model)
         || model
             .split(['-', '.', '/', '_'])
@@ -5498,12 +5037,7 @@ fn model_window_matches(label: &str, model: &str) -> bool {
             .is_some_and(|word| word.eq_ignore_ascii_case(label))
 }
 
-/// Remaining percent of the account's weekly window for one model, or `None`
-/// when nothing was read: no state, no probe of this account, or no per-model
-/// window for `model`. The provider prints the label with its own casing
-/// (`Fable`) while a command names the model as the harness takes it
-/// (`--model fable`), so the join is case-insensitive. Absence must never be
-/// read as exhaustion; only a value actually present says a model is spent.
+/// `None` when nothing was read. the join is case-insensitive (`Fable` vs `--model fable`). absence must never be read as exhaustion.
 pub(crate) fn model_week_remaining(
     provider: &AccountProvider,
     account: &str,
@@ -5535,8 +5069,7 @@ pub(crate) fn disable_cli_autoupdate(command: &mut Command, harness: crate::harn
     command.envs(harness.autoupdate_opt_out().iter().copied());
 }
 
-/// Run `command` with its whole exchange bounded by `timeout`, descendants
-/// and pipe reads included; the child is always reaped before returning.
+/// bounds the whole exchange including descendants and pipe reads; the child is always reaped.
 pub(crate) fn run_bounded_probe(
     mut command: Command,
     timeout: Duration,
@@ -5546,13 +5079,10 @@ pub(crate) fn run_bounded_probe(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // the child leads its own group under the shared kill deadline: at the
-    // deadline the whole group dies, which also closes any pipe a descendant
-    // inherited, so the reader joins below cannot outlive the timeout.
+    // the child leads its own group so the deadline kills descendants and closes inherited pipes, letting the reader joins finish.
     let (mut child, deadline) =
         crate::session_resources::spawn_with_kill_deadline(&mut command, timeout)
             .with_context(|| format!("spawn {what}"))?;
-    // reader threads so a chatty child cannot wedge the wait on a full pipe.
     let stdout = child.stdout.take().context("probe stdout")?;
     let stderr = child.stderr.take().context("probe stderr")?;
     let out_reader = thread::Builder::new()
@@ -5573,13 +5103,10 @@ pub(crate) fn run_bounded_probe(
     if deadline.disarm() {
         bail!("{what} timed out");
     }
-    // output lost in either direction is inconclusive: a dropped banner
-    // must never read as available.
     Ok((status?, stdout??, stderr??))
 }
 
-/// A probe answers in bytes; anything past the cap is a misbehaving cli
-/// whose banner may sit in the part we dropped, so it is inconclusive.
+/// output past the cap is a misbehaving cli whose banner may sit in the dropped part, so it is inconclusive.
 const PROBE_OUTPUT_CAP: u64 = 64 * 1024;
 
 fn read_probe_output(reader: impl Read) -> Result<String> {
@@ -5602,14 +5129,7 @@ fn apply_probe_env(command: &mut Command, env: BTreeMap<String, String>) {
     disable_cli_autoupdate(command, harness);
 }
 
-/// Squash a provider probe error to one bounded line.
-///
-/// The raw text is prose with a pretty-printed JSON body glued on: a URL,
-/// response headers, then a multi-line body. Printed verbatim in an account
-/// row it buries every other account under a dozen lines. The fields that
-/// actually name the failure are the HTTP status and the provider's own error
-/// code and message, so keep those and drop the rest. Text with no parseable
-/// JSON body is already the message and only needs its newlines collapsed.
+/// squash a provider probe error to one bounded line: keep the HTTP status and the provider's error code and message, drop the URL, headers and pretty-printed body that would bury other accounts.
 pub(crate) fn condense_probe_error(raw: &str) -> String {
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let body = raw
@@ -5642,7 +5162,6 @@ pub(crate) fn condense_probe_error(raw: &str) -> String {
         }
         out.push_str(&one_line(message));
     }
-    // a provider is free to return a paragraph; an account row is one line.
     if out.chars().count() > 160 {
         out = out.chars().take(157).collect::<String>() + "...";
     }
@@ -5877,7 +5396,6 @@ mod tests {
             let alternate = resolve(&request).unwrap();
             assert_eq!(alternate.metadata.name.as_deref(), Some("spare"));
             assert_eq!(alternate.metadata.pool, vec!["spare"]);
-            // a different provider's same account name is not this refused login.
             request.excluded_account.as_mut().unwrap().provider = "claude".into();
             assert_eq!(
                 resolve(&request).unwrap().metadata.name.as_deref(),
@@ -5971,7 +5489,6 @@ mod tests {
             );
             seed.save().unwrap();
 
-            // Automatic launch request (no explicit selector).
             let request = LaunchAccountRequest::default();
 
             let resolved = resolve_launch_account(
@@ -5992,7 +5509,6 @@ mod tests {
                 "a quota refusal must not substitute paused accounts when personal is the only active account"
             );
 
-            // Negative control: when personal is also paused, resolution must fail with a paused error.
             seed.statuses.insert(
                 status_key(&AccountProvider::named("codex"), "personal"),
                 status("personal", AccountStatus::Paused),
@@ -6014,8 +5530,6 @@ mod tests {
                 "negative control must fail because account is paused: {error:#}"
             );
 
-            // manual binding (`tm account env`) still emits the paused active
-            // account so an owner at a terminal is never locked out.
             let manual = resolve_launch_account(
                 &cfg,
                 &AccountProvider::named("codex"),
@@ -6270,8 +5784,7 @@ done
             assert_eq!(paused.available_primary_percent, Some(80.0));
             assert_eq!(paused.last_success_ms, Some(1_000));
 
-            // another writer may know only the existing status rows. losing
-            // auxiliary health metadata must never make a pause routable.
+            // losing auxiliary health metadata must never make a pause routable.
             let mut older_writer = serde_json::to_value(AccountState::load().unwrap()).unwrap();
             older_writer
                 .as_object_mut()
@@ -6288,8 +5801,6 @@ done
             assert_eq!(paused.status, AccountStatus::Paused);
             assert!(!account_has_routing_capacity(&paused, 0.0, false, false));
 
-            // an in-flight refresh started before this policy change. the latest
-            // pause wins without rejecting an otherwise newer provider reading.
             set_account_status(&cfg, &provider, "work", AccountStatus::Unknown, "manual").unwrap();
             reading.status = AccountStatus::SignedOut;
             reading.last_success_ms = Some(2_000);
@@ -6315,8 +5826,6 @@ done
 
         {
             let (_guard, tmp) = crate::test_env::EnvGuard::temp_state_home();
-            // the home is configured but was never created here, which is what a
-            // removed login or a single-machine engine entry looks like.
             let missing = tmp.path().join("claude-work");
             fs::write(
                 tmp.path().join("engine.yaml"),
@@ -6368,10 +5877,7 @@ done
         }
 
         {
-            // t-mv7bic01-7e10: a failed probe is not a fresh auth result, so it
-            // keeps the measured sign-out instead of resurrecting the account as
-            // routable Unknown. a stale sign-out after a credential restore resets
-            // explicitly via `invalidate_restored_account_status` (397fbd931).
+            // a failed probe is not a fresh auth result, so it keeps the measured sign-out; a stale one resets via `invalidate_restored_account_status`.
             let mut state = AccountState::default();
             state.statuses.insert(
                 status_key(&AccountProvider::named("claude"), "work"),
@@ -6401,10 +5907,7 @@ done
         }
 
         {
-            // t-mv7bic01-7e10: a failed Claude status line probe wiped
-            // oss/personal/work to Unknown, losing the last good 5h/week numbers
-            // routing reads. the failure stamps its check and error onto the kept
-            // row, never its status.
+            // a failed status line probe must keep the last good 5h/week numbers routing reads, stamping only its check and error.
             let provider = AccountProvider::named("claude");
             let key = status_key(&provider, "personal");
             let mut state = AccountState::default();
@@ -6453,7 +5956,6 @@ done
             let cfg = codex_cfg(&[("work", &home)]);
             let provider = AccountProvider::named("codex");
             let now = crate::events::now_ms();
-            // (primary, secondary, ordinary usage allowed) as the probe stores them.
             let eligible = (100.0, None, Some(true));
             for ((primary, secondary, allowed), refused_after_read, paused, expected) in [
                 (eligible, false, false, AccountStatus::Active),
@@ -6503,7 +6005,6 @@ done
                     },
                 );
                 state.save().unwrap();
-                // the peer shares the same serialized measurement that local refresh stores.
                 let snapshot = codex_measured("work", primary, secondary, allowed, now);
                 let shared =
                     serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
@@ -6573,8 +6074,6 @@ done
                 provider: "muse".into(),
                 ..status("personal", AccountStatus::Active)
             };
-            // the peer's view: an old quota refusal and an old reading, as a
-            // machine that never re-probes muse keeps them.
             let mut state = AccountState::default();
             state.statuses.insert(
                 status_key(&provider, "personal"),
@@ -6598,8 +6097,6 @@ done
                 None
             ));
 
-            // another machine's refresh: the refusal goes and the reading lands,
-            // without the display identity.
             assert!(adopt_shared_measurement(&provider, "personal", measured(now, 100.0)).unwrap());
             let view = AccountState::load().unwrap();
             assert!(!is_quota_refused(&view, &provider, "personal", None));
@@ -6607,8 +6104,6 @@ done
             assert_eq!(stored.available_primary_percent, Some(100.0));
             assert_eq!(stored.identity, None);
 
-            // a delayed peer reading can update the measurement, but a newer
-            // provider refusal remains until a successful reading answers it.
             store_quota_refusal(
                 &provider,
                 "personal",
@@ -6640,7 +6135,6 @@ done
                 None
             ));
 
-            // an older measurement never replaces a newer local one.
             assert!(
                 !adopt_shared_measurement(&provider, "personal", measured(now - 1, 1.0)).unwrap()
             );
@@ -6650,12 +6144,10 @@ done
                 Some(100.0)
             );
 
-            // a failed probe or a scraped banner is not a measurement.
             let mut failed = measured(now + 1, 50.0);
             failed.last_success_ms = None;
             assert!(!adopt_shared_measurement(&provider, "personal", failed).unwrap());
 
-            // sign-in is per machine: a profile signed out here stays signed out.
             AccountState::locked_update(|state| {
                 state.statuses.insert(
                     status_key(&provider, "personal"),
@@ -6677,7 +6169,6 @@ done
                 AccountStatus::SignedOut
             );
 
-            // a pause here survives; the reading lands underneath it.
             AccountState::locked_update(|state| {
                 state.statuses.insert(
                     status_key(&provider, "personal"),
@@ -6705,9 +6196,6 @@ done
             let (_guard, tmp) = crate::test_env::EnvGuard::temp_state_home();
             let home = tmp.path().join("gemini-home");
             fs::create_dir_all(&home).unwrap();
-            // a provider name no adapter knows: the config names it, so it has
-            // accounts here even though nothing in this build can probe or
-            // snapshot it.
             fs::write(
                 tmp.path().join("engine.yaml"),
                 serde_json::to_vec(&serde_json::json!({
@@ -6725,14 +6213,10 @@ done
                 .unwrap();
             let provider = AccountProvider::parse("gemini").unwrap();
             assert!(!provider.probe_on_timer());
-            // `tm account status|pause --all` walks this list, so a provider the
-            // config adds has to appear in it without a code change.
             assert_eq!(
                 configured_provider_names(cfg.as_ref()),
                 vec!["gemini".to_string()]
             );
-            // the launch environment follows the provider's own name, the shape
-            // `grok` already used.
             let env = account_env(cfg.as_ref(), &provider, "personal").unwrap();
             assert_eq!(
                 env.get("GEMINI_HOME"),
@@ -6753,14 +6237,10 @@ done
             assert_eq!(read_back[0].status, AccountStatus::Paused);
         }
 
-        // Muse Code has no native home variable: one account is one
-        // `XDG_CONFIG_HOME`/`XDG_DATA_HOME` pair, and the launch env has to carry
-        // all four derived paths so the CLI, the launcher, and Team Machine's
-        // session-log decoder agree on a profile.
+        // muse has no native home variable: one account is one `XDG_CONFIG_HOME`/`XDG_DATA_HOME` pair, and the env carries all four derived paths so the CLI, launcher and session-log decoder agree.
         {
             let provider = AccountProvider::parse("muse").unwrap();
-            // the probe exists but spends a subscription turn, so it runs on an
-            // explicit refresh and never on the health timer.
+            // the probe spends a subscription turn, so it runs on explicit refresh, never the timer.
             assert!(!provider.probe_on_timer());
 
             let tmp = tempfile::tempdir().expect("tempdir");
@@ -6804,8 +6284,7 @@ done
                         .as_ref()
                 )
             );
-            // without this the CLI migrates the profile token into the shared
-            // macOS keychain and every profile becomes the same account
+            // otherwise the CLI migrates the profile token into the shared macOS keychain and every profile becomes the same account
             assert_eq!(
                 env.get("TBH_CREDENTIAL_BACKEND").map(String::as_str),
                 Some("file")
@@ -6844,7 +6323,6 @@ done
                 std::fs::create_dir_all(home.join("config/muse")).unwrap();
                 homes.insert(name.to_string(), home.to_string_lossy().to_string());
             }
-            // only work logged in on this machine
             std::fs::write(
                 tmp.path().join(".muse/work/config/muse/auth.json"),
                 r#"{"providers":{"meta":{"storage":"file","user_email":"a@example.com"}}}"#,
@@ -7081,9 +6559,6 @@ done
             .expect("account resolved");
             assert_eq!(resolved.metadata.name.as_deref(), Some("work"));
 
-            // negative control: when every pool member is signed out, automatic
-            // routing refuses and names the pool instead of booting a dead
-            // session on the preferred account.
             seed.statuses.insert(
                 status_key(&AccountProvider::named("codex"), "work"),
                 status("work", AccountStatus::SignedOut),
@@ -7148,9 +6623,6 @@ done
             );
             seed.save().unwrap();
 
-            // the preferred account is signed out and the only alternative carries
-            // a (possibly stale) refusal: rotation must serve the refused account
-            // rather than refuse the launch or boot onto the signed-out one.
             let request = LaunchAccountRequest {
                 strategy: Some(AccountRoutingStrategy::RoundRobin),
                 ..Default::default()
@@ -7284,10 +6756,7 @@ done
 
     #[test]
     fn credit_reconciliation_preserves_spending_approval_and_real_refusals() {
-        // agy limits are per model: one model's weekly banner refuses only
-        // launches of that model, and each model keeps its own refusal until its
-        // reset. The bare run is the default model, so its banner is kept apart
-        // from a named model's.
+        // agy limits are per model: one model's banner refuses only that model, and the bare run is the default model.
         {
             let tmp = tempfile::tempdir().expect("tempdir");
             let team_machine_home = tmp.path().join("abhome");
@@ -7345,8 +6814,6 @@ done
             );
             assert_eq!(unrouted_login_refusal(cfg, "agy", None), None);
 
-            // the default model's banner is stored beside the flash refusal, so
-            // neither overwrites the other.
             store_quota_refusal(
                 &provider,
                 &name,
@@ -7383,8 +6850,6 @@ done
             assert!(unrouted_login_refusal(cfg, "agy", None).is_some());
         }
 
-        // claude's limit covers the whole account, so a refusal recorded from a
-        // launch that names a model still refuses every model on that login.
         {
             let tmp = tempfile::tempdir().expect("tempdir");
             let team_machine_home = tmp.path().join("abhome");
@@ -7443,8 +6908,6 @@ done
             let mut cfg = codex_cfg(&[("tamagui", &tamagui), ("work", &work)]);
             cfg.active_account_file = Some(active_file.clone());
 
-            // primary-64's state: both probed at 0% until a reset days out, and no
-            // launch has recorded a refusal for either.
             let reset = crate::session::now_ms() + 3 * 24 * 3_600_000;
             let mut seed = AccountState::default();
             for name in ["tamagui", "work"] {
@@ -7594,8 +7057,6 @@ done
         }
 
         {
-            // the captured exhausted reading plus the last integer reading before
-            // exhaustion. 99% used leaves exactly the configured 1% reserve.
             for used in [99.0, 100.0] {
                 for strategy in [
                     AccountRoutingStrategy::RoundRobin,
@@ -7662,9 +7123,6 @@ done
             }
         }
 
-        // A balance refusal a session saw after the billing reading is newer
-        // evidence, so the reading must not clear it. Otherwise a delayed
-        // refresh would re-serve the account right after a 402.
         {
             let dir = tempfile::tempdir().unwrap();
             let team_machine_home = dir.path().join("abhome");
@@ -7717,9 +7175,7 @@ done
         let now = Local.with_ymd_and_hms(2026, 9, 14, 19, 29, 0).unwrap();
         let now_ms = now.timestamp_millis() as u64;
 
-        // Form 1: "Resets 4:20pm (zone)"
         let reset_420 = parse_claude_reset_line(&format!("Resets 4:20pm ({zone})"), now_ms);
-        // 4:20pm is earlier than 19:29, so it must roll over to tomorrow 4:20pm
         assert_eq!(
             reset_420,
             Some(
@@ -7731,7 +7187,6 @@ done
             )
         );
 
-        // Form 2: "resets 8pm (zone)"
         let reset_8pm = parse_claude_reset_line(&format!("resets 8pm ({zone})"), now_ms);
         assert_eq!(
             reset_8pm,
@@ -7744,8 +7199,6 @@ done
             )
         );
 
-        // Form 3: screen line with the zone in parentheses:
-        // "  ⎿  You've hit your session limit · resets 8pm (Pacific/Honolulu)"
         let captured = format!("  ⎿  You've hit your session limit · resets 8pm ({zone})");
         assert_eq!(
             parse_claude_reset_line(&captured, now_ms),
@@ -7758,8 +7211,6 @@ done
             )
         );
 
-        // Form 4: Screen status bar line:
-        // "You've used 98% of your session limit · resets 8pm (zone) · /upgrade..."
         let banner = format!(
             "You've used 98% of your session limit · resets 8pm ({zone}) · /upgrade to keep using Claude Code"
         );
@@ -7774,8 +7225,6 @@ done
             )
         );
 
-        // Form 5: Wrap-up footer line:
-        // "⚠ Usage limit reached · wrapping up · limit resets 12:20am · clau.de/wrap-up"
         let wrap_up_banner =
             "⚠ Usage limit reached · wrapping up · limit resets 12:20am · clau.de/wrap-up";
         assert_eq!(
@@ -7834,10 +7283,6 @@ done
             }
         }
 
-        // incident 2026-10-19: peers routed on a 54h-old muse reading whose
-        // resets were due. a limit reading older than the reset it names
-        // describes a window that has since reset, so its exhaustion proves
-        // nothing and routing reads it as unknown.
         {
             let (_guard, tmp) = crate::test_env::EnvGuard::temp_state_home();
             let home = tmp.path().join(".muse/work");
@@ -7854,7 +7299,6 @@ done
             };
             let now = crate::events::now_ms();
             let mut state = AccountState::default();
-            // measured 54h ago, reset due 50h ago: the window turned over since.
             let mut stale = AccountStatusSnapshot::unknown(&provider, "work");
             stale.status = AccountStatus::QuotaExceeded;
             stale.source = Some("muse_subscription".to_string());
@@ -7871,7 +7315,6 @@ done
                 .remove(0);
             assert_eq!(view.status, AccountStatus::Unknown, "{view:?}");
 
-            // the same reading with its reset still ahead keeps refusing.
             let mut state = AccountState::load().unwrap();
             let row = state
                 .statuses
@@ -7885,11 +7328,7 @@ done
             assert_eq!(view.status, AccountStatus::QuotaExceeded, "{view:?}");
         }
 
-        // incident 2026-10-19: alpha-32 launched m45979 onto muse `work` from a
-        // 54h-old low reading and the session wedged; a manual refresh showed
-        // the account spent. a real launch must re-probe a stale pool before
-        // taking the least-exhausted fallback, so it refuses cleanly on the
-        // fresh limit instead of booting a wedged session.
+        // a real launch must re-probe a stale pool before taking the least-exhausted fallback, so it refuses cleanly on the fresh limit.
         {
             let (mut guard, tmp) = crate::test_env::EnvGuard::temp_state_home();
             let home = tmp.path().join(".muse/work");
@@ -7910,7 +7349,6 @@ done
             guard.remove_var("TM_MUSE_HOME");
             assert_eq!(real_cli_command("muse").get_program(), script.as_os_str());
 
-            // the incident's cached row: low, 54h old, resets due.
             let provider = AccountProvider::named("muse");
             let mut state = AccountState::default();
             let mut stale = AccountStatusSnapshot::unknown(&provider, "work");
@@ -7958,8 +7396,6 @@ done
             assert_eq!(row.available_primary_percent, Some(0.0), "{row:?}");
         }
 
-        // the pre-fallback probe spends a subscription turn, so fresh exhaustion
-        // evidence refuses without one.
         {
             let (mut guard, tmp) = crate::test_env::EnvGuard::temp_state_home();
             let home = tmp.path().join(".muse/work");
@@ -8025,7 +7461,6 @@ done
         }
     }
 
-    /// A measured codex row as the app-server probe stores it.
     fn codex_measured(
         account: &str,
         primary: f64,
@@ -8142,7 +7577,6 @@ done
         );
         assert_eq!(rows[1].status, AccountStatus::SignedOut);
 
-        // a new file login restores this identity without changing the other profile.
         fs::write(
             tmp.path().join("work/config/muse/auth.json"),
             serde_json::json!({"providers": {"meta": {
@@ -8178,10 +7612,7 @@ done
         assert_eq!(row.status, AccountStatus::Paused);
     }
 
-    /// A profile whose `auth.json` marks the keychain backend has lost its own
-    /// credential (one keychain item is shared by every profile), so muse.ts
-    /// reports it signed out with a re-login command that archives only this
-    /// profile's reference before logging in; a file-backed profile is untouched.
+    /// a profile whose `auth.json` marks the keychain backend lost its own credential, so muse.ts reports it signed out; a file-backed profile is untouched.
     #[test]
     fn keychain_migrated_muse_profile_reports_and_relogs_in() {
         use std::os::unix::fs::PermissionsExt;
@@ -8200,10 +7631,7 @@ done
             signed_out_snapshot(&provider, "work", &home).expect("a keychain-marked profile");
         assert_eq!(snapshot.status, AccountStatus::SignedOut);
         assert_eq!(snapshot.source.as_deref(), Some(LOCAL_SIGN_IN_SOURCE));
-        // LOGIN reads `no`: the profile file itself says the credential is not here.
         assert_eq!(snapshot_signed_in(&snapshot), Some(false));
-        // a local check is not a provider measurement, so it must not expire a
-        // recorded quota refusal, and it must survive the routing view.
         assert!(!status_is_measured(&snapshot));
         assert!(status_is_authoritative(&snapshot));
         let routed =
@@ -8315,7 +7743,6 @@ done
             .unwrap();
             let mut guard = crate::test_env::EnvGuard::new();
             guard.set_var("TM_HOME", &tm_home);
-            // a pinned launch env would resolve before the pool below is consulted.
             guard.remove_var("TM_MUSE_ACCOUNT");
             guard.remove_var("TM_MUSE_HOME");
             let cfg = MuseConfig {
@@ -8464,7 +7891,6 @@ done
                 None,
                 now + 300
             ));
-            // measured and missing provenance use the general timer.
             state.statuses.get_mut(&key).unwrap().source = Some("claude_usage_ax".into());
             assert!(is_quota_refused_at(
                 &state,
@@ -8486,8 +7912,6 @@ done
         {
             let provider = AccountProvider::named("claude");
             let key = status_key(&provider, "fixture");
-            // a failed probe proves nothing, so the refusal stands and the kept
-            // Active row stays; a measured success disproves it and clears it.
             for (incoming_status, source, success, retained) in [
                 (AccountStatus::Unknown, "refresh", false, true),
                 (AccountStatus::Unknown, "claude_statusline", false, true),
@@ -8522,8 +7946,6 @@ done
                     retained,
                     "status={incoming_status:?} source={source}"
                 );
-                // failures keep the prior Active row (t-mv7bic01-7e10); the success
-                // writes its own Active measurement.
                 assert_eq!(stored.status, AccountStatus::Active);
             }
         }
@@ -8544,7 +7966,6 @@ done
                     failed.last_error = Some("probe failed".into());
                     let stored = write_status_snapshot(&mut state, &provider, "fixture", failed);
                     assert_eq!(stored.status, limit, "source={source} limit={limit:?}");
-                    // the failure stamps the check, not the measurement.
                     assert_eq!(state.statuses[&key].status, limit);
                     assert_eq!(
                         state.statuses[&key].last_error.as_deref(),
@@ -8575,9 +7996,6 @@ done
             }
         }
 
-        // t-mvbroyw5: the provider lifted the model's quota, but the recorded
-        // refusal still refuses every launch. An explicit refresh revalidates
-        // the refused model with one minimal turn; the served turn clears it.
         {
             let dir = tempfile::tempdir().unwrap();
             let team_machine_home = dir.path().join("abhome");
@@ -8640,8 +8058,6 @@ done
         write_agy_usage(dir, 0.6, 0.5);
     }
 
-    /// The `/usage` answer the fake cli prints: the Gemini group's 5-hour and
-    /// weekly remaining fractions, shaped like the live answer.
     fn write_agy_usage(dir: &Path, five_hour: f64, weekly: f64) {
         std::fs::write(
             dir.join("usage.json"),
@@ -8705,10 +8121,7 @@ done
         }
     }
 
-    /// A fake `agy` first on PATH, the way the codex refresh test fakes its
-    /// cli. A `/usage` read appends its argv to `$AGY_HOME/usage-args` and
-    /// prints `$AGY_HOME/usage.json`; every other invocation is a turn, which
-    /// appends its argv to `$AGY_HOME/probe-args`, then runs `body`.
+    /// a fake `agy` first on PATH: a `/usage` read appends argv to `$AGY_HOME/usage-args` and prints `usage.json`; any other call is a turn, appending argv to `probe-args`, then runs `body`.
     fn install_fake_agy(
         dir: &tempfile::TempDir,
         guard: &mut crate::test_env::EnvGuard,
@@ -8751,9 +8164,6 @@ done
 
     #[test]
     fn agy_explicit_refresh_rerecords_a_live_provider_refusal() {
-        // The revalidation answers honestly when the limit is still live: the
-        // provider's refusal stays recorded, with the reset the provider names
-        // now rather than the stale one.
         {
             let dir = tempfile::tempdir().unwrap();
             let team_machine_home = dir.path().join("abhome");
@@ -8815,7 +8225,6 @@ done
             let status = || account_statuses(&cfg, &provider, Some("oss")).unwrap()[0].status;
             assert!(merge_pause_decisions(&cfg, vec![decision(true, 100, false)]).unwrap());
             assert_eq!(status(), AccountStatus::Paused);
-            // a stale pause cannot undo a newer unpause, in any order
             assert!(merge_pause_decisions(&cfg, vec![decision(false, 200, false)]).unwrap());
             assert!(!merge_pause_decisions(&cfg, vec![decision(true, 150, false)]).unwrap());
             assert_ne!(status(), AccountStatus::Paused);
@@ -8841,8 +8250,6 @@ done
             assert_eq!(status(), AccountStatus::Paused);
             assert!(pause_decision_table().unwrap().is_empty());
 
-            // an unpause that arrives while this machine does not configure the
-            // account still clears the paused row it already holds.
             let unconfigured = TestAccountConfig::default();
             let later = crate::events::now_ms() + 1_000;
             assert!(
@@ -8882,21 +8289,15 @@ done
                 ..QuotaState::default()
             };
             let now = crate::events::now_ms();
-            // a clear that arrives before the older hold it answers still wins
             assert!(merge_quota_state(cleared(now)).unwrap());
             assert!(!merge_quota_state(held(now - 1_000)).unwrap());
             assert_eq!(runner_quota_refusal("paid"), None);
-            // a refusal observed after the clear stands
             assert!(merge_quota_state(held(now + 1_000)).unwrap());
             assert!(runner_quota_refusal("paid").is_some());
-            // an older clear does not lift it, and a later success does
             assert!(!merge_quota_state(cleared(now)).unwrap());
             assert!(runner_quota_refusal("paid").is_some());
             assert!(merge_quota_state(cleared(now + 2_000)).unwrap());
             assert_eq!(runner_quota_refusal("paid"), None);
-            // a local refusal recorded after a clear with a newer peer clock still
-            // outranks that clear when shared, and a local clear lifts a hold from a
-            // faster peer clock.
             record_runner_quota_refusal("paid", "Insufficient Balance").unwrap();
             merge_quota_state(quota_state_table().unwrap()).unwrap();
             assert!(runner_quota_refusal("paid").is_some());
@@ -8951,8 +8352,6 @@ done
         .unwrap();
         assert!(changed);
 
-        // an older peer sending a global pause/unpause with disabled_agents_at_ms = 0
-        // must not wipe per-agent disables.
         merge_pause_decisions(
             &cfg,
             vec![PauseDecision {
@@ -8970,7 +8369,6 @@ done
             account_status_views(account_statuses(&cfg, &provider, Some("work")).unwrap()).unwrap();
         assert_eq!(views[0].disabled_agents, vec!["worker".to_string()]);
 
-        // automatic routing for worker skips `work` and chooses `spare`.
         let worker_req = LaunchAccountRequest {
             selector: Some("work".into()),
             strategy: Some(AccountRoutingStrategy::PreferredThenFallback),
@@ -8991,7 +8389,6 @@ done
         .unwrap();
         assert_eq!(picked.metadata.name.as_deref(), Some("spare"));
 
-        // automatic routing for lead still uses `work`.
         let lead_req = LaunchAccountRequest {
             agent: Some("lead".into()),
             ..worker_req.clone()
@@ -9009,7 +8406,6 @@ done
         .unwrap();
         assert_eq!(picked_lead.metadata.name.as_deref(), Some("work"));
 
-        // disabling the entire pool for worker refuses automatic launches...
         change_account_disabled_agents(
             &cfg,
             &provider,
@@ -9034,7 +8430,6 @@ done
             "unexpected error: {err:#}"
         );
 
-        // ...but a person launch (allow_paused = true) is never refused.
         let person = resolve_launch_account(
             &cfg,
             &provider,

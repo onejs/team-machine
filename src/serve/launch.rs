@@ -188,8 +188,7 @@ impl LocalSpawnBody {
             .as_object_mut()
             .expect("spawn body object")
             .remove("cloud_origin");
-        // object removal may swap a key into the first slot. canonical order
-        // makes adding the proof and crossing JavaScript preserve the digest.
+        // removal may swap a key into the first slot; canonical order keeps the digest stable across javascript.
         value.sort_all_objects();
         Ok(federation::sha256_hex(
             serde_json::to_string(&value)
@@ -263,18 +262,7 @@ impl LocalSpawnResp {
     }
 }
 
-/// Build the exact `/api/spawn` request body a cloud-routed spawn command
-/// sends the target daemon (see the call site in `route_remote_spawn_any`).
-/// Fields `SpawnSpec` carries that `LocalSpawnBody` has no room for —
-/// `source_blocked_models`
-/// and `source_tier_rules` (the target's own `runner.blocked_models` and
-/// tier policy govern `/api/spawn` regardless of caller, same as a direct
-/// local/GUI spawn), `lifecycle_managed`, and raw
-/// `privilege_origin` are dropped. Caller cwd context is retained so the
-/// target resolves its own configured checkout, just as on the direct route.
-/// An inline exec from a verified local agent receives a separate proof,
-/// bound to this body and the pinned target machine, at the routing boundary.
-/// The verified requester travels in a signed `cloud_origin` at that boundary.
+/// builds the `/api/spawn` body for a cloud-routed spawn. `SpawnSpec` fields with no room here (blocked models, tier rules, lifecycle_managed, raw privilege_origin) are dropped because the target's own policy governs; caller cwd context is kept for its checkout mapper. inline exec proof and the verified requester are attached at the routing boundary.
 pub(super) fn cloud_spawn_body(spec: &federation::SpawnSpec) -> Result<LocalSpawnBody, String> {
     let cwd = spec
         .cwd
@@ -430,10 +418,7 @@ mod cloud_spawn_body_tests {
         }
     }
 
-    /// The keys the sidecar's `localKeys` allow-list in
-    /// `gui/server/src/cloud/machine-control.ts` must accept for a `spawn`
-    /// command. If this list and that one drift, every field only one of
-    /// them knows about breaks cloud spawn for every caller that sets it.
+    /// must match the sidecar's `localKeys` allow-list in `gui/server/src/cloud/machine-control.ts`.
     const EXPECTED_KEYS: &[&str] = &[
         "who",
         "early_receipt",
@@ -527,7 +512,6 @@ mod cloud_spawn_body_tests {
         );
         let mut request = super::spawn_request_from_spec(&spec);
         request.cwd = Some(repo.clone());
-        // the independent local executor must receive the record too.
         let local = super::launch_executor::Request::Local {
             request: Box::new(request),
             source_home: received.source_home,
@@ -552,7 +536,6 @@ mod cloud_spawn_body_tests {
         let task = crate::tasks::load_record_for_read(&dir, &id).unwrap();
         assert_eq!(task.title, "Carried task");
         assert_eq!(task.body, "Task context");
-        // the target's current record wins over a later caller copy.
         let newer = task_record
             .as_ref()
             .unwrap()
@@ -625,7 +608,6 @@ mod cloud_spawn_body_tests {
         spec.project = crate::projects::ProjectIdentity::derive(&source.join("nested"));
         assert!(spec.project.is_some());
         spec.cwd_implicit = true;
-        // the peer cannot see the caller's external volume.
         std::fs::remove_dir_all(&source).unwrap();
         let round_trip = |spec: &federation::SpawnSpec| {
             let encoded = serde_json::to_vec(&cloud_spawn_body(spec).unwrap()).unwrap();
@@ -642,12 +624,10 @@ mod cloud_spawn_body_tests {
             round_trip(&spec).unwrap(),
             std::fs::canonicalize(target.join("nested")).unwrap()
         );
-        // an unavailable project must not silently become a home launch.
         let identity = spec.project.clone();
         spec.project.as_mut().unwrap().root_commit = "0".repeat(40);
         assert!(round_trip(&spec).is_err());
         spec.project = identity;
-        // explicit exec directories remain literal even with a project claim.
         spec.exec_explicit_cwd = true;
         assert!(round_trip(&spec).is_err());
         spec.cwd = Some(target.to_string_lossy().into_owned());
@@ -655,12 +635,7 @@ mod cloud_spawn_body_tests {
     }
 }
 
-/// `POST /api/spawn` — spawn a local agent from the daemon's clean launch
-/// environment. The CLI uses this when a daemon is available so spawned workers
-/// do not inherit the caller's shell wrappers or personal sandbox process.
-/// Resolve a daemon-side spawn request, logging every refusal with its
-/// reason. A rejected launch otherwise surfaces only as a 400 body to the
-/// caller, leaving `tm daemon logs` silent about why a run never started.
+/// `POST /api/spawn`: spawn from the daemon's clean launch environment so workers do not inherit the caller's shell wrappers or sandbox. refusals are logged because the caller only sees a 400 body.
 pub(super) fn resolve_spawn_for_daemon(
     request: &crate::commands::spawn::SpawnRequest,
     actor: &crate::authorization::Actor,
@@ -686,11 +661,7 @@ pub(super) fn resolve_spawn_for_daemon(
     })
 }
 
-/// Settle a begun launch attempt as refused, naming the refusal reason on
-/// the receipt. A tokened request that passes authentication, capacity, and
-/// shape checks always holds a receipt from the handler's begin onward, so
-/// every later refusal settles it explicitly instead of dropping it with a
-/// generic message.
+/// settle a begun launch attempt as refused with the reason on the receipt; a tokened request always holds a receipt from the handler's begin onward.
 fn settle_refused_launch(
     attempt: &mut Option<crate::launch_attempt::PendingAttempt>,
     reason: String,
@@ -752,10 +723,7 @@ pub(super) async fn local_spawn(
     } else {
         actor
     };
-    // track the accepted operation before its first await, tokened or not.
-    // the guard moves to the launch thread below, so a dropped connection
-    // cannot erase surviving work; every early return drops it instead.
-    // only fingerprints and a token digest are recorded, never payload.
+    // track the accepted operation before its first await; the guard moves to the launch thread so a dropped connection cannot erase surviving work. only fingerprints and a token digest are recorded.
     let spawn_guard = state
         .spawn_inventory
         .clone()
@@ -794,15 +762,8 @@ pub(super) async fn local_spawn(
         }
         _ => None,
     };
-    // Record the attempt before anything that reads the record store, the
-    // fleet, or the configuration: parent resolution, the person-stop scan,
-    // privilege load, config resolution, and the launch itself can each
-    // stall past every client budget under load, and a tokened request must
-    // leave its receipt within milliseconds of arriving so the caller
-    // reconciles from it instead of finding nothing (t-mvbtvcg0-bdf0).
-    // Authentication, capacity, and pure shape checks stay ahead of it, so
-    // their retries reuse the token; every refusal below settles the receipt
-    // it names.
+    // record the attempt before anything that reads the record store, fleet or config: those can stall past every client budget, and the caller must find its receipt within milliseconds.
+    // authentication, capacity and shape checks stay ahead so their retries reuse the token.
     if let Some(token) = body.launch_token.as_deref() {
         crate::launch_attempt::bind_payload(
             token,
@@ -821,8 +782,6 @@ pub(super) async fn local_spawn(
             match crate::launch_attempt::begin_for_session(token, adopt_session_id.as_deref()) {
                 Ok(attempt) => Some(attempt),
                 Err(error) => {
-                    // the http and federation paths answer the same launch receipt.
-                    // a completed start is the existing session, never a second launch.
                     if let Some(ack) = duplicate_spawn_receipt(token).await {
                         let pending = ack
                             .payload
@@ -885,14 +844,11 @@ pub(super) async fn local_spawn(
         }
         _ => None,
     };
-    // Name the spawner for the first prompt's assignment frame. Only an agent
-    // session identifies who launched this; anything else is the operator.
     let spawner_id = body.spawner_id.or_else(|| {
         matches!(actor.kind, crate::authorization::ActorKind::AgentSession)
             .then(|| actor.id.clone())
     });
-    // a person's stop holds against a fresh launch under the same name from
-    // any parent and against a same-id resume alike.
+    // a person's stop holds against a fresh launch under the same name and a same-id resume.
     if let Some(slug) = body
         .launch
         .slug
@@ -911,9 +867,7 @@ pub(super) async fn local_spawn(
         settle_refused_launch(&mut attempt, error.message.clone());
         return Err(error);
     }
-    // Attest the privilege facts an inline shell borrows for the root gate,
-    // from the verified session actor's own record. Agent launches carry
-    // their own model; anything else keeps today's deny-unknown behavior.
+    // attest the privilege facts an inline shell borrows from the verified session actor's own record; anything else is deny-unknown.
     let privilege_origin = match actor.kind {
         crate::authorization::ActorKind::AgentSession
             if body.launch.who.is_empty()
@@ -1097,7 +1051,6 @@ pub(super) async fn spawn_inventory_handler(
     }))
 }
 
-// keep the original signed keys for peers on the previous daemon version.
 fn cloud_respawn_body(body: &crate::commands::respawn::RespawnDaemonRequest) -> serde_json::Value {
     let mut value = serde_json::json!({
         "tier_authority": body.tier_authority,
@@ -1250,9 +1203,6 @@ pub(super) async fn respawn_session_handler(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<crate::commands::respawn::RespawnDaemonRequest>,
 ) -> Result<axum::Json<crate::commands::respawn::RespawnResult>, ApiError> {
-    // a participant's fleet view can lack a peer's rows while its coordinator,
-    // which relays below, resolves the same id; a canonical id already names
-    // its owner, so only the coordinator resolves it.
     let id = if state.participant
         && crate::session_id::is_canonical(id.trim())
         && !local_session_exists(id.trim()).await
@@ -1293,9 +1243,6 @@ pub(super) async fn respawn_session_handler(
                 "session `{id}` runs on another machine; relocate it from that machine, where the target tree is"
             )));
         }
-        // a participant holds no links to other participants; its coordinator
-        // does, and vouches for this daemon's verified caller like a worktree
-        // attachment relay.
         if state.participant && peer_for_session(&state, &id).await.is_err() {
             let relay = RespawnRelay { body, actor };
             let action = if relay.body.resume_mode.is_some() {
@@ -1315,8 +1262,7 @@ pub(super) async fn respawn_session_handler(
             .map_err(|error| ApiError::internal(format!("respawn relay join: {error}")))?
             .map(axum::Json)
             .map_err(|error| ApiError {
-                // a coordinator refusal started nothing; keeping its 4xx lets the
-                // origin drop its pending receipt. only a lost relay stays a 502.
+                // a coordinator refusal started nothing; only a lost relay stays a 502.
                 status: crate::commands::spawn::daemon_refused_launch(&error)
                     .then(|| crate::commands::federated::daemon_rejection_status(&error))
                     .flatten()
@@ -1334,8 +1280,6 @@ pub(super) async fn respawn_session_handler(
         .map(axum::Json)
 }
 
-/// a participant's verified caller asking its coordinator to respawn a
-/// session owned by another machine.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RespawnRelay {
@@ -1370,7 +1314,6 @@ pub(super) async fn respawn_relay_handler(
         .map(axum::Json)
 }
 
-/// Respawn a session another machine owns, over its federation link or the cloud.
 pub(super) async fn respawn_remote(
     state: &AppState,
     id: String,
@@ -1382,16 +1325,11 @@ pub(super) async fn respawn_remote(
             "restore reboot sessions on their owning machine",
         ));
     }
-    // Older callers may omit the id. Assign it once before any dispatch so
-    // every resend reaches the owner's existing idempotency receipt.
+    // assign the id once before dispatch so every resend reaches the owner's idempotency receipt.
     body.request_id
         .get_or_insert_with(crate::session::mint_launch_token);
-    // the federation link reaches the owner without the cloud; with cloud
-    // off a queued command would never be acknowledged, so refuse instead.
-    // A respawn resends under its same request id, which the owner dedups by
-    // request id and fingerprint, so a link dropped mid-respawn (the owner's
-    // deploy restart) retries within the same budget instead of failing the
-    // transition with a 502.
+    // the federation link reaches the owner without the cloud, which with cloud off would never acknowledge a queued command.
+    // resends reuse the request id, which the owner dedups, so a link dropped mid-respawn retries within the budget.
     let budget = Duration::from_millis(crate::fleet::CommandKind::Respawn.wait_timeout_ms());
     let started = Instant::now();
     let mut attempted = false;
@@ -1428,12 +1366,7 @@ pub(super) async fn respawn_remote(
                     continue;
                 }
                 Err(error) => {
-                    // only an owner that answered with its own status says what
-                    // happened: a 4xx started nothing, so the origin drops its
-                    // pending receipt, and a 5xx keeps the owner's status and
-                    // body because the operation may have started. an ack with
-                    // no status (an older owner) and a lost link stay a 502
-                    // that keeps the receipt.
+                    // only an owner's own status says what happened: a 4xx started nothing (origin drops its receipt), a 5xx may have started so status and body are kept; an ack with no status or a lost link stays a 502 that keeps the receipt.
                     let status = match &error {
                         PeerRequestError::Answered { status, .. } => {
                             StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
@@ -1472,12 +1405,7 @@ pub(super) async fn respawn_remote(
             )
             .await
             .map_err(|error| {
-                // a failed ack proves a refusal only when the sidecar's own
-                // leading status is one the launch path treats as a refusal
-                // (see daemon_refused_launch); 409 may already run, and older
-                // sidecars also send failed for unreadable results, so every
-                // other failure keeps the origin's receipt. embedded daemon
-                // text follows the status and is never searched.
+                // a failed ack proves a refusal only for statuses `daemon_refused_launch` treats as one (409 may already run, and older sidecars send failed for unreadable results); embedded daemon text is never searched.
                 let failed = error.code == crate::fleet::FleetErrorCode::CommandFailed;
                 let refused = failed
                     && error
@@ -1503,9 +1431,7 @@ pub(super) async fn respawn_remote(
                 api
             })?;
         } else if attempted {
-            // A request already went out over a link that has since dropped,
-            // so "nothing was sent" no longer holds and the origin must keep
-            // its pending receipt instead of dropping it on a 4xx.
+            // the request already went out, so the origin must keep its pending receipt rather than drop it on a 4xx.
             return Err(ApiError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!(
@@ -1513,8 +1439,7 @@ pub(super) async fn respawn_remote(
                 ),
             });
         } else {
-            // a definite refusal, not a gateway failure: the origin drops its
-            // pending receipt on a 4xx, so the token never reads unconfirmed.
+            // a definite refusal: the origin drops its pending receipt on a 4xx.
             return Err(ApiError::bad_request(format!(
                 "session `{id}` runs on a machine with no federation link and the cloud is off; nothing was sent"
             )));
@@ -1522,9 +1447,7 @@ pub(super) async fn respawn_remote(
     };
     let result: crate::commands::respawn::RespawnResult = serde_json::from_value(payload)
         .map_err(|error| ApiError::internal(format!("decode remote respawn: {error}")))?;
-    // the acknowledgement establishes ownership before projection catches up.
     let mut owners = state.fleet_session_authorization.write().await;
-    // a federated owner has no cloud-resolved entry; its mirror projects the successor.
     if let Some(owner) = owners.get(&id).cloned() {
         owners.insert(result.new_id.clone(), owner);
     }
@@ -1547,8 +1470,6 @@ pub(super) async fn require_replacement_actor(
     )
 }
 
-/// Respawn a session this machine owns, for the HTTP route and the federation
-/// lifecycle action alike.
 pub(super) async fn execute_local_respawn(
     state: &AppState,
     id: String,
@@ -1635,8 +1556,7 @@ pub(super) async fn execute_local_respawn(
         project_retired_predecessor_immediately(state, &id).await;
         return Ok(result);
     }
-    // the executor owns even a self-respawn whose caller disappears when its
-    // predecessor stops. its operation and task transfers survive this daemon.
+    // the executor owns even a self-respawn whose caller disappears when its predecessor stops.
     let result: crate::commands::respawn::RespawnResult = launch_executor::execute(
         launch_executor::Request::Respawn {
             id: id.clone(),
@@ -1709,7 +1629,6 @@ pub(super) async fn respawn_abandon_handler(
 ) -> Result<axum::Json<crate::commands::respawn::RespawnAbandonResult>, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_replacement_actor(&state, &id, &actor).await?;
-    // the receipt and every process it could name live on the owning machine.
     if !local_session_exists(&id).await {
         return Err(ApiError::bad_request(format!(
             "session `{id}` runs on another machine; abandon its respawn request there (`tm run --wait --machine <machine> -- tm session respawn {id} --abandon-request <id> --reason <text>`)"
@@ -1790,8 +1709,6 @@ pub(super) async fn machine_agent_stop_handler(
         .map_err(|error| ApiError::internal(format!("agent stop task: {error}")))?
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
     } else {
-        // the carrier result is the host's stop result alone; reject any other
-        // shape here instead of forwarding it to the CLI.
         let carried = cloud_command(
             &state,
             machine_id.clone(),
@@ -1925,9 +1842,7 @@ pub(super) async fn agent_adoption_handler(
         })
         .await;
     match projection {
-        // adoption binds only network agents, so a stale peer's last rows are
-        // exact: a peer whose projection lags for days must not block a
-        // succession it cannot be part of.
+        // adoption binds only network agents, so a stale peer's last rows are exact.
         Ok(projection) => {
             let conflict = agent_owners_in_snapshot(&projection)?
                 .into_iter()
@@ -1939,9 +1854,7 @@ pub(super) async fn agent_adoption_handler(
                 )));
             }
         }
-        // with the cloud writer off the fleet runs on federation leases and
-        // there is no projection: the local holders and peer mirrors below
-        // are the whole proof, as in `network_owner_proof`.
+        // with the cloud writer off there is no projection; local holders and peer mirrors are the whole proof.
         Err(error)
             if error.code == crate::fleet::FleetErrorCode::CloudUnconfigured
                 && !crate::cloud_outbox::is_configured() =>
@@ -1962,8 +1875,7 @@ pub(super) async fn agent_adoption_handler(
         }
         Err(error) => return Err(fleet_error_to_api(error)),
     }
-    // owner replies update the normal mirror before releasing the identity
-    // lock, so a second adoption cannot race the cloud projection's lag.
+    // owner replies update the mirror before the identity lock releases, so a second adoption cannot race the projection's lag.
     for peer in state.peers.read().await.values() {
         if let Some(owner) = peer.sessions.read().await.values().find(|record| {
             record.id != id
@@ -2205,8 +2117,6 @@ pub(super) async fn worktree_spawn_handler(
         .fingerprint(&id)
         .map_err(|error| ApiError::internal(format!("encode spawn request: {error}")))?;
     let projects = combined_projects(&state).await;
-    // local derivation first, then the federation-reported peer inventories —
-    // a peer task worktree exists only there (its git tree is on the peer).
     let worktree = match crate::worktrees::find_worktree(&id, &projects, &[]) {
         Some(worktree) => worktree,
         None => find_peer_inventory_worktree(&state, &id)
@@ -2264,8 +2174,7 @@ pub(super) async fn worktree_spawn_handler(
     let machine_id = worktree
         .machine_id
         .unwrap_or_else(|| state.machine_id.to_string());
-    // replay is still an authenticated action. check current grants before
-    // consulting custody, as well as the executor's full launch validation.
+    // replay is still an authenticated action: check current grants before custody.
     crate::commands::spawn::authorize_spawn_target(
         &spawn_request_from_spec(&spec),
         &spec.actor,
@@ -2303,9 +2212,7 @@ pub(super) async fn worktree_spawn_handler(
     };
     let launch_state = state.clone();
     laps.lap("authorize_and_bind");
-    // the task survives a caller disconnect. the receipt and executor survive
-    // a daemon restart; remote logical requests dispatch only from a retained
-    // target reservation, consumed once even if several frames arrive.
+    // the task survives a caller disconnect; remote logical requests dispatch only from a retained target reservation, consumed once.
     let session_id = tokio::spawn(async move {
         let mut attempt = None;
         let target = if let Some((binding, pending, first)) = bound {
@@ -2404,7 +2311,6 @@ pub(super) async fn worktree_spawn_handler(
     Ok(axum::Json(WorktreeSpawnResp { session_id }))
 }
 
-/// Look up a worktree id in the federation-reported peer inventories.
 pub(super) async fn find_peer_inventory_worktree(
     state: &AppState,
     worktree_id: &str,

@@ -1,43 +1,17 @@
-//! The Linux half of `tm daemon`: a systemd **user** unit that supervises
-//! `tm daemon serve`, mirroring what the launchd agent does on macOS.
-//!
-//! The two supervisors line up deliberately: `Restart=always` is launchd's
-//! `KeepAlive`, `RestartSec` is `ThrottleInterval` (the crash-loop brake), and
-//! the unit execs the *installed* binary (`<checkout>/.deploy/tm`), never
-//! `current_exe()`. `tm daemon restart` stays a same-uid SIGTERM on both
-//! platforms, so an agent session can restart the daemon here exactly as it
-//! can on macOS.
-//!
-//! `KillMode=process` is load-bearing. systemd's default kills every process
-//! in the unit's cgroup on stop, and live `_session` wrappers are children of
-//! the daemon that are supposed to survive a restart and reconnect. The
-//! default would take every running agent session down with the daemon, which
-//! launchd does not do.
-//!
-//! `StandardOutput=append:` needs systemd 240 (2018); every distribution that
-//! can host a modern GitHub Actions runner is far past it.
-//!
-//! Everything that renders, escapes, or parses is compiled on every platform
-//! so it is unit-tested wherever the suite runs; only the parts that shell out
-//! to `systemctl`/`loginctl` are Linux-only.
+//! linux half of `tm daemon`: a systemd user unit supervising `tm daemon serve`, mirroring launchd (`Restart=always` = `KeepAlive`, `RestartSec` = `ThrottleInterval`). the unit execs the installed binary `<checkout>/.deploy/tm`, never `current_exe()`.
+//! `KillMode=process` is load-bearing: the default kills every process in the cgroup on stop, taking live `_session` wrappers down that must survive a daemon restart.
+//! `StandardOutput=append:` needs systemd 240 (2018).
+//! render, escape and parse code compiles on every platform so it is unit-tested everywhere; only `systemctl`/`loginctl` calls are Linux-only.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// systemd user unit name. The basename doubles as the `systemctl --user`
-/// argument, so it carries its own `.service` suffix.
+/// the basename doubles as the `systemctl --user` argument, so it carries `.service`.
 pub(crate) const UNIT_NAME: &str = "team-machine-serve.service";
 
-/// Escape one argument of a systemd command line (`ExecStart=`).
-///
-/// Three escaping layers apply here, and missing any one of them corrupts a
-/// bind address or a bearer token rather than failing loudly: `%` starts a
-/// specifier, `$` starts variable expansion, and the command line is
-/// whitespace-split with C-style quoting. Encode every character in one pass,
-/// then quote, so the transform is total and its inverse ([`unescape_value`])
-/// is a single left-to-right scan.
+/// escape one `ExecStart=` argument. three layers apply and missing one corrupts a bind address or token silently: `%` starts a specifier, `$` variable expansion, and the line is whitespace-split with C-style quoting. encode every character in one pass, then quote, so [`unescape_value`] is one left-to-right scan.
 pub(crate) fn escape_exec_value(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len() + 2);
     escaped.push('"');
@@ -54,13 +28,7 @@ pub(crate) fn escape_exec_value(raw: &str) -> String {
     escaped
 }
 
-/// Escape one `KEY=value` assignment for `Environment=`.
-///
-/// Same quoting and specifier rules as a command line, with one difference
-/// that matters: systemd performs variable expansion only in command lines,
-/// so `$` is an ordinary character here. Doubling it the way `ExecStart=`
-/// requires puts a literal `$$` into the daemon's environment, which is how a
-/// `TM_*_CMD` override or a PATH entry containing `$` gets silently corrupted.
+/// same rules as a command line except `$` is ordinary: systemd expands variables only in command lines, so doubling it would put a literal `$$` into the daemon's environment.
 pub(crate) fn escape_environment_value(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len() + 2);
     escaped.push('"');
@@ -76,9 +44,7 @@ pub(crate) fn escape_environment_value(raw: &str) -> String {
     escaped
 }
 
-/// Inverse of [`escape_exec_value`] for one already-unquoted token. Best
-/// effort on a hand-edited unit: an unpaired `%` or `$` is returned as
-/// written.
+/// best effort on a hand-edited unit: an unpaired `%` or `$` is returned as written.
 fn unescape_value(token: &str) -> String {
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars().peekable();
@@ -103,8 +69,6 @@ fn unescape_value(token: &str) -> String {
     out
 }
 
-/// Split a systemd command line into arguments, honouring the double quotes
-/// [`escape_exec_value`] writes, then unescape each one.
 pub(crate) fn split_command_line(line: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -143,8 +107,6 @@ pub(crate) fn split_command_line(line: &str) -> Vec<String> {
     args
 }
 
-/// The `ExecStart=` argv of a rendered unit, unescaped. `None` when the unit
-/// has no `ExecStart=`.
 pub(crate) fn parse_exec_start(unit_text: &str) -> Option<Vec<String>> {
     let line = exec_start_line(unit_text)?;
     let value = line.trim().strip_prefix("ExecStart=")?;
@@ -157,9 +119,7 @@ fn exec_start_line(unit_text: &str) -> Option<&str> {
         .find(|line| line.trim_start().starts_with("ExecStart="))
 }
 
-/// Replace the unit's `ExecStart=` with a fresh argv, leaving every other
-/// directive byte-for-byte. This is what keeps a promotion from resetting the
-/// bind, port, token, or environment a running daemon was installed with.
+/// keeps every other directive byte-for-byte so a promotion does not reset the bind, port, token or environment.
 pub(crate) fn replace_exec_start(unit_text: &str, argv: &[String]) -> Result<String> {
     let existing = exec_start_line(unit_text).context("daemon unit is missing its ExecStart")?;
     Ok(unit_text.replacen(existing, &render_exec_start(argv), 1))
@@ -170,8 +130,6 @@ fn render_exec_start(argv: &[String]) -> String {
     format!("ExecStart={}", rendered.join(" "))
 }
 
-/// Render the whole unit. `env` is already sorted by the caller so the file is
-/// deterministic across reinstalls.
 pub(crate) fn render_unit(
     argv: &[String],
     home: &Path,
@@ -219,8 +177,6 @@ pub(crate) fn render_unit(
     )
 }
 
-/// Parsed `systemctl --user show` output. Values can contain `=`, so only the
-/// first one separates.
 pub(crate) fn parse_show_properties(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter_map(|line| {
@@ -230,9 +186,6 @@ pub(crate) fn parse_show_properties(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The `state:` line `tm daemon status` prints, from `systemctl --user show`
-/// properties. Kept parallel with the launchd branch: a live pid, otherwise
-/// the loaded state and the last exit code, otherwise not loaded.
 pub(crate) fn state_line(properties: &BTreeMap<String, String>) -> String {
     let load_state = properties
         .get("LoadState")
@@ -260,9 +213,7 @@ pub(crate) fn state_line(properties: &BTreeMap<String, String>) -> String {
         .get("ExecMainStatus")
         .map(String::as_str)
         .unwrap_or("?");
-    // `Result` is how systemd says why the last run ended, including the one
-    // case a bare exit code cannot express: `start-limit-hit`, meaning the
-    // restart brake tripped and nothing will retry until the unit is reset.
+    // `Result` carries `start-limit-hit`, which a bare exit code cannot: the restart brake tripped and nothing retries until the unit is reset.
     let result = properties
         .get("Result")
         .map(String::as_str)
@@ -275,26 +226,14 @@ pub(crate) fn state_line(properties: &BTreeMap<String, String>) -> String {
     }
 }
 
-/// What `install` requires of the machine before it changes anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Eligibility {
-    /// `XDG_RUNTIME_DIR` is set and present, so a user bus exists.
     pub(crate) runtime_dir: bool,
-    /// `systemctl --user` answered, so there is a user manager to install into.
     pub(crate) user_manager: bool,
-    /// `loginctl` reports lingering, so the daemon survives logout.
     pub(crate) linger: bool,
 }
 
-/// Why an install must refuse, as the help text to print. `None` means the
-/// machine can supervise a daemon.
-///
-/// Linger is a refusal rather than a warning on purpose. Without it the user
-/// manager exits at logout and takes the daemon with it, and a participant
-/// with no daemon silently stops draining queued alerts to the coordinator:
-/// the alert is written to disk and nothing ever sends it. A daemon that
-/// disappears when you close the SSH session is worse than one that was never
-/// installed, because the failure is invisible.
+/// refusing without linger is deliberate: the user manager exits at logout and takes the daemon with it, and a participant with no daemon silently stops sending queued alerts. that invisible failure is worse than no install.
 pub(crate) fn eligibility_refusal(eligibility: &Eligibility, user: &str) -> Option<String> {
     if !eligibility.runtime_dir {
         return Some(format!(
@@ -322,11 +261,7 @@ pub(crate) fn eligibility_refusal(eligibility: &Eligibility, user: &str) -> Opti
     None
 }
 
-/// Whether the manager is running exactly what the unit file on disk says.
-/// systemd raises `NeedDaemonReload` as soon as the file changes underneath a
-/// loaded unit, so this answers "is the loaded registration current?" without
-/// re-parsing systemd's own `ExecStart=` dump, whose `argv[]=` rendering loses
-/// arguments containing spaces.
+/// systemd raises `NeedDaemonReload` when the file changes under a loaded unit; this avoids re-parsing the `ExecStart=` dump, whose `argv[]=` rendering loses arguments with spaces.
 pub(crate) fn registration_matches_unit_file(properties: &BTreeMap<String, String>) -> bool {
     properties.get("LoadState").map(String::as_str) == Some("loaded")
         && properties.get("NeedDaemonReload").map(String::as_str) != Some("yes")
@@ -338,8 +273,6 @@ pub(crate) fn configured_unit_home() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// `~/.config/systemd/user/team-machine-serve.service`, honouring
-/// `XDG_CONFIG_HOME`.
 pub(crate) fn unit_path(home: &Path) -> PathBuf {
     let config = configured_unit_home().unwrap_or_else(|| home.join(".config"));
     config.join("systemd").join("user").join(UNIT_NAME)
@@ -359,10 +292,7 @@ mod effects {
             .with_context(|| format!("run systemctl --user {}", args.join(" ")))
     }
 
-    /// The account to ask `loginctl` about, and to name in a refusal. Falls
-    /// back to the bare uid, which `loginctl show-user` accepts just as well as
-    /// a name, so a shell with no `USER` still gets a usable answer and a
-    /// runnable `enable-linger` line.
+    /// falls back to the bare uid, which `loginctl show-user` accepts, so a shell with no `USER` still gets a runnable `enable-linger` line.
     pub(crate) fn current_user() -> String {
         std::env::var("USER")
             .ok()
@@ -370,7 +300,6 @@ mod effects {
             .unwrap_or_else(|| crate::commands::daemon::uid().to_string())
     }
 
-    /// Read the three install preconditions. Never mutates anything.
     pub(crate) fn eligibility() -> Eligibility {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -430,9 +359,6 @@ mod effects {
             .unwrap_or(false)
     }
 
-    /// Reload the manager, replace any running instance, then enable + start.
-    /// Mirrors the launchd bootout/bootstrap pair so a re-install always ends
-    /// on the unit that was just written.
     pub(crate) fn load(stop_secs: u32) -> Result<()> {
         let reload = systemctl(&["daemon-reload"])?;
         if !reload.status.success() {
@@ -519,10 +445,7 @@ mod tests {
     #[test]
     fn systemd_exec_start_parser_preserves_arguments_and_rejects_missing_directives() {
         {
-            // every one of these breaks a differently-shaped hole: `%` is a
-            // specifier, `$` is variable expansion, a space splits the argv, and a
-            // quote or backslash corrupts the rest of the line. A token is exactly
-            // the kind of value that contains them.
+            // each of these breaks differently: `%` specifier, `$` expansion, space splits argv, quote or backslash corrupts the line. a token can contain all of them.
             let nasty = [
                 "plain",
                 "with space",

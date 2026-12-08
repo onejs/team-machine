@@ -1,8 +1,6 @@
-//! Typed daemon ↔ supervised Bun fleet-reader contract.
-//!
-//! Cloud enrollment, Zero, encryption, and route verification stay in Bun.
-//! Rust owns only loopback registration, bounded/deadlined requests, error
-//! mapping, and the merge that overlays local socket truth on projected rows.
+//! typed daemon ↔ supervised Bun fleet-reader contract. cloud enrollment, Zero, encryption and
+//! route verification stay in Bun; rust owns loopback registration, deadlined requests, error
+//! mapping, and the merge overlaying local socket truth on projected rows.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -69,8 +67,7 @@ pub struct Registry {
     registered: Arc<Notify>,
 }
 
-/// how long a fleet request waits for a ready cloud writer to register its
-/// sidecar: a daemon restart (every deploy) leaves seconds between the two.
+/// a daemon restart (every deploy) leaves seconds before the sidecar re-registers.
 const REGISTRATION_WAIT: Duration = Duration::from_secs(15);
 
 impl Registry {
@@ -83,7 +80,6 @@ impl Registry {
         self.inner.read().await.clone()
     }
 
-    /// the registration, waiting up to `wait` for one to arrive.
     pub async fn wait_current(&self, wait: Duration) -> Option<Registration> {
         self.wait_phase(wait, None).await
     }
@@ -97,7 +93,6 @@ impl Registry {
         loop {
             let notified = self.registered.notified();
             tokio::pin!(notified);
-            // registered before the check, so a registration in between wakes it.
             notified.as_mut().enable();
             if let Some(registration) = self
                 .current()
@@ -167,7 +162,6 @@ impl FleetErrorCode {
     }
 }
 
-/// `FleetError::data` key marking a failure that precedes any dispatch.
 pub const NOT_DISPATCHED_KEY: &str = "not_dispatched";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,9 +333,7 @@ pub struct SnapshotResponse {
 }
 
 impl SnapshotResponse {
-    /// Replace every projected row for self with daemon-local rows. Callers
-    /// supply already-projected JSON plus socket-probed liveness so this merge
-    /// cannot accidentally weaken local truth to a cloud lease.
+    /// callers supply socket-probed liveness so the merge cannot weaken local truth to a cloud lease.
     pub fn overlay_self(
         &mut self,
         self_machine_id: &str,
@@ -391,9 +383,7 @@ impl SnapshotResponse {
             .collect()
     }
 
-    /// suffix for a "machine not found" error: a host whose writer is not
-    /// replicating has no machine row, so its label cannot match even though
-    /// it is a member.
+    /// a host whose writer is not replicating has no machine row, so its label cannot match even as a member.
     pub fn unresolved_machines_note(&self) -> String {
         let ids = self.missing_machine_ids();
         if ids.is_empty() {
@@ -439,8 +429,7 @@ fn read_learned_labels_file(path: &std::path::Path) -> BTreeMap<String, String> 
     }
 }
 
-/// Runtime-discovered fleet member labels persisted outside context-managed
-/// `engine.yaml` so snapshots never trigger `target-drift` on peers.
+/// kept outside context-managed `engine.yaml` so snapshots never trigger `target-drift` on peers.
 pub fn learned_member_labels() -> BTreeMap<String, String> {
     let Ok(root) = crate::paths::state_dir() else {
         return BTreeMap::new();
@@ -464,9 +453,7 @@ pub fn learned_member_labels() -> BTreeMap<String, String> {
     labels
 }
 
-/// Persist newly observed member labels into `~/.team-machine/fleet-member-labels.json`.
-/// Existing learned entries are preserved; configured `network.peer_labels` always take
-/// precedence when resolving labels.
+/// configured `network.peer_labels` always take precedence over learned entries.
 pub fn record_learned_member_labels(
     entries: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<()> {
@@ -530,11 +517,8 @@ pub fn record_learned_member_labels(
     Ok(())
 }
 
-/// a member's display name. the replicated machine row carries the label, but a
-/// host whose writer only holds a route lease replicates no row; configured
-/// `network.peer_labels` and the runtime learned cache (`remember_member_labels`)
-/// still name it, so a reference such as `compute-64` resolves while the host is
-/// not replicating.
+/// a host whose writer only holds a route lease replicates no row; configured and learned
+/// labels still name it.
 pub fn machine_label(row: Option<&Value>, machine_id: &str) -> String {
     row.and_then(|row| row.get("label"))
         .and_then(Value::as_str)
@@ -543,8 +527,6 @@ pub fn machine_label(row: Option<&Value>, machine_id: &str) -> String {
         .unwrap_or_else(|| machine_id.to_string())
 }
 
-/// id → label from configured `network.peer_labels` and the learned cache.
-/// configured names win. this is local durable state, not a live projection.
 pub fn durable_member_labels() -> BTreeMap<String, String> {
     let mut labels = learned_member_labels();
     if let Ok(snapshot) = crate::config_engine::runtime_global_snapshot()
@@ -559,11 +541,8 @@ pub fn durable_member_labels() -> BTreeMap<String, String> {
     labels
 }
 
-/// only the coordinator records a member's label, at join, so a peer knows the
-/// label only from the member's replicated row and loses it whenever that row
-/// is missing. recording each label a snapshot shows into the unmanaged runtime
-/// cache keeps the name resolvable through `machine_label` without mutating
-/// context-managed `engine.yaml`; configured labels always win.
+/// only the coordinator records a label (at join), so a peer loses it whenever the replicated
+/// row is missing; cache each label a snapshot shows in unmanaged runtime state.
 fn remember_member_labels(snapshot: &SnapshotResponse) {
     let configured = crate::config_engine::runtime_global_snapshot()
         .ok()
@@ -824,7 +803,6 @@ pub struct CommandWaitRequest {
     pub command_id: String,
 }
 
-/// one fleet task row as the sidecar decrypts it; `record` is the canonical task file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetTask {
@@ -874,7 +852,6 @@ pub struct TaskListResponse {
     pub more: bool,
 }
 
-/// a compare-and-set write: it commits only when the stored version is `base_version`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPutRequest {
@@ -955,7 +932,6 @@ impl CommandResponse {
             }))),
             CommandState::Expired => {
                 // the sidecar returns a timestamp only for the owner's stale-delivery rejection.
-                // without it, application may still be running before its acknowledgement.
                 let owner_acknowledged = self.acknowledged_at_ms.is_some();
                 let message = if owner_acknowledged {
                     format!(
@@ -1119,18 +1095,13 @@ impl CapabilityOpenResponse {
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum CapabilityFetchKind {
-    /// Stage a composer attachment on the session's owner. `args` holds the
-    /// session id and the bytes.
     AttachmentUpload,
     CommitDiff,
     Drift,
     MachineUsage,
     MachineSearch,
     LaunchLookup,
-    /// Settle a launch token on its target: like `LaunchLookup`, but a
-    /// missing attempt is fenced as abandoned so a late spawn refuses,
-    /// matching the legacy peer `SpawnLookup` with `read_only: false`.
-    /// Carries a JSON body and posts, like the other mutating fetches.
+    /// like `LaunchLookup`, but a missing attempt is fenced as abandoned so a late spawn refuses.
     LaunchSettle,
     ProjectShare,
     SessionContext,
@@ -1146,9 +1117,7 @@ pub enum CapabilityFetchKind {
     SessionTranscript,
     SessionConversationExport,
     Share,
-    /// Resolve a caller's spawn selectors on the target machine — cwd mapping
-    /// plus the actor-aware launch plan and account — without launching or
-    /// writing task/worktree/round-robin state. See `/api/fleet/spawn-preview`.
+    /// resolve spawn selectors on the target without launching or writing state.
     SpawnPreview,
     WorkspaceFile,
     WorktreeDiff,
@@ -1173,7 +1142,6 @@ pub struct CapabilityFetchRequest {
 pub struct CapabilityFetchResponse {
     pub status: u16,
     pub content_type: String,
-    /// the owner's redirect target, present on a 3xx answer.
     pub location: Option<String>,
     pub body: Vec<u8>,
     pub truncated: bool,
@@ -1201,11 +1169,8 @@ fn shared_http_client() -> reqwest::Client {
 
 impl Client {
     pub fn new(registry: Registry) -> Self {
-        // Building a client loads native TLS roots from the OS trust store
-        // (Security.framework + plist parsing on macOS) on every call.
-        // Clone the process-wide client instead: one trust-store walk and
-        // one shared connection pool. (`Client` is an `Arc` handle, so the
-        // clone is cheap.)
+        // building a client loads native TLS roots from the OS trust store on every call; clone the
+        // process-wide client instead.
         Self {
             registry,
             http: shared_http_client(),
@@ -1669,12 +1634,8 @@ impl Client {
             Ok(response) => response,
             Err(error) => {
                 if error.is_timeout() {
-                    // A deadline says this request was slow, not that the sidecar
-                    // is gone. Dropping the registration here broke the *next*,
-                    // unrelated fleet call, which then failed with "no fleet
-                    // interface registration" until the sidecar's 5s re-register
-                    // landed. That is what made cross-machine failures look like
-                    // they rotated between two unrelated causes.
+                    // a deadline means this request was slow, not that the sidecar is gone; dropping the
+                    // registration would fail the next unrelated fleet call.
                     return Err(context.deadline_error(RequestDeadlinePhase::ResponseHeaders));
                 }
                 self.registry.invalidate(&registration.instance_id).await;
@@ -1697,8 +1658,7 @@ impl Client {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             if error.is_timeout() {
-                // the absolute deadline also covers the response body, so a
-                // stalled stream must degrade just like a stalled header read.
+                // the absolute deadline also covers the body, so a stalled stream degrades like a stalled header.
                 context.deadline_error(RequestDeadlinePhase::ResponseBody)
             } else {
                 FleetError::new(
@@ -1736,7 +1696,6 @@ impl Client {
                 format!("decode fleet sidecar response: {error}"),
             )
         })?;
-        // Every successful response in this contract carries instance_id.
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         if value.get("instance_id").and_then(Value::as_str)
             != Some(registration.instance_id.as_str())
@@ -1750,10 +1709,8 @@ impl Client {
         Ok(decoded)
     }
 
-    /// post one request to the registered sidecar. A refused connection means
-    /// the sidecar is restarting (every deploy restarts it with the daemon) and
-    /// nothing was sent, so wait for its replacement registration within the
-    /// request's own deadline and send once more instead of failing the caller.
+    /// a refused connection means the sidecar is restarting and nothing was sent, so wait for its
+    /// registration within the request's deadline and send once more.
     async fn send_to_sidecar<B>(
         &self,
         context: &SidecarRequestContext,
@@ -1821,9 +1778,8 @@ impl Client {
         if remaining.is_zero() {
             return Err(context.deadline_error(RequestDeadlinePhase::Registration));
         }
-        // enrollment registers before the command transport exists. use the
-        // same notification and budget to await its serving registration;
-        // reads may still inspect an enrolled sidecar during startup.
+        // enrollment registers before the command transport exists; await its serving registration
+        // (reads may still inspect an enrolled sidecar during startup).
         let command = matches!(
             context.operation,
             "/v1/command.enqueue"
@@ -1893,7 +1849,6 @@ impl SidecarRequestContext {
     }
 
     fn deadline_error(&self, phase: RequestDeadlinePhase) -> FleetError {
-        // only locally generated identity and fixed paths enter diagnostics.
         // a timed-out request may still have been applied by the remote owner.
         FleetError::new(
             FleetErrorCode::DeadlineExceeded,
@@ -1913,10 +1868,8 @@ impl SidecarRequestContext {
     }
 }
 
-/// Refuse a cloud command addressed to a machine whose policy keeps its
-/// cloud writer off: it publishes nothing, so the command could never be
-/// acknowledged. Returns `None` when the target may be enqueued to (writer
-/// on, or an unknown target with no configured policy).
+/// refuse a command to a machine whose policy keeps its cloud writer off: it publishes
+/// nothing, so the command could never be acknowledged.
 pub(crate) fn writer_off_target_refusal(
     placement: &crate::config_engine::PlacementSettings,
     pools: &crate::config_engine::MachinesSettings,
@@ -2134,7 +2087,6 @@ mod tests {
 
         {
             let engine = writer_policy_engine();
-            // label-keyed entry, resolved through the target label.
             let refused = writer_off_target_refusal(
                 &engine.placement,
                 &engine.machine_pools,
@@ -2159,7 +2111,6 @@ mod tests {
                 Some(true),
                 "a pre-dispatch refusal marks that nothing was sent"
             );
-            // id-keyed entry matches with no label resolved.
             let refused = writer_off_target_refusal(
                 &engine.placement,
                 &engine.machine_pools,
