@@ -15,6 +15,8 @@ Open **Team Machine** on your Mac ([download DMG](/downloads/TeamMachine.dmg)) o
 3. Press **Cmd+\\** for **Split View**, which puts a second chat or the live **Diff** pane beside this one. **Cmd+J** docks a Ghostty terminal below.
 4. In the **Diff** pane, switch between uncommitted changes, the whole branch or a single turn. Click a hunk to ask the agent about it, or use **Commit**, **Push** and **Open PR**.
 
+When the Mac app is connected to its local daemon, choose **Project → Add a Folder…** in **New Chat**. Pick an existing folder or click **New Folder** to create one, then click **Use Folder**.
+
 Each chat runs the provider's real CLI under Team Machine, so you can switch to its raw terminal or attach to it from any shell.
 
 ## 2. Or start from the terminal
