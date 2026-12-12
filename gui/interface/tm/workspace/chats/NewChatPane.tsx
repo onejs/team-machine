@@ -2,7 +2,8 @@ import { style, useGlobalSearchParams, useIsFocused, useRouter, useSplit } from 
 import * as UI from 'one/ui'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { startPendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
-import { IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
+import { isLoopbackDaemonUrl } from '~/features/tm/localDaemonToken'
+import { IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { effortOptionsForAgent, modelOptionsForAgent } from '~/features/tm/spawnModel'
 import { useTeamMachineCommands, useTeamMachineConnection, useTeamMachineOverviewRowData } from '~/features/tm/store'
 import { ArrowLeft, ChevronDown, Folder, GitBranch, Monitor } from '~/interface/icons/lucide'
@@ -26,6 +27,7 @@ import { SidebarControls } from '../SidebarControls'
 import { useWorkspaceSectionLink } from '../WorkspaceRoutes'
 import { WorkspaceContent } from '../WorkspaceSurface'
 import { chatHref, NEW_CHAT_DRAFT } from './chatUrl'
+import { chooseProjectFolder } from './chooseProjectFolder'
 import { folderBasename, useSelfLocalStatus, WelcomeSection } from './WelcomeSection'
 
 const pane = style(column, fill, { position: 'relative', minHeight: 0, overflowY: 'auto', alignItems: 'center', justifyContent: 'center' })
@@ -100,7 +102,10 @@ export function NewChatPane() {
   const project = form.workspaces.find((item) => item.id === form.workspaceId)
   const machine = machines.find((item) => item.id === form.selectedMachineId)
   const launchBlocked = form.machineNotice?.status === 'deny'
-  const error = composer.error || form.error || form.profilesError || (form.createTree ? form.checkout.basesError : undefined)
+  const [choosingFolder, setChoosingFolder] = useState(false)
+  const [folderPickerError, setFolderPickerError] = useState<string>()
+  const canBrowseFolders = IS_MACOS && connection.status === 'live' && isLoopbackDaemonUrl(connection.url)
+  const error = folderPickerError || composer.error || form.error || form.profilesError || (form.createTree ? form.checkout.basesError : undefined)
   const { checkout } = form
   const checkoutChoice = checkoutSelection(form)
   const [editingFolder, setEditingFolder] = useState(chooseFolder === '1')
@@ -135,10 +140,11 @@ export function NewChatPane() {
     return [
       ...form.workspaces.map((item) => ({ ...item, checked: checkout.folder === undefined && item.id === form.workspaceId })),
       ...recentItems,
-      { id: 'folder:add', title: 'Add a Folder…' },
+      { id: 'folder:add', title: 'Add a Folder…', disabled: choosingFolder },
+      ...(canBrowseFolders ? [{ id: 'folder:path', title: 'Enter Folder Path…' }] : []),
       { id: 'folder:none', title: 'Start Without a Project', checked: checkout.folder === '~' },
     ]
-  }, [checkout.folder, form.workspaceId, form.workspaces, recentFolders, rows.worktreeRows])
+  }, [canBrowseFolders, choosingFolder, checkout.folder, form.workspaceId, form.workspaces, recentFolders, rows.worktreeRows])
   const projectLabel = checkout.folder !== undefined
     ? (checkout.folder.trim() ? folderBasename(checkout.folder) : 'Choose folder')
     : (project?.title ?? 'Choose folder')
@@ -150,20 +156,53 @@ export function NewChatPane() {
     return matching[0]?.agent_refusal?.trim() || undefined
   }, [form.catalog, form.agent])
 
+  function selectFolder(path: string) {
+    setFolderPickerError(undefined)
+    setEditingFolder(false)
+    checkout.useFolder(path)
+    composer.inputRef.current?.focus()
+  }
+
+  function enterFolderPath() {
+    setFolderPickerError(undefined)
+    setEditingFolder(true)
+    checkout.useFolder('')
+  }
+
+  async function addFolder() {
+    if (choosingFolder) return
+    if (!canBrowseFolders) {
+      enterFolderPath()
+      return
+    }
+    setFolderPickerError(undefined)
+    setChoosingFolder(true)
+    try {
+      const path = await chooseProjectFolder()
+      if (path) selectFolder(path)
+    } catch {
+      setFolderPickerError('Could not open the folder picker. Choose Enter Folder Path… to continue.')
+    } finally {
+      setChoosingFolder(false)
+    }
+  }
+
   function handleProjectSelect(id: string) {
+    setFolderPickerError(undefined)
     if (id === 'folder:add') {
-      setEditingFolder(true)
-      checkout.useFolder('')
+      void addFolder()
+      return
+    }
+    if (id === 'folder:path') {
+      enterFolderPath()
       return
     }
     if (id === 'folder:none') {
-      setEditingFolder(false)
-      checkout.useFolder('~')
+      selectFolder('~')
       return
     }
     if (id.startsWith('folder:')) {
-      setEditingFolder(false)
-      checkout.useFolder(id.slice('folder:'.length))
+      selectFolder(id.slice('folder:'.length))
       return
     }
     setEditingFolder(false)
@@ -187,15 +226,8 @@ export function NewChatPane() {
         {showWelcome ? (
           <WelcomeSection
             selectedFolder={checkout.folder}
-            onSelectFolder={(path) => {
-              setEditingFolder(false)
-              checkout.useFolder(path)
-              composer.inputRef.current?.focus()
-            }}
-            onAddFolder={() => {
-              setEditingFolder(true)
-              checkout.useFolder('')
-            }}
+            onSelectFolder={selectFolder}
+            onAddFolder={() => { void addFolder() }}
           />
         ) : null}
         <ComposerSurface>
