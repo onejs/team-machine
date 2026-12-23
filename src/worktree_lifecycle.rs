@@ -587,6 +587,7 @@ fn trash_is_directory(trash: &Path) -> bool {
 
 const TRASH_MARKER_FILE: &str = ".tm-trash";
 const ARCHIVE_STRIPPED_FILE: &str = ".tm-archive-compacted";
+const ARCHIVE_STRIP_PLAN_FILE: &str = ".tm-archive-strip-plan";
 const ARCHIVE_SOURCE_PATHS_FILE: &str = ".tm-restorable-source";
 const ARCHIVE_SALVAGE_FILE: &str = ".tm-salvage";
 const ARCHIVE_SALVAGE_FAILED_FILE: &str = ".tm-salvage-failed";
@@ -2155,7 +2156,9 @@ const PARALLEL_DELETE_SLOTS: usize = crate::windows::BACKGROUND_CHILD_CORES;
 /// priority, keeping every ignored entry that may hold evidence, so an archive
 /// costs about the untracked work it exists for. a stamp beside the marker
 /// records the strip; an entry held by a live process waits for a later sweep.
-/// an error row ends this batch only when deletion itself was deferred.
+/// an error row ends this batch only when deletion itself was deferred. a
+/// deferred strip leaves its remaining paths in a plan beside the marker, and
+/// the retry resumes it while no planned file changed since the scan began.
 fn strip_retired_output(
     entry: &Path,
     marker: &TrashMarker,
@@ -2176,6 +2179,43 @@ fn strip_retired_output(
         action,
         detail,
     };
+    let plan = entry.join(ARCHIVE_STRIP_PLAN_FILE);
+    let scope = if dependencies_only {
+        "dependencies"
+    } else {
+        "all"
+    };
+    let changed_at =
+        |file: fs::Metadata| file.ctime().saturating_mul(1_000_000_000) + file.ctime_nsec();
+    let planned = fs::read(&plan).ok().and_then(|bytes| {
+        let mut records = bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0);
+        let scanned_at = (records.next()? == scope.as_bytes()).then(|| {
+            std::str::from_utf8(records.next()?)
+                .ok()?
+                .parse::<i64>()
+                .ok()
+        })??;
+        records
+            .map(|path| {
+                let path = std::str::from_utf8(path).ok()?;
+                // a wholly ignored directory is dropped for its name, never for its bytes.
+                (path.ends_with('/')
+                    || fs::symlink_metadata(tree.join(path))
+                        .map_or(true, |file| changed_at(file) < scanned_at))
+                .then(|| path.to_string())
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let resumed = planned.is_some();
+    // the scan is dated by a file on the entry's own volume: a file's change time comes from the filesystem's clock, which trails the system clock.
+    let scanned_at = (!resumed)
+        .then(|| {
+            fs::write(&plan, b"")
+                .and_then(|()| fs::metadata(&plan))
+                .ok()
+        })
+        .flatten()
+        .map(changed_at);
     let regenerable = (|| -> Result<Vec<String>> {
         let service = open_retired_entry_repository(marker, entry)?;
         let repo = service.repo_root();
@@ -2186,6 +2226,12 @@ fn strip_retired_output(
         };
         let snapshot = format!("refs/recovery/worktrees/{}", retired.managed_worktree_id);
         let head = format!("{snapshot}-head");
+        if let Some(planned) = planned {
+            // planned source stays recoverable only while its pinned head does.
+            let pinned = format!("{head}^{{commit}}");
+            recovery::git_checked(repo, &["rev-parse", "--verify", "--quiet", &pinned], None)?;
+            return Ok(planned);
+        }
         // the snapshot protects force-added files under ignored directories. only the pinned head can prove source recoverable.
         let saved = retired.safety_refs.contains(&snapshot);
         let refresh = (saved && !dependencies_only)
@@ -2224,11 +2270,16 @@ fn strip_retired_output(
                 Some(scan),
             )?);
         }
+        // chunks leave from the end, and ignored output is the space worth freeing first.
+        disposable.reverse();
         Ok(disposable)
     })();
-    let regenerable = match regenerable {
+    let mut regenerable = match regenerable {
         Ok(regenerable) => regenerable,
         Err(error) => {
+            if !resumed {
+                let _ = fs::remove_file(&plan);
+            }
             return Ok(Some(row(
                 ReleaseAction::Kept,
                 format!("archive; ignored output kept: {error:#}"),
@@ -2237,19 +2288,42 @@ fn strip_retired_output(
     };
     // staged under the repository lock from the live index and evidence globs; deletion holds only the maintenance window and drain lock, including during the recovery grace.
     let staged = fs::symlink_metadata(entry.join(RETIRED_OUTPUT_DIR)).is_ok();
-    let commands = staged
-        .then(|| archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()]))
-        .into_iter()
-        .chain(
-            regenerable
-                .chunks(512)
-                .map(|chunk| archive_strip_command(&tree, chunk)),
-        );
-    for command in commands {
+    let dropped = regenerable.len() + usize::from(staged);
+    if let Some(scanned_at) = scanned_at {
+        let records = [scope, &scanned_at.to_string()]
+            .into_iter()
+            .chain(regenerable.iter().map(String::as_str))
+            .flat_map(|record| record.bytes().chain([0]))
+            .collect::<Vec<u8>>();
+        // a strip that cannot keep its plan scans again on the retry.
+        let _ = crate::paths::atomic_write_private(&plan, &records);
+    }
+    let mut output_pending = staged;
+    while output_pending || !regenerable.is_empty() {
+        // a finished chunk is cut off the end of the plan in place.
+        let rest = regenerable.len().saturating_sub(512);
+        let command = if output_pending {
+            archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()])
+        } else {
+            archive_strip_command(&tree, &regenerable[rest..])
+        };
         match run(command) {
-            Ok(output) if output.status.success() => {}
+            Ok(output) if output.status.success() => {
+                if !std::mem::take(&mut output_pending) {
+                    let done: usize = regenerable.drain(rest..).map(|path| path.len() + 1).sum();
+                    let _ = fs::OpenOptions::new()
+                        .write(true)
+                        .open(&plan)
+                        .and_then(|file| {
+                            file.set_len(file.metadata()?.len().saturating_sub(done as u64))
+                        });
+                }
+            }
             outcome => {
                 let deferred = outcome.as_ref().is_err_and(is_cleanup_deferral);
+                if !deferred {
+                    let _ = fs::remove_file(&plan);
+                }
                 let reason = match outcome {
                     Ok(output) => format!(
                         "{}: {}",
@@ -2274,13 +2348,11 @@ fn strip_retired_output(
             format!("archive; strip stamp not written: {error}"),
         )));
     }
-    Ok((staged || !regenerable.is_empty()).then(|| {
+    let _ = fs::remove_file(&plan);
+    Ok((dropped > 0).then(|| {
         row(
             ReleaseAction::Pruned,
-            format!(
-                "archive; dropped {} regenerable entries, edits and evidence kept",
-                regenerable.len() + usize::from(staged)
-            ),
+            format!("archive; dropped {dropped} regenerable entries, edits and evidence kept"),
         )
     }))
 }
@@ -12095,6 +12167,54 @@ mod tests {
         assert_eq!(reconciled.rows[0].action, ReleaseAction::Removed);
         assert!(!superseded.exists());
         assert!(worktree_root.join(".held").is_dir());
+    }
+
+    #[test]
+    fn deferred_archive_strip_resumes_its_plan_and_keeps_a_later_edit() {
+        let (_home, _root, repo) = pending_repo();
+        let created = crate::commands::worktree::ensure(
+            &repo,
+            "strip-plan",
+            None,
+            Some("HEAD"),
+            false,
+            false,
+        )
+        .unwrap();
+        let path = PathBuf::from(&created.managed.canonical_path);
+        fs::write(path.join("local-note.txt"), "owner work\n").unwrap();
+        on_explicit_remove("session-strip-plan", &path)
+            .unwrap()
+            .unwrap();
+        let record = crate::commands::worktree::open_service(&repo)
+            .unwrap()
+            .inspect_worktree(&created.managed.managed_worktree_id)
+            .unwrap();
+        let entry = PathBuf::from(record.retirement.unwrap().entry_path);
+        let marker = trash_marker(&entry).unwrap();
+        let strip = |run: &mut dyn FnMut(Command) -> std::io::Result<std::process::Output>| {
+            strip_retired_output(
+                &entry,
+                &marker,
+                &ProcessPins::load(),
+                &mut |_| true,
+                &mut |command| run(command),
+                false,
+            )
+        };
+        let busy = || Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        let plan = entry.join(ARCHIVE_STRIP_PLAN_FILE);
+        assert!(strip(&mut |_| busy()).is_err());
+        let scanned = fs::read(&plan).unwrap();
+        assert!(scanned.ends_with(b"\0README.md\0"), "{scanned:?}");
+        assert!(strip(&mut |_| busy()).is_err());
+        assert_eq!(fs::read(&plan).unwrap(), scanned);
+
+        let source = entry.join("tree/README.md");
+        fs::write(&source, "owner edit\n").unwrap();
+        strip(&mut |mut command| command.output()).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "owner edit\n");
+        assert!(entry.join(ARCHIVE_STRIPPED_FILE).exists() && !plan.exists());
     }
 
     #[test]

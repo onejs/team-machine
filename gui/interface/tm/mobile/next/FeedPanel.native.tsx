@@ -187,9 +187,9 @@ function FeedPanelRow({ closing }: { closing: boolean }) {
     const left = row.current.scrollLeft
     const keys = inView(left, 1)
     if (keys.length !== paged.size || keys.some((key) => !paged.has(key))) setPaged(new Set(keys))
-    // the first cards stay built for the way back to the newest.
-    const near = [...new Set([...inView(left, AHEAD), ...inView(0, 1)])]
-    const kept = near.filter((key) => built.has(key))
+    // built cards stay for the way back; building one again mid-scroll drops frames.
+    const near = inView(left, AHEAD)
+    const kept = shown.map((entry) => entry.key).filter((key) => built.has(key))
     const centre = near.indexOf(keys[keys.length >> 1])
     const missing = near
       .filter((key) => !built.has(key))

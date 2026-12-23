@@ -208,17 +208,23 @@ fn collect(request: &MailRequest, now: u64, pull: bool) -> Result<Vec<Mailbox>> 
     for scope_entry in entries.flatten() {
         let scope = scope_entry.file_name().to_string_lossy().to_string();
         let mailbox_root = scope_entry.path().join("mailbox");
-        let recipients = match std::fs::read_dir(&mailbox_root) {
-            Ok(recipients) => recipients,
-            Err(_) => continue,
+        // one recipient is one lookup in each scope, never a listing of every mailbox there.
+        let recipients: Vec<String> = match request.session.as_deref() {
+            Some(wanted) => Some(wanted)
+                .filter(|id| std::path::Path::new(id).file_name() == Some(id.as_ref()))
+                .filter(|id| mailbox_root.join(id).is_dir())
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
+            None => match std::fs::read_dir(&mailbox_root) {
+                Ok(recipients) => recipients
+                    .flatten()
+                    .map(|recipient| recipient.file_name().to_string_lossy().to_string())
+                    .collect(),
+                Err(_) => continue,
+            },
         };
-        for recipient in recipients.flatten() {
-            let id = recipient.file_name().to_string_lossy().to_string();
-            if let Some(wanted) = request.session.as_deref()
-                && wanted != id
-            {
-                continue;
-            }
+        for id in recipients {
             let pulled = if pull {
                 mailbox::release_and_consume_unclaimed(&scope, &id)?.0
             } else {

@@ -222,9 +222,15 @@ class Checkout {
     try {
       copyIndex(index, privateIndex)
       const staged = text(data(this.indexGit(privateIndex, ['write-tree'])))
-      const untracked = nul(data(this.indexGit(index, ['ls-files', '-o', '--exclude-standard', '-z']))).filter(path => {
+      const listed = nul(data(this.indexGit(index, ['ls-files', '-o', '--exclude-standard', '-z'])))
+      // a directory its own tool tagged as a cache (https://bford.info/cachedir, cargo's target) is rebuilt, never preserved.
+      const caches = listed.filter(path => {
+        if (basename(path) !== 'CACHEDIR.TAG' || !path.includes('/')) return false
+        try { return readFileSync(this.file(path)).subarray(0, 43).toString('latin1') === 'Signature: 8a477f597d28d172789f06886806bc55' } catch { return false }
+      }).map(path => dirname(path) + '/')
+      const untracked = listed.filter(path => {
         const st = entry(this.file(path))
-        if (!st || protectedName.test(basename(path))) return false
+        if (!st || protectedName.test(basename(path)) || caches.some(cache => path.startsWith(cache))) return false
         // git add aborts on an unborn nested git repository ("does not have a commit checked out")
         if (st.isDirectory()) {
           return Boolean(entry(join(this.file(path), '.git'))) &&

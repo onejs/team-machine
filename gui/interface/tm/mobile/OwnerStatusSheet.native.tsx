@@ -258,7 +258,8 @@ const OwnerStatusSheetBody = memo(function OwnerStatusSheetBody({
                     <Swift.Button
                       label="Remove"
                       systemImage="trash"
-                      buttonRole="destructive"
+                      // the destructive role makes ios delete the row itself, which breaks a section losing its last row
+                      swiftStyle={{ tint: systemColor.systemRed }}
                       onPress={() => handleRemove(item)}
                     />
                   </Swift.SwipeActions.Actions>

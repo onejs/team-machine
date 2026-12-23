@@ -30,6 +30,14 @@ const EXPLICIT_LARGE_ROOT_BUDGET: Duration = Duration::from_secs(8);
 const PER_TEMP_ROOT_ENTRIES: usize = 8_000;
 const EXPLICIT_TEMP_ROOT_BUDGET: Duration = Duration::from_secs(3);
 const GROWTH_TOP_N: usize = 10;
+/// a walk also sizes each folder this many levels beneath its root, and reports those of at least
+/// the floor. the open subtotals are kept only while a folder's subtree is still being walked.
+const DETAIL_DEPTH: usize = 3;
+const DETAIL_FLOOR_BYTES: u64 = if cfg!(test) { 0 } else { 1 << 30 };
+const MAX_DETAILS: usize = 1024;
+const MAX_DETAIL_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+/// a loose file this large keeps its own row when its directory is split.
+const LOOSE_FILE_BYTES: u64 = 1 << 30;
 /// resumable traversal lets a root larger than one pass budget finish across generations. pause
 /// state is per root and bounded; anything over a cap is discarded. every planned root keeps its
 /// own pause state at once: a file holding fewer roots than the plan evicts each root's progress
@@ -656,7 +664,7 @@ fn measure_scoped(
         remaining: usize::MAX,
         pace,
     };
-    let (mut row, paused) =
+    let (mut row, paused, _) =
         measure_resumable(&path, &mut budget, resume.as_ref(), crate::events::now_ms());
     row.visited_at_ms = crate::events::now_ms();
     report.rows.push(ScopedRow { row, reason: None });
@@ -802,6 +810,64 @@ pub struct DiskRow {
     /// `frontier-cap` when parked listings outgrew the checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption: Option<String>,
+    /// the walk lost its folder subtotals, so a folder absent from `details` may still be large.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub details_missing: bool,
+}
+
+/// large folders beneath the measured roots, sized by the same walks. never accounting, growth or
+/// a cleanup premise. a complete root without `details_missing` holds no other folder within
+/// `depth` levels that reached `floor_bytes`, unless `truncated`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct DiskDetails {
+    pub depth: usize,
+    pub floor_bytes: u64,
+    pub truncated: bool,
+    pub rows: Vec<DiskRow>,
+}
+
+impl DiskDetails {
+    /// keep earlier folders until they age out, are measured again, or their root completes a later
+    /// walk without them.
+    fn merge(previous: Vec<DiskRow>, walked: Vec<DiskRow>, roots: &[DiskRow], now: u64) -> Self {
+        let roots: HashMap<&Path, &DiskRow> =
+            roots.iter().map(|row| (row.path.as_path(), row)).collect();
+        let mut folders: HashMap<PathBuf, DiskRow> = previous
+            .into_iter()
+            .filter(|row| now.saturating_sub(row.observed_at_ms) < MAX_DETAIL_AGE_MS)
+            .filter(|row| {
+                !row.path.ancestors().skip(1).any(|above| {
+                    roots.get(above).is_some_and(|root| {
+                        root.status == "complete"
+                            && !root.details_missing
+                            && root.observed_at_ms > row.observed_at_ms
+                    })
+                })
+            })
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        for row in walked {
+            let older = folders
+                .get(&row.path)
+                .is_some_and(|kept| kept.observed_at_ms > row.observed_at_ms);
+            if !older {
+                folders.insert(row.path.clone(), row);
+            }
+        }
+        let mut rows: Vec<DiskRow> = folders
+            .into_values()
+            .filter(|row| !roots.contains_key(row.path.as_path()))
+            .collect();
+        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+        let truncated = rows.len() > MAX_DETAILS;
+        rows.truncate(MAX_DETAILS);
+        Self {
+            depth: DETAIL_DEPTH,
+            floor_bytes: DETAIL_FLOOR_BYTES,
+            truncated,
+            rows,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -810,6 +876,8 @@ pub struct DiskReport {
     /// current home-volume capacity on reads; stored generations carry an older sample.
     pub volume_free_bytes: Option<u64>,
     pub rows: Vec<DiskRow>,
+    #[serde(default)]
+    pub details: DiskDetails,
     /// disjoint roots for accounting; detailed cache rows can overlap them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounting_roots: Vec<PathBuf>,
@@ -921,7 +989,7 @@ fn read_cached_report<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Opt
 
 fn read_at(path: &Path) -> Result<DiskReport> {
     let report: DiskReport = read_cached_report(path)?.unwrap_or_default();
-    if report.rows.len() > MAX_ROOTS {
+    if report.rows.len() > MAX_ROOTS || report.details.rows.len() > MAX_DETAILS {
         bail!("cached disk report exceeds row limit");
     }
     Ok(report)
@@ -1256,7 +1324,9 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
         .iter()
         .map(|row| (row.path.clone(), row.clone()))
         .collect();
-    let previous = previous_sizes(&previous);
+    let sizes = previous_sizes(&previous);
+    let prior_details = previous.details.rows;
+    let previous = sizes;
     let tmp_root = crate::session_resources::tmp_scan_dir();
     let TemporaryRootInventory {
         roots: temporary_roots,
@@ -1382,12 +1452,12 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
             .iter()
             .any(|(path, _, _, _)| path != &root && path.starts_with(&root))
         {
-            let children = top_level_roots(&root);
+            let (children, loose_bytes) = split_loose_files(top_level_roots(&root));
             if children.complete
                 && !children.roots.is_empty()
                 && accounting_roots.len() + children.roots.len() + base_count - index - 1
-                    + aggregates.len()
-                    + 1
+                    + 2 * aggregates.len()
+                    + 2
                     + 3
                     + temporary_unmeasured.len()
                     + volume_roots.len()
@@ -1395,7 +1465,7 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
             {
                 plan.retain(|(path, _, _, _)| path != &root);
                 accounting_roots.extend(children.roots.iter().cloned());
-                aggregates.push((root, children.roots));
+                aggregates.push((root, children.roots, loose_bytes));
                 continue;
             }
         }
@@ -1423,7 +1493,7 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
     let mut detailed: Vec<_> = detailed.into_values().collect();
     detailed.sort_by(|a, b| a.0.cmp(&b.0));
     plan.extend(detailed);
-    plan.truncate(MAX_ROOTS.saturating_sub(3 + aggregates.len() + temporary_unmeasured.len()));
+    plan.truncate(MAX_ROOTS.saturating_sub(3 + 2 * aggregates.len() + temporary_unmeasured.len()));
     if accounting_roots
         .iter()
         .any(|root| !plan.iter().any(|item| &item.0 == root))
@@ -1463,7 +1533,7 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
         .map(|root| (root.path.clone(), root))
         .collect();
     let now_ms = crate::events::now_ms();
-    let (mut rows, progress) = measure_plan_resumable(
+    let (mut rows, progress, walked) = measure_plan_resumable(
         &plan,
         &prior,
         global_deadline,
@@ -1476,8 +1546,16 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
     // into the next. waiting for no root to be paused never closed on a busy machine.
     let generation_floor = generation_start.unwrap_or(now_ms);
     let refresh_pending = rows.iter().any(|row| row.visited_at_ms < generation_floor);
+    for (root, _, bytes) in &aggregates {
+        let mut loose = blank_row(&root.join("*"));
+        loose.bytes = Some(*bytes);
+        loose.status = "complete".into();
+        loose.visited_at_ms = now_ms;
+        accounting_roots.push(loose.path.clone());
+        rows.push(loose);
+    }
     let accounted_bytes = accounted_bytes(&rows, &accounting_roots);
-    for (root, children) in aggregates {
+    for (root, children, loose_bytes) in aggregates {
         let mut aggregate = blank_row(&root);
         let Some(root_metadata) = root_metadata(&root, &mut aggregate) else {
             rows.push(aggregate);
@@ -1490,7 +1568,8 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
             .collect();
         let own_bytes = fs::symlink_metadata(&root)
             .map(|m| m.blocks().saturating_mul(512))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_add(loose_bytes);
         let total = child_rows.iter().fold(own_bytes, |total, row| {
             total.saturating_add(if row.status == "complete" {
                 row.bytes.unwrap_or(0)
@@ -1542,18 +1621,9 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
     };
     for (path, owner, status) in temporary_unmeasured {
         rows.push(DiskRow {
-            path,
-            observed_at_ms: crate::events::now_ms(),
-            visited_at_ms: 0,
-            partial_bytes: None,
-            bytes: None,
             status: status.into(),
-            via: None,
             owner,
-            owner_live: None,
-            previous_bytes: None,
-            delta_bytes: None,
-            interruption: None,
+            ..blank_row(&path)
         });
     }
     // the scratch root aggregates its measured children without a second walk; any listing gap
@@ -1580,38 +1650,21 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
         }
         if !overflowed {
             rows.push(DiskRow {
-                path: tmp_root.clone(),
-                observed_at_ms: crate::events::now_ms(),
-                visited_at_ms: 0,
-                partial_bytes: None,
                 bytes: Some(total),
                 status: "complete".into(),
-                via: None,
-                owner: None,
-                owner_live: None,
                 previous_bytes: previous.get(&tmp_root).copied(),
                 delta_bytes: previous
                     .get(&tmp_root)
                     .map(|prev| total as i64 - (*prev as i64)),
-                interruption: None,
+                ..blank_row(&tmp_root)
             });
         }
     } else if let Some(status) = temporary_status
         && !rows.iter().any(|row| row.path == tmp_root)
     {
         rows.push(DiskRow {
-            path: tmp_root,
-            observed_at_ms: crate::events::now_ms(),
-            visited_at_ms: 0,
-            partial_bytes: None,
-            bytes: None,
             status: status.into(),
-            via: None,
-            owner: None,
-            owner_live: None,
-            previous_bytes: None,
-            delta_bytes: None,
-            interruption: None,
+            ..blank_row(&tmp_root)
         });
     }
     if trees_truncated
@@ -1619,18 +1672,8 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
         && !rows.iter().any(|row| row.path == managed)
     {
         rows.push(DiskRow {
-            path: managed,
-            observed_at_ms: crate::events::now_ms(),
-            visited_at_ms: 0,
-            partial_bytes: None,
-            bytes: None,
             status: "truncated".into(),
-            via: None,
-            owner: None,
-            owner_live: None,
-            previous_bytes: None,
-            delta_bytes: None,
-            interruption: None,
+            ..blank_row(&managed)
         });
     }
     for row in &mut rows {
@@ -1665,6 +1708,7 @@ pub fn refresh(force: bool, continuation: bool) -> Result<()> {
     let report = DiskReport {
         generated_at_ms: Some(crate::events::now_ms()),
         volume_free_bytes: crate::machine::disk_free_bytes_at(&home),
+        details: DiskDetails::merge(prior_details, walked, &rows, now_ms),
         rows,
         previous_generated_at_ms,
         accounting_roots,
@@ -1715,6 +1759,31 @@ fn top_level_roots(home: &Path) -> RootListing {
     }
     listing.roots.sort();
     listing
+}
+
+/// plain files directly inside a split directory share one row; a huge one keeps its own, so a
+/// runaway log still shows by name.
+fn split_loose_files(mut listing: RootListing) -> (RootListing, u64) {
+    let (mut bytes, mut shared) = (0u64, 0u64);
+    listing
+        .roots
+        .retain(|path| match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => true,
+            Ok(metadata) => {
+                let allocated = metadata.blocks().saturating_mul(512);
+                if allocated >= LOOSE_FILE_BYTES {
+                    return true;
+                }
+                if metadata.nlink() > 1 {
+                    shared = shared.saturating_add((allocated << SHARE_BITS) / metadata.nlink());
+                } else {
+                    bytes = bytes.saturating_add(allocated);
+                }
+                false
+            }
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        });
+    (listing, with_shares(bytes, shared).unwrap_or(bytes))
 }
 
 /// where home's volume is listed from. macos firmlinks expose the data
@@ -2248,6 +2317,49 @@ struct TraversalState {
     relist_index: HashMap<PathBuf, usize>,
     /// the root's own listing changed and restarted this pass.
     root_changed: bool,
+    /// subtotals of the folders being walked; none once they no longer fit the progress file.
+    folders: Option<HashMap<PathBuf, OpenFolder>>,
+    /// the folder holding the entry being visited.
+    visiting: Option<PathBuf>,
+    /// folders at or above the floor that this pass finished.
+    details: Vec<DiskRow>,
+}
+
+/// one folder within `DETAIL_DEPTH` of the root whose subtree is still being walked. a finished
+/// folder adds its counts to the folder above it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct OpenFolder {
+    opened_at_ms: u64,
+    bytes: u64,
+    shared: u64,
+    #[serde(default)]
+    unreadable: bool,
+    /// staged entries, parked listings and open folders directly charged to this one.
+    #[serde(skip)]
+    left: usize,
+}
+
+/// the deepest folder within `DETAIL_DEPTH` levels of `root` that is `dir` or holds it.
+fn tracked_folder<'a>(root: &Path, dir: &'a Path) -> Option<&'a Path> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = dir.as_os_str().as_bytes();
+    let start = root.as_os_str().len() - usize::from(root.as_os_str().as_bytes().ends_with(b"/"));
+    if bytes.len() <= start + 1 {
+        return None;
+    }
+    let end = bytes[start..]
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'/')
+        .nth(DETAIL_DEPTH)
+        .map_or(bytes.len(), |(index, _)| start + index);
+    Some(Path::new(std::ffi::OsStr::from_bytes(&bytes[..end])))
+}
+
+/// allocated bytes with `shared` rounded to whole bytes.
+fn with_shares(bytes: u64, shared: u64) -> Option<u64> {
+    let shares = (u128::from(shared) + (1 << (SHARE_BITS - 1))) >> SHARE_BITS;
+    bytes.checked_add(u64::try_from(shares).ok()?)
 }
 
 /// serialized length of a JSON string holding `text`, quotes included.
@@ -2275,18 +2387,120 @@ fn relist_weight(root: &Path, dir: &Path) -> usize {
 }
 
 impl TraversalState {
+    fn folder(&mut self, dir: Option<&Path>) -> Option<&mut OpenFolder> {
+        let dir = tracked_folder(&self.root, dir?)?;
+        self.folders.as_mut()?.get_mut(dir)
+    }
+
+    fn hold(&mut self, dir: Option<&Path>) {
+        if let Some(folder) = self.folder(dir) {
+            folder.left += 1;
+        }
+    }
+
+    fn unreadable_in(&mut self, dir: Option<&Path>) {
+        self.unreadable = true;
+        if let Some(folder) = self.folder(dir) {
+            folder.unreadable = true;
+        }
+    }
+
+    /// charge a visited entry to its folder; a directory near the root opens a folder of its own.
+    fn charge_folder(&mut self, path: &Path, is_dir: bool, bytes: u64, shared: u64) {
+        if is_dir && tracked_folder(&self.root, path) == Some(path) {
+            if let Some(folders) = &mut self.folders {
+                let folder = OpenFolder {
+                    opened_at_ms: crate::events::now_ms(),
+                    bytes,
+                    left: 1,
+                    ..OpenFolder::default()
+                };
+                folders.insert(path.to_path_buf(), folder);
+                self.visiting = Some(path.to_path_buf());
+            }
+        } else if let Some(folder) = self.folder(path.parent()) {
+            folder.bytes = folder.bytes.saturating_add(bytes);
+            folder.shared = folder.shared.saturating_add(shared);
+        }
+    }
+
+    /// the visited entry is done; close every folder it was the last of.
+    fn finish_visit(&mut self) {
+        let mut done = self.visiting.take();
+        while let Some(dir) = done {
+            let Some(dir) = tracked_folder(&self.root, &dir).map(Path::to_path_buf) else {
+                return;
+            };
+            let Some(folders) = &mut self.folders else {
+                return;
+            };
+            let Some(folder) = folders.get_mut(&dir) else {
+                return;
+            };
+            folder.left -= 1;
+            if folder.left > 0 {
+                return;
+            }
+            let closed = folders.remove(&dir).expect("folder just read");
+            if let Some(above) = self.folder(dir.parent()) {
+                above.bytes = above.bytes.saturating_add(closed.bytes);
+                above.shared = above.shared.saturating_add(closed.shared);
+                above.unreadable |= closed.unreadable;
+            }
+            done = dir.parent().map(Path::to_path_buf);
+            if let Some(bytes) = with_shares(closed.bytes, closed.shared)
+                && bytes >= DETAIL_FLOOR_BYTES
+                && !closed.unreadable
+            {
+                self.details.push(DiskRow {
+                    observed_at_ms: closed.opened_at_ms,
+                    visited_at_ms: closed.opened_at_ms,
+                    bytes: Some(bytes),
+                    status: "complete".into(),
+                    ..blank_row(&dir)
+                });
+            }
+        }
+    }
+
+    /// recount what each open folder still waits for after the frontier was replaced.
+    fn recount_folders(&mut self) {
+        let Some(mut folders) = self.folders.take() else {
+            return;
+        };
+        for folder in folders.values_mut() {
+            folder.left = 0;
+        }
+        let holders: Vec<PathBuf> = (self.pending.iter().filter_map(|path| path.parent()))
+            .chain(self.relist.iter().map(|entry| entry.dir.as_path()))
+            .chain(folders.keys().filter_map(|path| path.parent()))
+            .chain(self.visiting.as_deref())
+            .filter_map(|dir| tracked_folder(&self.root, dir))
+            .map(Path::to_path_buf)
+            .collect();
+        for holder in holders {
+            if let Some(folder) = folders.get_mut(&holder) {
+                folder.left += 1;
+            }
+        }
+        self.folders = Some(folders);
+    }
+
     fn push_pending(&mut self, path: PathBuf) {
+        self.hold(path.parent());
         self.frontier_bytes += path_weight(&self.root, &path);
         self.pending.push(path);
     }
 
     fn pop_pending(&mut self) -> Option<PathBuf> {
         let path = self.pending.pop()?;
+        self.visiting = path.parent().map(Path::to_path_buf);
         self.frontier_bytes -= path_weight(&self.root, &path);
         Some(path)
     }
 
     fn push_relist(&mut self, entry: RelistEntry) {
+        self.hold(Some(&entry.dir));
         self.frontier_bytes += relist_weight(&self.root, &entry.dir);
         self.relist_index
             .insert(entry.dir.clone(), self.relist.len());
@@ -2295,6 +2509,7 @@ impl TraversalState {
 
     fn pop_relist(&mut self) -> Option<RelistEntry> {
         let entry = self.relist.pop()?;
+        self.visiting = Some(entry.dir.clone());
         self.frontier_bytes -= relist_weight(&self.root, &entry.dir);
         self.relist_index.remove(&entry.dir);
         Some(entry)
@@ -2349,18 +2564,34 @@ impl TraversalState {
         if dir == self.root {
             self.root_changed = true;
         }
+        // open folders beneath `dir` hold part of `counted`; the folder holding `dir` has the rest.
+        let mut rest = counted;
+        if let Some(folders) = &mut self.folders {
+            folders.retain(|path, folder| {
+                let dropped = below(path);
+                if dropped {
+                    rest[0] = rest[0].saturating_sub(folder.bytes);
+                    rest[1] = rest[1].saturating_sub(folder.shared);
+                }
+                !dropped
+            });
+        }
+        if let Some(folder) = self.folder(Some(dir)) {
+            folder.bytes = folder.bytes.saturating_sub(rest[0]);
+            folder.shared = folder.shared.saturating_sub(rest[1]);
+        }
         self.push_relist(RelistEntry {
             dir: dir.to_path_buf(),
             mtime: None,
             skip: 0,
             counted: [0, 0],
         });
+        self.recount_folders();
     }
 
     /// allocated bytes so far, shares rounded to whole bytes.
     fn counted(&self) -> Option<u64> {
-        let shares = (u128::from(self.shared) + (1 << (SHARE_BITS - 1))) >> SHARE_BITS;
-        self.bytes.checked_add(u64::try_from(shares).ok()?)
+        with_shares(self.bytes, self.shared)
     }
 
     /// keep a bounded batch available even when parked listings fill the
@@ -2382,6 +2613,9 @@ impl TraversalState {
             root_dev,
             relist_index: HashMap::new(),
             root_changed: false,
+            folders: Some(HashMap::new()),
+            visiting: None,
+            details: Vec::new(),
         };
         state.push_pending(path.to_path_buf());
         state
@@ -2447,7 +2681,7 @@ fn stage_children(
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return StageOutcome::Listed,
         Err(_) => {
-            state.unreadable = true;
+            state.unreadable_in(Some(dir));
             return StageOutcome::Listed;
         }
     };
@@ -2536,7 +2770,7 @@ fn revisit_dir(
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return StageOutcome::Listed,
         Err(_) => {
-            state.unreadable = true;
+            state.unreadable_in(Some(&entry.dir));
             return StageOutcome::Listed;
         }
     };
@@ -2563,6 +2797,7 @@ fn revisit_dir(
 /// and spending subsequent passes rereading their already staged prefixes.
 fn traverse(state: &mut TraversalState, budget: &mut ScanBudget) -> TraversalEnd {
     loop {
+        state.finish_visit();
         if state.relist.is_empty() && state.pending.is_empty() {
             return match state.counted() {
                 Some(bytes) => TraversalEnd::Complete { bytes },
@@ -2599,7 +2834,7 @@ fn traverse(state: &mut TraversalState, budget: &mut ScanBudget) -> TraversalEnd
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                state.unreadable = true;
+                state.unreadable_in(path.parent());
                 continue;
             }
         };
@@ -2631,6 +2866,7 @@ fn traverse(state: &mut TraversalState, budget: &mut ScanBudget) -> TraversalEnd
         };
         (state.bytes, state.shared) = (total, total_shared);
         state.charge(&path, bytes, shared);
+        state.charge_folder(&path, metadata.is_dir(), bytes, shared);
         if metadata.is_dir() {
             let mtime_start = mtime_of(&metadata);
             match stage_children(state, budget, &path, mtime_start, 0, [0, 0]) {
@@ -2662,6 +2898,7 @@ fn blank_row(path: &Path) -> DiskRow {
         previous_bytes: None,
         delta_bytes: None,
         interruption: None,
+        details_missing: false,
     }
 }
 
@@ -2728,6 +2965,9 @@ struct RootProgress {
     #[serde(default)]
     shared: u64,
     updated_at_ms: u64,
+    /// open folder subtotals, relative to `path`; dropped when they would not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folders: Option<Vec<(PathBuf, OpenFolder)>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -2760,6 +3000,7 @@ fn root_progress_fits(progress: &RootProgress) -> bool {
             .relist
             .iter()
             .all(|entry| relative_inside(&entry.dir))
+        && (progress.folders.iter().flatten()).all(|(dir, _)| relative_inside(dir))
 }
 
 /// unreadable, corrupt, versioned-away or oversize pause state restarts the
@@ -2876,6 +3117,13 @@ fn resume_state(
         root_dev: root.dev(),
         relist_index: HashMap::new(),
         root_changed: false,
+        folders: resume.folders.as_ref().map(|folders| {
+            (folders.iter())
+                .map(|(dir, folder)| (path.join(dir), folder.clone()))
+                .collect()
+        }),
+        visiting: None,
+        details: Vec::new(),
     };
     for entry in &resume.pending {
         state.push_pending(path.join(entry));
@@ -2886,6 +3134,7 @@ fn resume_state(
             ..entry.clone()
         });
     }
+    state.recount_folders();
     state
 }
 
@@ -2912,7 +3161,14 @@ fn pause_progress(
             ..entry.clone()
         });
     }
-    let progress = RootProgress {
+    let folders = state.folders.as_ref().map(|folders| {
+        (folders.iter())
+            .filter_map(|(dir, folder)| {
+                Some((dir.strip_prefix(path).ok()?.to_path_buf(), folder.clone()))
+            })
+            .collect()
+    });
+    let mut progress = RootProgress {
         started_at_ms: state.started_at_ms,
         path: path.to_path_buf(),
         root_dev: root.dev(),
@@ -2923,7 +3179,11 @@ fn pause_progress(
         relist,
         shared: state.shared,
         updated_at_ms: now_ms,
+        folders,
     };
+    if serde_json::to_vec(&progress).map_or(true, |bytes| bytes.len() > MAX_ROOT_PROGRESS_BYTES) {
+        progress.folders = None;
+    }
     if root_progress_fits(&progress) {
         Some(progress)
     } else {
@@ -2939,14 +3199,20 @@ fn measure_resumable(
     budget: &mut ScanBudget,
     resume: Option<&RootProgress>,
     now_ms: u64,
-) -> (DiskRow, Option<RootProgress>) {
+) -> (DiskRow, Option<RootProgress>, Vec<DiskRow>) {
     let mut row = blank_row(path);
     let Some(root) = root_metadata(path, &mut row) else {
-        return (row, None);
+        return (row, None, Vec::new());
     };
     let mut state = resume_state(path, &root, resume, now_ms);
     row.observed_at_ms = state.started_at_ms;
-    match traverse(&mut state, budget) {
+    let end = traverse(&mut state, budget);
+    // a saved pause parked its listing first, so this closes no folder still waiting for it.
+    if matches!(end, TraversalEnd::PausedSave { .. }) {
+        state.finish_visit();
+    }
+    let details = std::mem::take(&mut state.details);
+    let (row, progress) = match end {
         TraversalEnd::Complete { bytes } if state.unreadable => {
             row.partial_bytes = Some(bytes);
             (row, None)
@@ -2954,6 +3220,7 @@ fn measure_resumable(
         TraversalEnd::Complete { bytes } => {
             row.bytes = Some(bytes);
             row.status = "complete".into();
+            row.details_missing = state.folders.is_none();
             (row, None)
         }
         TraversalEnd::PausedSave { status } => {
@@ -2977,7 +3244,8 @@ fn measure_resumable(
             row.status = status.into();
             (row, None)
         }
-    }
+    };
+    (row, progress, details)
 }
 
 /// the resumable twin of `measure_plan`: same per-root budgets, same owner
@@ -2992,7 +3260,7 @@ fn measure_plan_resumable(
     generation_start: Option<u64>,
     now_ms: u64,
     external: Option<(u64, u32, Option<u64>)>,
-) -> (Vec<DiskRow>, HashMap<PathBuf, RootProgress>) {
+) -> (Vec<DiskRow>, HashMap<PathBuf, RootProgress>, Vec<DiskRow>) {
     // the pass deadline reaches only some roots, so the least recently visited go first and every
     // root gets a turn across generations. rows still come out in plan order.
     let mut order: Vec<usize> = (0..plan.len()).collect();
@@ -3003,6 +3271,7 @@ fn measure_plan_resumable(
     });
     let mut rows: Vec<Option<DiskRow>> = vec![None; plan.len()];
     let mut progress = HashMap::new();
+    let mut details = Vec::new();
     for index in order {
         let (path, owner, entries, per_root_time) = &plan[index];
         let earlier = prior.get(path);
@@ -3034,6 +3303,7 @@ fn measure_plan_resumable(
                 row.partial_bytes = earlier.partial_bytes;
                 row.previous_bytes = earlier.previous_bytes;
                 row.delta_bytes = earlier.delta_bytes;
+                row.details_missing = earlier.details_missing;
             }
             if let Some(saved) = old_progress.get(path) {
                 row.partial_bytes = Some(saved.bytes);
@@ -3054,8 +3324,9 @@ fn measure_plan_resumable(
                     ScanPace::new(rate, shares_heavy_volume(path, heavy_dev))
                 }),
         };
-        let (mut row, paused) =
+        let (mut row, paused, folders) =
             measure_resumable(path, &mut budget, old_progress.get(path), now_ms);
+        details.extend(folders);
         row.owner = owner.clone();
         row.visited_at_ms = now_ms;
         let prev = earlier
@@ -3070,7 +3341,7 @@ fn measure_plan_resumable(
         }
         rows[index] = Some(carry_last_complete(row, earlier));
     }
-    (rows.into_iter().flatten().collect(), progress)
+    (rows.into_iter().flatten().collect(), progress, details)
 }
 
 /// a root that was only interrupted keeps its last complete size and that
@@ -3179,7 +3450,7 @@ mod tests {
         HEAVY_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
 
         // a root on home's volume is never paced
-        let (rows, _) = walk(Some((dev, 1, Some(dev))), long, &none);
+        let (rows, _, _) = walk(Some((dev, 1, Some(dev))), long, &none);
         assert_eq!(rows[0].status, "complete");
         let whole = rows[0].bytes;
 
@@ -3187,10 +3458,10 @@ mod tests {
         // times that, so twice `full` leaves it unfinished with a checkpoint
         let other = dev ^ 1;
         let started = Instant::now();
-        let (rows, _) = walk(Some((other, 400, Some(other))), long, &none);
+        let (rows, _, _) = walk(Some((other, 400, Some(other))), long, &none);
         let full = started.elapsed();
         assert_eq!(rows[0].status, "complete");
-        let (rows, progress) = walk(Some((other, 400, Some(dev))), full * 2, &none);
+        let (rows, progress, _) = walk(Some((other, 400, Some(dev))), full * 2, &none);
         assert_eq!(rows[0].status, "incomplete");
         assert!(
             progress.contains_key(&root),
@@ -3199,13 +3470,13 @@ mod tests {
 
         // a transfer's volume turn holds the paced walk where it is
         TRANSFER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (rows, held) = walk(Some((other, 1_000_000, Some(other))), long / 25, &progress);
+        let (rows, held, _) = walk(Some((other, 1_000_000, Some(other))), long / 25, &progress);
         TRANSFER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(rows[0].status, "incomplete");
         assert_eq!(held[&root].bytes, progress[&root].bytes);
 
         // the checkpoint resumes while heavy work is still held
-        let (rows, rest) = walk(Some((other, 1_000_000, Some(dev))), long, &progress);
+        let (rows, rest, _) = walk(Some((other, 1_000_000, Some(dev))), long, &progress);
         HEAVY_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(rows[0].status, "complete");
         assert_eq!(rows[0].bytes, whole);
@@ -3237,7 +3508,7 @@ mod tests {
         let now = crate::events::now_ms();
         let (mut resume, mut pauses) = (None, 0);
         let whole = loop {
-            let (row, paused) = measure_resumable(&a, &mut budget(60), resume.as_ref(), now);
+            let (row, paused, _) = measure_resumable(&a, &mut budget(60), resume.as_ref(), now);
             match paused {
                 Some(progress) => {
                     pauses += 1;
@@ -3253,7 +3524,7 @@ mod tests {
             Some(allocated(&a) + FILES * block + split / 2),
             "a root holding every link of a file counts it once"
         );
-        let (part, _) = measure_resumable(&b, &mut budget(100), None, now);
+        let (part, _, _) = measure_resumable(&b, &mut budget(100), None, now);
         assert_eq!(
             part.bytes,
             Some(allocated(&b) + split / 2),
@@ -3306,7 +3577,14 @@ mod tests {
         for index in 0..10 {
             fs::write(nested.join(format!("n{index}")), vec![3u8; 3000]).unwrap();
         }
-        let walk = |root: &Path, mut change: Box<dyn FnMut(&RootProgress) -> bool>| {
+        // levels four and five count toward the folder three levels down
+        let deep = sib.join("b/c/d/e");
+        fs::create_dir_all(&deep).unwrap();
+        for index in 0..20 {
+            fs::write(deep.join(format!("d{index}")), vec![6u8; 6000]).unwrap();
+        }
+        let mut folders: HashMap<PathBuf, u64> = HashMap::new();
+        let mut walk = |root: &Path, mut change: Box<dyn FnMut(&RootProgress) -> bool>| {
             let (mut resume, mut changes, mut marks) = (None::<RootProgress>, 0, Vec::new());
             loop {
                 let mut budget = ScanBudget {
@@ -3314,8 +3592,13 @@ mod tests {
                     remaining: 8,
                     pace: None,
                 };
-                let (row, paused) =
+                let (row, paused, details) =
                     measure_resumable(root, &mut budget, resume.as_ref(), crate::events::now_ms());
+                folders.extend(
+                    details
+                        .into_iter()
+                        .map(|row| (row.path, row.bytes.unwrap())),
+                );
                 marks.extend(row.interruption.clone());
                 let Some(paused) = paused else {
                     return (row.bytes.expect("the walk completes"), changes, marks);
@@ -3391,6 +3674,13 @@ mod tests {
         );
         assert_eq!((changes, marks), (1, vec!["root-changed".to_string()]));
         assert_eq!(resumed, fresh(flat.path()));
+        let mut sized: Vec<_> = folders.into_iter().collect();
+        sized.sort();
+        let tracked = [&churn, &nested, &sib, &sib.join("b"), &sib.join("b/c")];
+        let measured: Vec<_> = (tracked.iter())
+            .map(|path| (path.to_path_buf(), fresh(path)))
+            .collect();
+        assert_eq!(sized, measured, "each folder matches a walk of its own");
     }
 
     #[test]
@@ -3409,6 +3699,7 @@ mod tests {
             relist: Vec::new(),
             shared: 0,
             updated_at_ms,
+            folders: None,
         };
         // emptied after the checkpoint began
         let emptied = resume_state(

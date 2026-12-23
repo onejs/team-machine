@@ -30,7 +30,7 @@ export function PasswordsScreen() {
             <Swift.SwipeActions key={entry}>
               <Swift.Label label={entry} systemImage="key.fill" />
               <Swift.SwipeActions.Actions edge="trailing">
-                <Swift.Button label="Delete" systemImage="trash" buttonRole="destructive" onPress={() => remove(entry)} />
+                <Swift.Button label="Delete" systemImage="trash" swiftStyle={{ tint: systemColor.systemRed }} onPress={() => remove(entry)} />
               </Swift.SwipeActions.Actions>
             </Swift.SwipeActions>
           ))
