@@ -2872,6 +2872,23 @@ pub(crate) fn anchored_window_processes(root: u32, known_start_ms: u64) -> Optio
     if root <= 1 || crate::windows::process_started_ms(root) != Some(known_start_ms) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(rows) = window_tree_rows_linux(root) {
+        if crate::windows::process_started_ms(root) != Some(known_start_ms) {
+            return None;
+        }
+        let mut members: Vec<(u32, u64)> = rows
+            .into_iter()
+            .filter(|row| row.pid > 1)
+            .map(|row| (row.pid, row.start_ms))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        return members
+            .iter()
+            .any(|&(pid, start)| pid == root && start == known_start_ms)
+            .then_some(members);
+    }
     let mut rows = window_proc_rows();
     annotate_window_rows(root, &mut rows);
     if crate::windows::process_started_ms(root) != Some(known_start_ms) {
@@ -2980,33 +2997,93 @@ fn window_proc_rows() -> Vec<WindowProc> {
 }
 
 #[cfg(target_os = "linux")]
-fn window_proc_rows() -> Vec<WindowProc> {
+fn read_linux_window_proc(pid: u32, own_uid: u32, stat: &mut String) -> Option<WindowProc> {
     use std::os::unix::fs::MetadataExt;
-    // every held window scans procfs every 400ms. keep the stat buffer across pids.
+    let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    if uid != own_uid {
+        return None;
+    }
+    crate::process_env::read_linux_proc_text(pid, "stat", stat).ok()?;
+    // after comm (field 2), take ppid (4), session (6) and starttime (22).
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    Some(WindowProc {
+        pid,
+        ppid: fields.nth(1)?.parse().ok()?,
+        uid,
+        sid: fields.nth(1)?.parse().ok()?,
+        cwd_dev: 0,
+        cwd_ino: 0,
+        start_ms: fields.nth(15)?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_children_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let pid = std::process::id();
+        std::path::Path::new(&format!("/proc/{pid}/task/{pid}/children")).exists()
+    })
+}
+
+/// walks only `/proc/<pid>/task/*/children` from `root` so held windows do not scan all system PIDs every 400ms.
+/// returns `None` if a descendant leads its own session (caller falls back to a full scan to find reparented session members) or if proc children files are unavailable.
+#[cfg(target_os = "linux")]
+fn window_tree_rows_linux(root: u32) -> Option<Vec<WindowProc>> {
+    use std::io::Read;
+    if root <= 1 || !linux_proc_children_supported() {
+        return None;
+    }
+    // safety: plain uid query on this process.
+    let own_uid = unsafe { libc::getuid() };
+    let mut stat = String::new();
+    let mut children_buf = String::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    let mut rows = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let Some(row) = read_linux_window_proc(pid, own_uid, &mut stat) else {
+            continue;
+        };
+        if pid > 1 && row.sid == row.pid {
+            return None;
+        }
+        rows.push(row);
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let mut path = entry.path();
+            path.push("children");
+            children_buf.clear();
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if file.read_to_string(&mut children_buf).is_err() {
+                continue;
+            }
+            for token in children_buf.split_whitespace() {
+                if let Ok(child_pid) = token.parse::<u32>() {
+                    stack.push(child_pid);
+                }
+            }
+        }
+    }
+    Some(rows)
+}
+
+#[cfg(target_os = "linux")]
+fn window_proc_rows() -> Vec<WindowProc> {
     let mut stat = String::new();
     // safety: plain uid query on this process.
     let own_uid = unsafe { libc::getuid() };
     crate::process_env::all_pids()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|pid| {
-            let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
-            if uid != own_uid {
-                return None;
-            }
-            crate::process_env::read_linux_proc_text(pid, "stat", &mut stat).ok()?;
-            // after comm (field 2), take ppid (4), session (6) and starttime (22).
-            let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-            Some(WindowProc {
-                pid,
-                ppid: fields.nth(1)?.parse().ok()?,
-                uid,
-                sid: fields.nth(1)?.parse().ok()?,
-                cwd_dev: 0,
-                cwd_ino: 0,
-                start_ms: fields.nth(15)?.parse().ok()?,
-            })
-        })
+        .filter_map(|pid| read_linux_window_proc(pid, own_uid, &mut stat))
         .collect()
 }
 
@@ -7233,5 +7310,49 @@ mod tests {
         assert_ne!(termios.c_lflag & (libc::ECHO as libc::tcflag_t), 0);
         assert_ne!(termios.c_lflag & (libc::ICANON as libc::tcflag_t), 0);
         assert_ne!(termios.c_lflag & (libc::ISIG as libc::tcflag_t), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_window_tree_fast_path_matches_full_scan() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & sleep 30"])
+            .spawn()
+            .expect("spawn child tree");
+        let root = child.id();
+        let known = crate::windows::process_started_ms(root).expect("root start");
+        // wait briefly for the background sleep grandchild to appear.
+        let mut fast = Vec::new();
+        for _ in 0..40 {
+            if let Some(found) = super::anchored_window_processes(root, known)
+                && found.len() >= 2
+            {
+                fast = found;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut full_rows = super::window_proc_rows();
+        super::annotate_window_rows(root, &mut full_rows);
+        let full = super::anchored_window_members(root, &full_rows);
+        assert!(
+            super::window_tree_rows_linux(root).is_some(),
+            "expected Linux /proc/<pid>/task/*/children fast path"
+        );
+        let fast_after = super::anchored_window_processes(root, known).expect("fast census");
+        assert!(
+            fast.len() >= 2,
+            "expected child and grandchild, got {fast:?}"
+        );
+        assert_eq!(fast_after, full);
+        super::end_window_descendants(
+            std::process::id(),
+            root,
+            &fast_after,
+            libc::SIGKILL,
+            Duration::ZERO,
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
