@@ -412,7 +412,8 @@ fn observe(
             let notes: Vec<_> = log
                 .entries
                 .into_iter()
-                .filter(|(id, _)| !from_reader(id) && unread(id))
+                // the row names only its newest flushed notes; an older one the log holds is history.
+                .filter(|(id, _)| ids.contains(id) && unread(id))
                 .map(|(_, text)| BoardNote {
                     mentioned: mentions(&text, reader),
                     text,
@@ -1013,6 +1014,24 @@ mod tests {
             assert_eq!(changes[0].notes[0].text, text);
             assert!(board_wake_due(&changes, true, 0));
             assert!(seen[&lane.id].notes.contains(note_id));
+
+            write_json(
+                &archive.join("t-lane.json"),
+                BTreeMap::from([
+                    (note_id, text),
+                    ("00000000000000000100:0:fixture", "blocker: old"),
+                ]),
+            )
+            .unwrap();
+            lane.extra.insert(
+                format!("{TASK_NOTE_PREFIX}00000000000000000300:2:fixture"),
+                "next".into(),
+            );
+            write_record(dir.path(), &lane).unwrap();
+
+            let (_, changes, _) = observe(dir.path(), &lane.id, "lead", &seen, None).unwrap();
+            assert_eq!(changes[0].notes.len(), 1);
+            assert_eq!(changes[0].notes[0].text, "next");
         }
 
         {

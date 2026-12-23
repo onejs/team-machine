@@ -5651,7 +5651,7 @@ enum TaskCommand {
         #[arg(
             long,
             conflicts_with = "no_notes",
-            help = "Print all notes and the body without shortening long lines"
+            help = "Print all notes, every landed commit, and the body without shortening long lines"
         )]
         full: bool,
         #[arg(

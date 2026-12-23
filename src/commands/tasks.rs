@@ -2114,7 +2114,6 @@ fn show(id: String, json: bool, all: bool, full: bool, no_notes: bool) -> Result
         }
     }
     if !record.commits.is_empty() {
-        println!("commits:   {}", record.commits.join(", "));
         let membership = commits_on_origin_main(&cwd, &record.commits);
         let off_main: Vec<&str> = record
             .commits
@@ -2123,18 +2122,42 @@ fn show(id: String, json: bool, all: bool, full: bool, no_notes: bool) -> Result
             .map(String::as_str)
             .collect();
         let identities = crate::source_identity::resolve_originals(&cwd, &off_main);
-        for commit in &record.commits {
-            match landing_status(
-                membership.get(commit).copied().flatten(),
-                identities.get(commit),
-            ) {
-                LandingStatus::OnMain => println!("  {commit}: on origin/main"),
-                LandingStatus::MappedOnMain { landed, kind } => println!(
+        let statuses: Vec<_> = record
+            .commits
+            .iter()
+            .map(|commit| {
+                let status = landing_status(
+                    membership.get(commit).copied().flatten(),
+                    identities.get(commit),
+                );
+                (commit, status)
+            })
+            .collect();
+        // a long-lived task carries hundreds of landed hashes; every reader pays for each line
+        let landed = statuses
+            .iter()
+            .filter(|(_, status)| {
+                !matches!(status, LandingStatus::NotOnMain | LandingStatus::Unknown)
+            })
+            .count();
+        if full || landed == 0 {
+            println!("commits:   {}", record.commits.len());
+        } else {
+            println!(
+                "commits:   {}, {landed} on origin/main (--full lists them)",
+                record.commits.len()
+            );
+        }
+        for (commit, status) in &statuses {
+            match status {
+                LandingStatus::OnMain if full => println!("  {commit}: on origin/main"),
+                LandingStatus::MappedOnMain { landed, kind } if full => println!(
                     "  {commit}: on origin/main (landed as {} via {kind})",
                     landed.chars().take(12).collect::<String>()
                 ),
+                LandingStatus::OnMain | LandingStatus::MappedOnMain { .. } => {}
                 LandingStatus::NotOnMain => println!("  {commit}: not on origin/main"),
-                LandingStatus::Unknown => {}
+                LandingStatus::Unknown => println!("  {commit}"),
             }
         }
     }
