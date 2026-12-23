@@ -75,7 +75,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     spawnSync('xcrun', ['simctl', 'boot', sim], { stdio: 'ignore', timeout: 15_000 })
     run('xcrun', ['simctl', 'bootstatus', sim, '-b'], 90_000)
     spawnSync('xcrun', ['simctl', 'uninstall', sim, bundle], { stdio: 'ignore', timeout: 15_000 })
-    simctl('install', app)
+    run('xcrun', ['simctl', 'install', sim, app], 90_000)
     installed = true
     const data = simctl('get_app_container', bundle, 'data')
     const updates = join(data, 'Library/Application Support/one-v3-updates')
