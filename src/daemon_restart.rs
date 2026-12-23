@@ -345,9 +345,6 @@ impl RestartGuard {
     pub(crate) fn acquire() -> Result<Self> {
         let dir = crate::paths::state_dir()?;
         let pid = std::process::id();
-        if crate::windows::ancestor_window(pid)? == Some(crate::windows::WindowKind::Quiet) {
-            bail!("daemon restart cannot run inside a quiet window");
-        }
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -489,7 +486,7 @@ pub(crate) fn close_admission(drained: bool) -> Result<bool> {
     let Some(mut owner) = owner() else {
         return Ok(true);
     };
-    crate::windows::try_restart(owner.restarting, || {
+    crate::windows::try_restart(owner.restarting, owner.pid, || {
         owner.restarting = true;
         owner.drained = drained;
         write_owner(&owner)

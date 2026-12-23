@@ -2424,17 +2424,19 @@ pub(crate) fn quiet_members(state: &WindowState) -> std::collections::HashSet<(u
         .collect()
 }
 
-pub(crate) fn ancestor_window(pid: u32) -> Result<Option<WindowKind>> {
-    Ok(ancestor_grant(pid)?.map(|grant| grant.kind))
-}
-
-pub(crate) fn try_restart(restarting: bool, close: impl FnOnce() -> Result<()>) -> Result<bool> {
+pub(crate) fn try_restart(
+    restarting: bool,
+    requester: u32,
+    close: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     Ok(try_gate(Duration::ZERO, |state| -> Result<bool> {
+        // a restart requested from inside a quiet window is that window's own work, so only another command's quiet run holds it back.
+        let own = ancestor_entry(requester, &state.grants).map(|grant| grant.id);
         if !restarting
             && state
                 .grants
                 .iter()
-                .any(|entry| entry.kind == WindowKind::Quiet)
+                .any(|entry| entry.kind == WindowKind::Quiet && Some(&entry.id) != own.as_ref())
         {
             return Ok(false);
         }

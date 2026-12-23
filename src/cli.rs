@@ -2784,7 +2784,6 @@ fn job_invocation(args: &RunArgs) -> Result<Option<Invocation>> {
                 "local"
                     | "narrow"
                     | "hold-cores"
-                    | "queue-between-quiet-windows"
                     | "no-cpu-pause"
                     | "independent"
                     | "service"
@@ -3582,8 +3581,6 @@ struct WindowRunArgs {
         help = "Heavy --local only: keep the core reservation when work runs outside the sampled process tree"
     )]
     hold_cores: bool,
-    #[arg(long, requires = "local", conflicts_with = "narrow", hide = true)]
-    queue_between_quiet_windows: bool,
     #[arg(
         long,
         requires = "local",
@@ -7465,7 +7462,6 @@ fn window_run_request(args: WindowRunArgs) -> Result<crate::commands::window::Wi
         cores,
         narrow,
         hold_cores,
-        queue_between_quiet_windows,
         no_cpu_pause,
         independent,
         service,
@@ -7517,7 +7513,6 @@ fn window_run_request(args: WindowRunArgs) -> Result<crate::commands::window::Wi
             boost_file,
             successor,
             hold_cores,
-            queue_between_quiet_windows,
             max_load_1m,
             tree,
         },

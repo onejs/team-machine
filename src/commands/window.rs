@@ -216,7 +216,6 @@ pub struct GrantTerms {
     pub successor: bool,
     /// retain the reservation when work is invisible to process-tree sampling.
     pub hold_cores: bool,
-    pub queue_between_quiet_windows: bool,
     pub max_load_1m: Option<f64>,
     /// the tree the job writes to: its volume, not the heavy data dir, takes the disk admission.
     pub tree: Option<PathBuf>,
@@ -647,9 +646,6 @@ fn run_in_window_terms(
     }
     if terms.hold_cores && (kind != WindowKind::Heavy || !local) {
         bail!("--hold-cores requires a local heavy window");
-    }
-    if terms.queue_between_quiet_windows && (kind != WindowKind::Heavy || !local || narrow) {
-        bail!("--queue-between-quiet-windows requires a local, non-narrow heavy window");
     }
     let (timeout, wait) = timing;
     let requested = duration(max)?;
@@ -1317,8 +1313,7 @@ fn run_in_window_terms(
             let borrowing = (starts_on_lending_host || policy.quiet_lending.is_some())
                 && kind == WindowKind::Heavy
                 && !me.narrow
-                && !me.resource_sized
-                && !terms.queue_between_quiet_windows;
+                && !me.resource_sized;
             let lending_limit = policy.quiet_lending.and_then(|lending| {
                 windows::exclusive_limit(Some(lending.max_ms.get()), configured.quiet_max_ms)
             });
