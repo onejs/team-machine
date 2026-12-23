@@ -4,7 +4,7 @@ use super::{
 };
 use crate::authorization::{Action, Actor, Resource};
 use crate::commands::usage::{
-    FleetUsage, MachineUsageError, OWNER_BUDGET, machine_sessions, merge_machines,
+    FleetUsage, MachineUsageError, OWNER_BUDGET, machine_sessions, merge_machines, name_lanes,
 };
 use crate::federation::{DataRequestKind, PeerFanout, PeerRecord};
 use crate::fleet::{self, CapabilityFetchKind, CapabilityTarget, ProjectionState};
@@ -173,9 +173,12 @@ pub(super) async fn fleet_handler(
     }
     machines.sort();
     errors.sort_by(|a, b| (&a.label, &a.machine_id).cmp(&(&b.label, &b.machine_id)));
+    let sessions = tokio::task::spawn_blocking(move || name_lanes(merge_machines(sessions)))
+        .await
+        .map_err(|error| ApiError::internal(format!("name usage lanes: {error}")))??;
     Ok(Json(FleetUsage {
         machines,
         errors,
-        sessions: merge_machines(sessions),
+        sessions,
     }))
 }

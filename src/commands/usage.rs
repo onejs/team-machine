@@ -310,9 +310,13 @@ fn read_rows(path: &Path, cutoff_ms: u64) -> Result<(Vec<UsageRow>, Option<Strin
 fn session_lanes() -> Result<HashMap<String, String>> {
     let mut dirs = vec![(crate::tasks::global_tasks_dir()?, None)];
     dirs.extend(crate::tasks::configured_project_lanes()?);
+    let no_bodies = crate::tasks::TaskFilter {
+        bodies: false,
+        ..crate::tasks::TaskFilter::everything()
+    };
     let mut tasks = Vec::new();
     for (dir, _) in &dirs {
-        tasks.extend(crate::tasks::scan_shared(dir));
+        tasks.extend(crate::tasks::scan_dir_indexed(dir, None, &no_bodies)?);
     }
     tasks.sort_by_key(|task| task.updated_at);
     let mut lanes = HashMap::new();
@@ -338,6 +342,17 @@ fn session_lanes() -> Result<HashMap<String, String>> {
     Ok(lanes)
 }
 
+/// the caller names lanes once: tasks are the same on every machine and slow to read on a busy one.
+pub(crate) fn name_lanes(mut sessions: Vec<SessionTally>) -> Result<Vec<SessionTally>> {
+    let mut lanes = session_lanes()?;
+    for session in &mut sessions {
+        if let Some(lane) = lanes.remove(&session.session) {
+            session.lane = lane;
+        }
+    }
+    Ok(sessions)
+}
+
 fn account_name(record: &SessionRecord) -> String {
     match record.launch_account.as_ref() {
         Some(account) => format!(
@@ -350,7 +365,6 @@ fn account_name(record: &SessionRecord) -> String {
 }
 
 fn collect(cutoff_ms: u64) -> Result<Vec<SessionRows>> {
-    let lanes = session_lanes()?;
     let mut records = session::list_stored_live_records(ScopeFilter {
         scope: None,
         all_scopes: true,
@@ -378,10 +392,7 @@ fn collect(cutoff_ms: u64) -> Result<Vec<SessionRows>> {
         let label = record.slug.clone().unwrap_or_else(|| record.id.clone());
         let receipt = record.launch_receipt.as_ref();
         out.push(SessionRows {
-            lane: lanes
-                .get(&record.id)
-                .cloned()
-                .unwrap_or_else(|| label.clone()),
+            lane: label.clone(),
             agent: record
                 .agent
                 .clone()
@@ -581,7 +592,7 @@ pub fn run(request: UsageRequest) -> Result<i32> {
         None => FleetUsage {
             machines: vec![crate::machine::Machine::load_or_init()?.current_label()],
             errors: Vec::new(),
-            sessions: machine_sessions(cutoff_ms)?,
+            sessions: name_lanes(machine_sessions(cutoff_ms)?)?,
         },
     };
     let complete = errors.is_empty();

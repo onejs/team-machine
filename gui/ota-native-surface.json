@@ -1,29 +1,28 @@
 {
-  "runtimeVersion": "120",
+  "runtimeVersion": "121",
   "entries": [
     "dep:limesync@0.17.0-canary.1797517408868",
     "dep:react-native-nitro-modules@0.37.1",
     "dep:tm-native@0.0.1",
     "framework:Foundation",
     "framework:UIKit",
-    "framework:web-view",
     "nitro:node_modules/limesync/native",
     "source:modules/tm-native/ios/Ghostty/GhosttyInput.swift@107b19dda67b04c4",
     "source:modules/tm-native/ios/Ghostty/TerminalAccessoryView.swift@c62410ba1a4d12f3",
     "source:modules/tm-native/ios/Ghostty/TerminalControlPadView.swift@565f288b438e8089",
     "source:modules/tm-native/ios/Ghostty/TerminalFloatingBarView.swift@7a876d78d5065dde",
     "source:modules/tm-native/ios/Ghostty/TerminalKeyboardTypes.swift@51a84a068192be6b",
-    "source:modules/tm-native/ios/GhosttyTerminalView.swift@7e53b001afd5df2d",
+    "source:modules/tm-native/ios/GhosttyTerminalView.swift@a678499c2feb60d4",
     "source:modules/tm-native/ios/TeamMachineTerminal.podspec@69c0801c9966424a",
     "source:native-project.ts@67c1fa094846ce74",
     "source:native/CloudProxyHost/CloudProxy.d.swift.ts@adc0ed9e6ee0f276",
     "source:native/CloudProxyHost/CloudProxy.swift@734465a8eb29e1d1",
     "source:native/CloudProxyHost/Package.swift@c641398c3cedfa74",
     "source:native/FluidSpeechHost/FluidSpeech.d.swift.ts@ecc50f274c2c4790",
-    "source:native/FluidSpeechHost/FluidSpeech.swift@b945429f2d4163cd",
+    "source:native/FluidSpeechHost/FluidSpeech.swift@9a06ab18b5c4cf0c",
     "source:native/FluidSpeechHost/Package.swift@bb7e97431da9a3ef",
     "source:native/LocalTokenHost/LocalToken.d.swift.ts@a2c5f6098d1d729f",
-    "source:native/LocalTokenHost/LocalToken.swift@52dc362987e49dcc",
+    "source:native/LocalTokenHost/LocalToken.swift@a6da62d3bf7b9da8",
     "source:native/LocalTokenHost/Package.swift@bf40f1b289b6a67b",
     "source:native/ScreenShareHost/Package.swift@a1d045f4c2224d5c",
     "source:native/ScreenShareHost/ScreenShare.d.swift.ts@24b811a85b0fb34e",
@@ -40,5 +39,5 @@
     "source:scripts/ios-v3-packages/Package.resolved@6a1155fe790668ab",
     "source:scripts/ios-v3-packages/Package.swift@3fc71dfbe9aeb7f1"
   ],
-  "fingerprint": "8436e5fb42f4128a"
+  "fingerprint": "dc792fba548ba6b5"
 }
