@@ -1332,7 +1332,7 @@ pub enum Invocation {
     Detach(crate::commands::control_verbs::DetachRequest),
     /// move a session under a new parent in the session tree.
     Organize(crate::commands::control_verbs::OrganizeRequest),
-    Respawn(crate::commands::respawn::RespawnRequest),
+    Respawn(Box<crate::commands::respawn::RespawnRequest>),
     RespawnSettle {
         session: String,
         request_id: String,
@@ -2543,6 +2543,13 @@ struct RunArgs {
         help = "Skip models with this catalog tag when a group picks a runner (e.g. `slow`)"
     )]
     avoid: Vec<String>,
+    #[arg(
+        long,
+        value_name = "WORD",
+        help_heading = "Advanced",
+        help = "Only draw models whose catalog entry says they are good for this (e.g. `video`)"
+    )]
+    need: Vec<String>,
     #[arg(
         long,
         help_heading = "Advanced",
@@ -7255,7 +7262,7 @@ fn session_respawn_invocation(args: RespawnArgs) -> Result<Invocation> {
             session,
             request_id,
         }),
-        args => Ok(Invocation::Respawn(
+        args => Ok(Invocation::Respawn(Box::new(
             crate::commands::respawn::RespawnRequest {
                 launch: crate::commands::spawn::LaunchSpec {
                     who: args.who,
@@ -7302,7 +7309,7 @@ fn session_respawn_invocation(args: RespawnArgs) -> Result<Invocation> {
                 json: args.json,
                 quiet: args.quiet,
             },
-        )),
+        ))),
     }
 }
 
@@ -8561,6 +8568,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                         who: args.who,
                         selection: crate::model_selection::SelectionHints {
                             avoid: args.avoid,
+                            need: args.need,
                             private: args.private,
                             contributor: args.contributor,
                         },

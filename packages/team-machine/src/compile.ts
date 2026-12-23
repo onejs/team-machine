@@ -314,13 +314,8 @@ export async function compile(roots: string[], machine: { id: string; label: str
   if (disabled.length && plainFleet.sizes) {
     const keep = (members: string[]) => members.filter((member) => !namesDisabled(member))
     const sizes: Obj = {}
-    for (const [size, ladder] of Object.entries(plainFleet.sizes as Obj)) {
-      if (Array.isArray(ladder)) {
-        if (keep(ladder).length) sizes[size] = keep(ladder)
-        continue
-      }
-      const tiers = (ladder.tiers as string[][]).map(keep).filter((tier) => tier.length)
-      if (tiers.length) sizes[size] = { ...ladder, tiers }
+    for (const [size, members] of Object.entries(plainFleet.sizes as Record<string, string[]>)) {
+      if (keep(members).length) sizes[size] = keep(members)
     }
     plainFleet.sizes = sizes
   }
@@ -395,6 +390,8 @@ export async function compile(roots: string[], machine: { id: string; label: str
           name: short,
           ...(model.compactAt ? { compact_at: model.compactAt } : {}),
           ...(model.tags?.length ? { tags: model.tags } : {}),
+          ...(model.prefer === undefined ? {} : { prefer: model.prefer }),
+          ...(model.good_for?.length ? { good_for: model.good_for } : {}),
           ...(model.compatibleWith ? { compatible_with: model.compatibleWith } : {}),
           ...(model.contributor ? { contributor: true } : {}),
         })),

@@ -87,8 +87,8 @@ const catalog: ApiAgentCatalog = {
     },
   ],
   groups: [
-    { id: 'lg', tiers: [['codex', 'claude']], keep: 1 },
-    { id: 'md', tiers: [['codex']], keep: 1 },
+    { id: 'lg', runners: ['codex', 'claude'] },
+    { id: 'md', runners: ['codex'] },
   ],
   effort_levels: ['light', 'standard', 'hard', 'max'],
 }

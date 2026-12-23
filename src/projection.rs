@@ -176,6 +176,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "--parent-id",
     "--option",
     "--avoid",
+    "--need",
     "--tier-authority",
     "--account-authority",
 ];

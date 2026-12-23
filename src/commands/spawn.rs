@@ -5439,11 +5439,7 @@ fn print_launch_picker(cwd: Option<&Path>, machine: Option<&str>) -> Result<i32>
     } else {
         let width = groups.iter().map(|group| group.id.len()).max().unwrap_or(0);
         for group in &groups {
-            print_picker_row(
-                width,
-                &group.id,
-                &group.runners().cloned().collect::<Vec<_>>().join(", "),
-            );
+            print_picker_row(width, &group.id, &group.runners.join(", "));
         }
     }
     println!();
@@ -6092,7 +6088,7 @@ impl SpawnResolution<'_> {
                         path.join(" -> ")
                     );
                     path.push(key);
-                    for entry in definition.members() {
+                    for entry in &definition.runners {
                         self.expand(
                             entry.parse::<LaunchSelector>()?.resolve(self.snapshot)?,
                             base,
@@ -6463,10 +6459,9 @@ fn resolve_spawn_candidate(
     {
         let selection = crate::launch_plan::select_available_runner(
             snapshot,
-            crate::launch_plan::RunnerTiers {
+            crate::launch_plan::RunnerSet {
                 name: enclosing_group,
-                tiers: &[vec![runner.clone()]],
-                keep: 1.0,
+                ..crate::launch_plan::RunnerSet::one(runner)
             },
             agent,
             overrides,
@@ -6485,16 +6480,16 @@ fn resolve_spawn_candidate(
         selected_agent.filter(|_| request.runner.is_none() && request.group.is_none())
     {
         let definition = &agent.value.definition;
-        let (tiers, keep) = snapshot
-            .tiers_for_agent(definition)
+        let (runners, ordered) = snapshot
+            .preferred_runners_for_agent(definition)
             .map_err(anyhow::Error::msg)?;
         let pinned = definition.runner.is_some() || !definition.runners.is_empty();
         let selection = crate::launch_plan::select_runner_with_fallback(
             snapshot,
-            crate::launch_plan::RunnerTiers {
+            crate::launch_plan::RunnerSet {
                 name: crate::launch_plan::agent_group_name(definition),
-                tiers: &tiers,
-                keep,
+                runners: &runners,
+                ordered,
             },
             pinned.then_some(definition.group.as_deref()).flatten(),
             Some(agent),
@@ -6530,16 +6525,14 @@ fn resolve_spawn_candidate(
                 let definition = snapshot
                     .runner_group(group)
                     .with_context(|| format!("unknown runner group `{group}`"))?;
-                let preferred_tiers = preferred.as_ref().map(|runner| vec![vec![runner.clone()]]);
                 let selection = crate::launch_plan::select_runner_with_fallback(
                     snapshot,
-                    crate::launch_plan::RunnerTiers {
-                        name: preferred.is_none().then_some(group.as_str()),
-                        tiers: preferred_tiers.as_deref().unwrap_or(&definition.tiers),
-                        keep: if preferred.is_some() {
-                            1.0
-                        } else {
-                            definition.keep
+                    match preferred {
+                        Some(runner) => crate::launch_plan::RunnerSet::one(runner),
+                        None => crate::launch_plan::RunnerSet {
+                            name: Some(group),
+                            runners: &definition.runners,
+                            ordered: definition.ordered,
                         },
                     },
                     preferred.as_ref().map(|_| group.as_str()),
@@ -7703,6 +7696,7 @@ pub(crate) fn placement_request(
         group: request.group.clone(),
         who: request.who.clone(),
         options: request.options.clone(),
+        selection: request.selection.clone(),
         worktree,
         in_place: request.in_place,
         explicit_machine: request.machine.clone(),
@@ -8041,7 +8035,7 @@ fn dry_run(
             score: None,
             target_cwd: None,
             execution_target: None,
-            group_tier: None,
+            fallback_only: false,
             load_per_core: None,
             operating_system: None,
             reason: if request.here {
@@ -11958,6 +11952,8 @@ mod tests {
                         values: vec![RunnerOptionChoice {
                             contributor: false,
                             tags: Vec::new(),
+                            prefer: None,
+                            good_for: Vec::new(),
                             compact_at: None,
                             value: OptionValue::String("high".to_string()),
                             label: "High".to_string(),
@@ -12128,7 +12124,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "best".to_string(),
@@ -12140,7 +12136,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "second".to_string(),
@@ -12206,7 +12202,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "best".to_string(),
@@ -12218,7 +12214,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "second".to_string(),

@@ -1854,7 +1854,7 @@ const FLEET_VALUE_FLAGS = new Set([
   '--question', '--option', '--thread', '--session', '--reason', '--attach',
   '--group', '--who', '--model', '--execution-target', '--tier-authority', '--account-authority',
   '--handoff', '--task', '--brief', '--pool', '--window', '--cores', '--max', '--prepare', '--param',
-  '--permissions', '--compact-at', '--avoid', '--role', '--label', '--note', '--priority', '--status', '--source',
+  '--permissions', '--compact-at', '--avoid', '--need', '--role', '--label', '--note', '--priority', '--status', '--source',
   '--board', '--build', '--digest', '--owner-status', '--commit', '--limit', '--blocked-by',
   '--exec', '--reply', '--pid', '--process-exit', '--cancel', '--transfer', '--open', '--done', '--wall-timeout',
 ])

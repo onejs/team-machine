@@ -116,6 +116,9 @@ pub struct SlotsArgs {
         conflicts_with = "group"
     )]
     who: Vec<crate::launch_shorthand::LaunchSelector>,
+    /// Only draw models good for this word, such as `video` (repeatable).
+    #[arg(long, value_name = "WORD", requires = "limit")]
+    need: Vec<String>,
     /// General effort level for each worker (`light`, `standard`, `hard`, `max`), mapped per model.
     #[arg(long, short, requires = "limit")]
     effort: Option<String>,
@@ -167,6 +170,8 @@ pub(crate) struct Rule {
     group: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     who: Vec<crate::launch_shorthand::LaunchSelector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    need: Vec<String>,
     effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_at: Option<NonZeroU64>,
@@ -189,6 +194,8 @@ struct PublishedRule {
     group: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     who: Vec<crate::launch_shorthand::LaunchSelector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    need: Vec<String>,
     effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_at: Option<NonZeroU64>,
@@ -250,6 +257,7 @@ impl Rule {
             && self.max.unwrap_or(self.limit) >= required_slots
             && self.group == other.group
             && self.who == other.who
+            && self.need == other.need
             && self.effort == other.effort
             && self.compact_at == other.compact_at
             && self.permissions == other.permissions
@@ -276,6 +284,7 @@ impl Rule {
             limit: self.limit,
             group: self.group.clone(),
             who: self.who.clone(),
+            need: self.need.clone(),
             effort: self.effort.clone(),
             compact_at: self.compact_at,
             permissions: self.permissions.clone(),
@@ -301,6 +310,7 @@ impl Rule {
             limit: published.limit,
             group: published.group,
             who: published.who,
+            need: published.need,
             effort: published.effort,
             compact_at: published.compact_at,
             permissions: published.permissions,
@@ -1185,6 +1195,7 @@ fn list_all_rules(cwd: &Path) -> Result<i32> {
                 "status": task.status.as_str(),
                 "limit": rule.limit,
                 "group": rule.group,
+                "need": rule.need,
                 "effort": rule.effort,
                 "compact_at": rule.compact_at,
                 "configured_lead": rule.lead,
@@ -1329,6 +1340,7 @@ pub(crate) fn run(args: SlotsArgs) -> Result<i32> {
             limit,
             group: args.group,
             who: args.who,
+            need: args.need,
             effort: args.effort,
             compact_at: args.compact_at,
             permissions: args.permissions,
@@ -1593,6 +1605,7 @@ fn preview_rule(
         "lead": resolution.as_ref().and_then(LeadResolution::resolved_lead_label),
         "lead_status": resolution.as_ref().map_or("missing", LeadResolution::status_label),
         "limit": selection.limit,
+        "need": rule.need,
         "compact_at": rule.compact_at,
         "occupied": selection.occupied,
         "counted": selection.counted,
@@ -1762,6 +1775,8 @@ pub(crate) struct RuleInput {
     pub limit: usize,
     pub group: Option<String>,
     pub who: Vec<crate::launch_shorthand::LaunchSelector>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub need: Vec<String>,
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_at: Option<u64>,
@@ -1815,6 +1830,7 @@ fn configure_rule(
                 limit: 0,
                 group: String::new(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: String::new(),
                 compact_at: None,
                 permissions: None,
@@ -1836,6 +1852,7 @@ fn configure_rule(
     let sessions;
     let settings_given = input.group.is_some()
         || !input.who.is_empty()
+        || !input.need.is_empty()
         || input.effort.is_some()
         || input.permissions.is_some()
         || input.tier_authority.is_some()
@@ -1890,6 +1907,9 @@ fn configure_rule(
             let clean = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
             let group = clean(input.group);
             let explicit_selection = group.is_some() || !input.who.is_empty();
+            if explicit_selection || !input.need.is_empty() {
+                rule.need = input.need;
+            }
             if explicit_selection {
                 rule.group = group.unwrap_or_default();
                 rule.who = input.who;
@@ -2436,6 +2456,14 @@ impl Series<'_> {
                     || !self.effort_from_rule))
                 .then(|| self.effort_level.clone()),
             compact_at: self.compact_at.map(NonZeroU64::get),
+            selection: crate::model_selection::SelectionHints {
+                need: if self.who.is_empty() {
+                    rule.need.clone()
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            },
             permissions: permissions.map(str::to_owned),
             tier_authority: rule.tier_authority.clone(),
             options,
@@ -2584,6 +2612,7 @@ fn choose_series_shell(
         group: launch.group,
         runner: launch.runner,
         who: launch.who,
+        selection: launch.selection,
         worktree: (!launch.in_place).then(|| series.slug.to_string()),
         in_place: launch.in_place,
         execution_target,
@@ -4245,6 +4274,7 @@ mod tests {
             limit: 1,
             group: "workers".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -4661,6 +4691,7 @@ mod tests {
             limit: 1,
             group: "workers".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -4749,6 +4780,7 @@ mod tests {
             limit: 2,
             group: "workers".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -5000,6 +5032,7 @@ mod tests {
                 limit: 4,
                 group: "lg".into(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: "standard".into(),
                 compact_at: None,
                 permissions: None,
@@ -5318,6 +5351,7 @@ mod tests {
                 limit: 1,
                 group: "workers".into(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: "standard".into(),
                 compact_at: None,
                 permissions: Some("test-worker".into()),
@@ -5409,6 +5443,7 @@ mod tests {
                 limit: 5,
                 group: "workers".into(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: "standard".into(),
                 compact_at: None,
                 permissions: None,
@@ -5773,6 +5808,7 @@ mod tests {
             limit: 9,
             group: "lg-codex".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "xhigh".into(),
             compact_at: None,
             permissions: Some("global:worker".into()),
@@ -5925,6 +5961,7 @@ mod tests {
             limit: 2,
             group: "lg".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -6135,6 +6172,7 @@ mod tests {
             limit: 2,
             group: "lg".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "hard".into(),
             compact_at: None,
             permissions: Some("global:worker".into()),
@@ -6286,6 +6324,7 @@ echo '{"machines":{"m1":{"local":{"decision":"allow","reason":"local ok","score"
             limit: 1,
             group: "lg".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,

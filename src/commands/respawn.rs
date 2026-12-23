@@ -6824,7 +6824,7 @@ mod tests {
         let mut engine = serde_json::json!({
             "schema": 1,
             "runner_groups": {
-                "mixed": [["muse-max"], ["grok-medium"], ["codex-sol-low"]],
+                "mixed": {"who": ["muse-max", "grok-medium", "codex-sol-low"]},
                 "same": ["codex-sol-high"]
             },
             "accounts": {"default_strategy": "round_robin", "providers": {

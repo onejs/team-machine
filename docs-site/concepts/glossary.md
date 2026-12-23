@@ -16,7 +16,7 @@ order: 9
 
 **Execution window.** A per-machine slot (`--window heavy` or `--window quiet`) that keeps parallel builds from starving agents or skewing benchmarks.
 
-**Group.** A configured size tier or set of runners (`sm`, `md`, `lg`, `xl`) that `tm run --group` picks from based on live account and machine headroom.
+**Group.** A configured set of models (`sm`, `md`, `lg`, `xl`) that `tm run --group` draws one from, favoring the account with the most quota to spare.
 
 **Handoff.** Passing a concise brief (or full context) from one session to a successor via `tm session respawn --handoff` or `tm session handoff`, keeping lineage, slug and task ownership intact.
 

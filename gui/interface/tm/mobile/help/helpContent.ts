@@ -87,7 +87,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
     title: 'Accounts and models',
     paragraphs: [
       'Accounts are your logins for providers such as Claude, Codex or Gemini. Team Machine spreads automatic launches across accounts with free headroom, while sessions you start yourself are never blocked.',
-      'Sizes (sm, md, lg) pick the model tier for a launch so you do not have to name a model every time.',
+      'Sizes (sm, md, lg) pick the model for a launch so you do not have to name a model every time.',
     ],
   },
   {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{
@@ -1079,18 +1079,19 @@ impl RunnerSelection {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RunnerTiers<'a> {
+pub(crate) struct RunnerSet<'a> {
     pub name: Option<&'a str>,
-    pub tiers: &'a [Vec<String>],
-    pub keep: f64,
+    pub runners: &'a [String],
+    /// take the first available runner instead of drawing one.
+    pub ordered: bool,
 }
 
-impl<'a> RunnerTiers<'a> {
-    pub(crate) fn one_tier(runners: &'a Vec<String>) -> Self {
+impl<'a> RunnerSet<'a> {
+    pub(crate) fn one(runner: &'a String) -> Self {
         Self {
             name: None,
-            tiers: std::slice::from_ref(runners),
-            keep: 1.0,
+            runners: std::slice::from_ref(runner),
+            ordered: true,
         }
     }
 }
@@ -1105,6 +1106,15 @@ fn selected_model_choice<'a>(
         .values
         .iter()
         .find(|choice| &choice.value == model)
+}
+
+/// the catalog entry of the model a compiled launch runs.
+fn planned_model<'a>(
+    snapshot: &'a EffectiveConfigSnapshot,
+    plan: &LaunchPlan,
+) -> Option<&'a crate::config_engine::RunnerOptionChoice> {
+    let configured = snapshot.runners.get(plan.runner.as_ref()?)?;
+    selected_model_choice(&configured.value.options, &plan.options)
 }
 
 /// renders `skipped` as the tail of a launch refusal (`: runner: reason; …`), or an explanatory line
@@ -1148,14 +1158,14 @@ fn skip_account_cell(account: &LaunchAccountMetadata) -> String {
 
 struct Evaluated {
     runner: String,
-    tier: usize,
     provider: String,
     pace: crate::accounts::PoolPace,
+    prefer: f64,
     refusal: Option<RunnerSkip>,
 }
 
 struct Stage<'a> {
-    group: RunnerTiers<'a>,
+    group: RunnerSet<'a>,
     fallback: bool,
     paused: bool,
     evaluated: Vec<Evaluated>,
@@ -1170,8 +1180,6 @@ struct RunnerSelectDecision {
     #[serde(default)]
     paused: bool,
     #[serde(default)]
-    tier: usize,
-    #[serde(default)]
     odds_percent: f64,
     #[serde(default)]
     odds: Vec<(String, f64)>,
@@ -1183,14 +1191,14 @@ pub(crate) fn agent_group_name(definition: &crate::config_engine::AgentDefinitio
         .flatten()
 }
 
-/// compile the preferred tiers and the operator's fallback group, with usable accounts and, for a
+/// compile the preferred runners and the operator's fallback group, with usable accounts and, for a
 /// person launch, with paused accounts too, then pick one runner. the launch decide command picks when
 /// there is a choice; otherwise the first available candidate wins. a paused or signed-out account never
 /// refuses a person launch whose runner otherwise compiles.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_runner_with_fallback(
     snapshot: &EffectiveConfigSnapshot,
-    preferred: RunnerTiers<'_>,
+    preferred: RunnerSet<'_>,
     fallback_group: Option<&str>,
     agent: Option<&crate::config_engine::Sourced<AgentRecord>>,
     overrides: LaunchOverrides<'_>,
@@ -1204,10 +1212,10 @@ pub(crate) fn select_runner_with_fallback(
                 .as_ref()
                 .and_then(|engine| engine.value.runner_groups.get(name))
                 .with_context(|| format!("unknown runner group `{name}`"))
-                .map(|group| RunnerTiers {
+                .map(|group| RunnerSet {
                     name: Some(name),
-                    tiers: &group.tiers,
-                    keep: group.keep,
+                    runners: &group.runners,
+                    ordered: group.ordered,
                 })
         })
         .transpose()?;
@@ -1246,7 +1254,7 @@ pub(crate) fn select_runner_with_fallback(
 
 pub(crate) fn select_available_runner(
     snapshot: &EffectiveConfigSnapshot,
-    group: RunnerTiers<'_>,
+    group: RunnerSet<'_>,
     agent: Option<&crate::config_engine::Sourced<AgentRecord>>,
     overrides: LaunchOverrides<'_>,
     cwd: Option<&Path>,
@@ -1277,44 +1285,34 @@ fn choose_runner(
             .collect()
     }
     let choices: std::collections::BTreeSet<&str> = stages.iter().flat_map(eligible).collect();
-    let chosen = match choices.len() {
-        2.. => {
-            let decision = decide_runner(stages, overrides)?;
-            match decision.runner {
-                Some(runner) => {
-                    let index = stages
-                        .iter()
-                        .position(|stage| {
-                            stage.fallback == decision.fallback
-                                && stage.paused == decision.paused
-                                && eligible(stage).contains(&runner.as_str())
-                        })
-                        .with_context(|| {
-                            format!("runner selection picked `{runner}`, which is not an eligible candidate")
-                        })?;
-                    Some((
-                        index,
-                        runner,
-                        decision.tier,
-                        decision.odds_percent,
-                        decision.odds,
-                    ))
-                }
-                None => {
-                    ensure!(
-                        choices.is_empty(),
-                        "runner selection must pick one of the eligible runners"
-                    );
-                    None
-                }
-            }
-        }
-        _ => stages.iter().enumerate().find_map(|(index, stage)| {
-            let runner = eligible(stage).first()?.to_string();
-            Some((index, runner.clone(), 1, 100.0, vec![(runner, 100.0)]))
-        }),
+    let first = stages
+        .iter()
+        .enumerate()
+        .find_map(|(index, stage)| Some((index, eligible(stage).first()?.to_string())));
+    let draws = choices.len() > 1
+        && first
+            .as_ref()
+            .is_some_and(|(index, _)| !stages[*index].group.ordered);
+    let chosen = if draws {
+        let decision = decide_runner(stages, overrides)?;
+        let runner = decision
+            .runner
+            .context("runner selection must pick one of the eligible runners")?;
+        let index = stages
+            .iter()
+            .position(|stage| {
+                stage.fallback == decision.fallback
+                    && stage.paused == decision.paused
+                    && eligible(stage).contains(&runner.as_str())
+            })
+            .with_context(|| {
+                format!("runner selection picked `{runner}`, which is not an eligible candidate")
+            })?;
+        Some((index, runner, decision.odds_percent, decision.odds))
+    } else {
+        first.map(|(index, runner)| (index, runner.clone(), 100.0, vec![(runner, 100.0)]))
     };
-    let Some((index, runner, tier, odds_percent, odds)) = chosen else {
+    let Some((index, runner, odds_percent, odds)) = chosen else {
         let paused = stages.last().is_some_and(|stage| stage.paused);
         return Ok(RunnerSelection {
             runner: None,
@@ -1371,7 +1369,6 @@ fn choose_runner(
         } else {
             Vec::new()
         },
-        tier,
         odds_percent,
         repo: crate::model_selection::repo_summary(&hints, &repo),
         hints,
@@ -1393,9 +1390,9 @@ fn decide_runner(
     struct Candidate<'a> {
         runner: &'a str,
         fallback: bool,
-        tier: usize,
         provider: &'a str,
-        headroom: f64,
+        pace: crate::accounts::PoolPace,
+        prefer: f64,
         refusal: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         paused_refusal: Option<Option<&'a str>>,
@@ -1403,18 +1400,10 @@ fn decide_runner(
     #[derive(Serialize)]
     struct Request<'a> {
         operation: &'static str,
-        keep: f64,
-        fallback_keep: f64,
         likeliest: bool,
         person: bool,
         candidates: Vec<Candidate<'a>>,
     }
-    let keep = |fallback: bool| {
-        stages
-            .iter()
-            .find(|stage| stage.fallback == fallback)
-            .map_or(1.0, |stage| stage.group.keep)
-    };
     let person = stages.iter().any(|stage| stage.paused);
     let mut candidates = Vec::new();
     for stage in stages.iter().filter(|stage| !stage.paused || !person) {
@@ -1425,9 +1414,9 @@ fn decide_runner(
             candidates.push(Candidate {
                 runner: &candidate.runner,
                 fallback: stage.fallback,
-                tier: candidate.tier,
                 provider: &candidate.provider,
-                headroom: candidate.pace.headroom(),
+                pace: candidate.pace,
+                prefer: candidate.prefer,
                 refusal: candidate.refusal.as_ref().map(|skip| skip.reason.as_str()),
                 paused_refusal: paused.map(|paused| {
                     paused.evaluated[index]
@@ -1440,8 +1429,6 @@ fn decide_runner(
     }
     let request = Request {
         operation: "runner_select",
-        keep: keep(false),
-        fallback_keep: keep(true),
         likeliest: overrides.likeliest,
         person,
         candidates,
@@ -1452,7 +1439,7 @@ fn decide_runner(
 
 fn evaluate_runners(
     snapshot: &EffectiveConfigSnapshot,
-    group: RunnerTiers<'_>,
+    group: RunnerSet<'_>,
     agent: Option<&crate::config_engine::Sourced<AgentRecord>>,
     overrides: LaunchOverrides<'_>,
     cwd: Option<&Path>,
@@ -1471,14 +1458,9 @@ fn evaluate_runners(
     };
     let hints = overrides.selection.cloned().unwrap_or_default();
     let mut paces: BTreeMap<String, crate::accounts::PoolPace> = BTreeMap::new();
-    let mut compiled: Vec<(usize, &String, Result<LaunchPlan>)> = Vec::new();
+    let mut compiled: Vec<(&String, Result<LaunchPlan>)> = Vec::new();
     let mut homes: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for (tier_index, runner) in group
-        .tiers
-        .iter()
-        .enumerate()
-        .flat_map(|(index, tier)| tier.iter().map(move |runner| (index, runner)))
-    {
+    for runner in group.runners {
         if !snapshot.runners.contains_key(runner)
             && crate::launch_shorthand::resolve_runner_spec(runner, snapshot).is_err()
         {
@@ -1510,22 +1492,22 @@ fn evaluate_runners(
                 .or_default()
                 .push(PathBuf::from(home));
         }
-        compiled.push((tier_index, runner, result));
+        compiled.push((runner, result));
     }
     for (provider, homes) in &homes {
         let refs: Vec<&Path> = homes.iter().map(PathBuf::as_path).collect();
         let _ = crate::scripts::harness_signed_in_batch(provider, &refs, None);
     }
     let mut evaluated = Vec::with_capacity(compiled.len());
-    for (tier, runner, plan_result) in compiled {
+    for (runner, plan_result) in compiled {
         let plan = match plan_result {
             Ok(plan) => plan,
             Err(error) => {
                 evaluated.push(Evaluated {
                     runner: runner.clone(),
-                    tier,
                     provider: runner.clone(),
                     pace: crate::accounts::PoolPace::Unmeasured,
+                    prefer: 1.0,
                     refusal: Some(RunnerSkip {
                         runner: runner.clone(),
                         account: None,
@@ -1563,9 +1545,11 @@ fn evaluate_runners(
         };
         evaluated.push(Evaluated {
             runner: runner.clone(),
-            tier,
             provider,
             pace,
+            prefer: planned_model(snapshot, &plan)
+                .and_then(|model| model.prefer)
+                .map_or(1.0, f64::from),
             refusal,
         });
     }
@@ -1611,17 +1595,11 @@ fn plan_refusal(
             reason,
         });
     }
-    if let Some(tag) = plan
-        .runner
-        .as_ref()
-        .and_then(|id| snapshot.runners.get(id))
-        .and_then(|configured| selected_model_choice(&configured.value.options, &plan.options))
-        .and_then(|choice| choice.tags.iter().find(|tag| hints.avoid.contains(tag)))
-    {
+    if let Some(reason) = hints.model_refusal(planned_model(snapshot, plan)) {
         return Some(RunnerSkip {
             runner: runner.clone(),
             account: None,
-            reason: format!("avoided, tagged {tag}"),
+            reason,
         });
     }
     let mut models = launch_identity_candidates(&plan.env, std::slice::from_ref(runner));
@@ -3668,13 +3646,13 @@ mod tests {
                 let report = crate::config_engine::load_from_roots(&config, None);
                 assert!(report.errors.is_empty(), "{:?}", report.errors);
                 let snapshot = report.snapshot.expect("valid fixtures");
-                let tiers = [vec!["a".to_string()], vec!["b".to_string()]];
+                let pair = ["a".to_string(), "b".to_string()];
                 let selection = select_runner_with_fallback(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("pair"),
-                        tiers: &tiers,
-                        keep: 1.0,
+                        runners: &pair,
+                        ordered: false,
                     },
                     None,
                     None,
@@ -3690,7 +3668,7 @@ mod tests {
                 let report = selection.report.expect("a selection report");
                 assert_eq!(
                     report.odds,
-                    [("a".to_string(), 100.0), ("b".to_string(), 0.0)]
+                    [("a".to_string(), 50.0), ("b".to_string(), 50.0)]
                 );
             });
         }
@@ -4423,13 +4401,10 @@ mod tests {
             let select = || {
                 select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("xs"),
-                        tiers: &[
-                            vec!["opencode-deepseek".to_string()],
-                            vec!["codex-sol".to_string()],
-                        ],
-                        keep: 1.0,
+                        runners: &["opencode-deepseek".to_string(), "codex-sol".to_string()],
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -4586,10 +4561,10 @@ mod tests {
                     let select = || {
                         select_available_runner(
                             &snapshot,
-                            RunnerTiers {
+                            RunnerSet {
                                 name: None,
-                                tiers: &[vec!["agy".to_string()], vec!["fallback".to_string()]],
-                                keep: 1.0,
+                                runners: &["agy".to_string(), "fallback".to_string()],
+                                ordered: true,
                             },
                             None,
                             LaunchOverrides::default(),
@@ -4662,13 +4637,10 @@ mod tests {
 
                 let selected = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("lg"),
-                        tiers: &[
-                            vec!["codex-scoped".to_string()],
-                            vec!["codex-sol".to_string()],
-                        ],
-                        keep: 1.0,
+                        runners: &["codex-scoped".to_string(), "codex-sol".to_string()],
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -4681,13 +4653,10 @@ mod tests {
 
                 let selected_generic = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("lg"),
-                        tiers: &[
-                            vec!["generic-scoped".to_string()],
-                            vec!["codex-sol".to_string()],
-                        ],
-                        keep: 1.0,
+                        runners: &["generic-scoped".to_string(), "codex-sol".to_string()],
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -4700,13 +4669,10 @@ mod tests {
 
                 let selected_xl = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("xl"),
-                        tiers: &[
-                            vec!["codex-scoped".to_string()],
-                            vec!["codex-sol".to_string()],
-                        ],
-                        keep: 1.0,
+                        runners: &["codex-scoped".to_string(), "codex-sol".to_string()],
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -4719,14 +4685,14 @@ mod tests {
 
                 let selected_excluded = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("xl"),
-                        tiers: &[
-                            vec!["excluded-high".to_string()],
-                            vec!["claude-excluded-high".to_string()],
-                            vec!["codex-sol".to_string()],
+                        runners: &[
+                            "excluded-high".to_string(),
+                            "claude-excluded-high".to_string(),
+                            "codex-sol".to_string(),
                         ],
-                        keep: 1.0,
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -4741,10 +4707,10 @@ mod tests {
                     snapshot.resolve_agent("excluded-worker").expect("agent");
                 let selected_direct_excluded = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: None,
-                        tiers: &[vec!["excluded-high".to_string()]],
-                        keep: 1.0,
+                        runners: &["excluded-high".to_string()],
+                        ordered: true,
                     },
                     Some(excluded_agent_record),
                     LaunchOverrides::default(),
@@ -4758,13 +4724,10 @@ mod tests {
                 let sm_agent_record = snapshot.resolve_agent("sm-worker").expect("agent");
                 let selected_sm_agent = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: agent_group_name(&sm_agent_record.value.definition),
-                        tiers: &[
-                            vec!["codex-scoped".to_string()],
-                            vec!["codex-sol".to_string()],
-                        ],
-                        keep: 1.0,
+                        runners: &["codex-scoped".to_string(), "codex-sol".to_string()],
+                        ordered: true,
                     },
                     Some(sm_agent_record),
                     LaunchOverrides::default(),
@@ -4779,10 +4742,10 @@ mod tests {
                 // and is not a group launch, so group exclusions do not fire.
                 let selected_explicit_override = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: None,
-                        tiers: &[vec!["excluded-high".to_string()]],
-                        keep: 1.0,
+                        runners: &["excluded-high".to_string()],
+                        ordered: true,
                     },
                     Some(sm_agent_record),
                     LaunchOverrides::default(),
@@ -4809,10 +4772,10 @@ mod tests {
             ]);
             let selected = select_available_runner(
                 &snapshot,
-                RunnerTiers {
+                RunnerSet {
                     name: None,
-                    tiers: &[vec!["broken".to_string()], vec!["good".to_string()]],
-                    keep: 1.0,
+                    runners: &["broken".to_string(), "good".to_string()],
+                    ordered: true,
                 },
                 None,
                 LaunchOverrides::default(),
@@ -4852,10 +4815,10 @@ mod tests {
                 let select = || {
                     select_available_runner(
                         &snapshot,
-                        RunnerTiers {
+                        RunnerSet {
                             name: Some("lg"),
-                            tiers: &[vec!["muse-x".to_string()], vec!["codex-sol".to_string()]],
-                            keep: 1.0,
+                            runners: &["muse-x".to_string(), "codex-sol".to_string()],
+                            ordered: true,
                         },
                         None,
                         LaunchOverrides::default(),
@@ -4890,14 +4853,14 @@ mod tests {
                 ("runners/codex.yaml", codex),
             ]);
 
-            let candidates = vec![vec!["opus".to_string()], vec!["sol".to_string()]];
+            let candidates = ["opus".to_string(), "sol".to_string()];
 
             let pick_default = select_available_runner(
                 &snapshot,
-                RunnerTiers {
+                RunnerSet {
                     name: Some("coordinator"),
-                    tiers: &candidates,
-                    keep: 1.0,
+                    runners: &candidates,
+                    ordered: true,
                 },
                 None,
                 LaunchOverrides::default(),
@@ -4915,10 +4878,10 @@ mod tests {
             );
             let pick_sol = select_available_runner(
                 &snapshot,
-                RunnerTiers {
+                RunnerSet {
                     name: Some("coordinator"),
-                    tiers: &candidates,
-                    keep: 1.0,
+                    runners: &candidates,
+                    ordered: true,
                 },
                 None,
                 LaunchOverrides {
@@ -4949,10 +4912,10 @@ mod tests {
             );
             let pick_opus = select_available_runner(
                 &snapshot,
-                RunnerTiers {
+                RunnerSet {
                     name: Some("coordinator"),
-                    tiers: &candidates,
-                    keep: 1.0,
+                    runners: &candidates,
+                    ordered: true,
                 },
                 None,
                 LaunchOverrides {
@@ -5010,10 +4973,10 @@ mod tests {
                 let select = || {
                     select_available_runner(
                         &snapshot,
-                        RunnerTiers {
+                        RunnerSet {
                             name: Some("md"),
-                            tiers: &[vec!["grok-x".to_string()], vec!["codex-sol".to_string()]],
-                            keep: 1.0,
+                            runners: &["grok-x".to_string(), "codex-sol".to_string()],
+                            ordered: true,
                         },
                         None,
                         LaunchOverrides::default(),
@@ -5073,14 +5036,14 @@ mod tests {
                 let report = crate::config_engine::load_from_roots(root, None);
                 assert!(report.errors.is_empty(), "{:?}", report.errors);
                 let snapshot = report.snapshot.expect("valid runner fixtures");
-                let candidates = vec![vec!["codex".to_string()], vec!["shell".to_string()]];
+                let candidates = ["codex".to_string(), "shell".to_string()];
                 let request = LaunchAccountRequest::default();
                 let selected = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("credit-test"),
-                        tiers: &candidates,
-                        keep: 1.0,
+                        runners: &candidates,
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -5121,10 +5084,10 @@ mod tests {
 
             let selection = select_available_runner(
                 &snapshot,
-                RunnerTiers {
+                RunnerSet {
                     name: Some("test_group"),
-                    tiers: &[vec!["custom".to_string()], vec!["fallback".to_string()]],
-                    keep: 1.0,
+                    runners: &["custom".to_string(), "fallback".to_string()],
+                    ordered: true,
                 },
                 None,
                 LaunchOverrides::default(),
@@ -5195,13 +5158,10 @@ mod tests {
                 env.set_var("PATH", bin_dir.path());
                 let selection = select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("md"),
-                        tiers: &[
-                            vec!["grok-high".to_string()],
-                            vec!["claude-sonnet-high".to_string()],
-                        ],
-                        keep: 1.0,
+                        runners: &["grok-high".to_string(), "claude-sonnet-high".to_string()],
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides {
@@ -5348,7 +5308,7 @@ mod tests {
                 &config,
                 "engine.yaml",
                 &format!(
-                    "schema: 1\naccounts:\n  quota_refusal_ttl_ms: 60000\n  providers:\n    claude:\n      default_account: work\n      accounts:\n        work:\n          home: {}\ncontributor_repos:\n- {{ origin: github.com/acme/open, scope: all }}\n- {{ origin: github.com/acme/ask, scope: on_request }}\nrunner_groups:\n  md:\n    keep: 0.8\n    tiers: [[sonnet, contrib], [open]]\n",
+                    "schema: 1\naccounts:\n  quota_refusal_ttl_ms: 60000\n  providers:\n    claude:\n      default_account: work\n      accounts:\n        work:\n          home: {}\ncontributor_repos:\n- {{ origin: github.com/acme/open, scope: all }}\n- {{ origin: github.com/acme/ask, scope: on_request }}\nrunner_groups:\n  md: [sonnet, contrib, open]\n",
                     claude_home.display()
                 ),
             );
@@ -5362,7 +5322,11 @@ mod tests {
                 "runners/contrib.yaml",
                 &model_runner("opencode", "", ", contributor: true"),
             );
-            write(&config, "runners/open.yaml", &model_runner("codex", "", ""));
+            write(
+                &config,
+                "runners/open.yaml",
+                &model_runner("codex", "", ", good_for: [video, vision]"),
+            );
             write(
                 &config,
                 "runners/paid.yaml",
@@ -5370,7 +5334,7 @@ mod tests {
             );
             write(&config, "permissions/test.yaml", test_permission());
             // half the week used a quarter of the way in: the pool burns three times too fast to last until its
-            // reset, so its headroom is 1/3.
+            // reset, so its F is 3.
             let now = crate::events::now_ms();
             let week = 7 * 24 * 3600 * 1000u64;
             write(
@@ -5387,17 +5351,14 @@ mod tests {
             let public = origin_repo(root, "public", "git@github.com:acme/open.git");
             let ask = origin_repo(root, "ask", "https://github.com/acme/ask");
             let private = origin_repo(root, "private", "git@github.com:acme/closed.git");
-            let md = [
-                vec!["sonnet".to_string(), "contrib".to_string()],
-                vec!["open".to_string()],
-            ];
+            let md = ["sonnet", "contrib", "open"].map(str::to_string);
             let select = |cwd: &Path, hints: &SelectionHints| {
                 select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("md"),
-                        tiers: &md,
-                        keep: 0.8,
+                        runners: &md,
+                        ordered: false,
                     },
                     None,
                     LaunchOverrides {
@@ -5449,6 +5410,14 @@ mod tests {
             };
             assert_eq!(skips(&select(&public, &private_flag)), ["contrib"]);
 
+            let video = SelectionHints {
+                need: vec!["video".to_string()],
+                ..Default::default()
+            };
+            let selected = select(&public, &video);
+            assert_eq!(selected.runner.as_deref(), Some("open"));
+            assert_eq!(skips(&selected), ["sonnet", "contrib"]);
+
             let compile = |cwd: &Path| {
                 compile_from_config_with_context(
                     &snapshot,
@@ -5481,10 +5450,10 @@ mod tests {
             .unwrap();
             let spent = select_available_runner(
                 &snapshot,
-                RunnerTiers {
+                RunnerSet {
                     name: Some("md"),
-                    tiers: &[vec!["sonnet".to_string()]],
-                    keep: 0.8,
+                    runners: &["sonnet".to_string()],
+                    ordered: true,
                 },
                 None,
                 LaunchOverrides::default(),
@@ -5504,10 +5473,10 @@ mod tests {
             let paid = || {
                 select_available_runner(
                     &snapshot,
-                    RunnerTiers {
+                    RunnerSet {
                         name: Some("paid"),
-                        tiers: &[vec!["paid".to_string()]],
-                        keep: 1.0,
+                        runners: &["paid".to_string()],
+                        ordered: true,
                     },
                     None,
                     LaunchOverrides::default(),
@@ -5574,10 +5543,10 @@ mod tests {
                 let select = || {
                     select_available_runner(
                         &snapshot,
-                        RunnerTiers {
+                        RunnerSet {
                             name: None,
-                            tiers: &[vec!["codex".to_string()], vec!["claude".to_string()]],
-                            keep: 1.0,
+                            runners: &["codex".to_string(), "claude".to_string()],
+                            ordered: true,
                         },
                         None,
                         LaunchOverrides::default(),

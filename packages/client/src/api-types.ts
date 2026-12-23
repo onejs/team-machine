@@ -3783,9 +3783,7 @@ export interface components {
          */
         PublicRunnerGroup: {
             id: string;
-            tiers: string[][];
-            /** Format: double */
-            keep: number;
+            runners: string[];
             /** @description Models selected by members of a group offered in the launch sheet. */
             models?: components["schemas"]["PublicGroupModel"][] | null;
         };
@@ -4004,6 +4002,13 @@ export interface components {
             contributor?: boolean;
             /** @description free labels a launch can filter on (`--avoid slow`). */
             tags?: string[];
+            /**
+             * Format: double
+             * @description multiplies the model's share of its group's launches; 1 unless set.
+             */
+            prefer?: number | null;
+            /** @description what the model is good at, in words a launch asks for (`--need video`). */
+            good_for?: string[];
         };
         /** @enum {string} */
         RunnerOptionKind: "enum" | "string" | "boolean";
@@ -4080,6 +4085,8 @@ export interface components {
         SelectionHints: {
             /** @description drop models carrying any of these catalog tags. */
             avoid?: string[];
+            /** @description keep only models whose `good_for` lists every one of these words. */
+            need?: string[];
             /** @description the launch carries private content whatever its repo says. */
             private?: boolean;
             /** @description the owner clears an `on_request` repo for contributor models. */
@@ -4094,7 +4101,6 @@ export interface components {
                 string,
                 string
             ][];
-            tier: number;
             /** Format: double */
             odds_percent: number;
             repo: string;

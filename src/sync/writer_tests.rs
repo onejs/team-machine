@@ -132,6 +132,8 @@ fn session_record(id: &str, events_path: PathBuf) -> SessionRecord {
                     values: vec![crate::config_engine::RunnerOptionChoice {
                         contributor: false,
                         tags: Vec::new(),
+                        prefer: None,
+                        good_for: Vec::new(),
                         compact_at: None,
                         value: crate::config_engine::OptionValue::String("opus".to_string()),
                         label: "Opus".to_string(),

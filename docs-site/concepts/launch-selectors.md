@@ -8,7 +8,7 @@ A launch selector (`--who`) is an ordered list of choices. Team Machine uses the
 
 ## Selector syntax
 
-- `group:<id>` picks a configured runner size tier (`group:sm`, `group:md`, `group:lg`, `group:xl`).
+- `group:<id>` draws one model from a size group (`group:sm`, `group:md`, `group:lg`, `group:xl`), favoring the account with the most quota to spare.
 - `profile:<id>` (or qualified `profile:global:reviewer`) applies a profile's instructions, permissions and defaults.
 - `model:<shorthand>` (such as `model:codex-high` or `model:claude-opus`) pins a specific model and optional effort shorthand.
 - Unqualified names match runners and groups first, then profile names.

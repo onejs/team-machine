@@ -5013,7 +5013,7 @@ fn is_shell_tool(tool: &str) -> bool {
 }
 
 /// true when every recursive `rm` resolves strictly inside cwd (or `cd <parent> && rm -rf <child>` under home);
-/// fails closed on globs, vars, substitutions, subshells, scratch roots, or sudo.
+/// fails closed on globs, unknown vars, subshells, scratch roots, sudo, or a substitution that deletes outside them.
 fn rm_targets_confined_with_opts(
     command: &str,
     cwd: Option<&str>,
@@ -5094,7 +5094,7 @@ fn remote_rm_targets_confined(
     custom_protected: &[String],
     named: bool,
 ) -> bool {
-    let Some(segments) = split_shell_segments_detailed(command) else {
+    let Some(segments) = split_shell_segments_past_data(command) else {
         return false;
     };
     let mut protected_roots = default_protected_roots();
@@ -5110,6 +5110,9 @@ fn remote_rm_targets_confined(
             } else {
                 initial_parent.clone()
             };
+        }
+        if substituting_words(seg).any(|word| names_delete_command(word)) {
+            return false;
         }
         match classify_segment(&seg.words) {
             SegmentAction::Ignore => {}
@@ -5224,16 +5227,45 @@ fn run_rm_target_check_with_opts(
     if depth > 8 || is_protected_root(root, protected_roots) {
         return None;
     }
-    let segments = split_shell_segments_detailed(command)?;
+    let segments = split_shell_segments_past_data(command)?;
     let mut effective = root.to_path_buf();
     let mut destructive_found = false;
     let mut pipeline_confined = false;
     // earlier literal assignments propagate across segments outside pipelines or command prefixes.
     let mut vars: std::collections::HashMap<String, String> = Default::default();
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| is_plain_path(home));
+    if let Some(home) = &home {
+        vars.insert("HOME".into(), home.clone());
+    }
 
     for (index, seg) in segments.iter().enumerate() {
         if seg.separator != ShellSeparator::Pipe {
             pipeline_confined = false;
+        }
+        match effective.to_str().filter(|dir| is_plain_path(dir)) {
+            Some(dir) => vars.insert("PWD".into(), dir.to_string()),
+            None => vars.remove("PWD"),
+        };
+        // a substitution passes when it names no deleting command or confines its own deletes.
+        for word in substituting_words(seg) {
+            let Some(bodies) = substitution_bodies(word) else {
+                if names_delete_command(word) {
+                    return None;
+                }
+                continue;
+            };
+            for body in bodies.iter().filter(|body| names_delete_command(body)) {
+                destructive_found |= run_rm_target_check_with_opts(
+                    session,
+                    &effective,
+                    body,
+                    depth + 1,
+                    roots,
+                    named,
+                )?;
+            }
         }
         if !seg.words.is_empty() && seg.words.iter().all(|w| is_env_assignment(w)) {
             let piped = seg.separator == ShellSeparator::Pipe
@@ -5242,7 +5274,11 @@ fn run_rm_target_check_with_opts(
                     .is_some_and(|next| next.separator == ShellSeparator::Pipe);
             for word in &seg.words {
                 let (name, value) = word.split_once('=').unwrap_or_default();
-                let value = expand_assigned(value, &vars);
+                let value = match (value.strip_prefix("~/"), &home) {
+                    (Some(rest), Some(home)) => format!("{home}/{rest}"),
+                    _ => value.to_string(),
+                };
+                let value = expand_assigned(&value, &vars);
                 if !piped && is_plain_path(&value) {
                     vars.insert(name.to_string(), value);
                 } else {
@@ -5250,6 +5286,10 @@ fn run_rm_target_check_with_opts(
                 }
             }
             continue;
+        }
+        // `export S=`, `read S`, `for S in` and the like rebind a name the tracking cannot follow.
+        for word in seg.words.iter().skip(1) {
+            vars.remove(word.split('=').next().unwrap_or_default());
         }
         let words: Vec<String> = seg
             .words
@@ -5758,6 +5798,52 @@ struct ShellSegment {
 fn split_shell_segments_detailed(command: &str) -> Option<Vec<ShellSegment>> {
     let (segments, complete) = split_shell_segments_raw(command, false, None);
     if complete { Some(segments) } else { None }
+}
+
+/// as `split_shell_segments_detailed`, past what deletes nothing by itself: quoted heredoc bodies no
+/// shell reads, input files, and `$(…)` kept whole in its word for `substitution_bodies`.
+fn split_shell_segments_past_data(command: &str) -> Option<Vec<ShellSegment>> {
+    let (segments, complete) = split_shell_segments_raw(command, true, Some(&mut Vec::new()));
+    complete.then_some(segments)
+}
+
+/// the `$(…)` and backtick scripts a word runs; `None` when one has no end.
+fn substitution_bodies(word: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut bodies = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let end = balanced_substitution_end(&chars, i + 2)?;
+                bodies.push(chars[i + 2..end - 1].iter().collect());
+                i = end;
+            }
+            '`' => {
+                let close = (i + 1..chars.len()).find(|&at| chars[at] == '`')?;
+                bodies.push(chars[i + 1..close].iter().collect());
+                i = close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(bodies)
+}
+
+fn names_delete_command(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?:^|[^\w.-])(?:rm|find|xargs)(?:$|[^\w.-])").expect("static regex")
+    })
+    .is_match(text)
+}
+
+/// the words of a segment whose substitutions the shell runs.
+fn substituting_words(seg: &ShellSegment) -> impl Iterator<Item = &String> {
+    seg.words
+        .iter()
+        .zip(&seg.runs_substitution)
+        .filter_map(|(word, runs)| runs.then_some(word))
 }
 
 /// canonical splitter: returns parsed prefix + `false` on truncation (used by `command_repository_scopes`).
@@ -7509,7 +7595,18 @@ fn gate_emulator(
         .unwrap_or(verdict)
 }
 
-/// find unbraced `$name:<letter>` outside single quotes/heredocs where zsh applies history modifiers.
+/// zsh 5.9 rewrites `$name:<letter>` for these letters only; `f`, `g`, `w` and `F` just prefix one.
+fn zsh_modifier_follows(rest: &[u8]) -> bool {
+    let applies = |letter: &u8| b"acehlqrstuAPQ".contains(letter);
+    match rest {
+        [b'f' | b'g' | b'w' | b'F', next, ..] => applies(next),
+        [b'W', ..] => true,
+        [first, ..] => applies(first),
+        [] => false,
+    }
+}
+
+/// find unbraced `$name:<modifier>` outside single quotes/heredocs where zsh applies history modifiers.
 fn find_unbraced_zsh_modifier(command: &str) -> Option<&str> {
     let bytes = command.as_bytes();
     let len = bytes.len();
@@ -7619,7 +7716,7 @@ fn find_unbraced_zsh_modifier(command: &str) -> Option<&str> {
                 while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                     j += 1;
                 }
-                if j + 1 < len && bytes[j] == b':' && bytes[j + 1].is_ascii_alphabetic() {
+                if j < len && bytes[j] == b':' && zsh_modifier_follows(&bytes[j + 1..]) {
                     return Some(&command[name_start..j]);
                 }
                 i = j;
@@ -7647,7 +7744,7 @@ pub fn gate_zsh_modifier(
     Verdict {
         action: Action::Block,
         reason: Some(format!(
-            "unbraced `${name}:` followed by a letter triggers a zsh history modifier (e.g. `:r` strips the extension and rest of a refspec, `:l` lowercases); brace the variable as `${{{name}}}:` instead (Team Machine guardrail)."
+            "unbraced `${name}:` followed by a modifier letter triggers a zsh history modifier (e.g. `:r` strips the extension and rest of a refspec, `:l` lowercases); brace the variable as `${{{name}}}:` instead (Team Machine guardrail)."
         )),
         message_to: None,
     }
@@ -10107,7 +10204,8 @@ say = "no prod deploys from an agent"
                 ("git push origin $sha:refs/heads/main", "${sha}:"),
                 ("echo $x:l", "${x}:"),
                 ("echo $x:r", "${x}:"),
-                ("git show $commit:README.md", "${commit}:"),
+                ("git show $commit:src/lib.rs", "${commit}:"),
+                ("git show $commit:frameworks/a.h", "${commit}:"),
             ] {
                 let v = eval(cmd);
                 assert!(v.is_block(), "expected block for `{cmd}`");
@@ -10130,6 +10228,9 @@ say = "no prod deploys from an agent"
                 "echo \\$sha:refs/heads/main",
                 "cat <<'EOF'\n$sha:refs/heads/main\nEOF",
                 "git log --format='%H:%s'",
+                "git show $commit:README.md",
+                "git show $commit:packages/a.ts",
+                "git show $commit:fixtures/a.ts",
             ] {
                 let v = eval(safe);
                 assert!(
@@ -10229,7 +10330,12 @@ say = "example guard"
             let root = root.to_str().unwrap();
             let named = format!("rm -rf {root}/a {root}/b");
             let parent_cd = format!("cd {root} && rm -rf a b");
-            for command in [&named, &parent_cd] {
+            let beside_data =
+                format!("rm -rf {root}/a; cat > {root}/b/x.ts <<'EOF'\nexport default (1)\nEOF");
+            let from_pwd = format!("cd {root} && T=$PWD/a; rm -rf $T");
+            let beside_reads =
+                format!("rm -rf {root}/a; x=$(git rev-parse HEAD); sort < {root}/b/in.txt");
+            for command in [&named, &parent_cd, &beside_data, &from_pwd, &beside_reads] {
                 assert!(
                     !eval(command, "/repos/worktree", Some(&large)).is_block(),
                     "{command}"
@@ -10256,6 +10362,14 @@ say = "example guard"
                 format!("find {root} -delete"),
                 format!("cd {root} && find . -delete"),
                 format!("cd {root}/a && rm -rf {root}"),
+                format!("rm -rf {root}/b; bash <<'EOF'\nrm -rf /usr\nEOF"),
+                format!("S={root}/b; export S=/usr; rm -rf $S/lib"),
+                format!("rm -rf {root}/b; echo \"$(rm -rf /usr)\""),
+                format!("rm -rf {root}/b; x=$(cd / && rm -rf usr)"),
+                format!("rm -rf {root}/b; echo \"`rm -rf /usr`\""),
+                format!("rm -rf {root}/b $(echo /usr)"),
+                format!("cd $(echo /) && rm -rf usr; rm -rf {root}/b"),
+                format!("S=$(echo /usr); rm -rf $S/lib {root}/b"),
             ] {
                 assert!(
                     eval(&command, &format!("{root}/a"), Some(&large)).is_block(),

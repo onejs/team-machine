@@ -568,7 +568,8 @@ fn provider_hint_for_selector(
                 .into_iter()
                 .find(|candidate| &candidate.id == group)?;
             let mut providers: Vec<String> = definition
-                .runners()
+                .runners
+                .iter()
                 .filter_map(|member| {
                     catalog
                         .runners
@@ -844,7 +845,7 @@ impl ApiState {
                     .public_runner_groups()
                     .into_iter()
                     .find(|candidate| &candidate.id == group)
-                    .map(|definition| definition.runners().cloned().collect())
+                    .map(|definition| definition.runners.clone())
                     .unwrap_or_default(),
             };
             let mut accepted: Vec<String> = Vec::new();
@@ -1874,7 +1875,8 @@ fn available_model_objects(config_cwd: &FsPath, created: u64) -> Result<Vec<Mode
         .collect::<Vec<_>>();
     for group in snapshot.public_runner_groups() {
         let available_members = group
-            .runners()
+            .runners
+            .iter()
             .filter_map(|id| catalog.runners.iter().find(|runner| &runner.id == id))
             .filter(|runner| runner.available)
             .collect::<Vec<_>>();

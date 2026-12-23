@@ -124,7 +124,7 @@ function FleetProfiles({ preferredMachineId }: { preferredMachineId?: string }) 
                 <InfoRow
                   key={group.id}
                   title={group.id}
-                  detail={group.tiers.map((tier) => tier.map((id) => byId.get(id) ?? id).join(', ')).join(' → ')}
+                  detail={group.runners.map((id) => byId.get(id) ?? id).join(', ')}
                 />
               ))}
             </NativeSection>

@@ -168,6 +168,11 @@ pub(crate) struct PlacementRequest {
     pub who: Vec<crate::launch_shorthand::LaunchSelector>,
     #[serde(default)]
     pub options: std::collections::BTreeMap<String, OptionValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_selection::SelectionHints::is_empty"
+    )]
+    pub selection: crate::model_selection::SelectionHints,
     #[serde(default)]
     pub worktree: Option<String>,
     #[serde(default)]
@@ -274,10 +279,10 @@ pub(crate) struct RankedCandidate {
     pub target_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<String>,
-    /// for a group launch, the earliest tier with a member launchable on this
-    /// candidate; a host holding an earlier tier outranks a less loaded one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_tier: Option<usize>,
+    /// the preferred runner cannot launch here and its fallback group can; a
+    /// host that runs the preferred one outranks a less loaded one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_per_core: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,9 +446,8 @@ fn rank_candidates(
             } else {
                 reason
             };
-            let group_tier = eligible
-                .then(|| earliest_group_tier(candidate.catalog.as_ref(), request))
-                .flatten();
+            let fallback_only =
+                eligible && only_fallback_launchable(candidate.catalog.as_ref(), request);
             let load_per_core = candidate
                 .load
                 .as_ref()
@@ -459,7 +463,7 @@ fn rank_candidates(
                     reason,
                     target_cwd,
                     execution_target,
-                    group_tier,
+                    fallback_only,
                     load_per_core,
                     operating_system: candidate.load.and_then(|load| load.operating_system),
                 },
@@ -471,7 +475,7 @@ fn rank_candidates(
             .eligible
             .cmp(&left.eligible)
             .then_with(|| left_last_resort.cmp(right_last_resort))
-            .then_with(|| left.group_tier.cmp(&right.group_tier))
+            .then_with(|| left.fallback_only.cmp(&right.fallback_only))
             .then_with(|| {
                 right
                     .score
@@ -1053,7 +1057,7 @@ fn eligible_group(
         .ok_or_else(|| format!("runner group `{group_id}` is missing from the engine configuration (engine.yaml and engine.d/*.yaml)"))?;
     path.push(group_id.to_string());
     let mut refusals = Vec::new();
-    for member in group.runners() {
+    for member in &group.runners {
         let result = member
             .parse::<crate::launch_shorthand::LaunchSelector>()
             .map_err(|error| error.to_string())
@@ -1073,29 +1077,15 @@ fn eligible_group(
     ))
 }
 
-fn earliest_group_tier(
-    catalog: Option<&AgentCatalog>,
-    request: &PlacementRequest,
-) -> Option<usize> {
-    if request.agent.is_some() {
-        return None;
-    }
-    let catalog = catalog?;
-    let group_id = request.group.as_deref()?;
-    if let Some(runner) = request.runner.as_deref()
-        && eligible_catalog_runner(catalog, runner, request).is_ok()
-    {
-        return Some(0);
-    }
-    let group = catalog.groups.iter().find(|group| group.id == group_id)?;
-    group
-        .tiers
-        .iter()
-        .position(|tier| {
-            tier.iter()
-                .any(|runner| eligible_catalog_runner(catalog, runner, request).is_ok())
-        })
-        .map(|tier| tier + usize::from(request.runner.is_some()))
+/// a preferred runner with a fallback group, where only the group can launch.
+fn only_fallback_launchable(catalog: Option<&AgentCatalog>, request: &PlacementRequest) -> bool {
+    request.agent.is_none()
+        && request.group.is_some()
+        && catalog
+            .zip(request.runner.as_deref())
+            .is_some_and(|(catalog, runner)| {
+                eligible_catalog_runner(catalog, runner, request).is_err()
+            })
 }
 
 fn eligible_catalog_runner(
@@ -1143,6 +1133,18 @@ fn eligible_catalog_runner(
     let model = options
         .get("model")
         .or_else(|| runner.defaults.get("model"));
+    if (request.group.is_some() || !request.who.is_empty())
+        && let Some(reason) = request
+            .selection
+            .model_refusal(runner.options.get("model").and_then(|schema| {
+                schema
+                    .values
+                    .iter()
+                    .find(|choice| Some(&choice.value) == model)
+            }))
+    {
+        return Err(format!("runner `{requested}` is {reason}"));
+    }
     let model_availability = match model {
         Some(OptionValue::String(model)) => catalog
             .runner_model_availability

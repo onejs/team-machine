@@ -73,8 +73,8 @@ export interface FleetSpec {
   transports?: Record<string, unknown>
   /** permission sets agents and principals name */
   permissions?: Record<string, { grants: { action: string; scope: string; resource?: string }[]; [field: string]: unknown }>
-  /** the launch ladder: size -> model names, or tiers of them in preference order */
-  sizes?: Record<Size, string[] | { tiers: string[][]; keep?: number }>
+  /** size -> the model names it may run; each launch draws one by the quota its account has to spare */
+  sizes?: Record<Size, string[]>
   /** engine settings; a list merges in order, so data can live in imported YAML files */
   settings?: Settings | Settings[]
 }
@@ -99,6 +99,10 @@ export interface ModelSpec {
   /** compact the context window at this many tokens */
   compactAt?: number
   tags?: string[]
+  /** multiplies the model's share of its group's launches; 1 unless set */
+  prefer?: number
+  /** what the model is good at, in words a launch can ask for (`--need video`) */
+  good_for?: string[]
   /** the only values other options may take with this model, e.g. { effort: ['low', 'medium'] } */
   compatibleWith?: Record<string, string[]>
   /** contributor models only run in repositories `settings.contributor_repos` clears */

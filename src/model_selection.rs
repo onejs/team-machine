@@ -4,15 +4,18 @@
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::PoolPace;
-use crate::config_engine::{ContributorRepo, ContributorScope};
+use crate::config_engine::{ContributorRepo, ContributorScope, RunnerOptionChoice};
 
-/// What one launch asks of selection beyond its group: `--avoid`, `--private`
-/// and `--contributor`.
+/// What one launch asks of selection beyond its group: `--avoid`, `--need`,
+/// `--private` and `--contributor`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SelectionHints {
     /// drop models carrying any of these catalog tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid: Vec<String>,
+    /// keep only models whose `good_for` lists every one of these words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub need: Vec<String>,
     /// the launch carries private content whatever its repo says.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
@@ -24,6 +27,19 @@ pub struct SelectionHints {
 impl SelectionHints {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// why `--avoid` or `--need` rules a model out, if it does.
+    pub fn model_refusal(&self, model: Option<&RunnerOptionChoice>) -> Option<String> {
+        if let Some(tag) =
+            model.and_then(|model| model.tags.iter().find(|tag| self.avoid.contains(tag)))
+        {
+            return Some(format!("avoided, tagged {tag}"));
+        }
+        self.need
+            .iter()
+            .find(|word| !model.is_some_and(|model| model.good_for.contains(word)))
+            .map(|word| format!("not listed as good for {word}"))
     }
 }
 
@@ -124,7 +140,6 @@ pub struct SelectionReport {
     /// unavailable preferred runners and their reasons when the group was a fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_from: Vec<(String, String)>,
-    pub tier: usize,
     pub odds_percent: f64,
     pub repo: String,
     /// what the launch asked of selection; a replacement reselects under the
@@ -146,10 +161,9 @@ impl SelectionReport {
             .collect::<Vec<_>>()
             .join("  ");
         format!(
-            "runner: {} (group {}, tier {}, odds {:.0}%)\n  repo: {}\n  pace: {}\n  odds: {odds}",
+            "runner: {} (group {}, odds {:.0}%)\n  repo: {}\n  pace: {}\n  odds: {odds}",
             self.runner,
             self.group,
-            self.tier,
             self.odds_percent,
             self.repo,
             self.pace.join(" | "),

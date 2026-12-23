@@ -72,7 +72,7 @@ export default defineFleet({
     worker: { description: 'Run an agent without operator permissions', grants: [] },
   },
 
-  // each size lists models in preference order; a member may pin an effort (astra-high)
+  // each launch draws one model of its size by spare quota; a member may pin an effort (astra-high)
   sizes: {
     xs: ['claude-haiku-low', 'codex-luna-low', 'agy-helium-low'],
     sm: ['claude-haiku-medium', 'codex-luna-medium', 'agy-helium-medium'],

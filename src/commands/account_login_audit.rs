@@ -79,7 +79,7 @@ pub fn run() -> Result<i32> {
     let groups = cfg.public_runner_groups();
     let mut runners: Vec<&str> = Vec::new();
     for group in &groups {
-        for runner in group.runners() {
+        for runner in &group.runners {
             if !runners.iter().any(|seen| *seen == runner) {
                 runners.push(runner);
             }

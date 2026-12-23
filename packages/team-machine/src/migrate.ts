@@ -440,9 +440,8 @@ function knownNames(settings: Obj[]) {
   const known = new Set<string>()
   for (const part of settings) {
     for (const name of Object.keys(part.effort_levels ?? {})) known.add(name)
-    for (const ladder of Object.values(part.runner_groups ?? {}) as any[]) {
-      const members = Array.isArray(ladder) ? ladder : (ladder.tiers ?? []).flat()
-      for (const member of members) known.add(String(member))
+    for (const group of Object.values(part.runner_groups ?? {}) as any[]) {
+      for (const member of Array.isArray(group) ? group : group.who) known.add(String(member))
     }
   }
   return known
@@ -523,6 +522,8 @@ export async function convertConfig(config: string, outRoot: string, extraSettin
       if (value.label) model.label = value.label
       if (value.compact_at) model.compactAt = Number(value.compact_at)
       if (value.tags?.length) model.tags = value.tags
+      if (value.prefer !== undefined) model.prefer = value.prefer
+      if (value.good_for?.length) model.good_for = value.good_for
       if (value.compatible_with) model.compatibleWith = value.compatible_with
       if (value.contributor) model.contributor = true
       models[short] = model

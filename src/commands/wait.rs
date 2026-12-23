@@ -1171,11 +1171,6 @@ fn start(
     validate_wait_command_owner(&command)?;
     let cwd = std::env::current_dir().context("read current directory")?;
     let routed = resolve_execution_target_command(&cwd, &command, pid, route_execution_target)?;
-    let inline_hold_ms = if routed.is_some() {
-        INLINE_ROUTED_RESULT_HOLD_MS
-    } else {
-        INLINE_RESULT_HOLD_MS
-    };
     let recovery = match pid {
         Some(_) if routed.is_none() => Some(WaitRecovery::LocalProcess),
         Some(_) => None,
@@ -1335,7 +1330,7 @@ fn start(
     let job = spawn_supervisor(&job.id)?;
     let job = match (&inline, session.as_deref()) {
         (Some(marker), Some(caller)) => {
-            let settled = hold_for_settlement(&job.id, caller, inline_hold_ms);
+            let settled = hold_for_settlement(&job.id, caller, INLINE_RESULT_HOLD_MS);
             let claimed = settled.as_ref().is_ok_and(|job| {
                 job.state != WaitState::Running && claim_result(job, caller).unwrap_or(false)
             });
@@ -2027,9 +2022,8 @@ fn supervise(job_id: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// kept under the ten seconds after which a codex tool call yields with the process still running.
-const INLINE_RESULT_HOLD_MS: u64 = 8 * 1000;
-const INLINE_ROUTED_RESULT_HOLD_MS: u64 = 5 * 1000;
+/// long enough for a command that fails or is already true at its start; every other arm pays this whole hold before the caller can go on.
+const INLINE_RESULT_HOLD_MS: u64 = 1000;
 
 /// how long a finished supervisor leaves a result for an attached arming call before waking the session; bounds the cost of an arming call that died.
 const INLINE_CLAIM_GRACE_MS: u64 = 3 * 1000;

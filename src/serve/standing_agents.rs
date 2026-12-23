@@ -170,7 +170,11 @@ fn agent_limit_restart_reason(
     };
     let selection = crate::launch_plan::select_available_runner(
         snapshot,
-        crate::launch_plan::RunnerTiers::one_tier(&current),
+        crate::launch_plan::RunnerSet {
+            name: None,
+            runners: &current,
+            ordered: true,
+        },
         Some(agent),
         crate::launch_plan::LaunchOverrides {
             explicit_machine: true,
@@ -182,15 +186,15 @@ fn agent_limit_restart_reason(
     if selection.runner.is_some() {
         return Ok(None);
     }
-    let (tiers, keep) = snapshot
-        .tiers_for_agent(definition)
+    let (runners, ordered) = snapshot
+        .preferred_runners_for_agent(definition)
         .map_err(anyhow::Error::msg)?;
     let alternate = crate::launch_plan::select_runner_with_fallback(
         snapshot,
-        crate::launch_plan::RunnerTiers {
+        crate::launch_plan::RunnerSet {
             name: None,
-            tiers: &tiers,
-            keep,
+            runners: &runners,
+            ordered,
         },
         definition.group.as_deref(),
         Some(agent),
@@ -260,15 +264,15 @@ fn standing_agent_has_usable_runner(
         .resolve_agent(agent_id)
         .with_context(|| format!("standing agent `{agent_id}` is unavailable"))?;
     let definition = &agent.value.definition;
-    let (tiers, keep) = snapshot
-        .tiers_for_agent(definition)
+    let (runners, ordered) = snapshot
+        .preferred_runners_for_agent(definition)
         .map_err(anyhow::Error::msg)?;
     let selection = crate::launch_plan::select_runner_with_fallback(
         snapshot,
-        crate::launch_plan::RunnerTiers {
+        crate::launch_plan::RunnerSet {
             name: None,
-            tiers: &tiers,
-            keep,
+            runners: &runners,
+            ordered,
         },
         definition.group.as_deref(),
         Some(agent),

@@ -751,7 +751,7 @@ fn run() -> Result<i32> {
         cli::Invocation::Stop(request) => commands::control_verbs::run_stop(request),
         cli::Invocation::Detach(request) => commands::control_verbs::run_detach(request),
         cli::Invocation::Organize(request) => commands::control_verbs::run_organize(request),
-        cli::Invocation::Respawn(request) => commands::respawn::run(request),
+        cli::Invocation::Respawn(request) => commands::respawn::run(*request),
         cli::Invocation::RespawnSettle {
             session,
             request_id,

@@ -643,25 +643,39 @@ Validation: none (preservation only)`)
   // dirt nobody has touched for idle_hours leaves the checkout once the remote holds its exact bytes.
   async clearStale({ idle_hours, keep }: { idle_hours: number; keep: string[] }) {
     const cutoff = Date.now() - idle_hours * 3_600_000
+    // a path staged and then edited again holds two versions, so it stays, as unmerged paths do.
     const idle = this.paths('status', '--porcelain', '-z', '--no-renames', '--untracked-files=all')
-      .filter(record => !/^(.U|U.|AA|DD)/.test(record)).map(record => record.slice(3)).filter(path => {
+      .filter(record => /^( |\?|. )/.test(record)).map(record => record.slice(3)).filter(path => {
         const st = lstatSync(this.file(path), { throwIfNoEntry: false })
-        return st && !st.isDirectory() && st.mtimeMs < cutoff && !keep.some(prefix => path.startsWith(prefix))
+        return st && !st.isDirectory() && st.mtimeMs < cutoff && (st.isSymbolicLink() || st.size < maxFileSize) &&
+          !protectedName.test(basename(path)) && !keep.some(prefix => path.startsWith(prefix))
       })
     const entries = (tree: string, names: string[]) => new Map([...batches(names)].flatMap(batch =>
       this.paths('--literal-pathspecs', 'ls-tree', '-r', '-z', tree, '--', ...batch)).map(line => [line.slice(line.indexOf('\t') + 1), line]))
+    // only the idle paths are uploaded; other dirt never leaves this machine.
+    const preserve = (message: string) => {
+      const scratch = temp()
+      try {
+        const index = join(scratch, 'index')
+        data(this.indexGit(index, ['read-tree', 'HEAD']))
+        const present = idle.filter(path => entry(this.file(path)))
+        // an empty pathspec file would add everything.
+        if (present.length) data(this.indexGit(index, ['--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], rawPaths(present)))
+        return this.commitTree(text(data(this.indexGit(index, ['write-tree']))), ['HEAD'], message)
+      } finally {
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    }
     if (!idle.length) return ''
-    const dirt = this.snapshot(this.index, `chore(salvage): preserve ${host} ~/${this.repo} stale dirt
+    const dirt = preserve(`chore(salvage): preserve ${host} ~/${this.repo} stale dirt
 
 Files untouched for ${idle_hours} hours, cleared from the primary once this was on origin.
 
 Validation: none (preservation only)`)
-    // the snapshot leaves out secrets and oversized files, so those stay.
     const saved = entries(dirt, idle)
-    if (!saved.size) return ''
     const branch = `tm/salvage-${host}-${this.repo}-${stamp()}-stale`
     await this.pushSalvage(branch, dirt)
-    const now = entries(this.snapshot(this.index, 'recheck'), [...saved.keys()])
+    const now = entries(preserve('recheck'), [...saved.keys()])
     const clear = [...saved.keys()].filter(path => now.get(path) === saved.get(path))
     const committed = entries('HEAD', clear)
     for (const batch of batches(clear.filter(path => committed.has(path)))) {

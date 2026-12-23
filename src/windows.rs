@@ -560,12 +560,8 @@ impl WindowState {
 impl WindowEntry {
     pub(crate) fn command_preview(&self) -> String {
         let prefix: String = self.command.chars().take(121).collect();
-        let (preview, truncated) = crate::mailbox::truncate_preview(&prefix, 120);
-        let mut command = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-        if truncated || command != self.command {
-            command.push_str(" (full command: tm machine windows --json)");
-        }
-        command
+        let (preview, _) = crate::mailbox::truncate_preview(&prefix, 120);
+        preview.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     fn heavy_barrier(&self) -> bool {

@@ -962,15 +962,15 @@ fn catalog_static_build(
                 let runners = snapshot
                     .runner_ids_for_agent(definition)
                     .map_err(anyhow::Error::msg)?;
-                let (tiers, keep) = snapshot
-                    .tiers_for_agent(definition)
+                let (preferred, ordered) = snapshot
+                    .preferred_runners_for_agent(definition)
                     .map_err(anyhow::Error::msg)?;
                 let default_runner = crate::launch_plan::select_runner_with_fallback(
                     snapshot,
-                    crate::launch_plan::RunnerTiers {
+                    crate::launch_plan::RunnerSet {
                         name: crate::launch_plan::agent_group_name(definition),
-                        tiers: &tiers,
-                        keep,
+                        runners: &preferred,
+                        ordered,
                     },
                     (definition.runner.is_some() || !definition.runners.is_empty())
                         .then_some(definition.group.as_deref())
@@ -1296,10 +1296,10 @@ fn catalog_runner_refusal(
     options: &std::collections::BTreeMap<String, crate::config_engine::OptionValue>,
     person: bool,
 ) -> Option<String> {
-    let candidates = vec![runner.to_string()];
+    let candidate = runner.to_string();
     let selection = crate::launch_plan::select_available_runner(
         snapshot,
-        crate::launch_plan::RunnerTiers::one_tier(&candidates),
+        crate::launch_plan::RunnerSet::one(&candidate),
         None,
         crate::launch_plan::LaunchOverrides {
             explicit_machine: true,

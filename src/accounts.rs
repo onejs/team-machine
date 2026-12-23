@@ -1953,19 +1953,21 @@ pub(crate) enum PoolPace {
     Unmeasured,
     Paused,
     Measured {
-        /// 1 when the pool outlasts its next return of capacity, falling toward 0 as it runs dry sooner.
-        headroom: f64,
+        /// when capacity returns over when the pool runs dry; below 1 it outlasts its reset, infinite when spent.
         ratio: f64,
         horizon_ms: u64,
     },
 }
 
-impl PoolPace {
-    pub(crate) fn headroom(self) -> f64 {
+impl Serialize for PoolPace {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Unmeasured => 1.0,
-            Self::Paused => 0.0,
-            Self::Measured { headroom, .. } => headroom,
+            Self::Unmeasured => serializer.serialize_none(),
+            Self::Paused => serializer.serialize_str("paused"),
+            Self::Measured { ratio, .. } if ratio.is_infinite() => {
+                serializer.serialize_str("spent")
+            }
+            Self::Measured { ratio, .. } => serializer.serialize_f64(*ratio),
         }
     }
 }
@@ -1975,10 +1977,10 @@ pub(crate) fn pool_pace_now<C: AccountConfiguration + ?Sized>(
     provider: &AccountProvider,
 ) -> PoolPace {
     let state = AccountState::load().unwrap_or_default();
-    pool_headroom(cfg, provider, &state, crate::events::now_ms())
+    pool_pace(cfg, provider, &state, crate::events::now_ms())
 }
 
-fn pool_headroom<C: AccountConfiguration + ?Sized>(
+fn pool_pace<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
     state: &AccountState,
@@ -2045,7 +2047,7 @@ fn pool_headroom<C: AccountConfiguration + ?Sized>(
         .filter(|reset| *reset > now && readings > 0)
         .map(|reset| reset - now)
     else {
-        // a pool with every account out of quota and no weekly reading has no headroom; counting it unmeasured sent launches to a spent provider.
+        // a pool with every account out of quota and no weekly reading has nothing to spare; counting it unmeasured sent launches to a spent provider.
         return if any_serving {
             PoolPace::Unmeasured
         } else {
@@ -2054,14 +2056,12 @@ fn pool_headroom<C: AccountConfiguration + ?Sized>(
     };
     if remaining <= 0.0 {
         return PoolPace::Measured {
-            headroom: 0.0,
             ratio: f64::INFINITY,
             horizon_ms: horizon,
         };
     }
     let ratio = burn * horizon as f64 / remaining;
     PoolPace::Measured {
-        headroom: (1.0 / ratio).min(1.0),
         ratio,
         horizon_ms: horizon,
     }

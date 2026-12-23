@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u16 = 1;
@@ -1235,24 +1234,13 @@ pub fn machine_policy_with_pools(
     policy
 }
 
-/// A runner group is preference tiers walked from the top; `keep` is the
-/// chance a tier that is not behind on usage ends the walk. See
-/// specs/model-selection.md.
+/// A runner group is a set of model names; each launch draws one by the quota
+/// its account pool has to spare. `ordered` groups (`who`) list launch
+/// selectors to try in order instead. See specs/model-selection.md.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunnerGroup {
-    pub tiers: Vec<Vec<String>>,
-    pub keep: f64,
+    pub runners: Vec<String>,
     pub ordered: bool,
-}
-
-impl RunnerGroup {
-    pub fn members(&self) -> impl Iterator<Item = &String> {
-        self.tiers.iter().flatten()
-    }
-
-    pub fn runners(&self) -> Vec<String> {
-        self.members().cloned().collect()
-    }
 }
 
 impl Serialize for RunnerGroup {
@@ -1261,18 +1249,10 @@ impl Serialize for RunnerGroup {
         S: serde::Serializer,
     {
         if self.ordered {
-            return BTreeMap::from([("who", self.runners())]).serialize(serializer);
+            BTreeMap::from([("who", &self.runners)]).serialize(serializer)
+        } else {
+            self.runners.serialize(serializer)
         }
-        if self.keep == 1.0 {
-            return match self.tiers.as_slice() {
-                [only] => only.serialize(serializer),
-                tiers => tiers.serialize(serializer),
-            };
-        }
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("keep", &self.keep)?;
-        map.serialize_entry("tiers", &self.tiers)?;
-        map.end()
     }
 }
 
@@ -1306,21 +1286,16 @@ pub enum ContributorScope {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-struct RunnerGroupConfig {
-    who: Option<Vec<crate::launch_shorthand::LaunchSelector>>,
-    keep: Option<f64>,
-    tiers: Option<Vec<Vec<String>>>,
-    // the legacy form stays until every host's engine.yaml is migrated.
-    strategy: Option<String>,
-    runners: Option<Vec<String>>,
+#[serde(deny_unknown_fields)]
+struct OrderedRunnerGroup {
+    who: Vec<crate::launch_shorthand::LaunchSelector>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum RunnerGroupValue {
     Runners(Vec<String>),
-    Tiers(Vec<Vec<String>>),
-    Config(RunnerGroupConfig),
+    Ordered(OrderedRunnerGroup),
 }
 
 fn deserialize_runner_groups<'de, D>(
@@ -1329,67 +1304,23 @@ fn deserialize_runner_groups<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let values = BTreeMap::<String, RunnerGroupValue>::deserialize(deserializer)?;
-    values
+    BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?
         .into_iter()
         .map(|(name, value)| {
-            let group = match value {
-                RunnerGroupValue::Runners(runners) => RunnerGroup {
-                    tiers: vec![runners],
-                    keep: 1.0,
+            let group = match serde_json::from_value(value) {
+                Ok(RunnerGroupValue::Runners(runners)) => RunnerGroup {
+                    runners,
                     ordered: false,
                 },
-                RunnerGroupValue::Tiers(tiers) => RunnerGroup { tiers, keep: 1.0, ordered: false },
-                RunnerGroupValue::Config(config) if config.who.is_some() => {
-                    if config.keep.is_some() || config.tiers.is_some() || config.strategy.is_some() || config.runners.is_some() {
-                        return Err(serde::de::Error::custom(format!(
-                            "runner group `{name}` cannot mix who with tiers, keep, strategy or runners"
-                        )));
-                    }
-                    RunnerGroup {
-                        tiers: config.who.unwrap().into_iter().map(|choice| vec![choice.into()]).collect(),
-                        keep: 1.0,
-                        ordered: true,
-                    }
-                }
-                RunnerGroupValue::Config(config) => match (config.strategy, config.runners) {
-                    (Some(strategy), Some(runners)) => {
-                        if config.keep.is_some() || config.tiers.is_some() {
-                            return Err(serde::de::Error::custom(format!(
-                                "runner group `{name}` mixes the legacy `strategy` form with `keep` or `tiers`"
-                            )));
-                        }
-                        let tiers = match strategy.as_str() {
-                            "round_robin" => vec![runners],
-                            "prefer_first" => runners.into_iter().map(|runner| vec![runner]).collect(),
-                            strategy => {
-                                return Err(serde::de::Error::custom(format!(
-                                    "runner group `{name}` has unknown strategy `{strategy}`; expected `round_robin` or `prefer_first`"
-                                )));
-                            }
-                        };
-                        RunnerGroup { tiers, keep: 1.0, ordered: false }
-                    }
-                    (None, None) => {
-                        let keep = config.keep.unwrap_or(1.0);
-                        if !(0.0..=1.0).contains(&keep) {
-                            return Err(serde::de::Error::custom(format!(
-                                "runner group `{name}` has keep {keep}; keep must be from 0 to 1"
-                            )));
-                        }
-                        let tiers = config.tiers.ok_or_else(|| {
-                            serde::de::Error::custom(format!(
-                                "runner group `{name}` needs `tiers`"
-                            ))
-                        })?;
-                        RunnerGroup { tiers, keep, ordered: false }
-                    }
-                    _ => {
-                        return Err(serde::de::Error::custom(format!(
-                            "runner group `{name}` has `strategy` without `runners` or the reverse"
-                        )));
-                    }
+                Ok(RunnerGroupValue::Ordered(group)) => RunnerGroup {
+                    runners: group.who.into_iter().map(Into::into).collect(),
+                    ordered: true,
                 },
+                Err(_) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "runner group `{name}` must be a plain list of model names, such as `{name}: [sonnet-high, codex-high]`"
+                    )));
+                }
             };
             Ok((name, group))
         })
@@ -2577,6 +2508,39 @@ pub struct RunnerOptionChoice {
     /// free labels a launch can filter on (`--avoid slow`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// multiplies the model's share of its group's launches; 1 unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    #[schema(value_type = Option<f64>)]
+    pub prefer: Option<Preference>,
+    /// what the model is good at, in words a launch asks for (`--need video`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub good_for: Vec<String>,
+}
+
+/// A positive, finite weight.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Preference(f64);
+
+impl Eq for Preference {}
+
+impl TryFrom<f64> for Preference {
+    type Error = String;
+
+    fn try_from(value: f64) -> std::result::Result<Self, String> {
+        if value.is_finite() && value > 0.0 {
+            Ok(Self(value))
+        } else {
+            Err(format!("prefer must be a positive number, not {value}"))
+        }
+    }
+}
+
+impl From<Preference> for f64 {
+    fn from(value: Preference) -> Self {
+        value.0
+    }
 }
 
 #[derive(
@@ -3024,17 +2988,10 @@ pub struct LaunchReceiptRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PublicRunnerGroup {
     pub id: String,
-    pub tiers: Vec<Vec<String>>,
-    pub keep: f64,
+    pub runners: Vec<String>,
     /// Models selected by members of a group offered in the launch sheet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<PublicGroupModel>>,
-}
-
-impl PublicRunnerGroup {
-    pub fn runners(&self) -> impl Iterator<Item = &String> {
-        self.tiers.iter().flatten()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -4066,7 +4023,7 @@ impl EffectiveConfigSnapshot {
         use crate::launch_shorthand::{LaunchChoice, LaunchSelector};
         self.runner_group(id).is_some_and(|group| {
             group.ordered
-                || group.members().any(|member| {
+                || group.runners.iter().any(|member| {
                     member.starts_with("model:")
                         || member.parse::<LaunchSelector>().is_ok_and(|selector| {
                             matches!(
@@ -4089,8 +4046,7 @@ impl EffectiveConfigSnapshot {
             .iter()
             .map(|(id, group)| PublicRunnerGroup {
                 id: id.clone(),
-                tiers: group.tiers.clone(),
-                keep: group.keep,
+                runners: group.runners.clone(),
                 models: (sizes.is_empty() || sizes.contains(id))
                     .then(|| self.public_group_models(id)),
             })
@@ -4443,7 +4399,7 @@ impl EffectiveConfigSnapshot {
                 let definition = self
                     .runner_group(group)
                     .ok_or_else(|| format!("unknown runner group `{group}`"))?;
-                for entry in definition.members() {
+                for entry in &definition.runners {
                     let entry = entry
                         .parse::<LaunchSelector>()
                         .map_err(|error| error.to_string())?;
@@ -4476,42 +4432,32 @@ impl EffectiveConfigSnapshot {
         Ok(())
     }
 
-    pub fn tiers_for_agent(
+    /// the runners an agent launches on before any fallback group, and whether
+    /// they are tried in order rather than drawn.
+    pub fn preferred_runners_for_agent(
         &self,
         agent: &AgentDefinition,
-    ) -> std::result::Result<(Vec<Vec<String>>, f64), String> {
+    ) -> std::result::Result<(Vec<String>, bool), String> {
         if !agent.who.is_empty()
             || agent
                 .group
                 .as_deref()
                 .is_some_and(|group| self.group_has_selectors(group))
         {
-            let runners = self.runner_ids_for_agent(agent)?;
-            return Ok((
-                runners.into_iter().map(|runner| vec![runner]).collect(),
-                1.0,
-            ));
+            return Ok((self.runner_ids_for_agent(agent)?, true));
         }
         if agent.runner.is_none()
             && agent.runners.is_empty()
             && let Some(group) = &agent.group
         {
             return self
-                .engine
-                .as_ref()
-                .and_then(|engine| engine.value.runner_groups.get(group))
-                .map(|group| (group.tiers.clone(), group.keep))
+                .runner_group(group)
+                .map(|group| (group.runners.clone(), false))
                 .ok_or_else(|| format!("unknown runner group `{group}`"));
         }
-        let runners = agent
-            .runner
-            .iter()
-            .cloned()
-            .chain(agent.runners.iter().cloned())
-            .collect::<Vec<_>>();
         Ok((
-            runners.into_iter().map(|runner| vec![runner]).collect(),
-            1.0,
+            agent.runner.iter().chain(&agent.runners).cloned().collect(),
+            true,
         ))
     }
 
@@ -7567,25 +7513,13 @@ impl Loader {
                     ));
                 }
                 errors.push_if(
-                    !(0.0..=1.0).contains(&definition.keep),
-                    group_path,
-                    format!("/runner_groups/{group}"),
-                    format!("keep {} must be from 0 to 1", definition.keep),
-                );
-                errors.push_if(
-                    definition.tiers.iter().any(Vec::is_empty),
-                    group_path,
-                    format!("/runner_groups/{group}"),
-                    "runner group tier must contain at least one runner",
-                );
-                errors.push_if(
-                    definition.tiers.is_empty(),
+                    definition.runners.is_empty(),
                     group_path,
                     format!("/runner_groups/{group}"),
                     "runner group must contain at least one runner",
                 );
                 let mut seen = BTreeSet::new();
-                for runner in definition.members() {
+                for runner in &definition.runners {
                     errors.push_if(
                         !seen.insert(runner),
                         group_path,
@@ -9014,12 +8948,9 @@ impl Loader {
         if let Some(engine) = self.engine.as_mut() {
             for (group, runner, error) in unresolved_members {
                 if let Some(definition) = engine.value.runner_groups.get_mut(&group) {
-                    for tier in &mut definition.tiers {
-                        tier.retain(|member| member != &runner);
-                    }
-                    definition.tiers.retain(|tier| !tier.is_empty());
+                    definition.runners.retain(|member| member != &runner);
                     errors.push_if(
-                        definition.tiers.is_empty(),
+                        definition.runners.is_empty(),
                         &error.path,
                         error.pointer.clone(),
                         "runner group has no resolvable runner",
@@ -9709,9 +9640,9 @@ fn runner_ids_for_agent(
         let fallback = engine
             .and_then(|engine| engine.value.runner_groups.get(group))
             .ok_or_else(|| format!("unknown runner group `{group}`"))?;
-        for runner in fallback.runners() {
-            if !runners.contains(&runner) {
-                runners.push(runner);
+        for runner in &fallback.runners {
+            if !runners.contains(runner) {
+                runners.push(runner.clone());
             }
         }
     }
@@ -10031,6 +9962,8 @@ grants:
                     RunnerOptionChoice {
                         contributor: false,
                         tags: Vec::new(),
+                        prefer: None,
+                        good_for: Vec::new(),
                         compact_at: None,
                         value: OptionValue::String("claude-sonnet-5-5".to_string()),
                         label: "Sonnet 5.5".to_string(),
@@ -10040,6 +9973,8 @@ grants:
                     RunnerOptionChoice {
                         contributor: false,
                         tags: Vec::new(),
+                        prefer: None,
+                        good_for: Vec::new(),
                         compact_at: None,
                         value: OptionValue::String("opus".to_string()),
                         label: "Opus".to_string(),
@@ -10068,6 +10003,8 @@ grants:
             let choice = |value: &str| RunnerOptionChoice {
                 contributor: false,
                 tags: Vec::new(),
+                prefer: None,
+                good_for: Vec::new(),
                 compact_at: None,
                 value: OptionValue::String(value.to_string()),
                 label: value.to_string(),
@@ -10088,6 +10025,8 @@ grants:
             let sol_choice = |value: &str, label: &str| RunnerOptionChoice {
                 contributor: false,
                 tags: Vec::new(),
+                prefer: None,
+                good_for: Vec::new(),
                 compact_at: None,
                 value: OptionValue::String(value.to_string()),
                 label: label.to_string(),
@@ -10324,6 +10263,8 @@ mod provider_capability_tests {
                         kind: RunnerOptionKind::Enum,
                         label: "Effort".to_string(),
                         values: vec![RunnerOptionChoice {
+                            prefer: None,
+                            good_for: Vec::new(),
                             contributor: false,
                             tags: Vec::new(),
                             compact_at: None,

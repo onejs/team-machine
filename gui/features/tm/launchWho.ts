@@ -125,7 +125,7 @@ export function groupMembersPreview(catalog: ApiAgentCatalog, groupId: string, m
     pushLabel(model.label || modelDisplayLabel(model.id))
     if (labels.length >= maxItems) return labels.join(', ')
   }
-  const rawMembers = (group.tiers ?? []).flat()
+  const rawMembers = group.runners ?? []
   if (rawMembers.length) {
     const runnerById = new Map(catalog.runners.runners.map((runner) => [runner.id, runner]))
     for (const raw of rawMembers) {

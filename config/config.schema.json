@@ -330,66 +330,24 @@
           }
         },
         {
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "$ref": "#/$defs/RunnerGroupConfig"
+          "$ref": "#/$defs/OrderedRunnerGroup"
         }
       ]
     },
-    "RunnerGroupConfig": {
+    "OrderedRunnerGroup": {
       "type": "object",
       "properties": {
         "who": {
-          "type": [
-            "array",
-            "null"
-          ],
+          "type": "array",
           "items": {
             "$ref": "#/$defs/LaunchSelector"
           }
-        },
-        "keep": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
-        },
-        "tiers": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "strategy": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "runners": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
         }
-      }
+      },
+      "additionalProperties": false,
+      "required": [
+        "who"
+      ]
     },
     "LaunchSelector": {
       "type": "string"
@@ -2906,6 +2864,21 @@
           "items": {
             "type": "string"
           }
+        },
+        "prefer": {
+          "description": "multiplies the model's share of its group's launches; 1 unless set.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "good_for": {
+          "description": "what the model is good at, in words a launch asks for (`--need video`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -3838,6 +3811,16 @@
               "type": "boolean",
               "default": false
             },
+            "messenger": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScheduleMessenger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "required": {
               "type": "boolean",
               "default": false
@@ -3916,6 +3899,16 @@
               "type": "boolean",
               "default": false
             },
+            "messenger": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScheduleMessenger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "required": {
               "type": "boolean",
               "default": false
@@ -3992,6 +3985,16 @@
             "notify_success": {
               "type": "boolean",
               "default": false
+            },
+            "messenger": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScheduleMessenger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "required": {
               "type": "boolean",
@@ -4180,6 +4183,25 @@
     },
     "HookDuration": {
       "type": "string"
+    },
+    "ScheduleMessenger": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "channels"
+      ]
     },
     "BudgetPolicy": {
       "type": "object",
