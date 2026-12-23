@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const LOCKFILE_NAMES: &[&str] = &[
     "bun.lock",
@@ -344,6 +345,200 @@ pub(crate) enum HydrationPhase {
     Remaining,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTreeEstimate {
+    tree_oid: String,
+    block: u64,
+    tracked_bytes: u64,
+    has_include: bool,
+}
+
+fn tree_estimate_cache_path(repo: &Path, timeout: Duration) -> Option<PathBuf> {
+    let mut command = tm_machine::git::command("git");
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--git-common-dir"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let common = crate::session_resources::run_command_with_timeout(command, timeout)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_absolute() { p } else { repo.join(p) }
+        })
+        .unwrap_or_else(|| repo.to_path_buf());
+    let canonical = fs::canonicalize(&common).unwrap_or(common);
+    let key = crate::federation::sha256_hex(canonical.as_os_str().as_bytes());
+    let dir = crate::paths::state_dir().ok()?.join("worktree-size-cache");
+    Some(dir.join(format!("{key}.json")))
+}
+
+fn resolve_local_tree_oid(repo: &Path, base: &str, timeout: Duration) -> Option<String> {
+    let mut command = tm_machine::git::command("git");
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base}^{{tree}}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = crate::session_resources::run_command_with_timeout(command, timeout).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(oid)
+}
+
+fn is_blob_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755" | "120000")
+}
+
+/// update a cached tree-size estimate via `diff-tree` + `cat-file --batch-check` on only the
+/// changed blobs so worktree creation avoids reading all 70k+ blob sizes with `ls-tree -r -t -l`.
+fn incremental_tree_estimate(
+    repo: &Path,
+    cached: &CachedTreeEstimate,
+    target_tree: &str,
+    block: u64,
+    timeout: Duration,
+) -> Option<(u64, bool)> {
+    use std::io::Seek;
+
+    let mut diff_cmd = tm_machine::git::command("git");
+    diff_cmd
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "diff-tree",
+            "-r",
+            "-t",
+            "--raw",
+            "--no-renames",
+            "-z",
+            &cached.tree_oid,
+            target_tree,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let diff = crate::session_resources::run_command_with_timeout(diff_cmd, timeout).ok()?;
+    if !diff.status.success() {
+        return None;
+    }
+
+    struct DiffEntry<'a> {
+        old_mode: &'a str,
+        new_mode: &'a str,
+        old_oid: &'a str,
+        new_oid: &'a str,
+        path: &'a [u8],
+    }
+
+    let mut tokens = diff
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|t| !t.is_empty());
+    let mut entries = Vec::new();
+    let mut needed_oids = BTreeSet::<&str>::new();
+    while let Some(meta_bytes) = tokens.next() {
+        let path = tokens.next()?;
+        let meta = std::str::from_utf8(meta_bytes).ok()?.strip_prefix(':')?;
+        let mut fields = meta.split_ascii_whitespace();
+        let old_mode = fields.next()?;
+        let new_mode = fields.next()?;
+        let old_oid = fields.next()?;
+        let new_oid = fields.next()?;
+        let _status = fields.next()?;
+        if is_blob_mode(old_mode) {
+            needed_oids.insert(old_oid);
+        }
+        if is_blob_mode(new_mode) {
+            needed_oids.insert(new_oid);
+        }
+        entries.push(DiffEntry {
+            old_mode,
+            new_mode,
+            old_oid,
+            new_oid,
+            path,
+        });
+    }
+    if needed_oids.len() > 10_000 {
+        return None;
+    }
+
+    let mut sizes = HashMap::<String, u64>::with_capacity(needed_oids.len());
+    if !needed_oids.is_empty() {
+        let mut input = tempfile::tempfile().ok()?;
+        let ordered: Vec<&str> = needed_oids.into_iter().collect();
+        for oid in &ordered {
+            writeln!(input, "{oid}").ok()?;
+        }
+        input.rewind().ok()?;
+        let mut cat_cmd = tm_machine::git::command("git");
+        cat_cmd
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "--batch-check=%(objectsize)"])
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let cat = crate::session_resources::run_command_with_timeout(cat_cmd, timeout).ok()?;
+        if !cat.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&cat.stdout).ok()?;
+        let mut lines = stdout.lines();
+        for oid in &ordered {
+            let size: u64 = lines.next()?.trim().parse().ok()?;
+            sizes.insert((*oid).to_string(), size);
+        }
+    }
+
+    let allocated = |size: u64| size.div_ceil(block).saturating_mul(block) as i128;
+    let mut bytes = cached.tracked_bytes as i128;
+    let mut has_include = cached.has_include;
+    for entry in entries {
+        if entry.old_mode != "000000" {
+            bytes -= block as i128;
+            if is_blob_mode(entry.old_mode) {
+                bytes -= allocated(*sizes.get(entry.old_oid)?);
+            }
+        }
+        if entry.new_mode != "000000" {
+            bytes += block as i128;
+            if is_blob_mode(entry.new_mode) {
+                bytes += allocated(*sizes.get(entry.new_oid)?);
+            }
+        }
+        if entry.path == b".worktreeinclude" {
+            has_include = entry.new_mode != "000000";
+        }
+    }
+    Some((bytes.max(block as i128) as u64, has_include))
+}
+
 /// estimates peak writes before publishing: tracked blobs are already written by git; same-volume hydration shares their data blocks but allocates metadata per cloned entry. setup commands and concurrent writers stay subject to the runtime floor checks.
 pub(crate) fn estimate_creation_bytes(
     repo: &Path,
@@ -358,30 +553,72 @@ pub(crate) fn estimate_creation_bytes(
         .context("find worktree destination for size estimate")?;
     let block = fs::metadata(existing)?.blksize().max(1);
     let allocated = |size: u64| size.div_ceil(block).saturating_mul(block);
-    let tree = sized_tree_listing(
-        repo,
-        &["ls-tree", "-r", "-t", "-l", "-z", base],
-        crate::git_operations::git_budget(),
-    )
-    .context("cannot estimate worktree checkout")?;
-    let mut bytes = allocated(tree.len() as u64).saturating_add(block);
-    let mut has_include = false;
-    for row in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
-        let tab = row
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .context("invalid git tree entry")?;
-        let header = std::str::from_utf8(&row[..tab])?;
-        let size = header
-            .split_whitespace()
-            .nth(3)
-            .context("missing git tree size")?;
-        bytes = bytes.saturating_add(block);
-        if size != "-" {
-            bytes = bytes.saturating_add(allocated(size.parse()?));
+    let budget = crate::git_operations::git_budget();
+    let cache_path = tree_estimate_cache_path(repo, budget);
+    let tree_oid = resolve_local_tree_oid(repo, base, budget);
+    let cached = cache_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<CachedTreeEstimate>(&bytes).ok());
+
+    let (mut bytes, has_include) = if let (Some(oid), Some(hit)) = (&tree_oid, &cached)
+        && hit.block == block
+        && hit.tree_oid == *oid
+    {
+        (hit.tracked_bytes, hit.has_include)
+    } else if let (Some(oid), Some(hit)) = (&tree_oid, &cached)
+        && hit.block == block
+        && let Some((updated, inc)) = incremental_tree_estimate(repo, hit, oid, block, budget)
+    {
+        if let Some(path) = &cache_path {
+            let _ = crate::paths::atomic_write_json_private(
+                path,
+                &CachedTreeEstimate {
+                    tree_oid: oid.clone(),
+                    block,
+                    tracked_bytes: updated,
+                    has_include: inc,
+                },
+            );
         }
-        has_include |= &row[tab + 1..] == b".worktreeinclude";
-    }
+        (updated, inc)
+    } else {
+        let tree = sized_tree_listing(repo, &["ls-tree", "-r", "-t", "-l", "-z", base], budget)
+            .context("cannot estimate worktree checkout")?;
+        let mut tracked_bytes = allocated(tree.len() as u64).saturating_add(block);
+        let mut inc = false;
+        for row in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
+            let tab = row
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .context("invalid git tree entry")?;
+            let header = std::str::from_utf8(&row[..tab])?;
+            let size = header
+                .split_whitespace()
+                .nth(3)
+                .context("missing git tree size")?;
+            tracked_bytes = tracked_bytes.saturating_add(block);
+            if size != "-" {
+                tracked_bytes = tracked_bytes.saturating_add(allocated(size.parse()?));
+            }
+            inc |= &row[tab + 1..] == b".worktreeinclude";
+        }
+        if let (Some(path), Some(oid)) = (
+            &cache_path,
+            tree_oid.or_else(|| resolve_local_tree_oid(repo, base, budget)),
+        ) {
+            let _ = crate::paths::atomic_write_json_private(
+                path,
+                &CachedTreeEstimate {
+                    tree_oid: oid,
+                    block,
+                    tracked_bytes,
+                    has_include: inc,
+                },
+            );
+        }
+        (tracked_bytes, inc)
+    };
     if no_hydrate || !has_include {
         return Ok(bytes);
     }
@@ -4752,5 +4989,65 @@ mod tests {
             text.contains("sub/b.txt"),
             "listing missing sub/b.txt: {text}"
         );
+    }
+
+    #[test]
+    fn estimate_creation_bytes_caches_and_tracks_incremental_tree_deltas() {
+        crate::test_env::with_temp_team_machine_home(|home| {
+            let repo = home.join("repo");
+            let target = home.join("wt-target");
+            fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["config", "user.name", "Test"]);
+            fs::write(repo.join("keep.txt"), vec![b'a'; 100]).unwrap();
+            fs::write(repo.join("drop.txt"), vec![b'b'; 9000]).unwrap();
+            fs::write(repo.join("grow.txt"), vec![b'c'; 100]).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "v1"]);
+
+            let block = fs::metadata(home).unwrap().blksize().max(1);
+            let v1_cold = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            let cache_path = tree_estimate_cache_path(&repo, Duration::from_secs(10)).unwrap();
+            assert!(cache_path.is_file(), "cold call should populate tree cache");
+
+            // exact tree hit returns the cached value identically.
+            let v1_hit = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            assert_eq!(v1_hit, v1_cold);
+
+            // v2 adds a directory + file + .worktreeinclude, modifies grow.txt, deletes drop.txt.
+            fs::create_dir_all(repo.join("nested")).unwrap();
+            fs::write(repo.join("nested/new.txt"), vec![b'd'; 5000]).unwrap();
+            fs::write(repo.join("grow.txt"), vec![b'c'; 12000]).unwrap();
+            fs::write(repo.join(".worktreeinclude"), "local.env\n").unwrap();
+            fs::remove_file(repo.join("drop.txt")).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "v2"]);
+
+            let v2_delta = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            let cached_after: CachedTreeEstimate =
+                serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+            assert!(
+                cached_after.has_include,
+                "delta path must detect newly added .worktreeinclude"
+            );
+
+            // compare against a fresh cold scan after clearing the cache.
+            fs::remove_file(&cache_path).unwrap();
+            let v2_cold = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            assert!(
+                v2_delta.abs_diff(v2_cold) <= block,
+                "incremental delta {v2_delta} differed from cold {v2_cold} by more than 1 block ({block})"
+            );
+        });
     }
 }

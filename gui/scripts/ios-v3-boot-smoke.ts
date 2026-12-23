@@ -186,16 +186,20 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       throw new Error(`Phone boot smoke failed to tap Dashboard tab: status ${tap.status} signal ${tap.signal} ${tap.error?.message ?? ''} ${tap.stderr}`)
     }
     const tabDeadline = Date.now() + 12_000
+    const looks: string[] = []
     while (Date.now() < tabDeadline) {
       await Bun.sleep(500)
+      const started = Date.now()
       const result = describe()
+      const ids = [...(result.stdout ?? '').matchAll(/"AXUniqueId"\s*:\s*"([^"]+)"/g)].map((match) => match[1])
+      looks.push(`${Date.now() - started} ms, status ${result.status}: ${[...new Set(ids)].slice(0, 12).join(' ')}`)
       await assertHealthy(result.stdout)
       if (result.status === 0 && result.stdout.includes('widget-dashboard')) {
         console.log(`Phone boot smoke opened Home and Dashboard${candidate ? ` from OTA ${candidate.id}` : ''}`)
         return
       }
     }
-    throw new Error('Phone boot smoke did not reach Dashboard after tab switch')
+    throw new Error(`Phone boot smoke did not reach Dashboard after tab switch\n${looks.join('\n')}`)
   } finally {
     if (sim && bundle && installed) {
       spawnSync('xcrun', ['simctl', 'terminate', sim, bundle], { stdio: 'ignore', timeout: 10_000 })

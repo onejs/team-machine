@@ -15,6 +15,7 @@
 // diagnostics.ts before it reaches here, so no secret hits disk or the wire.
 
 import { One } from 'one'
+import { FIXTURE_ONLY } from './storeConfig'
 import type { DeviceLogInputEvent } from './deviceLog'
 import { oneV3Diagnostics } from './oneV3Diagnostics'
 
@@ -451,6 +452,7 @@ async function uploadPending(target: UploadTarget, live: boolean): Promise<void>
 void hydrate()
 
 export async function readBattery(): Promise<Record<string, unknown>> {
+  if (FIXTURE_ONLY) return {}
   const { batteryLevel, batteryState } = await One.Battery.getPowerState()
   return { battery: Math.round(batteryLevel * 100), batteryState }
 }
