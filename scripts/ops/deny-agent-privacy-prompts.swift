@@ -650,6 +650,16 @@ for window in prompts {
     print("window \(id): glass backing of prompt window \(id - 1)")
     continue
   }
+  // the backing can outlive its alert: it stays on screen, 75pt wider on each side, with the closed panel hidden (ci-64, 2026-12-21).
+  let closedPanel = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []).first {
+    $0[kCGWindowOwnerPID as String] as? Int == pid && $0[kCGWindowNumber as String] as? Int == id - 1
+      && $0[kCGWindowIsOnscreen as String] as? Bool != true
+  }
+  if elements.isEmpty, let panel = closedPanel?[kCGWindowBounds as String] as? NSDictionary, let panelFrame = CGRect(dictionaryRepresentation: panel),
+     let backing = window[kCGWindowBounds as String] as? NSDictionary, CGRect(dictionaryRepresentation: backing) == panelFrame.insetBy(dx: -75, dy: -75) {
+    print("window \(id): glass backing of closed prompt window \(id - 1)")
+    continue
+  }
   if elements.isEmpty {
     // the presenter launch anchors the log search even after the requester exits.
     func unreadable(_ reason: String) -> String {

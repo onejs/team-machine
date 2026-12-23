@@ -1786,6 +1786,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // folding the Duo hides the list too. with the app away, or leaving as the
   // Duo closes, that report reads as a tap on the toggle, so coming back undoes it.
   const listHiddenAt = useRef(0)
+  const showList = useStableCallback(() => setColumnVisibility('all'))
   const restoreList = useStableCallback(() => setColumnVisibility(restingVisibility))
   useEffect(() => {
     let leftAt = Infinity
@@ -2436,11 +2437,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         </Swift.NavigationSplitView.Sidebar>
         <Swift.NavigationSplitView.Detail swiftStyle={focusedChatBarStyle(wideChatController)}>
           {focusedChatToolbar(wideChatController, foldable ? showFeedPanel : undefined)}
-          <FocusedChatDetail chat={wideChatController} active={detailActive} />
+          <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
         </Swift.NavigationSplitView.Detail>
       </Swift.NavigationSplitView>
     ) : null,
-    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listToolbar, searchText, setSearchText, splitHeld, wide, wideChatController]
+    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listToolbar, searchText, setSearchText, showList, splitHeld, wide, wideChatController]
   )
 
   return (

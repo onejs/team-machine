@@ -8,6 +8,7 @@ import { useWindowSize } from 'one'
 import { useSafeAreaFrame, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
+import { Gestures, useGesture } from 'one/gestures'
 import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useSideInsets } from '~/interface/platform/SideSafeArea'
@@ -274,7 +275,7 @@ export function focusedChatToolbar(chat: FocusedChatController | undefined, onFe
 // column's edges. the page fills the column absolutely and draws in the commit
 // that mounts it: a geometry reader would leave the column blank until its
 // first native size arrived, which a rotation that swaps layouts shows.
-export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active: shown }: { chat?: FocusedChatController; active: boolean }) {
+export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active: shown, onShowList }: { chat?: FocusedChatController; active: boolean; onShowList?: () => void }) {
   // the shell's other tabs sit beside the chats tab under the same navigation
   // focus, so the composer, which floats above the whole app, also waits for it.
   const chatsTab = useContext(ChatsTabActive)
@@ -298,7 +299,7 @@ export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active:
   return (
     <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, backgroundColor: ground }}>
       {/* the detail page owns the feed, terminal and composer host for one chat. */}
-      <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} />
+      <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} onShowList={onShowList} />
       <DividerLine />
     </UI.SafeArea.Provider>
   )
@@ -318,6 +319,7 @@ function FocusedChatPage({
   windowWidth,
   windowBottom,
   sides,
+  onShowList,
 }: {
   chat: FocusedChatController
   ground: string
@@ -325,6 +327,7 @@ function FocusedChatPage({
   windowWidth: number
   windowBottom: number
   sides: { left: number; right: number }
+  onShowList?: () => void
 }) {
   const { session } = chat
   const sessionId = session.id
@@ -348,7 +351,11 @@ function FocusedChatPage({
   // the composer rests low like Messages: it may overlap the home indicator's
   // inset, keeping 10 points above the window's edge. where the system keeps
   // the shell's tabs at the bottom (the Duo held upright) it rests above them.
-  const lift = insets.bottom > windowBottom ? insets.bottom + 8 : Math.max(insets.bottom - 14, 10)
+  // the tabs leave while the list covers an upright Duo's chat. the chat keeps
+  // their room, so it does not lay out again under the sliding list.
+  const [bottomInset, setBottomInset] = useState(insets.bottom)
+  if (onShowList ? insets.bottom > bottomInset : insets.bottom !== bottomInset) setBottomInset(insets.bottom)
+  const lift = bottomInset > windowBottom ? bottomInset + 8 : Math.max(bottomInset - 14, 10)
   const readingMargin = Math.max(0, (frame.width - insets.left - insets.right - READING_COLUMN) / 2)
 
   // the store streams detail for one selected session, while this column shows it.
@@ -424,12 +431,19 @@ function FocusedChatPage({
     [active, composerHost, connection.status, frame, handleWorkflowSelect, insets, lift, moreMenu, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
   )
   useSharedMobileComposerSurface('next', composerSurface)
+  // the system opens a hidden list only from the screen's outer few points, so a
+  // rightward swipe on the messages opens it too, as it goes back on a phone.
+  const listPan = useMemo(
+    () => onShowList && Gestures.pan({ activeOffsetX: [-Infinity, 20], failOffsetX: [-10, Infinity], failOffsetY: [-12, 12], maxPointers: 1, onStart: onShowList }),
+    [onShowList],
+  )
+  const listPanRef = useGesture(listPan)
 
   return (
     <div {...pageFrame} style={{ backgroundColor: ground, paddingLeft: insets.left, paddingRight: insets.right }}>
       {feedMounted ? (
         <Activity mode={terminalShown ? 'hidden' : 'visible'}>
-          <div {...feedFrame} style={{ left: insets.left, right: insets.right }}>
+          <div ref={listPanRef} {...feedFrame} style={{ left: insets.left, right: insets.right }}>
             <FocusedChatFeed
               session={session}
               active={active && !terminalShown}
