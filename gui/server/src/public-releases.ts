@@ -1,4 +1,4 @@
-const release = /^(?:v\d+\.\d+\.\d+|nightly-[a-zA-Z0-9._-]+)\/(?:tm-(?:macos-arm64|linux-(?:x86_64|arm64))(?:\.sha256)?|licenses\.tar\.gz)$/
+const release = /^(?:v\d+\.\d+\.\d+|nightly-[a-zA-Z0-9._-]+)\/(?:tm-(?:macos-arm64|linux-(?:x86_64|arm64))(?:\.sha256)?|(?:licenses|web-assets)\.tar\.gz|relay-writer\.js)$/
 
 export default {
   async fetch(request: Request, env: { RELEASES: R2Bucket }): Promise<Response> {

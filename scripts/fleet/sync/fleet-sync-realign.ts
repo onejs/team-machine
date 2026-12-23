@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, readlinkSync, readdirSync, renameSync, rmSync, statSync,
+  openSync, readFileSync, readlinkSync, readdirSync, renameSync, rmdirSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -638,6 +638,44 @@ Validation: none (preservation only)`)
       }
       rmSync(scratch, { recursive: true, force: true })
     }
+  }
+
+  // dirt nobody has touched for idle_hours leaves the checkout once the remote holds its exact bytes.
+  async clearStale({ idle_hours, keep }: { idle_hours: number; keep: string[] }) {
+    const cutoff = Date.now() - idle_hours * 3_600_000
+    const idle = this.paths('status', '--porcelain', '-z', '--no-renames', '--untracked-files=all')
+      .filter(record => !/^(.U|U.|AA|DD)/.test(record)).map(record => record.slice(3)).filter(path => {
+        const st = lstatSync(this.file(path), { throwIfNoEntry: false })
+        return st && !st.isDirectory() && st.mtimeMs < cutoff && !keep.some(prefix => path.startsWith(prefix))
+      })
+    const entries = (tree: string, names: string[]) => new Map([...batches(names)].flatMap(batch =>
+      this.paths('--literal-pathspecs', 'ls-tree', '-r', '-z', tree, '--', ...batch)).map(line => [line.slice(line.indexOf('\t') + 1), line]))
+    if (!idle.length) return ''
+    const dirt = this.snapshot(this.index, `chore(salvage): preserve ${host} ~/${this.repo} stale dirt
+
+Files untouched for ${idle_hours} hours, cleared from the primary once this was on origin.
+
+Validation: none (preservation only)`)
+    // the snapshot leaves out secrets and oversized files, so those stay.
+    const saved = entries(dirt, idle)
+    if (!saved.size) return ''
+    const branch = `tm/salvage-${host}-${this.repo}-${stamp()}-stale`
+    await this.pushSalvage(branch, dirt)
+    const now = entries(this.snapshot(this.index, 'recheck'), [...saved.keys()])
+    const clear = [...saved.keys()].filter(path => now.get(path) === saved.get(path))
+    const committed = entries('HEAD', clear)
+    for (const batch of batches(clear.filter(path => committed.has(path)))) {
+      data(this.git(['--literal-pathspecs', 'checkout', '-q', 'HEAD', '--', ...batch]))
+    }
+    const added = clear.filter(path => !committed.has(path))
+    for (const batch of batches(added)) data(this.git(['--literal-pathspecs', 'rm', '-q', '--cached', '--ignore-unmatch', '--', ...batch]))
+    for (const path of added) remove(this.file(path))
+    for (const parent of [...new Set(added.flatMap(parentsOf))].sort((a, b) => b.length - a.length)) {
+      try { rmdirSync(this.file(parent)) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error
+      }
+    }
+    return `; cleared ${clear.length} stale files (salvaged ${branch} ${dirt})`
   }
 
   async advanceInPlace(target: string, head: string) {
@@ -1575,6 +1613,10 @@ async function report(checkout: Checkout, warmers: (() => Promise<void>)[], warm
     if (!result.includes('range identity changed')) break
   }
   const suffix = notes.length ? '; ' + notes.join('; ') : ''
+  const stale = JSON.parse(environment.FLEET_SYNC_STALE_DIRT || 'null')
+  if (stale?.repo === repo && checkout.branch === want && /^(current$|realigned )/.test(result)) {
+    try { result += await checkout.clearStale(stale) } catch (error) { result += `; stale dirt kept: ${lineError(errorMessage(error))}` }
+  }
   result += suffix
   const cur = checkout.branch
   let behind: string

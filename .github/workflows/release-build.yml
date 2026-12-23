@@ -1,0 +1,51 @@
+name: Release build
+
+# compiles the release binaries from public source on GitHub's machines. scripts/release/release.ts starts it on the
+# tag build-<version> once the web app and relay the binaries embed are on teammachine.sh; signing stays private.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    if: ${{ !github.event.repository.private }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-arm64, runner: macos-26 }
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Build
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^build-(v[0-9]+\.[0-9]+\.[0-9]+|nightly-[a-zA-Z0-9._-]+)$ ]]
+          export TM_RELEASE_TAG="${BASH_REMATCH[1]}"
+          [[ "$(git log -1 --format=%s)" =~ \(([0-9a-f]{40})\)$ ]]
+          TM_BUILD_IDENTITY=$(jq -nc --arg sha "${BASH_REMATCH[1]}" --arg cwd "$PWD" --arg time "$(date -u +%FT%TZ)" \
+            '{git_sha: $sha, git_sha_short: $sha[0:12], git_dirty: false, origin_main_ancestor: true, build_time: $time, source_cwd: $cwd}')
+          export TM_BUILD_IDENTITY
+          for file in web-assets.tar.gz relay-writer.js; do
+            curl -fsSL --retry 5 "https://teammachine.sh/releases/$TM_RELEASE_TAG/$file" -o "$RUNNER_TEMP/$file"
+          done
+          export TM_WEB_ASSETS="$RUNNER_TEMP/assets" TM_RELAY_RUNTIME="$RUNNER_TEMP/relay-writer.js"
+          mkdir "$TM_WEB_ASSETS"
+          tar -xzf "$RUNNER_TEMP/web-assets.tar.gz" -C "$TM_WEB_ASSETS"
+          cargo build --locked --release --bin tm
+          mv target/release/tm "tm-$PLATFORM"
+          "./tm-$PLATFORM" --version
+          shasum -a 256 "tm-$PLATFORM" | cut -d ' ' -f 1 > "tm-$PLATFORM.sha256"
+          gh release upload "$GITHUB_REF_NAME" "tm-$PLATFORM" "tm-$PLATFORM.sha256" --clobber
