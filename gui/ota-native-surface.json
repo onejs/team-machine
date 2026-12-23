@@ -1,5 +1,5 @@
 {
-  "runtimeVersion": "121",
+  "runtimeVersion": "122",
   "entries": [
     "dep:limesync@0.17.0-canary.1797517408868",
     "dep:react-native-nitro-modules@0.37.1",

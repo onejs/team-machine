@@ -1,7 +1,24 @@
+import { One } from 'one'
 import { FluidSpeech } from '../../native/FluidSpeechHost/FluidSpeech.swift'
+import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import type { OnDeviceSttEngineId } from '~/interface/tm/sttTypes'
 
-export const loadModel = FluidSpeech.loadModel
+// ios prepares a model again after every app update and keeps the copy the last version made, 2.4 GB each time.
+// this has to finish before anything opens a model.
+const preparedKey = `${One.AppInfo.applicationId}:voiceModelPreparedBy`
+const oldPreparationCleared = (async () => {
+  const version = `${One.AppInfo.version} (${One.AppInfo.build})`
+  if (One.Storage.getItem(preparedKey) === version) return
+  const { Directory, Paths } = One.FileSystem
+  const prepared = new Directory(Paths.cache, One.AppInfo.applicationId ?? '', 'com.apple.e5rt.e5bundlecache')
+  if (prepared.exists) await One.FileSystem.delete(prepared.uri)
+  One.Storage.setItem(preparedKey, version)
+})().catch((error: unknown) => recordDiagnosticEvent('voice.cache_clear_failed', { error: String(error) }))
+
+export const loadModel = async (model: OnDeviceSttEngineId) => {
+  await oldPreparationCleared
+  await FluidSpeech.loadModel(model)
+}
 
 export const isModelSupported = FluidSpeech.isSupported
 export const isModelReady = FluidSpeech.isModelReady
@@ -20,7 +37,11 @@ export async function downloadModel(
   }
 }
 
-export const deleteModel = (model: OnDeviceSttEngineId) => FluidSpeech.deleteModel(model)
+export async function deleteModel(model: OnDeviceSttEngineId) {
+  await FluidSpeech.deleteModel(model)
+  // the next launch frees what ios prepared for it.
+  One.Storage.removeItem(preparedKey)
+}
 
 // the native recorder is one per app. each start waits for the start before it
 // and replaces whatever that left recording, and a replaced recording's handle no
@@ -28,7 +49,7 @@ export const deleteModel = (model: OnDeviceSttEngineId) => FluidSpeech.deleteMod
 // recording that replaced it.
 let newest = 0
 let detachLive: (() => boolean) | null = null
-let previousStart: Promise<unknown> = Promise.resolve()
+let previousStart: Promise<unknown> = oldPreparationCleared
 
 export function startRecording(model: OnDeviceSttEngineId, onPartial: (text: string) => void) {
   const id = ++newest
@@ -63,5 +84,7 @@ export function startRecording(model: OnDeviceSttEngineId, onPartial: (text: str
   return started
 }
 
-export const transcribeFile = (model: OnDeviceSttEngineId, path: string) =>
-  FluidSpeech.transcribeFile(model, path)
+export const transcribeFile = async (model: OnDeviceSttEngineId, path: string) => {
+  await oldPreparationCleared
+  return FluidSpeech.transcribeFile(model, path)
+}
