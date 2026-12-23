@@ -315,8 +315,9 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
     writeSync(log, `Phone placement selected ${host.label} for ${build ? 'native build and sign' : 'generate and typecheck'} (${cores} cores)\n`)
     const child = Bun.spawn([
       'tm', 'run', '--machine', host.label, '--cwd', '/', '--window', 'heavy', '--cores', String(cores),
-      // a cold build on two cores compiles every Swift file for the phone and again for the boot smoke: about 55 minutes
-      '--wait', '--wait-timeout', '5m', '--max', build ? '60m' : '10m',
+      // a cold build on two cores compiles every Swift file for the phone and again for the boot smoke: about 55 minutes.
+      // new Skia sources whose archive is not published yet add about 20 more for each.
+      '--wait', '--wait-timeout', '5m', '--max', build ? '100m' : '10m',
       ...(build ? ['--param', 'profile=phone-build'] : []), '--stdin', '--',
       'bun', '--no-env-file', 'run', '-', JSON.stringify(job),
     ], { stdin: Buffer.from(code), stdout: 'pipe', stderr: log })
