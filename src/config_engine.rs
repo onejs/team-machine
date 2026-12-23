@@ -751,6 +751,10 @@ pub struct MachinePolicyOverride {
     /// shared with CI can cap ad hoc commands with a profile's niceness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_profile: Option<String>,
+    /// cores of the narrow window taken in place of a heavy `exec_window` by a
+    /// command that names no window, cores, memory, profile or prepare step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_narrow_cores: Option<std::num::NonZeroU32>,
     /// regular expressions on inline command arguments joined by spaces, mapped to refusal messages.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exec_refusals: BTreeMap<String, String>,
@@ -923,6 +927,8 @@ pub struct MachinePolicy {
     pub quiet_lending: Option<QuietLending>,
     pub exec_window: Option<crate::windows::WindowKind>,
     pub exec_profile: Option<String>,
+    #[serde(default)]
+    pub exec_narrow_cores: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exec_refusals: BTreeMap<String, String>,
     pub simulators: Option<u32>,
@@ -1019,6 +1025,7 @@ pub fn machine_policy_with_pools(
         quiet_lending: None,
         exec_window: None,
         exec_profile: None,
+        exec_narrow_cores: None,
         exec_refusals: BTreeMap::new(),
         simulators: None,
         emulator_idle_minutes: None,
@@ -1116,6 +1123,9 @@ pub fn machine_policy_with_pools(
         }
         if let Some(value) = &entry.exec_profile {
             policy.exec_profile = Some(value.clone());
+        }
+        if entry.exec_narrow_cores.is_some() {
+            policy.exec_narrow_cores = entry.exec_narrow_cores;
         }
         policy.exec_refusals.extend(entry.exec_refusals.clone());
         if let Some(value) = entry.simulators {
@@ -1625,6 +1635,11 @@ pub struct WindowProfile {
     pub priority: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u64>,
+    /// hard memory limit, without swap, on a narrow grant that names no
+    /// `memory_mib`, on a host that runs grants in their own systemd scope.
+    /// it reserves nothing in the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrow_memory_max_mib: Option<std::num::NonZeroU64>,
     /// reserve no memory and skip the memory-pressure gate, for work that
     /// compiles nothing, such as promoting a verified artifact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

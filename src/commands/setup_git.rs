@@ -333,6 +333,8 @@ struct Plan {
     /// bound the refs scheduled maintenance leaves: the incremental strategy's hourly prefetch copies every remote branch into `refs/prefetch/*`, and a weekly `pack-refs --prune` over 27k loose refs saturated the disk. our fetches ask for one ref, so prefetch buys nothing.
     bound_maintenance_refs: bool,
     set_fetch_negotiation: bool,
+    /// git status reads every directory for untracked files unless the index caches their listing.
+    set_untracked_cache: bool,
     has_remote: bool,
     /// drop an older direct notes fetch mapping (including the pre-rename agentbus one, which fails every fetch) so the lane owns notes through tracking; branch and foreign refspecs stay.
     drop_fetch_notes: bool,
@@ -496,6 +498,10 @@ impl Plan {
             .status
             .code()
             == Some(1);
+        let set_untracked_cache = git_output(repo, &["config", "--get", UNTRACKED_CACHE])?
+            .status
+            .code()
+            == Some(1);
 
         Ok(Plan {
             repo: repo.to_path_buf(),
@@ -516,6 +522,7 @@ impl Plan {
             list_script_maintenance,
             bound_maintenance_refs,
             set_fetch_negotiation,
+            set_untracked_cache,
             has_remote,
             drop_fetch_notes,
             drop_fetch_tasks,
@@ -537,6 +544,7 @@ impl Plan {
             && !self.list_script_maintenance
             && !self.bound_maintenance_refs
             && !self.set_fetch_negotiation
+            && !self.set_untracked_cache
             && !self.drop_fetch_notes
             && !self.drop_fetch_tasks
             && !self.set_tasks_remote
@@ -653,6 +661,9 @@ impl Plan {
 
         if self.set_fetch_negotiation {
             println!("git fetch: + {FETCH_NEGOTIATION} skipping");
+        }
+        if self.set_untracked_cache {
+            println!("git status: + {UNTRACKED_CACHE} true");
         }
 
         if self.unregister_unreachable_maintenance {
@@ -821,6 +832,9 @@ impl Plan {
                 &self.repo,
                 &["config", "--local", FETCH_NEGOTIATION, "skipping"],
             )?;
+        }
+        if self.set_untracked_cache {
+            git_ok(&self.repo, &["config", "--local", UNTRACKED_CACHE, "true"])?;
         }
 
         if self.has_remote {
@@ -1184,6 +1198,7 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
 
 const PREFETCH_REFS: &str = "refs/prefetch";
 const FETCH_NEGOTIATION: &str = "fetch.negotiationAlgorithm";
+const UNTRACKED_CACHE: &str = "core.untrackedCache";
 
 /// drop refs a disabled prefetch task left; git only prunes them on the next prefetch.
 fn delete_prefetch_refs(repo: &Path) -> Result<()> {

@@ -1909,6 +1909,18 @@ pub fn heavy_memory_full(state: &WindowState, policy: &MachinePolicy) -> bool {
         })
 }
 
+/// what placement can still promise of the heavy memory budget, counting queued requests as it does for cores.
+pub fn heavy_free_memory_mib(state: &WindowState, policy: &MachinePolicy) -> Option<u64> {
+    let budget = policy.heavy_memory_mib?;
+    let reserved = state
+        .grants
+        .iter()
+        .chain(&state.pending)
+        .map(|entry| memory_reservation(entry, budget, policy))
+        .fold(0u64, u64::saturating_add);
+    Some(budget.saturating_sub(reserved))
+}
+
 fn available_memory_floor(me: &WindowEntry, policy: &MachinePolicy) -> u64 {
     if me.memory_exempt || policy.minimum_available_memory_mib == 0 {
         return 0;
@@ -2904,6 +2916,7 @@ pub fn summarize(
         heavy_slots: Some(policy.heavy_windows),
         heavy_admission_counts: None,
         heavy_memory_full: false,
+        heavy_free_memory_mib: None,
         quiet_granted_ms: quiet_grant.and_then(|grant| grant.granted_ms),
         quiet_lease_ms: quiet_grant.and_then(|grant| grant.lease_ms),
         quiet_loan_until_ms: None,

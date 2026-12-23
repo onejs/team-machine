@@ -412,22 +412,37 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             .or(profile.narrow.then_some(WindowKind::Heavy))?;
         Some((kind, kind == WindowKind::Heavy && profile.narrow))
     });
-    let (exec_window, exec_narrow) = if let Some((kind, narrow)) = declared {
-        (Some(kind), narrow)
+    let (exec_window, exec_narrow, exec_cores) = if let Some((kind, narrow)) = declared {
+        (Some(kind), narrow, request.cores)
     } else if let Some(window) = default_window.filter(|_| !explicit_window) {
+        let narrow_cores = policy
+            .as_ref()
+            .and_then(|policy| policy.exec_narrow_cores)
+            .filter(|_| {
+                window == WindowKind::Heavy
+                    && request.cores.is_none()
+                    && explicit_profile.is_none()
+                    && prepare.is_none()
+                    && !request.params.contains_key("memory_mib")
+            });
         match tm_policy::window_command_placement(&script)?.target {
             tm_policy::WindowCommandPlacement::Exempt
                 if explicit_profile.is_none() && prepare.is_none() =>
             {
-                (None, false)
+                (None, false, None)
             }
-            tm_policy::WindowCommandPlacement::Narrow => (Some(WindowKind::Heavy), true),
-            _ => (Some(window), false),
+            tm_policy::WindowCommandPlacement::Narrow => {
+                (Some(WindowKind::Heavy), true, request.cores)
+            }
+            _ if let Some(cores) = narrow_cores => {
+                (Some(WindowKind::Heavy), true, Some(cores.get()))
+            }
+            _ => (Some(window), false, request.cores),
         }
     } else if exec_profile.is_some() || prepare.is_some() {
-        (Some(WindowKind::Heavy), false)
+        (Some(WindowKind::Heavy), false, request.cores)
     } else {
-        (None, false)
+        (None, false, request.cores)
     };
     if max_ms.is_some() && exec_window.is_none() {
         bail!(
@@ -515,7 +530,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             "--window".into(),
             kind.into(),
         ];
-        if let Some(cores) = request.cores {
+        if let Some(cores) = exec_cores {
             admitted.extend(["--cores".into(), cores.to_string()]);
         }
         if let Some(prepare) = prepare {
@@ -842,6 +857,11 @@ fn run_pooled(request: &ExecRequest, pool: &str) -> Result<i32> {
     }
     let need = crate::commands::window::PlaceNeed {
         cores: f64::from(request.cores.unwrap_or(0)),
+        memory_mib: request
+            .params
+            .get("memory_mib")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
         max_ms,
         quiet_profile_max_ms: profile
             .as_ref()

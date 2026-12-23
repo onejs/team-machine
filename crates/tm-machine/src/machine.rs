@@ -407,6 +407,10 @@ pub struct WindowSummary {
     /// held grants reserve memory an unsized heavy request needs all of.
     #[serde(default)]
     pub heavy_memory_full: bool,
+    /// memory left of the heavy budget after held and queued requests. `None`
+    /// without a budget or from older binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_free_memory_mib: Option<u64>,
     /// when the running quiet window was actually granted, distinct from the
     /// request's arrival time; `None` when no quiet window runs or when the
     /// record predates grant timestamps (legacy: age unknown, never invented).
@@ -857,7 +861,7 @@ impl CpuIdleState {
 }
 
 /// per-state kernel ticks; diffs per state in native width (`bits`) to handle u32 wraparound on macOS
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CpuTicks {
     states: [u64; 8],
     idle: usize,
@@ -874,6 +878,63 @@ impl CpuTicks {
     fn idle_percent_since(self, before: CpuTicks) -> Option<f64> {
         let (total, idle) = self.since(before);
         (total > 0 && idle <= total).then(|| idle as f64 * 100.0 / total as f64)
+    }
+}
+
+/// tick readings every process on this host shares, a seed window apart, so a new process measures
+/// from an earlier one instead of sleeping through its own seed window.
+#[derive(Default, Serialize, Deserialize)]
+struct SharedCpuReadings(Vec<(u64, CpuTicks)>);
+
+impl SharedCpuReadings {
+    fn path() -> Option<std::path::PathBuf> {
+        Some(paths::state_dir().ok()?.join("cpu-ticks.json"))
+    }
+
+    fn load() -> Self {
+        Self::path()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// the newest reading a full seed window old and not yet stale, with its age.
+    fn before(&self, now_ms: u64) -> Option<(Duration, CpuTicks)> {
+        self.0.iter().rev().find_map(|&(at_ms, ticks)| {
+            let age = Duration::from_millis(now_ms.checked_sub(at_ms)?);
+            (CPU_SEED_MIN_WINDOW..=CPU_SAMPLE_MAX_AGE)
+                .contains(&age)
+                .then_some((age, ticks))
+        })
+    }
+
+    /// keeps readings a seed window apart; false when `at_ms` is too close to the last one.
+    fn add(&mut self, at_ms: u64, ticks: CpuTicks) -> bool {
+        let age = |seen: u64| at_ms.checked_sub(seen).map(Duration::from_millis);
+        self.0
+            .retain(|&(seen, _)| age(seen).is_some_and(|age| age <= CPU_SAMPLE_MAX_AGE));
+        let spaced = self
+            .0
+            .last()
+            .is_none_or(|&(seen, _)| age(seen).is_some_and(|age| age >= CPU_SEED_MIN_WINDOW));
+        if spaced {
+            self.0.push((at_ms, ticks));
+        }
+        spaced
+    }
+
+    fn publish(at_ms: u64, ticks: CpuTicks) {
+        let mut readings = Self::load();
+        if readings.add(at_ms, ticks)
+            && let Some(path) = Self::path()
+            && let Ok(bytes) = serde_json::to_vec(&readings)
+        {
+            // a lost or torn update only costs the next process its own seed window.
+            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+            if fs::write(&temp, bytes).is_ok() {
+                let _ = fs::rename(&temp, &path);
+            }
+        }
     }
 }
 
@@ -908,7 +969,7 @@ fn await_advancing_ticks<T: Copy + PartialEq>(
     None
 }
 
-/// idle cpu percentage since the previous sample (or seeded over ~1-2s on cold start)
+/// idle cpu percentage since the previous sample, this process's or one another process shared (seeded over ~1-2s when the host has none)
 pub fn sampled_cpu_idle_percent() -> Option<f64> {
     sampled_cpu_idle(None)?.0
 }
@@ -925,31 +986,43 @@ fn sampled_cpu_idle(
         return Some(state.idle());
     }
     let current = read_cpu_ticks()?;
-    // defer publishing initial pair until the full seed window completes
-    let (latest, before) = match state
+    let warm = state
         .latest
         .filter(|(at, _)| at.elapsed() <= CPU_SAMPLE_MAX_AGE)
-    {
-        Some((_, before)) => (current, before),
-        None => {
-            let started = Instant::now();
-            let latest = await_advancing_ticks(
-                current,
-                CPU_SEED_READS,
-                CPU_SEED_MIN_WINDOW,
-                read_cpu_ticks,
-                || {
-                    std::thread::sleep(CPU_SEED_INTERVAL);
-                },
-                || started.elapsed(),
-            )?;
-            if let Some(window) = confirmation {
-                window.0 = Some((started, current));
-            }
-            (latest, current)
+        .map(|(_, before)| before);
+    let shared = || {
+        let (age, before) = SharedCpuReadings::load().before(now_ms())?;
+        current.idle_percent_since(before)?;
+        Some((Instant::now().checked_sub(age)?, before))
+    };
+    let (latest, before) = if let Some(before) = warm {
+        (current, before)
+    } else if let Some((started, before)) = shared() {
+        if let Some(window) = confirmation {
+            window.0 = Some((started, before));
         }
+        (current, before)
+    } else {
+        // defer publishing initial pair until the full seed window completes
+        let started = Instant::now();
+        SharedCpuReadings::publish(now_ms(), current);
+        let latest = await_advancing_ticks(
+            current,
+            CPU_SEED_READS,
+            CPU_SEED_MIN_WINDOW,
+            read_cpu_ticks,
+            || {
+                std::thread::sleep(CPU_SEED_INTERVAL);
+            },
+            || started.elapsed(),
+        )?;
+        if let Some(window) = confirmation {
+            window.0 = Some((started, current));
+        }
+        (latest, current)
     };
     state.record(Instant::now(), latest, before);
+    SharedCpuReadings::publish(now_ms(), latest);
     Some(state.idle())
 }
 
@@ -2514,6 +2587,20 @@ mod tests {
 
             state.record(start + Duration::from_secs(360), ticks(180, 980), busy);
             assert_eq!(state.idle(), (Some(0.0), None));
+
+            let mut shared = SharedCpuReadings(vec![(1_000, ticks(0, 0)), (9_500, ticks(10, 90))]);
+            assert!(!shared.add(10_400, ticks(20, 180)));
+            assert_eq!(
+                shared.before(10_600),
+                Some((Duration::from_millis(1_100), ticks(10, 90)))
+            );
+            assert_eq!(
+                shared.before(10_400),
+                Some((Duration::from_millis(9_400), ticks(0, 0)))
+            );
+            assert!(shared.add(19_600, ticks(30, 270)));
+            assert_eq!(shared.0.len(), 1);
+            assert_eq!(shared.before(29_601), None);
         }
 
         {

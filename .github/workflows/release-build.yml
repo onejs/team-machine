@@ -47,7 +47,7 @@ jobs:
           export TM_WEB_ASSETS="$RUNNER_TEMP/assets" TM_RELAY_RUNTIME="$RUNNER_TEMP/relay-writer.js"
           mkdir "$TM_WEB_ASSETS"
           tar -xzf "$RUNNER_TEMP/web-assets.tar.gz" -C "$TM_WEB_ASSETS"
-          cargo build --locked --release --bin tm
+          cargo build -j default --locked --release --bin tm
           mv target/release/tm "tm-$PLATFORM"
           "./tm-$PLATFORM" --version
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

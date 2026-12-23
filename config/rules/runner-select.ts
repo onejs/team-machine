@@ -56,7 +56,7 @@ export function selectionOdds(members: RunnerCandidate[]): [string, number][] {
 /** The member `roll` (0 to 1) lands on, or the likeliest one (the first listed wins a tie). */
 function pick(odds: [string, number][], roll: number | 'likeliest'): [string, number] | undefined {
   const drawable = odds.filter(([, p]) => p > 0)
-  if (roll === 'likeliest') return drawable.reduce((best, member) => (member[1] > best[1] ? member : best), drawable[0])
+  if (roll === 'likeliest') return drawable.reduce((best, member) => (best && member[1] <= best[1] ? best : member), drawable[0])
   let cumulative = 0
   // rounding can leave the roll above the summed odds
   return drawable.find(([, p]) => roll < (cumulative += p)) ?? drawable.at(-1)

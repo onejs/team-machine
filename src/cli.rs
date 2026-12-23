@@ -2657,6 +2657,7 @@ fn window_place_request(args: WindowPlaceArgs) -> Result<crate::commands::window
             named: false,
             pooled: args.pool.is_some(),
             cores: args.cores,
+            memory_mib: args.memory_mib,
             max_ms,
             quiet_profile_max_ms: None,
             needs_agent_screen_recording: false,
@@ -3700,6 +3701,13 @@ struct WindowPlaceArgs {
         help = "Idle cores above the heavy floor the job needs"
     )]
     cores: f64,
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_name = "MIB",
+        help = "Memory the job reserves with memory_mib; machines whose heavy budget lacks it wait"
+    )]
+    memory_mib: u64,
     #[arg(
         long,
         help = "Only machines with a hardware GPU under half busy (the Macs)"

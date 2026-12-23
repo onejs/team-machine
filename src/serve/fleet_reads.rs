@@ -991,6 +991,7 @@ fn sample_local_windows(
     summary.heavy_admission_counts =
         heavy_live_agents.map(|agents| crate::windows::heavy_admission_counts(&windows, agents));
     summary.heavy_memory_full = crate::windows::heavy_memory_full(&windows, policy);
+    summary.heavy_free_memory_mib = crate::windows::heavy_free_memory_mib(&windows, policy);
     Some(summary)
 }
 

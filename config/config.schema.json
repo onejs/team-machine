@@ -1194,6 +1194,15 @@
             "null"
           ]
         },
+        "exec_narrow_cores": {
+          "description": "cores of the narrow window taken in place of a heavy `exec_window` by a\ncommand that names no window, cores, memory, profile or prepare step.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
         "exec_refusals": {
           "description": "regular expressions on inline command arguments joined by spaces, mapped to refusal messages.",
           "type": "object",
@@ -1753,6 +1762,15 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "narrow_memory_max_mib": {
+          "description": "hard memory limit, without swap, on a narrow grant that names no\n`memory_mib`, on a host that runs grants in their own systemd scope.\nit reserves nothing in the queue.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
         },
         "memory_exempt": {
           "description": "reserve no memory and skip the memory-pressure gate, for work that\ncompiles nothing, such as promoting a verified artifact.",

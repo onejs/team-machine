@@ -271,6 +271,8 @@ pub enum WindowRequest {
 pub struct PlaceNeed {
     /// idle cores above the machine's heavy floor the job will use.
     pub cores: f64,
+    /// memory the job will reserve; zero leaves the heavy budget unchecked.
+    pub memory_mib: u64,
     pub max_ms: Option<u64>,
     pub quiet_profile_max_ms: Option<u64>,
     pub needs_agent_screen_recording: bool,
@@ -2283,9 +2285,14 @@ fn caller_budget_var(name: &str) -> bool {
 }
 
 /// an agent shell's scope holds a plain command to the shell's default budget;
-/// a heavy grant runs in its own scope in the same slice, held to its cores.
+/// a heavy grant runs in its own scope in the same slice, held to its cores
+/// and to the memory limit its profile gives a narrow grant.
 #[cfg(not(target_os = "macos"))]
-fn agent_shell_quota(kind: WindowKind, cores: u32) -> Option<Vec<String>> {
+fn agent_shell_quota(
+    kind: WindowKind,
+    cores: u32,
+    memory_max_mib: Option<u64>,
+) -> Option<Vec<String>> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     (kind == WindowKind::Heavy && cores > 0 && cgroup.contains("/app-tmremote.slice/")).then(|| {
         [
@@ -2302,8 +2309,26 @@ fn agent_shell_quota(kind: WindowKind, cores: u32) -> Option<Vec<String>> {
         .iter()
         .map(|arg| arg.to_string())
         .chain([format!("CPUQuota={}%", u64::from(cores) * 100)])
+        .chain(
+            memory_max_mib
+                .into_iter()
+                .flat_map(|mib| ["-p".to_string(), format!("MemoryMax={mib}M")]),
+        )
         .collect()
     })
+}
+
+/// oom kills in the agent shell slice, which counts every scope inside it; a
+/// grant's own scope is gone by the time its command has exited.
+#[cfg(not(target_os = "macos"))]
+fn agent_slice_oom_kills() -> Option<u64> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let slice = &path[..path.find("/app-tmremote.slice/")? + "/app-tmremote.slice".len()];
+    std::fs::read_to_string(format!("/sys/fs/cgroup{slice}/memory.events"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
 
 /// a heavy grant inside a delegated ci runner service runs in its own leaf beside the
@@ -2623,7 +2648,14 @@ fn run_command(
         terminal.restore.is_some(),
     );
     #[cfg(not(target_os = "macos"))]
-    let mut child = match agent_shell_quota(kind, me.cores) {
+    let memory_max_mib = profile_of(me)
+        .and_then(|profile| profile.narrow_memory_max_mib)
+        .filter(|_| me.memory_mib == 0 && windows::light_heavy(me))
+        .map(std::num::NonZeroU64::get);
+    #[cfg(not(target_os = "macos"))]
+    let oom_kills_before = memory_max_mib.and_then(|_| agent_slice_oom_kills());
+    #[cfg(not(target_os = "macos"))]
+    let mut child = match agent_shell_quota(kind, me.cores, memory_max_mib) {
         Some(quota) => {
             let mut child = std::process::Command::new("systemd-run");
             child.args(quota).arg("--").args(command);
@@ -2870,6 +2902,8 @@ fn run_command(
                 .then(|| cpu::Budget::new(pgid, me.cores.max(1), Arc::clone(&anchored)));
         }
         let mut forks_seen = 0;
+        let mut exit_event = crate::process_exit::subscribe(child.id()).ok().flatten();
+        let mut exited = false;
         #[cfg(not(target_os = "macos"))]
         let mut last_census = Instant::now()
             .checked_sub(Duration::from_secs(1))
@@ -3006,7 +3040,15 @@ fn run_command(
                 sample(&anchored);
                 last_census = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(100));
+            // the exit event ends a tick early; macos can deliver it before waitpid can reap the child.
+            let tick = Duration::from_millis(if exited { 1 } else { 100 });
+            match exit_event.as_ref().filter(|_| !exited) {
+                Some(event) => match crate::process_exit::wait_event(event, Some(tick)) {
+                    Ok(fired) => exited = fired,
+                    Err(_) => exit_event = None,
+                },
+                None => std::thread::sleep(tick),
+            }
         }
     })();
     #[cfg(target_os = "macos")]
@@ -3070,6 +3112,15 @@ fn run_command(
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    #[cfg(not(target_os = "macos"))]
+    if code == 128 + libc::SIGKILL
+        && let (Some(limit), Some(before)) = (memory_max_mib, oom_kills_before)
+        && agent_slice_oom_kills().is_some_and(|kills| kills > before)
+    {
+        eprintln!(
+            "[tm window] the command was killed at the {limit} MiB memory limit of a narrow window that names no memory; reserve what it needs with tm run --param memory_mib=MIB"
+        );
+    }
     // a successful TERM handler still ran past the window's execution limit.
     // preserve existing nonzero child and signal outcomes after teardown.
     let code = if deadline_exhausted && code == 0 {
@@ -3329,6 +3380,14 @@ fn rank_windows<'a>(
                 }
                 if windows.heavy_memory_full {
                     return wait("held heavy windows reserve its heavy memory budget".into());
+                }
+                if let Some(free) = windows.heavy_free_memory_mib
+                    && need.memory_mib > free
+                {
+                    return wait(format!(
+                        "{free} MiB of its heavy memory budget left after held and queued requests, under the {} MiB requested",
+                        need.memory_mib
+                    ));
                 }
                 let Some(idle) = idle else {
                     return wait("CPU idle sample is missing".into());
@@ -3919,6 +3978,7 @@ mod tests {
             heavy_slots: Some(1),
             heavy_admission_counts: None,
             heavy_memory_full: false,
+            heavy_free_memory_mib: None,
             quiet_granted_ms: quiet.then_some(500),
             quiet_lease_ms: quiet.then_some(60_000),
             quiet_loan_until_ms: None,
