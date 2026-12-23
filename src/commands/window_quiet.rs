@@ -452,6 +452,8 @@ impl Monitor {
         #[cfg(target_os = "macos")]
         if self.background_jobs {
             owned.extend(crate::governor::quiet_priority::background(&rows));
+            // a short-lived child exits before its own priority can be read.
+            extend_workload(&rows, &responsibility, &mut owned);
         }
         let baseline = self.previous.is_empty();
         let foreign = self.classify(
