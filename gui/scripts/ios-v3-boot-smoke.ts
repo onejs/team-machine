@@ -154,11 +154,15 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       }
     }
 
-    const deadline = Date.now() + 35_000
+    const opened = Date.now()
+    let deadline = opened + 35_000
     let tab: Frame | undefined
     while (Date.now() < deadline) {
       await Bun.sleep(600)
+      const started = Date.now()
       const result = describe()
+      // a read a loaded Mac never answered says nothing about the app; a frozen app still fails at two minutes
+      if (result.status !== 0) deadline = Math.min(opened + 120_000, deadline + Date.now() - started)
       await assertHealthy(result.stdout)
       if (result.status !== 0 || !result.stdout.includes('overview-admin-list')) continue
       tab = dashboardDockFrame(JSON.parse(result.stdout))
