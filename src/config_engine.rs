@@ -956,6 +956,11 @@ pub struct MachinePolicy {
 }
 
 impl MachinePolicy {
+    /// a host that takes no builds and measures beside background work.
+    pub(crate) fn measures_only(&self) -> bool {
+        self.heavy_windows == 0 && self.quiet_background_jobs
+    }
+
     pub(crate) fn check_exec(&self, command: &[String]) -> anyhow::Result<()> {
         if !self.exec_refusals.is_empty() {
             let text = command.join(" ");

@@ -374,6 +374,12 @@ pub(crate) fn fire_entry(
     let id = &entry.hook.id;
     let options = entry.options();
     let mut hook = entry.hook.clone();
+    if let HookOperation::Run { options, .. } | HookOperation::Module { options, .. } =
+        &mut hook.operation
+        && crate::windows::configured_local_policy()?.measures_only()
+    {
+        options.background = true;
+    }
     let grant = if let Some(target) = &options.messenger {
         ensure!(
             entry.global && runner::machine_matches(options, machine_id, machine_label),

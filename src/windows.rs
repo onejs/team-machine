@@ -922,6 +922,10 @@ fn background_denial(
     mode: BackgroundMode,
 ) -> Option<BackgroundDenial> {
     let capped = !matches!(mode, BackgroundMode::Light | BackgroundMode::Scheduled);
+    // a measuring host starts schedules at background priority, which its measurements tolerate.
+    if matches!(mode, BackgroundMode::Scheduled) && policy.measures_only() {
+        return crate::daemon_restart::launches_closed().then_some(BackgroundDenial::Busy);
+    }
     // scheduled hooks and cleanup children apply their own quiet gate; let them
     // through while quiet waiters are only draining behind a held heavy job,
     // while keeping full exclusion during held quiet grants and active sampling.
@@ -3748,6 +3752,21 @@ mod tests {
         assert_eq!(
             super::background_denial(&held, &policy, 4_000, &me, super::BackgroundMode::Scheduled),
             Some(super::BackgroundDenial::Quiet)
+        );
+
+        // 4. a host that only measures runs its schedules through a held quiet grant
+        let mut measuring = policy;
+        measuring.heavy_windows = 0;
+        measuring.quiet_background_jobs = true;
+        assert_eq!(
+            super::background_denial(
+                &held,
+                &measuring,
+                4_000,
+                &me,
+                super::BackgroundMode::Scheduled
+            ),
+            None
         );
     }
 
