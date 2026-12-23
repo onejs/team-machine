@@ -17,7 +17,7 @@ bun run build:v3 --contrast /path/to/contrast --out /path/to/output
 Use the Contrast checkout containing the combined One v3 Mac host.
 The command produces `Team Machine v3.app` and `Team Machine v3.zip`. The
 bundle identifier `dev.teammachine.one-v3` gives the app its own preferences.
-The app requires Apple silicon and macOS 27.
+The app requires Apple silicon and macOS 26 or later.
 
 For live edits, run `bun run dev` in `gui`. The browser and the Mac app use
 the same port. The first request from a Mac app starts its compiler. From
