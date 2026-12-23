@@ -144,7 +144,7 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return 0;
     }
-    let verdict: serde_json::Value = match serde_json::from_str(line.trim()) {
+    let mut verdict: serde_json::Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -156,6 +156,21 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
                 .map(String::from)
         })
         .unwrap_or_default();
+    // a deploy replaces this shim while the session process keeps the build it started with, so the installed build judges the tool call.
+    if event == "PreToolUse"
+        && verdict.get("build").and_then(|build| build.as_str())
+            != Some(crate::build_info::current().git_sha.as_str())
+    {
+        let (Some(hook), Ok(dir)) = (
+            ClaudeNativeAdapter::parse_hook(&payload),
+            std::env::current_dir(),
+        ) else {
+            return 0;
+        };
+        let cwd = hook.cwd.as_deref().map(Path::new).unwrap_or(&dir);
+        let own = policy_verdict(&policy::Policy::load_for(cwd), session_id, &hook, cwd);
+        verdict = verdict_reply(&own);
+    }
     // held mail the bridge claimed rides the turn as hook context. a failed write must not panic the hook (`println!` would): the bridge restores the mail when the transcript never records it.
     if event == "UserPromptSubmit"
         && let Some(context) = verdict.get("context").and_then(|c| c.as_str())
@@ -906,12 +921,8 @@ fn handle_hook_stream(
 
     let verdict = evaluate_payload(ctx, &payload);
     let ride = claim_prompt_mail(ctx, &payload, transcript_baseline.as_ref());
-    let decision = if verdict.is_block() { "block" } else { "allow" };
-    let response = serde_json::json!({
-        "decision": decision,
-        "reason": verdict.reason,
-        "context": ride.as_ref().map(|ride| ride.context.as_str()),
-    });
+    let mut response = verdict_reply(&verdict);
+    response["context"] = ride.as_ref().map(|ride| ride.context.as_str()).into();
     // pending before the answer leaves, so a settle racing the reply still restores it; an unanswered ride is never recorded and restores at its deadline.
     if let Some(ride) = ride {
         rides.add(ride);
@@ -1103,21 +1114,38 @@ fn record_quota_refusal_for_session(session_id: &str, message: &str) {
     }
 }
 
+fn policy_verdict(
+    policy: &policy::Policy,
+    session_id: &str,
+    payload: &ClaudeHookPayload,
+    cwd: &Path,
+) -> Verdict {
+    policy::evaluate_hook_with_caller(
+        policy,
+        &payload.hook_event_name,
+        payload.tool_name.as_deref(),
+        &policy::command_haystack(payload.tool_input.as_ref()),
+        cwd,
+        Some(policy::PrivilegeCaller::from_session(session_id)),
+    )
+}
+
+/// the bridge's answer to the shim; `build` lets a newer shim see that it outlived this process.
+fn verdict_reply(verdict: &Verdict) -> serde_json::Value {
+    serde_json::json!({
+        "decision": if verdict.is_block() { "block" } else { "allow" },
+        "reason": verdict.reason,
+        "build": crate::build_info::current().git_sha,
+    })
+}
+
 fn evaluate_payload(ctx: &PolicyCtx, payload: &ClaudeHookPayload) -> Verdict {
     // a continued stop may fire again: never turn a policy block into a loop.
     if payload.hook_event_name == "Stop" && payload.stop_hook_active {
         return Verdict::allow();
     }
-    let haystack = policy::command_haystack(payload.tool_input.as_ref());
     let cwd = payload.cwd.as_deref().map(Path::new).unwrap_or(&ctx.cwd);
-    let verdict = policy::evaluate_hook_with_caller(
-        &ctx.policy.current(cwd),
-        &payload.hook_event_name,
-        payload.tool_name.as_deref(),
-        &haystack,
-        cwd,
-        Some(policy::PrivilegeCaller::from_session(&ctx.session_id)),
-    );
+    let verdict = policy_verdict(&ctx.policy.current(cwd), &ctx.session_id, payload, cwd);
     if payload.hook_event_name == "Stop" && !verdict.is_block() && untyped_turn_end(&ctx.session_id)
     {
         return Verdict {

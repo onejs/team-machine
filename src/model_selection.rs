@@ -140,6 +140,10 @@ pub struct SelectionReport {
     /// unavailable preferred runners and their reasons when the group was a fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_from: Vec<(String, String)>,
+    /// always 0. a session process keeps the build it started with, and builds before v0.1.75 cannot read a record without this field.
+    #[serde(default)]
+    #[schema(ignore)]
+    pub tier: usize,
     pub odds_percent: f64,
     pub repo: String,
     /// what the launch asked of selection; a replacement reselects under the

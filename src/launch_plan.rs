@@ -1369,6 +1369,7 @@ fn choose_runner(
         } else {
             Vec::new()
         },
+        tier: 0,
         odds_percent,
         repo: crate::model_selection::repo_summary(&hints, &repo),
         hints,

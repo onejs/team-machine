@@ -720,11 +720,16 @@ impl SessionGuard {
     }
 
     fn finalize_locked(mut self, exit_code: i32) -> Result<()> {
-        self.finalized = true;
         let now = now_ms();
-        // finalize from the latest record so exit archival cannot restore the wrapper's stale startup copy over a daemon update.
-        let mut record =
-            load_record_readonly(&self.record.id).unwrap_or_else(|_| self.record.clone());
+        // finalize from the latest record so exit archival cannot restore the wrapper's stale startup copy over a daemon update. a record a newer build wrote that this one cannot read stays live for that build to archive.
+        let mut record = match load_record_readonly(&self.record.id) {
+            Ok(record) => record,
+            Err(error) if paths::record_path(&self.record.id)?.exists() => {
+                return Err(error).context("leave the unreadable live record for a newer build");
+            }
+            Err(_) => self.record.clone(),
+        };
+        self.finalized = true;
         if record.exit_reason.is_none() {
             record.exit_reason = self.record.exit_reason.clone();
         }
@@ -7737,6 +7742,41 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn a_live_record_only_a_newer_build_can_read_is_not_replaced_by_the_startup_copy() {
+        with_temp_team_machine_home(|_home| {
+            let cwd = tempfile::tempdir().expect("cwd");
+            let id = "ab-newer-record";
+            let (record, guard) = create_record_full(
+                id.to_string(),
+                std::process::id(),
+                &[OsString::from("bash")],
+                cwd.path().to_path_buf(),
+                "repo".to_string(),
+                Harness::Shell,
+                SessionKind::Worker,
+                test_binding(),
+                None,
+            )
+            .expect("create record");
+            let live = paths::record_path(id).expect("path");
+            let mut newer = serde_json::to_value(&record).expect("record");
+            newer["successor_id"] = "next".into();
+            newer["harness"] = "from-a-newer-build".into();
+            let newer = serde_json::to_vec(&newer).expect("json");
+            fs::write(&live, &newer).expect("newer record");
+
+            guard.finalize(0).expect_err("unreadable record");
+
+            assert_eq!(fs::read(&live).expect("live record"), newer);
+            assert!(
+                !paths::archived_record_path("repo", id)
+                    .expect("path")
+                    .exists()
+            );
+        });
     }
 
     fn test_launch_receipt(resolved_at_ms: u64) -> crate::config_engine::LaunchReceipt {
