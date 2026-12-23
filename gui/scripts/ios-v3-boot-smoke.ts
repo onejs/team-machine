@@ -108,13 +108,19 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}`,
       AXE_DESCRIBE_SECONDS: '8',
     }
-    const describe = () =>
-      spawnSync(axe, ['describe-ui', '--udid', sim!], {
+    let looks: string[] = []
+    const describe = () => {
+      const started = Date.now()
+      const result = spawnSync(axe, ['describe-ui', '--udid', sim!], {
         encoding: 'utf8',
         env: axeEnv,
         maxBuffer: 16 * 1024 * 1024,
         timeout: 10_000,
       })
+      const ids = [...(result.stdout ?? '').matchAll(/"AXUniqueId"\s*:\s*"([^"]+)"/g)].map((match) => match[1])
+      looks.push(`${Date.now() - started} ms, status ${result.status}: ${[...new Set(ids)].slice(0, 12).join(' ')}`)
+      return result
+    }
     const assertHealthy = async (stdout: string | undefined) => {
       if (Number.isInteger(pid) && pid > 0) {
         try {
@@ -158,7 +164,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       tab = dashboardDockFrame(JSON.parse(result.stdout))
       if (tab) break
     }
-    if (!tab) throw new Error('Phone boot smoke did not reach Home with Dashboard dock button')
+    if (!tab) throw new Error(`Phone boot smoke did not reach Home with Dashboard dock button\n${looks.join('\n')}`)
     if (candidate && JSON.parse(readFileSync(state, 'utf8')).records[candidate.id]?.proven !== true) {
       throw new Error(`Phone boot smoke did not run OTA ${candidate.id}`)
     }
@@ -186,13 +192,10 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       throw new Error(`Phone boot smoke failed to tap Dashboard tab: status ${tap.status} signal ${tap.signal} ${tap.error?.message ?? ''} ${tap.stderr}`)
     }
     const tabDeadline = Date.now() + 12_000
-    const looks: string[] = []
+    looks = []
     while (Date.now() < tabDeadline) {
       await Bun.sleep(500)
-      const started = Date.now()
       const result = describe()
-      const ids = [...(result.stdout ?? '').matchAll(/"AXUniqueId"\s*:\s*"([^"]+)"/g)].map((match) => match[1])
-      looks.push(`${Date.now() - started} ms, status ${result.status}: ${[...new Set(ids)].slice(0, 12).join(' ')}`)
       await assertHealthy(result.stdout)
       if (result.status === 0 && result.stdout.includes('widget-dashboard')) {
         console.log(`Phone boot smoke opened Home and Dashboard${candidate ? ` from OTA ${candidate.id}` : ''}`)
