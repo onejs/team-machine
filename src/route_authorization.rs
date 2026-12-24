@@ -1477,6 +1477,13 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
     ),
     rule!(
         "GET",
+        "/ws/voice",
+        Principal,
+        HandlerResolved,
+        [MachineAdmin]
+    ),
+    rule!(
+        "GET",
         "/ws",
         Principal,
         HandlerResolved,

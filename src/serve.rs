@@ -35,6 +35,7 @@ mod task_routes;
 mod terminal_ws;
 mod tunnel;
 mod usage;
+mod voice;
 
 use auth::*;
 use context_sync::*;
@@ -64,6 +65,7 @@ use sync_mutations::*;
 use task_routes::*;
 use terminal_ws::*;
 use tunnel::*;
+use voice::*;
 
 pub(crate) use auth::{
     ApiError, FLEET_ERROR_BODY_PREFIX, log_stop_request, matches_daemon_bearer,
@@ -1392,6 +1394,7 @@ fn routed_app(state: &AppState) -> RoutedApp {
         .route("/server-tunnel", get(server_tunnel_handler))
         .route("/ws/attach", get(ws_handler))
         .route("/ws/screen", get(screen_ws_handler))
+        .route("/ws/voice", get(voice_ws_handler))
         .route("/ws", get(ws_handler));
 
     #[cfg(debug_assertions)]

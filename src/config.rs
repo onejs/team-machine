@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub speech: SpeechConfig,
     #[serde(default)]
+    pub voice: VoiceConfig,
+    #[serde(default)]
     pub session: SessionConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -693,6 +695,14 @@ impl Default for CloudflareConfig {
             hostname: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VoiceConfig {
+    /// Program and arguments run for each voice conversation, speaking framed text
+    /// and audio on stdin and stdout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
 }
 
 #[derive(
