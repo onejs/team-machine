@@ -6,7 +6,7 @@ import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
 import { useFloatingPip, usePipSheetAvoidance } from '~/interface/tm/FloatingPip'
 import { usePipOverlayModal } from '~/interface/tm/SharedMobileComposer'
 import { useStableCallback } from '~/interface/tm/useStableCallback'
-import { useDockSheetColumn } from './dockSheetColumn'
+import { useDockBesideChat } from './dockSheetColumn'
 import { useDockSheetPlacement } from './dockSheetPlacement'
 
 // the phone's one bottom sheet. it is presented once above the root stack, so
@@ -103,9 +103,9 @@ export function DockSheet() {
     })
     return () => cancelAnimationFrame(frame)
   }, [owned, presented])
-  const column = useDockSheetColumn()
-  const detents = column > 0 ? COLUMN_DETENTS : DETENTS
-  useDockSheetPlacement(presented, column, detents[0].height)
+  const beside = useDockBesideChat()
+  const detents = beside ? COLUMN_DETENTS : DETENTS
+  useDockSheetPlacement(presented, beside, detents[0].height)
   const onDetent = useCallback((next: unknown) => setDockSheetDetent(next as DockSheetDetent), [])
   // the sheet draws above the pip layer, so the pip stops at its resting top
   usePipSheetAvoidance(DOCK_SHEET_MIN_HEIGHT + useSafeAreaInsets().bottom, presented)
@@ -123,7 +123,7 @@ export function DockSheet() {
       selectedDetent={height === DOCK_SHEET_MIN ? detents[0] : height}
       onSelectedDetentChange={onDetent}
       interactiveDismissDisabled
-      presentationBackgroundInteraction={{ enabledUpThrough: column > 0 ? 'large' : DOCK_SHEET_MIN }}
+      presentationBackgroundInteraction={{ enabledUpThrough: beside ? 'large' : DOCK_SHEET_MIN }}
       presentationDragIndicator="hidden"
       presentationContentInteraction="scrolls"
     >

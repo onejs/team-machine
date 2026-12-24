@@ -4,7 +4,7 @@ import { Activity, useCallback, useLayoutEffect, useRef, useState } from 'react'
 import * as UI from 'one/ui'
 import { DOCK_SHEET_MIN, DOCK_SHEET_MIN_HEIGHT, DockSheetContent, setDockSheetDetent, useDockSheetDetent } from './DockSheet.native'
 import { column, fill, row } from '~/interface/layout'
-import { useDockSheetColumn } from './dockSheetColumn'
+import { useDockBesideChat } from './dockSheetColumn'
 import { BoardTasks } from './BoardTasks.native'
 import { CodeView } from './CodeView.native'
 import { Fleet } from './Fleet.native'
@@ -101,7 +101,7 @@ export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id
   }, [raise, raiseSeen, setDetent])
   const raised = detent !== DOCK_MIN
   // over the open Duo's list the sheet clears the side column, so its panes read their own insets
-  const beside = useDockSheetColumn() > 0
+  const beside = useDockBesideChat()
   const PaneArea = beside ? UI.SafeArea.Provider : 'div'
   // a page opened from a raised pane (a chat, a task, a machine) pushes under the sheet, so the sheet lowers for it
   const focused = useIsFocused()

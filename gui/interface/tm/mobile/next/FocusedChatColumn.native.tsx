@@ -12,6 +12,7 @@ import { Gestures, useGesture } from 'one/gestures'
 import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useSideInsets } from '~/interface/platform/SideSafeArea'
+import { useFoldable } from '../coverDisplay'
 import { Terminal } from '~/interface/icons/lucide'
 import { ChatIdentityCapsule, chatIdentityHeight, useChatIdentity } from './ChatIdentity.native'
 import { composerCornerButton, composerCornerButtonOn } from './composerCornerButton'
@@ -356,6 +357,9 @@ function FocusedChatPage({
   if (onShowList ? insets.bottom > bottomInset : insets.bottom !== bottomInset) setBottomInset(insets.bottom)
   const lift = bottomInset > windowBottom ? bottomInset + 8 : Math.max(bottomInset - 14, 10)
   const readingMargin = Math.max(0, (frame.width - insets.left - insets.right - READING_COLUMN) / 2)
+  // the Duo's side column is empty below its buttons, so the composer runs to the window's edge
+  const foldable = useFoldable()
+  const composerRight = foldable ? 0 : Math.max(insets.right, sides.right) + readingMargin
 
   // the store streams detail for one selected session, while this column shows it.
   // a layout effect, so a release here lands before a chat mounted in the same commit selects.
@@ -434,14 +438,14 @@ function FocusedChatPage({
       restingLift: lift,
       sideInset: COMPOSER_SIDE_INSET,
       frameLeftInset: Math.max(frame.x + insets.left, sides.left) + readingMargin,
-      frameRightInset: Math.max(windowWidth - (frame.x + frame.width) + insets.right, sides.right) + readingMargin,
+      frameRightInset: windowWidth - (frame.x + frame.width) + composerRight,
       floatingTargetContent: terminalControl,
       sendLeadingContent: moreMenu,
       workflowMenu,
       onWorkflowSelect: handleWorkflowSelect,
       onSubmit,
     }),
-    [active, composerHost, connection.status, frame, handleWorkflowSelect, insets, lift, moreMenu, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
+    [active, composerHost, composerRight, connection.status, frame, handleWorkflowSelect, insets, lift, moreMenu, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
   )
   useSharedMobileComposerSurface('next', composerSurface)
   // the system opens a hidden list only from the screen's outer few points, so a
@@ -489,7 +493,7 @@ function FocusedChatPage({
       {identity.card}
       <PortalHost
         name={composerHost}
-        style={{ ...overlayAbsoluteFill, left: Math.max(insets.left, sides.left) + readingMargin, right: Math.max(insets.right, sides.right) + readingMargin }}
+        style={{ ...overlayAbsoluteFill, left: Math.max(insets.left, sides.left) + readingMargin, right: composerRight }}
       />
       <SiblingSheetHost
         ref={chat.siblingSheetRef}

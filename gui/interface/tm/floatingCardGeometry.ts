@@ -6,8 +6,9 @@ export type HiddenSide = -1 | 0 | 1
 export type Screen = { w: number; h: number }
 // docked cards clear declared controls; expanded cards cover that chrome and
 // use the original top and bottom clearances instead. safeBottom rises to the
-// top of a native sheet, which draws above every card.
-export type Insets = { top: number; bottom: number; left: number; right: number; topLeft?: number; topRight?: number; safeTop?: number; safeBottom?: number; regions?: readonly Rect[] }
+// top of a native sheet, which draws above every card. dockRight is how far a small
+// card stays off the right edge where that is less than an expanded one.
+export type Insets = { top: number; bottom: number; left: number; right: number; topLeft?: number; topRight?: number; safeTop?: number; safeBottom?: number; dockRight?: number; regions?: readonly Rect[] }
 export type Point = { x: number; y: number }
 export type Rect = { x: number; y: number; w: number; h: number }
 
@@ -51,7 +52,7 @@ export function cornerOrigin(
   const isLeft = isLeftCorner(corner)
   const left = insets.left + margin
   const top = (isLeft ? insets.topLeft : insets.topRight) ?? insets.top
-  const right = screen.w - insets.right - margin - miniW
+  const right = screen.w - (insets.dockRight ?? insets.right) - margin - miniW
   const bottom = screen.h - insets.bottom - margin - miniH
   const x = isLeft ? left : right
   const minY = top + margin
@@ -154,7 +155,7 @@ export function hiddenOrigin(
   const bottom = screen.h - insets.bottom - margin - miniH
   const clampedY = Math.min(Math.max(y, top + margin), bottom)
   return {
-    x: side < 0 ? insets.left - miniW + peek : screen.w - insets.right - peek,
+    x: side < 0 ? insets.left - miniW + peek : screen.w - (insets.dockRight ?? insets.right) - peek,
     y: clampedY,
   }
 }
@@ -205,7 +206,7 @@ export function hiddenSlotOrigin(
   occupiedYs: readonly number[] = [],
   gap = 12
 ): Point {
-  const x = side < 0 ? insets.left - miniW + peek : screen.w - insets.right - peek
+  const x = side < 0 ? insets.left - miniW + peek : screen.w - (insets.dockRight ?? insets.right) - peek
   const { minY, maxY } = sideVerticalBounds(side, screen, insets, miniH, margin)
   const clampedPref = Math.min(Math.max(preferredY, minY), maxY)
 
@@ -315,7 +316,7 @@ export function hiddenSideForDockedSideRelease(
   ) {
     return HIDDEN_LEFT
   }
-  const rightEdge = screen.w - insets.right
+  const rightEdge = screen.w - (insets.dockRight ?? insets.right)
   if (
     dockedSide > 0 &&
     (origin.x + miniW >= rightEdge + overshoot || projectedCenter.x >= rightEdge + overshoot)

@@ -929,6 +929,36 @@ pub(crate) fn rusage(pid: u32) -> io::Result<libc::rusage_info_v2> {
     Ok(unsafe { info.assume_init() })
 }
 
+/// ratio of the kernel's CPU clock ticks to nanoseconds.
+#[cfg(target_os = "macos")]
+pub(crate) fn ticks_per_ns() -> Option<f64> {
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+    let mut timebase = Timebase { numer: 0, denom: 0 };
+    // safety: the kernel writes the platform's clock conversion ratio.
+    let status = unsafe { mach_timebase_info(&mut timebase) };
+    (status == 0 && timebase.numer != 0 && timebase.denom != 0)
+        .then_some(f64::from(timebase.denom) / f64::from(timebase.numer))
+}
+
+/// own CPU plus that of reaped children, in centiseconds.
+#[cfg(target_os = "macos")]
+pub(crate) fn tree_cpu_cs(pid: u32) -> Option<u64> {
+    let info = rusage(pid).ok()?;
+    let ticks = info
+        .ri_user_time
+        .saturating_add(info.ri_system_time)
+        .saturating_add(info.ri_child_user_time)
+        .saturating_add(info.ri_child_system_time);
+    Some((ticks as f64 / ticks_per_ns()? / 10_000_000.0) as u64)
+}
+
 // proc_info list types from <sys/proc_info.h>; libc does not export them.
 #[cfg(target_os = "macos")]
 const PROC_ALL_PIDS: u32 = 1;

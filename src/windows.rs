@@ -350,7 +350,7 @@ struct HeavyCpuAverage {
 pub struct IdleSample {
     pub at_ms: u64,
     pub cpu_cs: Vec<((u32, u64), u64)>,
-    /// cumulative `utime + stime + cutime + cstime` across the grant tree on Linux.
+    /// cumulative own and reaped children's CPU across the grant tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_cpu_cs: Option<u64>,
     /// none while the job works or before its second sample (one sample proves nothing).

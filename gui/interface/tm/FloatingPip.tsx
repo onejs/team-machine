@@ -60,5 +60,6 @@ export function usePipBottomAvoidance(_height: number, _active: boolean, _option
 export function usePipTopAvoidance(_height: number, _active: boolean, _left?: number, _right?: number) {}
 export function usePipLeftAvoidance(_width: number, _active: boolean) {}
 export function usePipSheetAvoidance(_height: number, _active: boolean) {}
+export function usePipRailAvoidance(_buttons: number, _active: boolean) {}
 export function usePipHidden(_active: boolean) {}
 export function usePipRegionAvoidance(_rect: Rect, _active: boolean) {}

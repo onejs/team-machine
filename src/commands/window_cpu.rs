@@ -6,22 +6,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::process_env::rusage;
+use crate::process_env::{rusage, ticks_per_ns};
 
 // the budget only accounts: debt left at release is reserved against later
 // admission, so it samples at the supervision loop's cadence; kernel
 // reaped-child counters still carry children that exit between samples.
 pub(super) const INTERVAL: Duration = Duration::from_millis(100);
-
-#[repr(C)]
-struct Timebase {
-    numer: u32,
-    denom: u32,
-}
-
-unsafe extern "C" {
-    fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
-}
 
 pub(super) struct Budget {
     root: u32,
@@ -38,11 +28,6 @@ pub(super) struct Budget {
 
 impl Budget {
     pub(super) fn new(root: u32, cores: u32, anchored: Arc<Mutex<HashMap<u32, u64>>>) -> Self {
-        let mut timebase = Timebase { numer: 0, denom: 0 };
-        // safety: the kernel writes the platform's clock conversion ratio.
-        let status = unsafe { mach_timebase_info(&mut timebase) };
-        let ticks_per_ns = (status == 0 && timebase.numer != 0 && timebase.denom != 0)
-            .then_some(f64::from(timebase.denom) / f64::from(timebase.numer));
         let now = Instant::now();
         Self {
             root,
@@ -53,7 +38,7 @@ impl Budget {
             previous: now,
             charged: 0,
             debt_ticks: 0.0,
-            ticks_per_ns,
+            ticks_per_ns: ticks_per_ns(),
         }
     }
 

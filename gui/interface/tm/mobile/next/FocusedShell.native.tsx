@@ -70,7 +70,7 @@ import { FeedList, type FeedFilter } from './FeedList.native'
 import { useDock, type DockEntry } from './FocusedChat.native'
 import { Fleet } from './Fleet.native'
 import { ChatsStartup } from './ChatsStartup'
-import { useDockSheetColumn } from './dockSheetColumn'
+import { useDockBesideChat } from './dockSheetColumn'
 import { reselectTab } from '../tabReselect'
 import { mainChatReturnSelection } from '../mainChatOrder'
 import { openFocusedChat, setFocusedShellCoverDisplay, setFocusedShellWide, useListOverChat } from './openFocusedChat'
@@ -131,8 +131,8 @@ export function ChatsTabLayout() {
             headerTitle: '',
             scrollEdgeEffects: { top: 'soft', bottom: 'soft' },
             contentStyle: {
+              // the page keeps its text out of the side column and runs its composer under it
               paddingLeft: sides.left,
-              paddingRight: sides.right,
               backgroundColor: skinGround ?? (scheme === 'dark' ? OVERVIEW_PANE_GROUND.dark : '#ffffff'),
             },
           }}
@@ -232,7 +232,7 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   // (the unfolded Duo held upright included) keep the native tab bar
   const sheetDock = (!besideList || (feedInPanel && detailShown)) && !barSkin && !isChrome
   // the open Duo's sheet sits over the list and leaves with it
-  const dockHidden = useDockSheetColumn() === 0 && detailShown
+  const dockHidden = !useDockBesideChat() && detailShown
   const barShown = !!barSkin && !hideTabBar && !restoringChat
   const barAccessory = barShown && chatsSelected && accessoryShown
   const hasBottomAccessory = (

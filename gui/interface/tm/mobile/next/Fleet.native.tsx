@@ -67,6 +67,7 @@ import {
   useCubeTransitionEnabled,
 } from './viewTransition'
 import { useHeldValue } from '../useStableMenuActions'
+import { useDockBesideChat } from './dockSheetColumn'
 import { useFleetMachineSessions } from '../../fleetSessions'
 
 const Swift = iOS
@@ -282,8 +283,9 @@ const DashboardContent = memo(function DashboardContent({
     hasRows: false,
     awaiting: inTab,
   })
-  // a phone's width fits a tile's figures only two across
-  const tileColumns = useWindowSize().width - insets.left - insets.right < 400 ? 2 : 3
+  // a phone's width, or the open Duo's list, fits a tile's figures only two across
+  const beside = useDockBesideChat() && !inTab
+  const tileColumns = useWindowSize().width - insets.left - insets.right < 400 || beside ? 2 : 3
   const items = useMemo((): DashboardListItem[] => {
     if (initialRead === 'loading') return []
     const result: DashboardListItem[] = [{ kind: 'heading', key: 'machines', title: 'Machines' }]

@@ -13,6 +13,7 @@ import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import { useSites } from '~/features/site/useSite'
 import { SliceStore } from '~/features/tm/sliceStore'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
+import { useCoverDisplay, useFoldable } from './mobile/coverDisplay'
 import { useFeedPanel } from './mobile/next/feedPanelState'
 import { registerPipDismiss } from './mobile/pipDismiss'
 import { FloatingFileCard } from './FloatingFileCard'
@@ -182,8 +183,13 @@ type FloatingPipItem =
       initiallyMinimized?: false
     }
 
+// the system stacks a page's bar buttons in the Duo's side column, under its status icons
+const RAIL_TOP_COVER = 174
+const RAIL_TOP_OPEN = 124
+const RAIL_BUTTON = 52
+
 const FloatingPipContext = createContext<FloatingPipApi | null>(null)
-type PipAvoidance = { edge: 'top'; height: number; left: number; right: number } | { edge: 'bottom'; height: number; includeSafeArea: boolean; ridesKeyboard: boolean } | { edge: 'left'; width: number } | { edge: 'region'; rect: Rect } | { edge: 'sheet'; height: number } | { edge: 'hide' }
+type PipAvoidance = { edge: 'top'; height: number; left: number; right: number } | { edge: 'bottom'; height: number; includeSafeArea: boolean; ridesKeyboard: boolean } | { edge: 'left'; width: number } | { edge: 'region'; rect: Rect } | { edge: 'sheet'; height: number } | { edge: 'rail'; buttons: number } | { edge: 'hide' }
 const PipAvoidanceContext = createContext<((id: string, avoidance: PipAvoidance | null) => void) | null>(null)
 
 function samePipAvoidance(current: PipAvoidance | undefined, next: PipAvoidance) {
@@ -192,6 +198,7 @@ function samePipAvoidance(current: PipAvoidance | undefined, next: PipAvoidance)
     case 'hide': return true
     case 'left': return current.edge === 'left' && current.width === next.width
     case 'sheet': return current.edge === 'sheet' && current.height === next.height
+    case 'rail': return current.edge === 'rail' && current.buttons === next.buttons
     case 'top':
       return current.edge === 'top' && current.height === next.height && current.left === next.left && current.right === next.right
     case 'bottom':
@@ -376,10 +383,22 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   const declaredRegions = useMemo(() => Object.values(avoidances).filter((avoidance) => avoidance.edge === 'region').map(({ rect }) => rect), [avoidances])
   const dockLeft = Math.max(insets.left, ...declaredLefts.map(({ width }) => width))
   const topClearance = insets.top + DOCK_TOP_EXTRA
+  // the Duo's side column is empty below its buttons, so a small card docks under them at the
+  // window's edge. the keyboard lifts a card back up beside them, so it keeps off the column then.
+  const cover = useCoverDisplay()
+  const sideColumn = useFoldable() && insets.right > 0
+  const { height: keyboardHeight, visible: keyboardVisible } = useKeyboardValues()
+  const keyboardOpen = useSyncExternalStore(
+    useCallback((listener: () => void) => keyboardVisible.subscribe(listener), [keyboardVisible]),
+    () => keyboardVisible.get() > 0,
+  )
+  const dockRight = sideColumn && !keyboardOpen ? 0 : insets.right
+  const railButtons = Math.min(cover ? 4 : 3, ...Object.values(avoidances).map((avoidance) => avoidance.edge === 'rail' ? avoidance.buttons : Infinity))
+  const railBottom = sideColumn && !keyboardOpen ? (cover ? RAIL_TOP_COVER : RAIL_TOP_OPEN) + railButtons * RAIL_BUTTON : 0
   const leftX = dockLeft + MINI_MARGIN
-  const rightX = width - insets.right - MINI_MARGIN - MINI_W
+  const rightX = width - dockRight - MINI_MARGIN - MINI_W
   const leftTop = Math.max(topClearance, ...declaredTops.filter(({ left, right }) => left < leftX + MINI_W && right > leftX).map(({ height }) => height))
-  const rightTop = Math.max(topClearance, ...declaredTops.filter(({ left, right }) => left < rightX + MINI_W && right > rightX).map(({ height }) => height))
+  const rightTop = Math.max(topClearance, railBottom, ...declaredTops.filter(({ left, right }) => left < rightX + MINI_W && right > rightX).map(({ height }) => height))
   const bottomClearance = Math.max(sheetBottom, ...declaredBottoms.map(({ height, includeSafeArea }) => height + (includeSafeArea ? dockFloor : 0)))
   const keyboardControls = Math.max(0, ...declaredBottoms.map(({ height, ridesKeyboard }) => ridesKeyboard ? height : 0))
   const dockInsets = useMemo(
@@ -390,11 +409,12 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       bottom: dockFloor,
       left: dockLeft,
       right: insets.right,
+      dockRight,
       safeTop: insets.top,
       safeBottom: sheetBottom,
       regions: declaredRegions,
     }),
-    [insets.top, insets.right, sheetBottom, dockFloor, dockLeft, topClearance, leftTop, rightTop, declaredRegions]
+    [insets.top, insets.right, dockRight, sheetBottom, dockFloor, dockLeft, topClearance, leftTop, rightTop, declaredRegions]
   )
   const screenRef = useLatestRef(screen)
   const dockInsetsRef = useLatestRef(dockInsets)
@@ -416,7 +436,6 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   // re-frames with bogus tall frames (observed screenY=347 -> a 527px "inset")
   // which threw the deck to the top of the screen. cards apply the lift as a
   // visual translateY only when docked at a bottom corner. both decks ride it.
-  const { height: keyboardHeight, visible: keyboardVisible } = useKeyboardValues()
   const composerRight = screen.w - composerFrameRightInset
   const leftOverlaps = leftX < composerRight && leftX + MINI_W > composerFrameLeftInset
   const rightOverlaps = rightX < composerRight && rightX + MINI_W > composerFrameLeftInset
@@ -2136,6 +2155,12 @@ export function usePipTopAvoidance(height: number, active: boolean, left = -Infi
 // height is measured from the window bottom and includes the safe area.
 export function usePipSheetAvoidance(height: number, active: boolean) {
   const avoidance = useMemo<PipAvoidance | null>(() => active ? { edge: 'sheet', height } : null, [active, height])
+  useRegisterPipAvoidance(avoidance)
+}
+
+// how many buttons the page keeps in the Duo's side column
+export function usePipRailAvoidance(buttons: number, active: boolean) {
+  const avoidance = useMemo<PipAvoidance | null>(() => active ? { edge: 'rail', buttons } : null, [active, buttons])
   useRegisterPipAvoidance(avoidance)
 }
 

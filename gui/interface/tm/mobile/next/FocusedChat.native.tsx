@@ -27,6 +27,7 @@ import { markChatMilestone } from '~/features/tm/perfProbe'
 import { hideLaunchSplash } from '~/features/tm/launchSplash'
 import { useSize } from '~/interface/useSize'
 import { ChatsStartup } from './ChatsStartup'
+import { useSideInsets } from '~/interface/platform/SideSafeArea'
 import { useCoverDisplay, useFoldable } from '../coverDisplay'
 import { openChat as openChatState, openFocusedChat, unfoldFocusedChat } from './openFocusedChat'
 import { preparePhoneChatCard, usePhoneChatRead } from '../mobileChatOpenIntent'
@@ -84,7 +85,7 @@ import { useSharedMobileComposerOccupiedHeight, useSharedMobileComposerSurface }
 import { sessionDisplaySlug, sessionDisplayTitle } from '../../workspaceModel'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { sessionMenuActions, resumeSessionWithFeedback } from '../../sessionMenuActions'
-import { useFloatingPip, usePipSheetAvoidance } from '../../FloatingPip'
+import { useFloatingPip, usePipRailAvoidance, usePipSheetAvoidance } from '../../FloatingPip'
 import { MiniToastSheetViewport, useMiniToastBottomOffset } from '../MiniToast'
 import { OverviewMoreMenu } from '../overview/OverviewMoreMenu'
 import { useOverviewAgentPresentations } from '../overview/useOverviewAgentPresentations'
@@ -289,6 +290,9 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
   if (isFocused && sidebar !== wantsSidebar) setSidebar(wantsSidebar)
   const regularWidth = useSizeClass().horizontal === 'regular'
   const folded = useCoverDisplay()
+  const sides = useSideInsets()
+  const sideColumn = cover ? sides.right : 0
+  usePipRailAvoidance(1, cover && isFocused)
   const unfolded = useFoldable() && regularWidth && !folded
   useLayoutEffect(() => {
     if (unfolded && isFocused) unfoldFocusedChat(openId)
@@ -550,6 +554,7 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
           onOpenBoard={openBoard}
           onOpen={openChat}
           sidebarWidth={sidebar ? SIDEBAR_WIDTH : undefined}
+          sideColumn={sideColumn}
           siblingSheetRef={siblingSheetRef}
         />
         {sidebar && siblingSheet}
@@ -944,6 +949,7 @@ const NextChat = memo(function NextChat({
   onOpen,
   onSwitch,
   sidebarWidth,
+  sideColumn,
   siblingSheetRef,
 }: {
   session?: SessionRow
@@ -965,6 +971,8 @@ const NextChat = memo(function NextChat({
   // set when the board is a sidebar to the chat's left; the composer then
   // rests at the bottom of the chat column instead of over a sheet.
   sidebarWidth?: number
+  // the Duo's status column, which only the composer runs under
+  sideColumn: number
   // the shared sibling sheet's handle, owned by the page so the sheet can
   // render where it presents: nested in the board sheet on phones, beside
   // the chat where the board is a sidebar.
@@ -1158,7 +1166,7 @@ const NextChat = memo(function NextChat({
     top: capsuleTop,
     // the capsule is centered at the top of the chat column, which starts after the sidebar
     left: sidebarWidth ?? 0,
-    width: window.width - (sidebarWidth ?? 0),
+    width: window.width - (sidebarWidth ?? 0) - sideColumn,
     bottom: lift,
   })
   const { workflowMenu, handleWorkflowSelect } = useOverviewWorkflowRun({
@@ -1392,7 +1400,7 @@ const NextChat = memo(function NextChat({
   return (
     <div ref={rightEdgeRef} {...page} data-testid={`focused-chat:${sessionId}`} style={{ position: 'relative', backgroundColor: ground, overflow: 'hidden' }}>
       {hardwareSkin ? <Skinned skin="app.ground" state={{ dark }} style={overlayAbsoluteFill} /> : null}
-      <div {...page} motion={chatMotion} style={{ position: 'relative', zIndex: 1, backgroundColor: hardwareSkin ? 'transparent' : ground }}>
+      <div {...page} motion={chatMotion} style={{ position: 'relative', zIndex: 1, paddingRight: sideColumn, backgroundColor: hardwareSkin ? 'transparent' : ground }}>
       {feedMounted ? (
         <Activity mode={terminalShown ? 'hidden' : 'visible'}>
         <ConnectedSessionFeed
@@ -1432,6 +1440,7 @@ const NextChat = memo(function NextChat({
         <Activity mode={terminalShown ? 'visible' : 'hidden'}>
           <FocusedChatTerminal
             top={capsuleTop + capsuleHeight}
+            right={sideColumn}
             restingLift={lift}
             composerOccupiedHeight={composerOccupiedHeight}
             sessionId={sessionId}
@@ -1537,7 +1546,7 @@ const NextChat = memo(function NextChat({
           />
         </>
       ) : (
-        <ChatIdentityCapsule identity={identity} top={capsuleTop} />
+        <ChatIdentityCapsule identity={identity} top={capsuleTop} right={sideColumn} />
       )}
       {identity.card}
       </div>

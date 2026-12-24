@@ -1,5 +1,5 @@
 import { MacFirstRun } from '../MacFirstRun'
-import { routerStore, Split, Stack, Tabs, style, useCommand, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useScreen } from 'one'
+import { router, routerStore, Split, Stack, Tabs, style, useCommand, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useScreen } from 'one'
 import { useCurrent } from 'one/values'
 import { Skinned } from 'one/skin'
 import { Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, type ComponentProps, type ReactNode } from 'react'
@@ -493,7 +493,7 @@ export function WorkspaceRouteLayout({ section }: { section: WorkspaceSection })
     return (
       <>
         <Stack initialRouteName={overviewRoute} screenOptions={mobileHeader}>
-          <Stack.Screen name={overviewRoute} options={{ title: label }} onNativeHandle={retroBars} />
+          <Stack.Screen name={overviewRoute} options={{ title: label, unstable_headerLeftItems: undefined }} onNativeHandle={retroBars} />
           {mobileScreens}
         </Stack>
         <FeedPanel tab={tab} />
@@ -555,6 +555,15 @@ const MOBILE_SECTION_HEADER = {
   headerShadowVisible: false,
   headerBackButtonDisplayMode: 'minimal',
   scrollEdgeEffects: { top: 'soft', bottom: 'soft' },
+  // a page the dock sheet opens is the first in its tab's stack, so the system gives it no
+  // back button. it returns to the page the sheet was over.
+  unstable_headerLeftItems: ({ canGoBack }: { canGoBack?: boolean }) => canGoBack ? [] : [{
+    type: 'button' as const,
+    identifier: 'section-back',
+    label: 'Back',
+    icon: { type: 'sfSymbol' as const, name: 'chevron.left' as const },
+    onClick: () => (router.canGoBack() ? router.back() : router.navigate('/')),
+  }],
 } as const
 const RETRO_MOBILE_SECTION_HEADER = { ...MOBILE_SECTION_HEADER, ...RETRO_HEADER_OPTIONS, scrollEdgeEffects: { top: 'hidden', bottom: 'soft' } } as const
 

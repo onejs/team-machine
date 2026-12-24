@@ -937,9 +937,9 @@ pub(crate) fn sample_descendant_cpu(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowCpuSample {
     pub live: HashMap<(u32, u64), u64>,
-    /// cumulative `utime + stime + cutime + cstime` across the grant's live members
-    /// on Linux so short-lived children reaped between samples (such as clang or
-    /// swift-frontend under swift-build) are still counted in window CPU.
+    /// cumulative own and reaped children's CPU across the grant's live members, so
+    /// short-lived children reaped between samples (such as clang or swift-frontend
+    /// under swift-build) are still counted in window CPU.
     pub tree_cpu_cs: Option<u64>,
 }
 
@@ -1013,21 +1013,22 @@ pub(crate) fn window_cpu_sampler(
             };
             live.insert((row.pid, start), row.cpu_cs);
         }
-        #[cfg(target_os = "linux")]
         let tree_cpu_cs = {
             let mut total = 0u64;
             let mut read_any = false;
             // read children before parents so a child exiting mid-scan lands in its parent's cutime/cstime.
             for &pid in ordered.iter().rev() {
-                if let Some(cs) = linux_proc_tree_cpu_cs(pid, clk_tck) {
+                #[cfg(target_os = "linux")]
+                let cs = linux_proc_tree_cpu_cs(pid, clk_tck);
+                #[cfg(target_os = "macos")]
+                let cs = crate::process_env::tree_cpu_cs(pid);
+                if let Some(cs) = cs {
                     total = total.saturating_add(cs);
                     read_any = true;
                 }
             }
             read_any.then_some(total)
         };
-        #[cfg(not(target_os = "linux"))]
-        let tree_cpu_cs = None;
         WindowCpuSample { live, tree_cpu_cs }
     }
 }
@@ -2422,6 +2423,33 @@ mod tests {
         assert_eq!(
             pids(&HashSet::from(["s9".into()]), &HashMap::new()),
             vec![302, 303, 304]
+        );
+    }
+
+    #[test]
+    fn window_cpu_counts_children_that_end_between_samples() {
+        use std::os::unix::process::CommandExt;
+        let mut job = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "while :; do /bin/sh -c 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done'; done",
+            ])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let sample = || {
+            let rows = scan_ps().unwrap();
+            window_cpu_sampler(&rows)(job.id(), Some(job.id())).tree_cpu_cs
+        };
+        let first = sample();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let second = sample();
+        unsafe { libc::killpg(job.id() as i32, libc::SIGKILL) };
+        job.wait().unwrap();
+        // a fifth of one core over the two seconds.
+        assert!(
+            second.unwrap() >= first.unwrap() + 40,
+            "{first:?} {second:?}"
         );
     }
 

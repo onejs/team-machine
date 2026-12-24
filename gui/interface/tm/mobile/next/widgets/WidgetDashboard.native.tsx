@@ -8,12 +8,15 @@ import { NO_WIDGETS, useSurfaceWidgets } from '../../../widgets/widgetLayout'
 import { useCoverDisplay } from '../../coverDisplay'
 import { DOCK_SHEET_MIN_HEIGHT } from '../DockSheet.native'
 import { TabStack, type TabHeaderRightItems } from '../TabStack.native'
+import { useDockBesideChat } from '../dockSheetColumn'
 
 // the Dashboard: the owner's widgets, each titled and opening its page. Edit
 // adds and removes them; a long press on one sizes or removes it.
 export const WidgetDashboard = memo(function WidgetDashboard({ active, title }: { active: boolean; title?: string }) {
   const insets = useSafeAreaInsets()
-  const lanes = useWindowSize().width >= 768 ? 2 : 1
+  // the open Duo's sheet is only as wide as its list
+  const inColumn = useDockBesideChat() && !title
+  const lanes = useWindowSize().width >= 768 && !inColumn ? 2 : 1
   const coverDisplay = useCoverDisplay()
   const empty = useSurfaceWidgets('dashboard').length === 0
   const [editing, setEditing] = useState(false)
@@ -44,7 +47,7 @@ export const WidgetDashboard = memo(function WidgetDashboard({ active, title }: 
               <button type="button" {...editButton} aria-label="Edit Widgets" onClick={() => setEditing(true)}>Edit</button>
             )}
             {empty ? <div {...emptyText}>{NO_WIDGETS}</div> : null}
-            <WidgetSurfaceView surface="dashboard" frame="titled" active={active} lanes={lanes} stacked={coverDisplay} />
+            <WidgetSurfaceView surface="dashboard" frame="titled" active={active} lanes={lanes} stacked={coverDisplay || inColumn} />
           </div>
         }
       />
@@ -61,7 +64,7 @@ const pageRoot = style(column, { gap: 18 })
 const emptyText = style({ paddingInline: 4, paddingTop: 24, fontSize: 17, lineHeight: '22px', color: systemColor.secondaryLabel })
 const editButton = style({
   alignSelf: 'flex-end',
-  paddingInline: 4,
+  paddingInline: 16,
   borderWidth: 0,
   backgroundColor: 'transparent',
   fontSize: 17,

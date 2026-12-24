@@ -1374,7 +1374,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   // screen it uncovers lands there, as after a native zoom dismissal.
   const live = minimized || returning ? 'none' : 'auto'
   const contentLive = contentArmed && !returning ? 'auto' : 'none'
-  const viewportStyle = { left: dockInsets.left, right: dockInsets.right }
+  const viewportStyle = { left: dockInsets.left, right: dockInsets.dockRight }
   const cardStyle = { width: ef.w, height: frameH }
   const sheetStyle = { height: frameH, borderRadius: DECK_SHEET_RADIUS, overflow: 'hidden' } as const
   const headerStyle = { height: headerH }

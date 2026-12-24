@@ -2518,7 +2518,7 @@ const PHONE_SIDEBAR_ROWS = { ...SPLIT_SIDEBAR_ROWS, inset: 8 }
 const TOOLBAR_SLOT_SIZE = 36
 const NAV_BAR_HEIGHT = 54
 const SHELL_SPLIT = { flex: 1 }
-const DUO_LIST_WIDTH = { min: 300, ideal: 330, max: 560 }
+const DUO_LIST_WIDTH = { min: 330, ideal: 345, max: 560 }
 
 const logoImage = style({ display: 'block', width: 30, height: 20, objectFit: 'contain' })
 const logoUpdating = style(logoImage, { opacity: 0.45 })
