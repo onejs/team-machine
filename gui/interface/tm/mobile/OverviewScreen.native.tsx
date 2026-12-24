@@ -109,12 +109,8 @@ import { mobileParkedSessionRoster } from '~/features/tm/data/session/queries'
 import { sessionDisplaySlug } from '../workspaceModel'
 import { descendantSessionIds, machineMoveTargets, organizeCandidateTargets } from './sessionPlacementTargets'
 import { openMobileIssueReporter } from './mobileDiagnostics'
-import {
-  sessionMenuActions,
-  stopSessionWithFeedback,
-  confirmCloseSession,
-  type CloseDecision,
-} from '../sessionMenuActions'
+import { closeSessions, useClosingSessionIds } from '../closeSessions'
+import { sessionMenuActions } from '../sessionMenuActions'
 import { useBoardCards } from './useBoardCards'
 import { sameOverviewRosterStructure, sameOverviewTaskAssignments } from './overviewRosterStructure'
 import { overviewFollowTarget, useOverviewFollow } from './overviewFollow'
@@ -150,7 +146,6 @@ import { useFloatingPip } from '../FloatingPip'
 import { useOverviewAgentPresentations } from './overview/useOverviewAgentPresentations'
 import { useOverviewTerminalSurface } from './overview/useOverviewTerminalSurface'
 import { hideMiniToast, showMiniToast } from './MiniToast'
-import { sessionCloseReasonAction } from './sessionCloseReason'
 import { AgentPauseProvider } from '../agentPause'
 import { closeFailedPendingSessionLaunch, startPendingSessionLaunch, usePendingHandoff, usePendingSessionLaunch, usePendingSessionLaunches, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
 import {
@@ -681,8 +676,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     },
     [boardActive, nowTick, sessions.recentExitedRows],
   )
-  const [pendingCloseIds, setPendingCloseIds] = useState<ReadonlySet<string>>(new Set())
-  const cancelClose = useRef(new Map<string, () => boolean>())
+  const pendingCloseIds = useClosingSessionIds()
   const activeLiveRows = useHeldValue<{
     live: readonly SessionRow[]
     pending: ReadonlySet<string>
@@ -1434,61 +1428,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // rows read current reparent targets when their menu opens.
   const readMenuSessionRows = useStableCallback(() => readBoardRows().sessionRows)
   const readMenuMachines = useStableCallback(() => machineRows)
-  // a swipe-close hides the row at once and stops the session after a short
-  // grace period matching the toast's 2.5s auto-dismiss window.
-  const closeSelectedSessions = useStableCallback(async (ids: readonly string[]) => {
-    const sessionRows = readMenuSessionRows()
-    const selectedRows = sessionRows.filter((row) => ids.includes(row.id))
-    const closeRows = selectedRows.filter((row) =>
-      !selectedRows.some((parent) => parent.id !== row.id && parent.machine_id === row.machine_id && descendantSessionIds(parent.id, sessionRows).has(row.id))
-    )
-    const decisions = new Map<string, CloseDecision>()
-    for (const row of closeRows) {
-      const decision = await confirmCloseSession(row.id, sessionRows)
-      if (!decision) return false
-      decisions.set(row.id, decision)
-    }
-    const freshRows = closeRows.filter((row) => !cancelClose.current.has(row.id))
-    if (!freshRows.length) return false
-    const closeIds = freshRows.map((row) => row.id)
-    void One.Haptics.impact('soft')
-    const closes = freshRows.map((row) => ({ row, closed: new Promise<boolean>((resolve) => {
-      const { id } = row
-      const timer = setTimeout(async () => {
-        cancelClose.current.set(id, () => false)
-        try {
-          decisions.get(id)?.settleTasks()
-          await commands.stopSession(id)
-          resolve(true)
-        } catch (error) {
-          resolve(false)
-          Alert.alert('Could not close session', error instanceof Error ? error.message : String(error))
-        }
-        cancelClose.current.delete(id)
-        setPendingCloseIds((current) => withoutId(current, id))
-      }, CLOSE_GRACE_MS)
-      cancelClose.current.set(id, () => {
-        clearTimeout(timer)
-        resolve(false)
-        return true
-      })
-    }) }))
-    setPendingCloseIds((current) => new Set([...current, ...closeIds]))
-    showMiniToast(closeIds.length === 1 ? 'Ended session' : 'Ended sessions', {
-      durationMs: CLOSE_GRACE_MS,
-      action: {
-        label: 'Undo',
-        onPress: () => {
-          void One.Haptics.impact('soft')
-          const undone = closeIds.filter((id) => cancelClose.current.get(id)?.())
-          for (const id of undone) cancelClose.current.delete(id)
-          setPendingCloseIds((current) => new Set([...current].filter((id) => !undone.includes(id))))
-        },
-      },
-      secondaryAction: sessionCloseReasonAction(closes, sessionRows, openCloseReason, commands.sendMessageToSession, true),
-    })
-    return true
-  })
+  const closeSelectedSessions = useStableCallback((ids: readonly string[]) =>
+    closeSessions(commands, ids, readMenuSessionRows(), openCloseReason))
   const onCloseSession = useStableCallback(async (id: string) => {
     await closeSelectedSessions([id])
   })
@@ -2503,7 +2444,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           targets={spawnTargets}
           onOpenLaunched={openPendingChat}
           onStopSource={(commands, id, rows) => {
-            void stopSessionWithFeedback(commands, id, rows, openCloseReason)
+            void closeSessions(commands, [id], rows, openCloseReason)
           }}
         />
 
@@ -2558,15 +2499,8 @@ type SplitVisibility = NonNullable<ComponentProps<typeof Swift.NavigationSplitVi
 // inset from the column edges (DuoReference capture), here level with the
 // group headers so the capsule and its title line up with them. a two-line
 // row keeps a gentler corner; the capsule reads only on the shorter child row.
-const CLOSE_GRACE_MS = 2_500
 const STUCK: OverviewCardMarks = { isStuck: true }
 const PARKED: OverviewCardMarks = { isParked: true }
-
-function withoutId(ids: ReadonlySet<string>, id: string) {
-  const next = new Set(ids)
-  next.delete(id)
-  return next
-}
 
 // an iPad split's sidebar marks its selected row as a native sidebar does: an inset rounded fill
 const SPLIT_SIDEBAR_ROWS = {

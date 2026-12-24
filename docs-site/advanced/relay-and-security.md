@@ -33,7 +33,7 @@ tm app relay device revoke <device-id>
 
 ## Sharing with someone else
 
-`tm app access invite <name>` prints a link for one person, and `tm app access grant` chooses the projects and chats they can see. Making the first invite needs a relay. Someone who joined your invite with `tm app access join` can invite you back without one: their machine keeps a connection to your relay, which passes their chats along without being able to read them. Removing the person ends that connection.
+`tm app access invite <name>` prints a link for one person, `tm app access match <number>` confirms the number their device shows, and `tm app access grant` chooses the projects and chats they can see. Making the first invite needs a relay. Someone who joined your invite with `tm app access join` can invite you back without one: their machine keeps a connection to your relay, which passes their chats along without being able to read them. Removing the person ends that connection.
 
 ## Daemon authentication and permission sets
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::windows::{self, WindowEntry, WindowKind};
+use crate::windows::{self, WindowEntry};
 
 fn socket_path(grant: &WindowEntry) -> PathBuf {
     // keep sockaddr_un short even when TM_HOME is deeply nested. the holder's
@@ -23,12 +23,9 @@ fn socket_path(grant: &WindowEntry) -> PathBuf {
 
 pub(super) fn request() -> Result<i32> {
     let Some(grant) = windows::ancestor_grant(std::process::id())? else {
-        eprintln!("[tm window] release requires a live heavy ancestor grant");
+        eprintln!("[tm window] release requires a live ancestor grant");
         return Ok(1);
     };
-    if grant.kind != WindowKind::Heavy {
-        bail!("release requires a heavy ancestor grant");
-    }
     request_release(&grant, "released\n")?;
     Ok(0)
 }
@@ -39,12 +36,12 @@ pub(super) fn handoff(grant: &WindowEntry) -> Result<()> {
 
 fn request_release(grant: &WindowEntry, expected: &str) -> Result<()> {
     let socket = UnixStream::connect(socket_path(grant))
-        .context("connect to the heavy window holder for phase release")?;
+        .context("connect to the window holder for phase release")?;
     socket.set_read_timeout(Some(Duration::from_secs(35)))?;
     let mut reply = String::new();
     socket.take(64).read_to_string(&mut reply)?;
     if reply != expected {
-        bail!("the heavy window holder refused phase release");
+        bail!("the window holder refused phase release");
     }
     Ok(())
 }

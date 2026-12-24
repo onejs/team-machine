@@ -1026,6 +1026,7 @@ fn run_in_window_terms(
         borrowed_quiet: false,
         command_started_ms: None,
         waiting_for: None,
+        window_held_ms: None,
         quiet_wait: (kind == WindowKind::Quiet).then(|| windows::QuietWait::new(timeout)),
         noise_wait: false,
         unavailable: false,
@@ -1631,6 +1632,9 @@ fn run_in_window_terms(
                 Decision::Wait(reason) | Decision::Drain(reason) => {
                     if let Some(entry) = state.pending.iter_mut().find(|entry| entry.id == me.id) {
                         entry.waiting_for = Some(reason.clone());
+                        entry.window_held_ms = (matches!(decision, Decision::Wait(_))
+                            && windows::waits_on_windows(&view, me, admission_policy, &measured))
+                        .then_some(measured.now_ms);
                         entry.noise_wait = noise_wait;
                         entry.unavailable = unavailable;
                         entry.quiet_deferred = quiet_deferred;
@@ -2621,7 +2625,7 @@ fn run_command(
         }
         None => command,
     };
-    let mut release = (kind == WindowKind::Heavy && !me.borrowed_quiet)
+    let mut release = (!me.borrowed_quiet)
         .then(|| phase_release::Listener::bind(me))
         .transpose()?;
     let mut phase_released = false;
@@ -2774,7 +2778,10 @@ fn run_command(
             .granted_ms
             .expect("admitted window")
             .saturating_add(lease_ms);
-        let deadline = if me.independent.is_some() || handed_off {
+        let deadline = if me.independent.is_some()
+            || handed_off
+            || windows::ancestor_released_quiet(std::process::id())?
+        {
             deadline
         } else {
             std::env::var("TM_WINDOW_DEADLINE_MS")
@@ -2949,6 +2956,12 @@ fn run_command(
                 if let Some(handoff) = released {
                     #[cfg(target_os = "macos")]
                     budget.take();
+                    // the measurement is over: stop sampling noise and return other jobs their priority.
+                    quiet_monitor = None;
+                    // --max bounds the exclusive hold, which ends here.
+                    if kind == WindowKind::Quiet {
+                        deadline = None;
+                    }
                     phase_released = true;
                     report_window_timing(kind, queued, Some(command_started.elapsed()));
                     if handoff {
@@ -2958,7 +2971,8 @@ fn run_command(
                         );
                     } else {
                         eprintln!(
-                            "[tm window] heavy phase released; command and descendant cleanup continue"
+                            "[tm window] {} phase released; command and descendant cleanup continue",
+                            kind.as_str()
                         );
                     }
                     let _ = reply.write_all(if handoff {

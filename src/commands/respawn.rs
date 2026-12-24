@@ -1918,7 +1918,7 @@ fn authorize_succession(record: &SessionRecord, actor: &crate::authorization::Ac
     .map_err(|decision| anyhow::anyhow!(decision.reason))?;
     // an agent cannot turn a person's stop into start intent: only they bring
     // the session back. a managed profile also keeps its machine's desired state.
-    if actor.kind.is_human() {
+    if crate::events::ActionActor::from(actor).speaks_for_a_person() {
         return Ok(());
     }
     if crate::events::read_stop_attribution(&record.events_path)?
@@ -6543,6 +6543,11 @@ mod tests {
                 );
                 actor.kind = ActorKind::HumanDevice;
                 authorize_succession(&target, &actor).expect("explicit human start authority");
+                actor.kind = ActorKind::Service;
+                assert!(authorize_succession(&target, &actor).is_err());
+                actor.id = "daemon-client@mc-test".into();
+                authorize_succession(&target, &actor)
+                    .expect("the app that stopped a session can bring it back");
                 actor.grants.clear();
                 assert!(authorize_succession(&target, &actor).is_err());
             });

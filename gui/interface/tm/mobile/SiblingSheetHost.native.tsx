@@ -4,7 +4,7 @@ import type { SessionRow } from '~/features/tm/zeroSchema'
 import { requestComposerFocus } from '../composerFocus'
 import type { WorkspaceMenuItem } from '../WorkspaceMenu'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
-import { stopSessionWithFeedback } from '../sessionMenuActions'
+import { closeSessions } from '../closeSessions'
 import { useFloatingPip } from '../FloatingPip'
 import { openFocusedChat } from './next/openFocusedChat'
 import type { HandoffMode, SiblingSheetMode, SpawnTarget } from './overview/constants'
@@ -66,7 +66,7 @@ export const SiblingSheetHost = forwardRef<SiblingSheetHandle, SiblingSheetProps
       onOpenChange={setOpen}
       onOpenLaunched={onOpenLaunched}
       onStopSource={(commands, sessionId, rows) => {
-        void stopSessionWithFeedback(commands, sessionId, rows, openCloseReason)
+        void closeSessions(commands, [sessionId], rows, openCloseReason)
       }}
     />
   ) : null

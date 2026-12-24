@@ -238,7 +238,7 @@ Usage: tm machine grant <COMMAND>
 
 Commands:
   enroll   Associate live user-owned workload PIDs with the current quiet grant without transferring cleanup ownership
-  release  Release the nearest heavy ancestor admission while its command continues
+  release  Release the nearest ancestor window while its command continues
   show     Report the live window grant this process runs under, verified by kernel ancestry and start identity; exit 1 when none
   help     Print this message or the help of the given subcommand(s)
 
@@ -263,7 +263,7 @@ Options:
 ## tm machine grant release
 
 ```text
-Release the nearest heavy ancestor admission while its command continues
+Release the nearest ancestor window while its command continues
 
 Usage: tm machine grant release
 

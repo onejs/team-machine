@@ -45,7 +45,7 @@ import { pipPoof } from './pipMotion'
 import { SessionFeed } from './mobile/SessionFeed'
 import { TerminalScreen } from './mobile/TerminalScreen'
 import { getTerminalTheme } from './mobile/terminalTheme'
-import { stopSessionWithFeedback } from './sessionMenuActions'
+import { closeSessions } from './closeSessions'
 import {
   FLOATING_CHAT_HEADER_INSET,
   FLOATING_PANE_MINIMIZED_HEIGHT,
@@ -177,9 +177,9 @@ export const FloatingSessionCard = memo(function FloatingSessionCard({
   // out. the same helper the session menu's stop uses, so feedback and error
   // handling are one path.
   const archiveSession = useCallback(() => {
-    void stopSessionWithFeedback(
+    void closeSessions(
       commands,
-      sessionId,
+      [sessionId],
       getKnownSessionRows<SessionRow>(),
       openCloseReason,
       closeSurface,

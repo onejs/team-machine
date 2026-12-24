@@ -16,7 +16,6 @@ export function sessionCloseReasonAction(
   sessions: readonly SessionRow[],
   openCloseReason: (reason: PipCloseReason) => void,
   sendMessage: TeamMachineCommands['sendMessageToSession'],
-  keepUndo = false,
 ) {
   const closingIds = new Set(closes.map(({ row }) => row.id))
   const byParent = new Map<string, PendingSessionClose[]>()
@@ -33,7 +32,7 @@ export function sessionCloseReasonAction(
   const sentTo = new Set<string>()
   return {
     label: 'Reason',
-    dismissOnPress: !keepUndo,
+    dismissOnPress: false,
     onPress: () => openCloseReason({
       id,
       sessions: [...byParent.values()].flat().map(({ row }) => sessionDisplaySlug(row)).join(', '),

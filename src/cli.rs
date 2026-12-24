@@ -3527,8 +3527,8 @@ enum WindowCommand {
         pids: Vec<u32>,
     },
     #[command(
-        about = "Release the nearest heavy ancestor admission while its command continues",
-        long_about = "Call inside the admitted command after its heavy phase ends. The holder verifies kernel peer identity and ancestry, returns capacity, and keeps deadline, signal forwarding and descendant cleanup active. CPU debt still repays normally. Exit 1 without a live heavy ancestor; inherited environment markers grant no authority."
+        about = "Release the nearest ancestor window while its command continues",
+        long_about = "Call inside the admitted command after its heavy phase or its measurement ends. The holder verifies kernel peer identity and ancestry, returns capacity, and keeps signal forwarding and descendant cleanup active. A heavy window keeps its deadline; a quiet lease ends with the release. CPU debt still repays normally. Exit 1 without a live ancestor window; inherited environment markers grant no authority."
     )]
     Release,
     /// verified ownership transfers for the remote process guardian.
@@ -3788,7 +3788,7 @@ enum MachineGrantCommand {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Release the nearest heavy ancestor admission while its command continues")]
+    #[command(about = "Release the nearest ancestor window while its command continues")]
     Release,
     #[command(
         about = "Associate live user-owned workload PIDs with the current quiet grant without transferring cleanup ownership"

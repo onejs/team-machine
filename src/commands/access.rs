@@ -18,6 +18,10 @@ pub enum Command {
         expires: Option<String>,
     },
     Join,
+    /// Confirm the number shown on the other person's device
+    Match {
+        number: u8,
+    },
     Grant {
         person: String,
         scope: String,
@@ -65,6 +69,29 @@ pub fn run(cmd: Command) -> Result<i32> {
             std::io::stdin().read_line(&mut link)?;
             Edit::Join { link }
         }
+        // a wrong number spends the invitation, so a typo is caught here first
+        Command::Match { number } => {
+            let state: serde_json::Value = super::federated::DaemonClient::load()?
+                .post_json("/api/access", &Edit::List { person: None })?;
+            let waiting: Vec<_> = state["invites"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|invite| {
+                    invite["choices"]
+                        .as_array()
+                        .is_some_and(|choices| choices.contains(&number.into()))
+                })
+                .filter_map(|invite| invite["id"].as_str())
+                .collect();
+            let [invite] = waiting[..] else {
+                anyhow::bail!("no single device is waiting with that number")
+            };
+            Edit::Match {
+                invite: invite.to_owned(),
+                number,
+            }
+        }
         Command::Grant {
             person,
             scope,
@@ -86,6 +113,12 @@ pub fn run(cmd: Command) -> Result<i32> {
         println!("{link}")
     } else if let Some(number) = value["number"].as_u64() {
         println!("Ask the owner to match {number} in People.")
+    } else if value["approved"] == false {
+        anyhow::bail!(
+            "that is not the number on their device; the invite is cancelled, make a new one"
+        )
+    } else if value["approved"] == true {
+        println!("Linked {}.", value["person"].as_str().unwrap_or_default())
     } else if summary {
         for person in value["people"].as_array().into_iter().flatten() {
             println!(

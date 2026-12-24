@@ -2560,11 +2560,19 @@ impl CodexDeliveryState {
         }
         self.next_request_id += 1;
         let request_id = format!("team-machine-send-{}", self.next_request_id);
-        if pending.recover_wake && pending.method == CodexDeliveryMethod::Start {
-            let client_id = pending.client_message_id.get_or_insert_with(|| {
-                format!("tm-codex-wake:{}", crate::federation::random_hex(12))
-            });
-            self.wake_recovery.track(&request_id, client_id);
+        if pending.method == CodexDeliveryMethod::Start {
+            if pending.recover_wake && pending.client_message_id.is_none() {
+                pending.client_message_id = Some(format!(
+                    "tm-codex-wake:{}",
+                    crate::federation::random_hex(12)
+                ));
+            }
+            // For an ordinary app send, only recover a proven recorded input
+            // with a client id; no prompt hooks or mailbox row are replayed.
+            if let Some(client_id) = &pending.client_message_id {
+                self.wake_recovery
+                    .track(&request_id, client_id, pending.recover_wake);
+            }
         }
         let thread_id = self.thread_id.as_deref().expect("delivery thread checked");
         // borrow `pending.text`: an Interrupt re-issues this delivery as a Start once the turn stops, so the text must survive building this frame.

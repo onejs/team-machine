@@ -1,11 +1,11 @@
-import { One, style } from 'one'
+import { style } from 'one'
 import * as UI from 'one/ui'
 import { useCallback } from 'react'
 import { column } from '~/interface/layout'
-import { Alert } from '~/interface/platform/alert'
 import { useTeamMachineCommands } from '~/features/tm/store'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { PlayGlyph } from './agentPause'
+import { resumeSessionWithFeedback } from './sessionMenuActions'
 
 const resumeButton = style(column, { position: 'relative', '--one-hit-slop': 12 })
 
@@ -15,14 +15,8 @@ const resumeButton = style(column, { position: 'relative', '--one-hit-slop': 12 
 export function ParkedResumeButton({ session, title }: { session: SessionRow; title: string }) {
   const { resumeSession } = useTeamMachineCommands()
   const onPress = useCallback(() => {
-    void One.Haptics.impact('soft')
-    resumeSession(session).then(
-      () => {},
-      (error: unknown) => {
-        Alert.alert(`Couldn't resume ${title}`, error instanceof Error ? error.message : String(error))
-      },
-    )
-  }, [resumeSession, session, title])
+    void resumeSessionWithFeedback({ resumeSession }, session)
+  }, [resumeSession, session])
   return (
     <UI.Button
       {...resumeButton}
