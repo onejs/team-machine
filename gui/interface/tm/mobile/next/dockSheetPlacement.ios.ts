@@ -38,20 +38,30 @@ async function place({ controller, sheet }: Dock, column: number) {
 
 // one placement at a time, so a fold or a divider drag always ends on the newest column
 let placing = Promise.resolve()
+let docked = false
 
 /** docks the presented sheet over the list column, `column` points wide; 0 leaves it the phone's sheet */
 export function useDockSheetPlacement(presented: boolean, column: number, restHeight: number) {
   useEffect(() => {
-    if (!presented) return
+    if (!presented) {
+      docked = false
+      return
+    }
+    if (column === 0 && !docked) return
     let released = false
     let frame = 0
+    // the sheet presents a few frames after it mounts
+    const until = performance.now() + 3_000
     const run = () => {
       placing = placing.then(async () => {
         if (released) return
         const dock = await findDock(restHeight)
-        if (dock) await place(dock, column)
-        // the sheet presents a few frames after it mounts
-        else if (!released) frame = requestAnimationFrame(run)
+        if (dock) {
+          docked = column > 0
+          await place(dock, column)
+        } else if (released) return
+        else if (performance.now() < until) frame = requestAnimationFrame(run)
+        else console.warn('dock sheet not found')
       }).catch((error) => console.warn('dock sheet placement failed', error))
     }
     run()

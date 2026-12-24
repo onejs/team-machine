@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { availableParallelism, loadavg, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 type Candidate = {
@@ -158,17 +158,21 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     const opened = Date.now()
     let deadline = opened + 35_000
     let tab: Frame | undefined
+    let answered = false
     while (Date.now() < deadline) {
       await Bun.sleep(600)
       const started = Date.now()
       const result = describe()
       // a read a loaded Mac never answered says nothing about the app; a frozen app still fails at two minutes
-      if (result.status !== 0) deadline = Math.min(opened + 120_000, deadline + Date.now() - started)
+      if (result.status === 0) answered = true
+      else deadline = Math.min(opened + 120_000, deadline + Date.now() - started)
       await assertHealthy(result.stdout)
       if (result.status !== 0 || !result.stdout.includes('overview-admin-list')) continue
       tab = dashboardDockFrame(JSON.parse(result.stdout))
       if (tab) break
     }
+    const load = Math.round(loadavg()[0]!)
+    if (!answered && load > 2 * availableParallelism()) throw new SimulatorBusy(`This Mac never answered a screen read at load ${load}`)
     if (!tab) throw new Error(`Phone boot smoke did not reach Home with Dashboard dock button\n${looks.join('\n')}`)
     if (candidate && JSON.parse(readFileSync(state, 'utf8')).records[candidate.id]?.proven !== true) {
       throw new Error(`Phone boot smoke did not run OTA ${candidate.id}`)
@@ -219,9 +223,9 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
   }
 }
 
-/** every simulator on this Mac stayed claimed; the phone build retries on another host. */
+/** this Mac cannot run the smoke now; the phone build retries on another host. */
 export class SimulatorBusy extends Error {
-  constructor() { super('Every local iPhone simulator stayed claimed for 5 minutes') }
+  constructor(message = 'Every local iPhone simulator stayed claimed for 5 minutes') { super(message) }
 }
 
 if (import.meta.main) {
