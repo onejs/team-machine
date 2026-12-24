@@ -228,7 +228,9 @@ export function startCapabilitySidecar(options: {
           // only a machine sharing through this relay sends more than its first packet. the daemon ends the rest.
           if (data.upstream) {
             if (data.upstream.readyState === WEBSOCKET_OPEN) return void data.upstream.send(message)
-            return void (data.waiting ??= []).push(message) > 8 && socket.close(1008)
+            data.waiting ??= []
+            if (data.waiting.push(message) > 8) socket.close(1008)
+            return
           }
           if (message.length > 8192) return socket.close(1008)
           const upstream = data.upstream = new WebSocket(streamURL.href)
