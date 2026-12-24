@@ -3183,14 +3183,13 @@ mod tests {
         assert_eq!(rows[0].status, "complete");
         let whole = rows[0].bytes;
 
-        // off the heavy volume the paced walk takes `full`; on it a quarter pace needs about four
-        // times that, so twice `full` leaves it unfinished with a checkpoint
+        // each step waits 2.5 ms off the heavy volume and 10 ms on it, so 100 ms never covers
+        // the 20 files and leaves a checkpoint
         let other = dev ^ 1;
-        let started = Instant::now();
         let (rows, _) = walk(Some((other, 400, Some(other))), long, &none);
-        let full = started.elapsed();
         assert_eq!(rows[0].status, "complete");
-        let (rows, progress) = walk(Some((other, 400, Some(dev))), full * 2, &none);
+        let short = Duration::from_millis(100);
+        let (rows, progress) = walk(Some((other, 400, Some(dev))), short, &none);
         assert_eq!(rows[0].status, "incomplete");
         assert!(
             progress.contains_key(&root),
