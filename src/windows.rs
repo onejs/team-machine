@@ -156,6 +156,9 @@ pub struct WindowEntry {
     pub quiet_wait: Option<QuietWait>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noise_wait: bool,
+    /// since when nothing but the host's own noise holds this quiet request; starts again whenever another window is held or goes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alone_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unavailable: bool,
     /// held back by the host's scripted quiet schedule (debounce / cooldown); does not block heavy work or trigger pre-grant backgrounding until cleared.
@@ -772,19 +775,24 @@ pub(crate) fn heavy_quiet_wait(state: &WindowState, now_ms: u64) -> Option<Strin
 
 const MAX_QUIET_YIELDS: u32 = 1;
 
-fn quiet_noise_hold_lapsed(quiet: &WindowEntry, policy: &MachinePolicy, now_ms: u64) -> bool {
+fn quiet_noise_hold_lapsed(
+    alone_since_ms: Option<u64>,
+    policy: &MachinePolicy,
+    now_ms: u64,
+) -> bool {
     policy.quiet_noise_hold_secs > 0
-        && now_ms.saturating_sub(quiet.since_ms)
-            >= policy.quiet_noise_hold_secs.saturating_mul(1000)
+        && alone_since_ms.is_some_and(|since| {
+            now_ms.saturating_sub(since) >= policy.quiet_noise_hold_secs.saturating_mul(1000)
+        })
 }
 
 pub(crate) fn quiet_noise_wait(
-    quiet: &WindowEntry,
+    alone_since_ms: Option<u64>,
     policy: &MachinePolicy,
     now_ms: u64,
     reason: String,
 ) -> Decision {
-    if quiet_noise_hold_lapsed(quiet, policy, now_ms) {
+    if quiet_noise_hold_lapsed(alone_since_ms, policy, now_ms) {
         Decision::Refuse(format!(
             "host did not get quiet within {}s ({reason}). Retry on a quieter host",
             policy.quiet_noise_hold_secs
@@ -801,7 +809,7 @@ fn quiet_yields_to_heavy(
     now_ms: u64,
 ) -> bool {
     quiet.noise_wait
-        && !quiet_noise_hold_lapsed(quiet, policy, now_ms)
+        && !quiet_noise_hold_lapsed(quiet.alone_since_ms, policy, now_ms)
         && quiet.yielded < MAX_QUIET_YIELDS
         && !counted_heavy(&state.grants).any(|grant| {
             quiet.successor_of.as_deref() != Some(&grant.id)
@@ -1053,6 +1061,7 @@ impl BackgroundWindow {
             waiting_for: None,
             quiet_wait: None,
             noise_wait: false,
+            alone_since_ms: None,
             unavailable: false,
             quiet_deferred: false,
             yielded: 0,
@@ -3721,6 +3730,7 @@ mod tests {
             waiting_for: None,
             quiet_wait: None,
             noise_wait: false,
+            alone_since_ms: None,
             unavailable: false,
             quiet_deferred: false,
             yielded: 0,

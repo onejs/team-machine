@@ -398,6 +398,14 @@ func disabledAssistantRequest(_ tree: String, _ processes: [String]) -> Bool {
   return restrictions?["allowAssistant"] as? Bool == false
 }
 
+// apple daemons ask for the login keychain after securityd restarts. nobody answers on a mac running ci jobs,
+// and the pending window can stop securityd for every job there (ci-64, 2026-12-24).
+func unattendedSystemKeychainRequest(_ tree: String, _ processes: [String]) -> Bool {
+  ["accountsd", "Transparent network proxy for Apple system services"].contains {
+    tree.contains("AXStaticText = \"\($0) wants to use the “login” keychain.\"")
+  } && processes.contains { $0.contains("/actions-runner") && $0.contains("/Runner.Worker") }
+}
+
 // securityagent names the tool, not its pid. allow anonymous fallback only if every live match is a managed build.
 func managedOrGone(_ processes: [String], matching match: (String) -> Bool) -> Bool {
   let matches = processes.filter(match)
@@ -514,7 +522,8 @@ for pass in 0..<4 {
       tree.contains("\($0) wants to use your confidential information stored in “github.com” in your keychain.")
     }
     let assistant = disabledAssistantRequest(tree, processes)
-    let queued = githubRequester != nil || assistant
+    let systemRequest = unattendedSystemKeychainRequest(tree, processes)
+    let queued = githubRequester != nil || assistant || systemRequest
     if pass > 0 && !queued { continue }
     let isSwiftPackageKeychain = githubRequester != nil
     // chrome starts without a keychain and asks to create one; cancelling makes it keep its own password store.
@@ -535,7 +544,7 @@ for pass in 0..<4 {
     }
     let request = isChromiumSafeStorage ? "Chromium Safe Storage" : isSwiftPackageKeychain ? "\(githubRequester!) github.com"
       : isChromeKeychainMissing ? "Chrome keychain" : isSecureStore ? "One SecureStore"
-      : assistant ? "MDM-disabled assistantd" : disk ? "diskutil" : signingRequester != nil ? "tm-signing" : "Antigravity storage"
+      : assistant ? "MDM-disabled assistantd" : systemRequest ? "system login keychain" : disk ? "diskutil" : signingRequester != nil ? "tm-signing" : "Antigravity storage"
     let activeMatches: (String) -> Bool = isSecureStore
       ? { line in
         if let proofBuild { return line.contains("/\(proofBuild.name).app/Contents/MacOS/") }
@@ -549,7 +558,7 @@ for pass in 0..<4 {
          || (isChromiumSafeStorage && processes.contains(where: chromeForTestingRequester) == false)
          || (isSwiftPackageKeychain && managedOrGone(processes, matching: activeMatches)) {
       button = "Deny"
-    } else if assistant || isChromeKeychainMissing || ((isAntigravity || cancelRequester != nil) && !processes.contains(where: activeMatches)) {
+    } else if assistant || systemRequest || isChromeKeychainMissing || ((isAntigravity || cancelRequester != nil) && !processes.contains(where: activeMatches)) {
       button = "Cancel"
     } else {
       installPrompts[id] = "Keychain request held open by active requester: \(request)\(activeProcessSummary(processes, matching: activeMatches))"

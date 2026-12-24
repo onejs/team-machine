@@ -1028,6 +1028,7 @@ fn run_in_window_terms(
         waiting_for: None,
         quiet_wait: (kind == WindowKind::Quiet).then(|| windows::QuietWait::new(timeout)),
         noise_wait: false,
+        alone_since_ms: None,
         unavailable: false,
         quiet_deferred: false,
         yielded: 0,
@@ -1600,21 +1601,31 @@ fn run_in_window_terms(
                     Instant::now() + interval.min(POLICY_REREAD),
                 ));
             }
-            // the outside-noise monitor holds a request decide() already granted.
-            let noise_wait = me.kind == WindowKind::Quiet
+            // no other window is held or goes first, so only this host's noise can hold it.
+            let alone = me.kind == WindowKind::Quiet
                 && !quiet_deferred
-                && matches!(decision, Decision::Wait(_))
-                && !timed_out()
                 && orphan_blocker.is_none()
                 && scope_blocker.is_none()
                 && simulator_wait.is_none()
-                && (matches!(quiet_sample, quiet::Admission::Noise(_))
-                    && queued_decision == Decision::Grant
-                    || queued_decision != Decision::Grant
-                        && windows::quiet_waits_on_noise(&view, me, &policy, &measured));
+                && (queued_decision == Decision::Grant
+                    || windows::quiet_waits_on_noise(&view, me, &policy, &measured));
+            let alone_since_ms = alone.then(|| {
+                state
+                    .pending
+                    .iter()
+                    .find(|entry| entry.id == me.id)
+                    .and_then(|entry| entry.alone_since_ms)
+                    .unwrap_or(measured.now_ms)
+            });
+            // the outside-noise monitor holds a request decide() already granted.
+            let noise_wait = alone
+                && matches!(decision, Decision::Wait(_))
+                && !timed_out()
+                && (queued_decision != Decision::Grant
+                    || matches!(quiet_sample, quiet::Admission::Noise(_)));
             let decision = match decision {
                 Decision::Wait(reason) if noise_wait => {
-                    windows::quiet_noise_wait(me, &policy, measured.now_ms, reason)
+                    windows::quiet_noise_wait(alone_since_ms, &policy, measured.now_ms, reason)
                 }
                 decision => decision,
             };
@@ -1632,6 +1643,7 @@ fn run_in_window_terms(
                     if let Some(entry) = state.pending.iter_mut().find(|entry| entry.id == me.id) {
                         entry.waiting_for = Some(reason.clone());
                         entry.noise_wait = noise_wait;
+                        entry.alone_since_ms = alone_since_ms;
                         entry.unavailable = unavailable;
                         entry.quiet_deferred = quiet_deferred;
                     }

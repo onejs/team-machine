@@ -2368,6 +2368,7 @@ esac
             waiting_for: None,
             quiet_wait: None,
             noise_wait: false,
+            alone_since_ms: None,
             unavailable: false,
             quiet_deferred: false,
             yielded: 0,
