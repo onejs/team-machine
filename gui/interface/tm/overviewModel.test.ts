@@ -9,6 +9,7 @@ import {
   isActiveOverviewCard,
   formatStatusDuration,
   formatOverviewTimeLabel,
+  commitOverviewOrder,
   holdOverviewOrder,
   overviewActivityLine,
   overviewSummaryPreviewText,
@@ -355,6 +356,16 @@ const withNew = buildOverview(
 assert(
   ids(holdOverviewOrder(withNew, committed)) === 'coord,a2,a1,z2,n1',
   'a new session appends at the end of the held order',
+)
+
+// a session hidden while its close can still be undone returns to its own place.
+const hiddenOrder = commitOverviewOrder(
+  holdOverviewOrder(withNew.filter((card) => card.sessionId !== 'a1'), committed),
+  committed,
+)
+assert(
+  ids(holdOverviewOrder(withNew, hiddenOrder)) === 'coord,a2,a1,z2,n1',
+  'a session that comes back keeps its place',
 )
 
 // a removed session drops out without disturbing the rest.

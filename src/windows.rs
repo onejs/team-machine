@@ -313,6 +313,8 @@ pub const IDLE_HEAVY_SAMPLE_MS: u64 = 0;
 
 const HEAVY_CPU_AVERAGE_MS: u64 = 30_000;
 
+const SMALL_HEAVY_OVERDUE_MS: u64 = 20_000;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuietWait {
     timeout_ms: Option<u64>,
@@ -1569,12 +1571,16 @@ pub fn decide(
     if let Some(reason) = memory_wait(state, me, policy) {
         return Decision::Wait(reason);
     }
-    // commands that never queued can keep a host busy forever; an overdue request then starts once its cores fit the held reservations, and memory and disk still gate it.
+    // commands that never queued can keep a host busy forever; an overdue request then starts once its cores fit the held reservations, and memory and disk still gate it. a request for a quarter of the host or less is overdue once a short peak has passed: waiting longer changes nothing for it, while a larger one started early slows every other job.
+    let patience_ms = backfill_patience_ms(policy).saturating_mul(2);
+    let small = me.cores > 0 && u64::from(me.cores).saturating_mul(4) <= measured.cores;
     let overdue = policy.heavy_backfill_secs > 0
         && measured.now_ms
-            >= me
-                .since_ms
-                .saturating_add(backfill_patience_ms(policy).saturating_mul(2));
+            >= me.since_ms.saturating_add(if small {
+                patience_ms.min(SMALL_HEAVY_OVERDUE_MS)
+            } else {
+                patience_ms
+            });
     let blocker = match me.kind {
         WindowKind::Quiet => crate::admission::blocker(reading, floors),
         WindowKind::Heavy if overdue => crate::admission::heavy_blocker(
@@ -3141,10 +3147,12 @@ mod tests {
                 reserved_heavy_cores_beside(&state, &Default::default(), measured.now_ms),
                 4
             );
+            let mut fresh = build.clone();
+            fresh.since_ms = measured.now_ms;
             assert!(matches!(
                 decide(
                     &state,
-                    &build,
+                    &fresh,
                     &policy,
                     &Measured {
                         cpu_idle_percent: Some(5.0),
@@ -3597,6 +3605,29 @@ mod tests {
                 Decision::Grant
             );
             waiting.cores = 12;
+            assert!(matches!(
+                decide(&state, &waiting, &policy, &measured),
+                Decision::Wait(_)
+            ));
+            // a quarter of the host or less stops waiting on that CPU after 20 s.
+            measured.now_ms = waiting.since_ms + SMALL_HEAVY_OVERDUE_MS - 1;
+            waiting.cores = 4;
+            assert!(matches!(
+                decide(&state, &waiting, &policy, &measured),
+                Decision::Wait(_)
+            ));
+            measured.now_ms = waiting.since_ms + SMALL_HEAVY_OVERDUE_MS;
+            assert_eq!(
+                decide(&state, &waiting, &policy, &measured),
+                Decision::Grant
+            );
+            waiting.cores = 6;
+            assert!(matches!(
+                decide(&state, &waiting, &policy, &measured),
+                Decision::Wait(_)
+            ));
+            waiting.cores = 4;
+            state.grants[0].cores = 14;
             assert!(matches!(
                 decide(&state, &waiting, &policy, &measured),
                 Decision::Wait(_)

@@ -1,6 +1,6 @@
 import { One, style } from 'one'
 import * as UI from 'one/ui'
-import { createContext, memo, useCallback, useContext, useMemo, type ReactNode } from 'react'
+import { createContext, memo, useCallback, useContext, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { column } from '~/interface/layout'
 import { Alert } from '~/interface/platform/alert'
 import { useTeamMachineCommands } from '~/features/tm/store'
@@ -14,16 +14,23 @@ const pauseButton = style(column, { position: 'relative', alignItems: 'center', 
 export type AgentPauseControl = { paused: boolean; toggle: () => void }
 
 type TogglePause = (sessionId: string, label: string, paused: boolean) => void
-const AgentPauseContext = createContext<{
+// rows subscribe to their own session, so a change to one card leaves the others alone
+type PauseCards = {
   cards: ReadonlyMap<string, AgentPauseCard>
-  toggle: TogglePause
-} | null>(null)
+  listeners: Set<() => void>
+  subscribe: (listener: () => void) => () => void
+}
+const NO_PAUSE_CARDS: PauseCards = { cards: new Map(), listeners: new Set(), subscribe: () => () => {} }
+const AgentPauseContext = createContext<{ store: PauseCards; toggle: TogglePause } | null>(null)
 
 // the pause or play control for one live session row.
 export function useAgentPauseControl(sessionId: string, row?: AgentPauseCard): AgentPauseControl | undefined {
   const context = useContext(AgentPauseContext)
-  const registered = context?.cards.get(sessionId)
-  const card = registered && (row ?? registered)
+  const store = context?.store ?? NO_PAUSE_CARDS
+  // a row that brings its own card only needs to know the session is registered
+  const read = () => (row ? store.cards.has(sessionId) : store.cards.get(sessionId))
+  const registered = useSyncExternalStore(store.subscribe, read, read)
+  const card = registered ? (row ?? (registered === true ? undefined : registered)) : undefined
   const paused = card?.session.paused === true
   const title = card?.title
   const live = card && card.session.state !== 'exited' && !card.session.exited_at_ms
@@ -75,10 +82,23 @@ export const AgentPauseProvider = memo(function AgentPauseProvider({ cards, chil
     [apply],
   )
 
-  const value = useMemo(
-    () => ({ cards: new Map(cards.map((card) => [card.sessionId, card])), toggle }),
-    [cards, toggle],
-  )
+  const [store] = useState((): PauseCards => {
+    const listeners = new Set<() => void>()
+    return {
+      cards: new Map(),
+      listeners,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+  })
+  // children rendered in this pass read the new cards; rows outside it hear below
+  store.cards = useMemo(() => new Map(cards.map((card) => [card.sessionId, card])), [cards])
+  useLayoutEffect(() => {
+    for (const listener of store.listeners) listener()
+  }, [cards, store])
+  const value = useMemo(() => ({ store, toggle }), [store, toggle])
   return <AgentPauseContext.Provider value={value}>{children}</AgentPauseContext.Provider>
 })
 

@@ -871,6 +871,25 @@ export function holdOverviewOrder(
   return [...held.filter((card) => card.pinned), ...held.filter((card) => !card.pinned)]
 }
 
+// the order to hold next. a card that left keeps its place behind the card it followed, so one
+// that comes back (an undone close, a cleared filter) returns to where it was.
+export function commitOverviewOrder(
+  held: OverviewCard[],
+  prevOrder: string[],
+  resolveSlot: (id: string) => string = (id) => id,
+): string[] {
+  const shown = new Set(held.map((card) => card.sessionId))
+  const goneAfter = new Map<string, string[]>()
+  let last = ''
+  for (const id of new Set(prevOrder.map(resolveSlot))) {
+    if (shown.has(id)) last = id
+    else goneAfter.set(last, [...(goneAfter.get(last) ?? []), id])
+  }
+  const order = [...(goneAfter.get('') ?? [])]
+  for (const id of shown) order.push(id, ...(goneAfter.get(id) ?? []))
+  return order
+}
+
 // a card is "active" when its session is working or waiting on the user
 // — the set the "Active only" board filter keeps. idle sessions are hidden.
 export function isActiveOverviewCard(card: OverviewCard): boolean {

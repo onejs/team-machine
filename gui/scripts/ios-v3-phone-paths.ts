@@ -87,15 +87,16 @@ export class AppAdvanced extends Error {
 }
 
 async function promotePhoneFramework(appRepo: string, appSHA: string, repo: string, branch: string, tip: string, pin: string) {
-  // contrast lands on one landing branch that is promoted to main, so a pin is on one of the two
-  const { stdout } = await gitRemote(repo, ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/landing'])
+  // a pin is on Contrast main, on the landing branch that feeds it, or the head of a published One release
+  const { stdout } = await gitRemote(repo, ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/landing', 'refs/heads/release/one-*'])
   const heads = new Map(stdout.trim().split('\n').map((line) => line.split('\t').reverse() as [string, string]))
   const main = heads.get('refs/heads/main')
   const landing = heads.get('refs/heads/landing')
   if (!main || !landing || !sha40.test(main) || !sha40.test(landing)) throw new Error('Could not read Contrast main and landing')
   await fetchPhoneCommits(repo, main, landing)
-  const authority = isGitAncestor(repo, main, pin) ? 'main' : isGitAncestor(repo, landing, pin) ? 'landing' : undefined
-  if (!authority) throw new Error(`Framework pin ${pin} is not on Contrast main or landing`)
+  const authority = isGitAncestor(repo, main, pin) ? 'main' : isGitAncestor(repo, landing, pin) ? 'landing'
+    : [...heads].find(([ref, sha]) => ref.startsWith('refs/heads/release/') && sha === pin)?.[0]
+  if (!authority) throw new Error(`Framework pin ${pin} is not on Contrast main, landing or a One release branch`)
   const required = pin
   if (isGitAncestor(repo, tip, required)) return { tip, required }
   await fetchPhoneCommits(repo, required)

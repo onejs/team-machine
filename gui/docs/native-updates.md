@@ -27,8 +27,9 @@ approved production update, set `ONE_UPDATES_SIGNING_KEY` to the private PEM pat
 ## Building and publishing updates
 
 From `gui/`, run `bun scripts/ota-publish.ts` to build a signed source update
-locally. Set `ONE_V3_ROOT` to the installed framework checkout used for the iOS
-binary. It defaults to `~/contrast`. The local build creates a disposable signing
+locally. Set `ONE_V3_ROOT` to a checkout of the One commit used for the iOS binary.
+It defaults to `~/contrast`. A published update needs that checkout at `one-v3/` in this
+repository, as in the release workflow: background scripts are named by their path. The local build creates a disposable signing
 key and leaves the public key beside the update for verification. The dispatch-only
 OTA workflow runs the same local build.
 

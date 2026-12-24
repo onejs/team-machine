@@ -29,6 +29,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
   let sim: string | undefined
   let bundle: string | undefined
   let installed = false
+  let started = false
   try {
     const app = join(out, 'ios-simulator/PeachReactHost.app')
     if (candidate?.simulatorApp) {
@@ -72,7 +73,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     if (!claimed) throw new Error('Could not claim a local iPhone simulator')
     sim = claimed
     const simctl = (command: string, ...args: string[]) => run('xcrun', ['simctl', command, claimed, ...args])
-    spawnSync('xcrun', ['simctl', 'boot', sim], { stdio: 'ignore', timeout: 15_000 })
+    started = spawnSync('xcrun', ['simctl', 'boot', sim], { stdio: 'ignore', timeout: 15_000 }).status === 0
     run('xcrun', ['simctl', 'bootstatus', sim, '-b'], 90_000)
     spawnSync('xcrun', ['simctl', 'uninstall', sim, bundle], { stdio: 'ignore', timeout: 15_000 })
     run('xcrun', ['simctl', 'install', sim, app], 90_000)
@@ -212,6 +213,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       spawnSync('xcrun', ['simctl', 'terminate', sim, bundle], { stdio: 'ignore', timeout: 10_000 })
       spawnSync('xcrun', ['simctl', 'uninstall', sim, bundle], { stdio: 'ignore', timeout: 15_000 })
     }
+    if (sim && started) spawnSync('xcrun', ['simctl', 'shutdown', sim], { stdio: 'ignore', timeout: 30_000 })
     if (sim) spawnSync(claim, ['release', sim, ...owner], { stdio: 'inherit', timeout: 40_000 })
     rmSync(temp, { recursive: true, force: true })
   }

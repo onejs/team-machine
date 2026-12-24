@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, createHmac, createPublicKey, generateKeyPairSync, verify } from 'node:crypto'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { nativeUpdates } from '../native-updates.ts'
 import { bootPhoneSimulator } from './ios-v3-boot-smoke.ts'
@@ -51,6 +51,10 @@ export async function publishOTA({
   Object.assign(process.env, buildReleaseNotesEnvironment(git, GIT_SHA))
   ensureGuiNativeInstall(PROJECT_ROOT)
   const direct = process.env.TM_IOS_DIRECT_INSTALL === '1'
+  // background scripts are named by their path from gui/, so an update built from another folder cannot start them.
+  if (upload && !direct && relative(PROJECT_ROOT, framework) !== '../one-v3') {
+    throw new Error('ONE_V3_ROOT must be one-v3/ in this repository, where the App Store app is built')
+  }
   if (upload) {
     const { assertNativeSurfaceMatchesRuntime, nativeSurface } = await import('./native-surface.ts')
     if (direct) {
