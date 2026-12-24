@@ -6579,10 +6579,43 @@ fn is_proc_environ(word: &str) -> bool {
 
 fn is_env_file(word: &str) -> bool {
     let file = shell_word_name(word);
-    !matches!(file, ".env.example" | ".env.sample" | ".env.template")
-        && file
-            .strip_prefix(".env")
-            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['.', '*', '?', '[']))
+    // `secrets.env` is the file every zsh on our Macs sources.
+    file == "secrets.env"
+        || (!matches!(file, ".env.example" | ".env.sample" | ".env.template")
+            && file.strip_prefix(".env").is_some_and(|suffix| {
+                suffix.is_empty() || suffix.starts_with(['.', '*', '?', '['])
+            }))
+}
+
+// `ps e` and, on macOS, `ps -E` print the environment of each process. `-e` only selects all of them.
+fn ps_prints_env(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg.starts_with("--") || arg.starts_with(|c: char| c == '$' || c.is_ascii_digit()) {
+            continue;
+        }
+        let (letters, prints_env) = match arg.strip_prefix('-') {
+            Some(letters) => (letters, 'E'),
+            None => (arg, 'e'),
+        };
+        for (at, letter) in letters.char_indices() {
+            if letter == prints_env {
+                return true;
+            }
+            // these take the rest of the word or the next one as their value.
+            if matches!(
+                letter,
+                'o' | 'O' | 'p' | 't' | 'u' | 'U' | 'G' | 'g' | 'C' | 'q'
+            ) && (arg.starts_with('-') || !matches!(letter, 'u' | 'g' | 'C'))
+            {
+                if at + 1 == letters.len() {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 fn search_reads_env(program: &str, args: &[String]) -> bool {
@@ -6736,6 +6769,7 @@ fn segment_reads_env(segment: &ShellSegment) -> bool {
             first_name == args.len()
                 && !matches!(args, [flag] if matches!(flag.as_str(), "--help" | "--version"))
         }
+        "ps" => ps_prints_env(args),
         name @ ("grep" | "egrep" | "fgrep" | "rg") => search_reads_env(name, args),
         name @ ("cat" | "head" | "tail" | "sed" | "awk") => args.iter().any(|arg| {
             let path = if matches!(name, "sed" | "awk") {
@@ -9309,6 +9343,11 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "ssh builder 'rg -a needle /proc/$pid/environ'",
             "cat /proc/$(pidof app)/environ",
             "tr '\\0' '\\n' < /proc/self/environ",
+            "ps eww -p 412",
+            "ps auxe | grep NAME",
+            "ps -p 412 -wwE",
+            "ssh pro-64 'ps axeww -o command='",
+            "cat ~/.config/secrets.env",
             "env | sort",
             "command /usr/bin/printenv -0",
             "env -u TERM # prints the rest",
@@ -9368,6 +9407,14 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "node -e 'spawn(tool, { env: { ...process.env } })'",
             "test -f .env",
             "ls -l /proc/412/environ",
+            "ps -ef",
+            "ps -eo pid,etime,comm --sort -etime",
+            "ps aux",
+            "ps axo pid,etime,command",
+            "ps -axo pid=,etime= -p 412",
+            "ps -o etime= -p $pide",
+            "ps -u steve",
+            "grep -c '^NAME=' ~/.config/secrets.env",
             "printf '%s' 'cat .env; env'",
             "echo ok # read-only example; cat .env",
             "cat <<'DOC'\ncat .env\nenv\nDOC",

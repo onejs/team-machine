@@ -1361,7 +1361,11 @@ pub fn decide(
                     return false;
                 }
                 let drain_since = ahead.since_ms.saturating_add(backfill_patience_ms(policy));
-                let patient = measured.now_ms >= drain_since;
+                // a lower priority never takes the memory a higher one waits for, so that drain starts at once.
+                let outranked = effective_priority(ahead, policy, measured.now_ms)
+                    > effective_priority(me, policy, measured.now_ms)
+                    && memory_wait(state, ahead, policy).is_some();
+                let patient = outranked || measured.now_ms >= drain_since;
                 let quiet_allows = quiet_blocker.is_none();
                 // memory passes on the same terms as cores: freely until the drain, then only while the earlier request still fits once the largest reservation ends.
                 let mut memory_beside = true;
@@ -3580,6 +3584,36 @@ mod tests {
                 decide(&state, &successor, &policy, &measured),
                 Decision::Grant
             );
+
+            // three jobs hold 66 of 96, so a 40 waits: a 20 of lower priority would keep it waiting.
+            policy.heavy_backfill_secs = 600;
+            policy.heavy_memory_mib = Some(96);
+            state.grants = ["one", "two", "three"]
+                .map(|id| {
+                    let mut grant = entry(id, WindowKind::Heavy);
+                    grant.cores = 1;
+                    grant.memory_mib = 22;
+                    grant.granted_ms = Some(10);
+                    grant
+                })
+                .to_vec();
+            let mut release = entry("release", WindowKind::Heavy);
+            release.cores = 1;
+            release.memory_mib = 40;
+            release.priority = 98;
+            release.since_ms = now_ms;
+            let mut build = release.clone();
+            build.id = "build".into();
+            build.memory_mib = 20;
+            state.pending = vec![release, build.clone()];
+            assert_eq!(decide(&state, &build, &policy, &measured), Decision::Grant);
+            build.priority = 95;
+            assert!(matches!(
+                decide(&state, &build, &policy, &measured),
+                Decision::Wait(_)
+            ));
+            build.memory_mib = 8;
+            assert_eq!(decide(&state, &build, &policy, &measured), Decision::Grant);
         }
 
         // outside work keeps this host busy, so only the wait itself can start the request.
