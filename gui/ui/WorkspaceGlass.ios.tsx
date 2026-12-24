@@ -14,13 +14,13 @@ export function WorkspaceGlass({ style, children }: WorkspaceGlassProps) {
 }
 
 // one piece of system glass with the symbol on it, the iPhone's floating control
-export function WorkspaceGlassButton({ label, onPress, systemImage, testID, size = 32, children }: WorkspaceGlassButtonProps) {
+export function WorkspaceGlassButton({ label, onPress, systemImage, testID, size = 32, symbolSize = size / 2, children }: WorkspaceGlassButtonProps) {
   if (useAppSkinId() === 'chrome') return children
   return (
     <UI.Button {...slop} data-testid={testID} aria-label={label} onClick={onPress}>
       <Glass radius={size / 2} interactive style={{ width: size, height: size }}>
         <div {...center}>
-          <HostedSymbol name={systemImage as SFSymbolName} size={size / 2} color={systemColor.label} box={size} />
+          <HostedSymbol name={systemImage as SFSymbolName} size={symbolSize} color={systemColor.label} box={size} />
         </div>
       </Glass>
     </UI.Button>

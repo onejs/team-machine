@@ -10,4 +10,5 @@ export type WorkspaceGlassButtonProps = {
   systemImage: string
   testID: string
   size?: number
+  symbolSize?: number
 }

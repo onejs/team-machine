@@ -95,7 +95,7 @@ function FolderBody({ item, caption }: { item: ShareItem; caption: ReactNode }) 
   const lead = useMemo(() => shareLead(decision.question, caption), [caption, decision.question])
   return (
     <div {...faceBody}>
-      <ShareFolderBrowser lead={lead} bg="transparent" root={item} onOpenChild={noop} />
+      <ShareFolderBrowser lead={lead} bg="transparent" root={item} />
     </div>
   )
 }

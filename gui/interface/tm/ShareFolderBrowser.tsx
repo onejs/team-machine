@@ -3,9 +3,7 @@ import { useTeamMachineConnectionValue } from '~/features/tm/store'
 import type { ShareItem } from '~/features/tm/types'
 import { ShareFileViewer, ShareLoadingPlaceholder } from './ShareFileViewer'
 import { ShareFolderGrid } from './ShareFolderGrid'
-import { ShareList } from './ShareList'
 import { ShareStageHeader } from './ShareStageHeader'
-import { buildShareFolderRows } from './shareModel'
 import { fetchShareFolderItems, peekShareFolderItems, shareFolderCacheKey } from './shareFolderItems'
 import { resolveSharePipOptions } from './sharePip'
 import { style } from 'one'
@@ -44,7 +42,7 @@ const NO_SITES: never[] = []
 // through fetchShareFolderItems so the cloud and daemon routes stay in one
 // place.
 //
-// No container here paints across the content rect; ShareList and each viewer
+// No container here paints across the content rect; the grid and each viewer
 // paint their own surface.
 export const ShareFolderBrowser = memo(function ShareFolderBrowser({
   root,
@@ -141,8 +139,6 @@ export const ShareFolderBrowser = memo(function ShareFolderBrowser({
     ? resolveSharePipOptions({ connection, sites: NO_SITES, item: file }).viewUrl
     : undefined
 
-  const rows = useMemo(() => buildShareFolderRows(state.items), [state.items])
-
   const back = useCallback(() => {
     if (file) {
       setFile(null)
@@ -155,9 +151,12 @@ export const ShareFolderBrowser = memo(function ShareFolderBrowser({
     onBack?.()
   }, [file, onBack, stack.length])
 
-  const openFolder = useCallback((item: ShareItem) => {
-    setStack((current) => [...current, item])
+  const openInPlace = useCallback((item: ShareItem) => {
+    if (item.kind === 'folder') setStack((current) => [...current, item])
+    else setFile(item)
   }, [])
+  // a host that opens children itself, or shows only this folder, names the folder in the grid.
+  const headed = !onOpenChild && (stack.length > 1 || !!onBack)
   const stageHeader = useMemo(
     () => (
       <ShareStageHeader
@@ -195,7 +194,7 @@ export const ShareFolderBrowser = memo(function ShareFolderBrowser({
 
   return (
     <div {...shareFolderBrowserColumn} data-testid="share-folder-browser">
-      {onOpenChild || lead ? null : stageHeader}
+      {headed && !lead ? stageHeader : null}
       {(state.error || state.loading || state.items.length === 0) && scrollingHeader ? (
         <div style={contentTopInset ? { paddingTop: contentTopInset } : undefined}>
           {scrollingHeader}
@@ -220,22 +219,13 @@ export const ShareFolderBrowser = memo(function ShareFolderBrowser({
         <div {...shareFolderBrowserColumn3}>
           <span {...shareFolderBrowserText3}>This folder is empty</span>
         </div>
-      ) : onOpenChild ? (
+      ) : (
         <ShareFolderGrid
           bg={bg}
           items={state.items}
-          folderTitle={folder.title}
-          onOpenItem={onOpenChild}
+          folderTitle={headed ? undefined : folder.title}
+          onOpenItem={onOpenChild ?? openInPlace}
           topInset={contentTopInset}
-          bottomInset={12 + contentBottomInset}
-          header={scrollingHeader}
-        />
-      ) : (
-        <ShareList
-          rows={rows}
-          onOpenItem={setFile}
-          onOpenFolder={openFolder}
-          topInset={4 + contentTopInset}
           bottomInset={12 + contentBottomInset}
           header={scrollingHeader}
         />

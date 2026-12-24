@@ -47,7 +47,7 @@ const AHEAD = 5
 const UNDER_BARS = { ignoresSafeAreaWithSafeAreaRegions: 'container' } as const
 const BLUR_FILL = { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 } as const
 
-// the open Duo's feed over the tab in front: every share as the iPhone draws its
+// the Duo's feed over the tab in front: every share as the iPhone draws its
 // card, side by side over the blurred page and under the Duo's side bar. a tap
 // beside them closes it, and so does leaving the tab.
 export const FeedPanel = memo(function FeedPanel({ tab }: { tab: ShellTab }) {

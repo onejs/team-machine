@@ -258,6 +258,11 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
     throw new Error('Phone jobs require full app and framework commit IDs')
   const place = (...args: string[]) => {
     const placement = spawnSync('tm', ['machine', 'place', '--json', '--cores', '2', ...args], { encoding: 'utf8', timeout: 15_000 })
+    // a machine too loaded to answer has no host to offer yet
+    if (placement.error && 'code' in placement.error && placement.error.code === 'ETIMEDOUT') {
+      writeSync(log, 'Phone placement timed out\n')
+      return []
+    }
     if (placement.status !== 0 && placement.status !== 75) {
       throw placement.error ?? new Error('Could not place phone job: ' + placement.stderr.trim())
     }

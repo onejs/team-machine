@@ -35,7 +35,7 @@ import { Activity, createContext, forwardRef, memo, type ReactNode, type RefObje
 import { column, cover, fill, row, textSize } from '~/interface/layout'
 import '../../floating-pip.css'
 import { useSizeClass, useWindowSize } from 'one'
-import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
+import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
@@ -53,7 +53,6 @@ import {
   useSessionActivity,
   useSessionConversationLoaded,
   useTeamMachineCommands,
-  useTeamMachineConnected,
   useTeamMachineConnection,
   useTeamMachineConversation,
   useTeamMachineRosterSession,
@@ -79,9 +78,8 @@ import { Terminal } from '~/interface/icons/lucide'
 import { composerCornerButton, composerCornerButtonOn } from './composerCornerButton'
 import { OverviewGrid } from '../../OverviewGrid'
 import { useNeedsAttention } from '../../useNeedsAttention'
-import { buildOverview, compactMachineLabels, sessionHeaderIdentity, sessionMetaCard, type OverviewCard } from '../../overviewModel'
+import { buildOverview, sessionHeaderIdentity, type OverviewCard } from '../../overviewModel'
 import { SessionRowMeta } from '../../SessionRowMeta'
-import { ChatHeaderMetaChip } from '../ChatHeaderMetaChip'
 import { useSharedMobileComposerOccupiedHeight, useSharedMobileComposerSurface } from '../../SharedMobileComposer'
 import { sessionDisplaySlug, sessionDisplayTitle } from '../../workspaceModel'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
@@ -93,9 +91,8 @@ import { useOverviewAgentPresentations } from '../overview/useOverviewAgentPrese
 import { useOverviewWorkflowRun } from '../overview/useOverviewWorkflowRun'
 import { emptyBoardProjects, useSpawnMenuItemsForRows } from '../useSpawnMenuItems'
 import { useStableMenuActions, useStableValue } from '../useStableMenuActions'
-import { SESSION_TITLE_LINES_HEIGHT, SessionTitleMenu, type SessionMenuContent } from '../SessionTitleMenu'
-import { AgentInfoCard, type InfoCardOrigin, type InfoCardPull } from './AgentInfoCard'
-import { ChatHeaderGlass } from './ChatHeaderGlass'
+import type { SessionMenuContent } from '../SessionTitleMenu'
+import { ChatIdentityCapsule, chatIdentityHeight, useChatIdentity } from './ChatIdentity.native'
 import { SiblingSheetHost, type SiblingSheetHandle, openLaunchedChat, useSpawnMenuItems } from '../SiblingSheetHost.native'
 import { BoardTasks } from './BoardTasks.native'
 import { WidgetDashboard } from './widgets/WidgetDashboard.native'
@@ -222,10 +219,6 @@ function takeSavedBoard(): SavedBoard {
   return board
 }
 const EMPTY_ACTIVITY: ActivityItem[] = []
-// the floating capsule's two lines plus its vertical padding and gap.
-// the capsule's padding plus the room under it, around its stacked lines.
-const CAPSULE_CHROME = 13
-const CAPSULE_RADIUS = 14
 
 const chatSessionColumns = (Object.keys(teamMachineZeroSchema.tables.session.columns) as (keyof SessionRow)[])
   .filter((column) => column !== 'last_action' && column !== 'last_action_ts_ms')
@@ -500,11 +493,8 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
       defaultSourceSessionId={resolvedOpenId}
     />
   ), [resolvedOpenId, siblingSheetKey])
-  const coverDisplay = useCoverDisplay()
   // the dock stays put under an open pip: the deck stops at its top instead.
-  // on the iPhone Duo's folded cover display, the chat lives inside the tabs
-  // stack where the native side rail already holds every tab.
-  const dockShown = !sidebar && !coverDisplay && (!customDock || startup || dockReady) && isFocused
+  const dockShown = !sidebar && (!customDock || startup || dockReady) && isFocused
   // the glass dock is the phone's dock sheet, which declares its own pip avoidance
   usePipSheetAvoidance((barSkin ? TAB_ROW_HEIGHT[barSkin] : BOARD_MIN_HEIGHT) + insets.bottom, dockShown && customDock)
   const [composerLaidOut, setComposerLaidOut] = useState(false)
@@ -562,7 +552,7 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
           sidebarWidth={sidebar ? SIDEBAR_WIDTH : undefined}
           siblingSheetRef={siblingSheetRef}
         />
-        {(sidebar || coverDisplay) && siblingSheet}
+        {sidebar && siblingSheet}
       </div>
       {dockShown && isChrome && detent === BOARD_MIN ? (
         <div
@@ -833,66 +823,6 @@ function sameParentsSnapshot(a: ChatParentsSnapshot, b: ChatParentsSnapshot): bo
   return a.parentOpenable === b.parentOpenable && sameParentChain(a.parents, b.parents)
 }
 
-const ChatAgentInfoPortal = memo(function ChatAgentInfoPortal({
-  origin,
-  bounds,
-  progress,
-  pull,
-  session,
-  branchLabel,
-  chip,
-  menu,
-  diffFileCount,
-  onOpenDiff,
-  onOpenSession,
-  onDismissed,
-}: {
-  origin: InfoCardOrigin
-  bounds: { left: number; width: number; height: number; bottom: number }
-  progress: ReturnType<typeof useValue<number>>
-  pull?: InfoCardPull
-  session: SessionRow
-  branchLabel: string
-  chip: ReactNode
-  menu: SessionMenuContent
-  diffFileCount: number
-  onOpenDiff: () => void
-  onOpenSession: (id: string) => void
-  onDismissed: () => void
-}) {
-  const { rows } = useTeamMachineSessions()
-  const machineId = session.machine_id
-  const selectMachineLabel = useCallback(
-    (machines: readonly MachineRow[]) => {
-      if (!machineId) return undefined
-      const machine = machines.find((candidate) => candidate.machine_id === machineId)
-      return machine?.label ?? compactMachineLabels(machines)[machineId]
-    },
-    [machineId],
-  )
-  const machineLabel = useTeamMachineMachineRowsSelector(selectMachineLabel)
-  return (
-    <Portal hostName="root" name="agent-info-card" style={infoLayer}>
-      <AgentInfoCard
-        origin={origin}
-        bounds={bounds}
-        progress={progress}
-        pull={pull}
-        session={session}
-        sessions={rows}
-        branchLabel={branchLabel}
-        machineLabel={machineLabel}
-        chip={chip}
-        menu={menu}
-        diffFileCount={diffFileCount}
-        onOpenDiff={onOpenDiff}
-        onOpenSession={onOpenSession}
-        onDismissed={onDismissed}
-      />
-    </Portal>
-  )
-})
-
 // keep live activity and conversation paging subscriptions isolated to the feed
 // so incoming messages and stream updates never re-render NextChat's chrome.
 const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
@@ -1041,7 +971,6 @@ const NextChat = memo(function NextChat({
   siblingSheetRef: RefObject<SiblingSheetHandle | null>
 }) {
   const insets = useSafeAreaInsets()
-  const coverDisplay = useCoverDisplay()
   const window = useWindowSize()
   const dark = useSystemScheme() === 'dark'
   const skinId = useAppSkinId()
@@ -1053,7 +982,7 @@ const NextChat = memo(function NextChat({
   const { tiltX, tiltY } = useDeviceTiltValues(hardwareSkin && isFocused)
   const dpr = globalThis.devicePixelRatio || 3
   const hasBranch = !!headerTreeLabel
-  const capsuleHeight = CAPSULE_CHROME + (hasBranch ? SESSION_TITLE_LINES_HEIGHT.withBranch : SESSION_TITLE_LINES_HEIGHT.withoutBranch)
+  const capsuleHeight = chatIdentityHeight(hasBranch)
   // a retro conversation sets its author strip flush under the bar
   // the folded Duo has no safe area at its top: its status bar runs down the side
   const capsuleTop = retro ? Math.max(insets.top, headerHeight ?? 0) : Math.max(insets.top, 12)
@@ -1090,7 +1019,7 @@ const NextChat = memo(function NextChat({
   // a retro or hardware composer rests on the skin's solid dock.
   const barSkin = barSkinOf(skinId)
   const dockHeight = barSkin ? TAB_ROW_HEIGHT[barSkin] : BOARD_MIN_HEIGHT - (hardwareSkin ? 3 : 0)
-  const hasBottomDock = sidebarWidth === undefined && !coverDisplay
+  const hasBottomDock = sidebarWidth === undefined
   const lift = hasBottomDock ? dockHeight + insets.bottom : Math.max(insets.bottom - 14, 10)
   useMiniToastBottomOffset(
     lift - insets.bottom + composerOccupiedHeight,
@@ -1218,67 +1147,20 @@ const NextChat = memo(function NextChat({
     sessionActions: starting ? [] : sessionActions,
     onShowInOverview: onBack,
   }), [diffFileCount, onBack, onOpen, openDiff, parents, resolvedHeaderTitle, session, sessionActions, starting])
-  const headerChip = useMemo(
-    () => session ? <ChatHeaderMetaChip session={session} title={resolvedHeaderTitle} bare={hardwareSkin} /> : undefined,
-    [hardwareSkin, resolvedHeaderTitle, session],
-  )
-  // a tap on the capsule grows the agent info card out of the capsule's rect,
-  // and pulling the capsule down grows it under the finger.
-  const capsuleRef = useRef<HTMLDivElement>(null)
-  const infoProgress = useValue(0)
-  const infoPull = useValue(0)
-  const [infoOrigin, setInfoOrigin] = useState<{
-    origin: InfoCardOrigin
-    bounds: { left: number; width: number; height: number; bottom: number }
-    pull?: InfoCardPull
-  } | null>(null)
-  // the root portal can outlive a covered chat and intercept the next chat's gestures.
-  if (!isFocused && infoOrigin) setInfoOrigin(null)
-  const showInfo = useStableCallback((pulled: boolean) => {
-    const rect = capsuleRef.current?.getBoundingClientRect()
-    if (!session || !rect || infoOrigin) return
-    void One.Haptics.impact('soft')
-    dismissMobileKeyboard()
-    infoProgress.set(0)
-    // the capsule is centered at the top of the chat column, which starts
-    // after the sidebar; the card floats in the window's top layer.
-    const left = sidebarWidth ?? 0
-    const width = window.width - left
-    setInfoOrigin({
-      origin: { x: left + (retro ? 0 : (width - rect.width) / 2), y: capsuleTop + (hardwareSkin ? 4 : 0), width: rect.width, height: rect.height },
-      bounds: { left, width, height: window.height, bottom: lift },
-      pull: pulled ? { drag: infoPull } : undefined,
-    })
+  const identity = useChatIdentity({
+    session,
+    launchId: sessionId,
+    menu: titleMenu,
+    branchLabel: headerTreeLabel ?? '',
+    onOpenDiff: openDiff,
+    onOpenSession: onOpen,
+    active: isFocused,
+    top: capsuleTop,
+    // the capsule is centered at the top of the chat column, which starts after the sidebar
+    left: sidebarWidth ?? 0,
+    width: window.width - (sidebarWidth ?? 0),
+    bottom: lift,
   })
-  const openInfo = useStableCallback(() => showInfo(false))
-  const closeInfo = useStableCallback(() => setInfoOrigin(null))
-  const capsulePullRef = useGesture(
-    useMemo(
-      () =>
-        Gestures.pan({
-          activeOffsetY: [-Infinity, 8],
-          failOffsetX: [-12, 12],
-          outputs: { translationY: infoPull },
-          onStart: ({ translation }) => {
-            infoPull.set(translation.y)
-            showInfo(true)
-          },
-          onEnd: ({ translation, velocity }, success) => {
-            const release = { translation: translation.y, velocity: success ? velocity.y : 0 }
-            setInfoOrigin((shown) => (shown?.pull && !shown.pull.release ? { ...shown, pull: { ...shown.pull, release } } : shown))
-          },
-        }),
-      [infoPull, showInfo],
-    ),
-  )
-  const capsuleNode = useCallback((node: HTMLDivElement | null) => {
-    capsuleRef.current = node
-    return capsulePullRef(node)
-  }, [capsulePullRef])
-  const capsuleMotion = useMemo(() => {
-    const { clamp, multiply, subtract } = Values
-    return { opacity: subtract(1, clamp(multiply(infoProgress, 4), 0, 1)) }
-  }, [infoProgress])
   const { workflowMenu, handleWorkflowSelect } = useOverviewWorkflowRun({
     connectionStatus: connection.status,
     projectId: knownProjectId,
@@ -1627,14 +1509,8 @@ const NextChat = memo(function NextChat({
               '--color12': '#f1efe9',
             }}
           >
-            <div ref={capsuleNode} className="tm-pip-pass" style={{ pointerEvents: 'auto' }} motion={capsuleMotion}>
-              <SessionTitleMenu
-                menu={titleMenu}
-                branchLabel={headerTreeLabel ?? ''}
-                launchId={sessionId}
-                chip={headerChip}
-                onOpenInfo={session ? openInfo : undefined}
-              />
+            <div ref={identity.ref} className="tm-pip-pass" style={{ pointerEvents: 'auto' }} motion={identity.motion}>
+              {identity.title}
             </div>
           </div>
           <Skinned
@@ -1661,38 +1537,9 @@ const NextChat = memo(function NextChat({
           />
         </>
       ) : (
-        /* the chat's centered header capsule; the cap keeps a long slug or
-           branch from spanning the screen. */
-        <div {...capsule} style={retro ? { top: capsuleTop, left: 0, right: 0, alignItems: 'stretch' } : { top: capsuleTop }}>
-          <div ref={capsuleNode} {...capsuleShell} className="tm-pip-pass" style={{ pointerEvents: 'auto' }} motion={capsuleMotion}>
-          <ChatHeaderGlass radius={CAPSULE_RADIUS} centered>
-            <SessionTitleMenu
-              menu={titleMenu}
-              branchLabel={headerTreeLabel ?? ''}
-              launchId={sessionId}
-              chip={headerChip}
-              onOpenInfo={session ? openInfo : undefined}
-            />
-          </ChatHeaderGlass>
-          </div>
-        </div>
+        <ChatIdentityCapsule identity={identity} top={capsuleTop} />
       )}
-      {session && infoOrigin ? (
-        <ChatAgentInfoPortal
-          origin={infoOrigin.origin}
-          bounds={infoOrigin.bounds}
-          progress={infoProgress}
-          pull={infoOrigin.pull}
-          session={session}
-          branchLabel={headerTreeLabel ?? ''}
-          chip={headerChip}
-          menu={titleMenu}
-          diffFileCount={diffFileCount}
-          onOpenDiff={openDiff}
-          onOpenSession={onOpen}
-          onDismissed={closeInfo}
-        />
-      ) : null}
+      {identity.card}
       </div>
       {edgePeeking ? (
         nextChat ? (
@@ -2374,21 +2221,6 @@ const splitPage = style(row, fill)
 const boardView = style(column, fill)
 const raisedStrip = style({ position: 'relative', zIndex: 1, paddingBottom: 4 })
 const RAISED_CONTENT = { position: 'relative', zIndex: 1 } as const
-// box-none: the full-width centering wrapper passes touches through to the feed.
-const capsule = style(column, {
-  position: 'absolute',
-  left: 10,
-  right: 10,
-  alignItems: 'center',
-  zIndex: 40,
-  pointerEvents: 'none',
-  userSelect: 'none',
-})
-const capsuleShell = style(column, {
-  borderRadius: CAPSULE_RADIUS,
-})
-// above the board sheet, the pip deck and the placed composer.
-const infoLayer = { ...overlayAbsoluteFill, zIndex: 100003 } as const
 const sidebarFrame = style(column, {
   width: SIDEBAR_WIDTH,
   backgroundColor: systemColor.secondarySystemBackground,

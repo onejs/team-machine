@@ -364,7 +364,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     composerFrameRightInset,
   } = useSharedMobileComposerDockMetrics()
   const screen = useMemo(() => ({ w: width, h: height }), [width, height])
-  const { open: feedPanelOpen, hosted: openDuo } = useFeedPanel()
+  const { open: feedPanelOpen, cardsBeside: openDuo } = useFeedPanel()
   // keep the dock coordinates on the safe-area floor. active screens declare
   // their bottom controls separately, so an absent row cannot leave a gap.
   const dockFloor = insets.bottom
@@ -1255,12 +1255,12 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       }
       if (dealt.length === 0) return
       if (!minimized) setExpandedCardIds(cardCoverage(dealt[0]!.id, true))
-      // background mounts yield to active scrolling. the updater keeps the
-      // current card and its position even when several arrivals are queued.
+      // background mounts yield to active scrolling. an open card keeps its place
+      // and arrivals queue behind it; a docked deck shows the newest.
       const apply = () => {
         setDeck((current) => ({
           ...current,
-          ...placeFeedCards(current, dealt, minimized),
+          ...placeFeedCards(current, dealt, minimized && pos.frontMorph.get() < 0.5),
           revealNonce: current.items.length > 0 ? current.revealNonce + 1 : current.revealNonce,
         }))
       }

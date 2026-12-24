@@ -2,11 +2,11 @@ import { useSyncExternalStore } from 'react'
 import { One } from 'one'
 import { dismissKeyboard } from '../keyboardControl'
 
-// the open Duo shows the feed as a row of cards over the tab in front instead of a
-// tab of its own. `hosted` is whether the window has that place for it.
-export type FeedPanelState = { hosted: boolean; open: boolean }
+// the Duo shows the feed as a row of cards over the tab in front instead of a tab of
+// its own. `cardsBeside` is whether it is open, so a floating card sits beside the app.
+export type FeedPanelState = { cardsBeside: boolean; open: boolean }
 
-let state: FeedPanelState = { hosted: false, open: false }
+let state: FeedPanelState = { cardsBeside: false, open: false }
 const listeners = new Set<() => void>()
 
 function write(next: FeedPanelState) {
@@ -21,13 +21,13 @@ function subscribe(listener: () => void) {
   }
 }
 
-export function setFeedPanelHosted(hosted: boolean) {
-  if (state.hosted !== hosted) write({ hosted, open: false })
+export function setCardsBeside(cardsBeside: boolean) {
+  if (state.cardsBeside !== cardsBeside) write({ cardsBeside, open: false })
 }
 
 export function openFeedPanel() {
   dismissKeyboard()
-  write({ hosted: state.hosted, open: true })
+  write({ ...state, open: true })
 }
 
 export function showFeedPanel() {
@@ -36,7 +36,7 @@ export function showFeedPanel() {
 }
 
 export function closeFeedPanel() {
-  if (state.open) write({ hosted: state.hosted, open: false })
+  if (state.open) write({ ...state, open: false })
 }
 
 export function useFeedPanel() {

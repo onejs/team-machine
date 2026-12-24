@@ -25,6 +25,7 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   size,
   variant = 'overview',
   sessionActions,
+  appActions = [],
   hasSendToSessions,
   loadSendToSessions,
   canSendTo,
@@ -41,6 +42,8 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   size?: number
   variant?: 'overview' | 'chat'
   sessionActions: readonly MenuAction[]
+  // the host's own destinations, ahead of the app's
+  appActions?: readonly MenuAction[]
   hasSendToSessions?: boolean
   loadSendToSessions?: () => readonly OverviewSendToSessionItem[]
   canSendTo?: boolean
@@ -87,6 +90,7 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
       ? CONNECT_MODES.map((item) => ({ id: `connect:${item.mode}`, title: item.title, subtitle: item.subtitle, onSelect: () => onOpenConnect(item.mode) }))
       : []
     const app: MenuAction[] = [
+      ...appActions,
       { id: 'row-title', title: overviewRowTitleToggleLabel(rowTitle), onSelect: toggleOverviewRowTitle },
       ...(onOpenSettings ? [{ id: 'settings', title: 'Settings', onSelect: onOpenSettings }] : []),
       ...(One.platform === 'ios' ? [{ id: 'people', title: 'People', onSelect: () => openPeopleSheet(EVERYONE) }] : []),

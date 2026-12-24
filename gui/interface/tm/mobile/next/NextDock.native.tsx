@@ -1,8 +1,10 @@
 import { One, style, systemColor, useIsFocused, useRouter, type Href, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
 import { Activity, useCallback, useLayoutEffect, useRef, useState } from 'react'
+import * as UI from 'one/ui'
 import { DOCK_SHEET_MIN, DOCK_SHEET_MIN_HEIGHT, DockSheetContent, setDockSheetDetent, useDockSheetDetent } from './DockSheet.native'
 import { column, fill, row } from '~/interface/layout'
+import { useDockSheetColumn } from './dockSheetColumn'
 import { BoardTasks } from './BoardTasks.native'
 import { CodeView } from './CodeView.native'
 import { Fleet } from './Fleet.native'
@@ -98,6 +100,9 @@ export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id
     setDetent('large')
   }, [raise, raiseSeen, setDetent])
   const raised = detent !== DOCK_MIN
+  // over the open Duo's list the sheet clears the side column, so its panes read their own insets
+  const beside = useDockSheetColumn() > 0
+  const PaneArea = beside ? UI.SafeArea.Provider : 'div'
   // a page opened from a raised pane (a chat, a task, a machine) pushes under the sheet, so the sheet lowers for it
   const focused = useIsFocused()
   const wasFocused = useRef(focused)
@@ -136,17 +141,17 @@ export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id
   return (
     <DockSheetContent name="home" initial={DOCK_MIN} openRoute={openRoute}>
       <div {...sheetPage} data-testid="next-dock-sheet">
-        <div style={{ marginTop: BAR_TOP, marginBottom: BAR_BOTTOM }}>
+        <div style={beside ? { marginBlock: 1.5 } : { marginTop: BAR_TOP, marginBottom: BAR_BOTTOM }}>
           {/* at rest Chats is the page underneath, so no icon reads as selected */}
           <DockRow selected={raised ? view : undefined} onPressStart={onPressStart} onPress={onPress} />
         </div>
-        <div {...paneArea}>
+        <PaneArea {...paneArea}>
           {mounted.map((id) => (
             <Activity key={id} mode={id === view ? 'visible' : 'hidden'}>
               <DockPane id={id} active={raised && id === view} />
             </Activity>
           ))}
-        </div>
+        </PaneArea>
       </div>
     </DockSheetContent>
   )
@@ -175,11 +180,13 @@ const viewBar = style(row, {
   alignItems: 'center',
   justifyContent: 'center',
   gap: 10,
+  paddingInline: 8,
   userSelect: 'none',
 })
 const viewButton = style(column, {
   position: 'relative',
   width: 56,
+  flexShrink: 1,
   height: VIEW_BAR_HEIGHT,
   borderRadius: 14,
   alignItems: 'center',

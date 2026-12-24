@@ -120,7 +120,6 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
     [card]
   )
   const idle = card.status === 'idle'
-  const disclosure = NATIVE_TOUCH ? undefined : onToggleChildren
   const sidebar = useContext(OverviewSidebarRowsContext)
   const reparentState = !pendingReparent
     ? 'none'
@@ -182,19 +181,19 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
             aria-label={rowAriaLabel}
             aria-description={onStartVoice ? SWIPE_VOICE_HINT : undefined}
             aria-selected={!!selected}
-            aria-expanded={disclosure ? !childrenCollapsed : undefined}
+            aria-expanded={onToggleChildren ? !childrenCollapsed : undefined}
             onClick={listHandlesSelection ? undefined : handleRowPress}
             onKeyDown={listHandlesSelection ? undefined : (event) => {
               if (event.target !== event.currentTarget) return
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault()
                 ;(onOpenSession ?? onSelectSession)?.(card.sessionId)
-              } else if (disclosure && event.key === 'ArrowRight' && childrenCollapsed) {
+              } else if (onToggleChildren && event.key === 'ArrowRight' && childrenCollapsed) {
                 event.preventDefault()
-                disclosure(card.sessionId)
-              } else if (disclosure && event.key === 'ArrowLeft' && !childrenCollapsed) {
+                onToggleChildren(card.sessionId)
+              } else if (onToggleChildren && event.key === 'ArrowLeft' && !childrenCollapsed) {
                 event.preventDefault()
-                disclosure(card.sessionId)
+                onToggleChildren(card.sessionId)
               }
             }}
             onDoubleClick={IS_MACOS && listHandlesSelection ? () => onDoubleTapSession?.(card.sessionId) : undefined}
@@ -212,8 +211,8 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                 opacity: reparentState === 'invalid' ? 0.35 : paused ? 0.5 : undefined,
               }}
             >
-              {disclosure && retro ? (
-                <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={disclosure} left={0} />
+              {onToggleChildren && retro ? (
+                <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} left={0} />
               ) : null}
               {retro ? (
                 <RetroTimelineCells
@@ -242,7 +241,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                 }
                 summaryCell={rowSummaryCell}
                 summaryText={rowSummaryText[dim]}
-                disclosure={disclosure ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={disclosure} /> : undefined}
+                disclosure={onToggleChildren ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
               >
                 {accessory}
               </SessionRowCells>}
@@ -279,7 +278,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
       reparentState,
       scheme,
       sidebar,
-      disclosure,
+      onToggleChildren,
       childrenCollapsed,
       onDoubleTapSession,
       onStartVoice,
@@ -294,7 +293,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
 
   if (!swipeable) return rowWithMenu
   return (
-    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession}>
+    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession} childrenCollapsed={childrenCollapsed} onToggleChildren={onToggleChildren}>
       {rowWithMenu}
     </RowSwipeActions>
   )
@@ -431,7 +430,6 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   })
   const openChat = onOpenSession ?? onSelectSession
   const swipeable = !!(onStartVoice || onCloseSession || (retro && openChat))
-  const disclosure = NATIVE_TOUCH ? undefined : onToggleChildren
   const sidebar = useContext(OverviewSidebarRowsContext)
   const reparentState = !pendingReparent
     ? 'none'
@@ -472,19 +470,19 @@ export const OverviewChildRow = memo(function OverviewChildRow({
         aria-label={childAriaLabel}
         aria-description={onStartVoice ? SWIPE_VOICE_HINT : undefined}
         aria-selected={!!selected}
-        aria-expanded={disclosure ? !childrenCollapsed : undefined}
+        aria-expanded={onToggleChildren ? !childrenCollapsed : undefined}
         onClick={listHandlesSelection ? undefined : handleRowPress}
         onKeyDown={listHandlesSelection ? undefined : (event) => {
           if (event.target !== event.currentTarget) return
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault()
             ;(onOpenSession ?? onSelectSession)?.(card.sessionId)
-          } else if (disclosure && event.key === 'ArrowRight' && childrenCollapsed) {
+          } else if (onToggleChildren && event.key === 'ArrowRight' && childrenCollapsed) {
             event.preventDefault()
-            disclosure(card.sessionId)
-          } else if (disclosure && event.key === 'ArrowLeft' && !childrenCollapsed) {
+            onToggleChildren(card.sessionId)
+          } else if (onToggleChildren && event.key === 'ArrowLeft' && !childrenCollapsed) {
             event.preventDefault()
-            disclosure(card.sessionId)
+            onToggleChildren(card.sessionId)
           }
         }}
         onDoubleClick={IS_MACOS && listHandlesSelection ? () => onDoubleTapSession?.(card.sessionId) : undefined}
@@ -511,11 +509,11 @@ export const OverviewChildRow = memo(function OverviewChildRow({
           {!retro && depth ? (
             <div {...frame.gutter} style={sidebar ? { width: touchOutlineGutter(depth, sidebar.inset) } : undefined} />
           ) : null}
-          {retro && depth && disclosure ? (
+          {retro && depth && onToggleChildren ? (
             <SessionDisclosure
               sessionId={card.sessionId}
               collapsed={childrenCollapsed}
-              onToggle={disclosure}
+              onToggle={onToggleChildren}
               // a retro nested row's triangle fills the room its smaller avatar leaves
               left={12}
               centered={POINTER_ROWS}
@@ -555,7 +553,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
                 title={childTitle}
                 summaryCell={POINTER_ROWS || touchNested ? null : rowSummaryCell}
                 summaryText={rowSummaryText.none}
-                disclosure={depth && disclosure ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={disclosure} /> : undefined}
+                disclosure={depth && onToggleChildren ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
               />
             </div>
           )}
@@ -571,14 +569,15 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   )
   if (!swipeable) return rowWithMenu
   return (
-    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession}>
+    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession} childrenCollapsed={childrenCollapsed} onToggleChildren={onToggleChildren}>
       {rowWithMenu}
     </RowSwipeActions>
   )
 })
 
 // uikit's swipe actions, ordered outermost first so a full swipe runs the
-// deepest one: closing on the trailing edge, selecting or adding a child on the leading.
+// deepest one: closing on the trailing edge, and on the leading showing or hiding the
+// children, else selecting or adding one.
 function RowSwipeActions({
   sessionId,
   retro,
@@ -587,6 +586,8 @@ function RowSwipeActions({
   onCloseSession,
   onStartVoice,
   onAddSession,
+  childrenCollapsed,
+  onToggleChildren,
   children,
 }: {
   sessionId: string
@@ -596,6 +597,8 @@ function RowSwipeActions({
   onCloseSession?: (sessionId: string) => void
   onStartVoice?: (sessionId: string) => void
   onAddSession?: (sessionId: string) => void
+  childrenCollapsed: boolean
+  onToggleChildren?: (sessionId: string) => void
   children: ReactNode
 }) {
   const shelf = retro ? 'retro.timeline.shelf' : undefined
@@ -621,7 +624,11 @@ function RowSwipeActions({
             if (reply) requestComposerFocus(sessionId)
           }}>{reply ? 'Reply' : 'Open chat'}</UI.Swipeable.Action>
         ) : null}
-        {multipleSelectionEnabled() ? (
+        {onToggleChildren ? (
+          <UI.Swipeable.Action skin={shelf} color={retro ? RETRO_BAR : '#30b0c7'} onAction={() => onToggleChildren(sessionId)}>
+            {childrenCollapsed ? 'Expand' : 'Collapse'}
+          </UI.Swipeable.Action>
+        ) : multipleSelectionEnabled() ? (
           <UI.Swipeable.Action skin={shelf} color={retro ? '#354759' : '#0a84ff'} onAction={() => selectMultipleSession(sessionId)}>
             Select
           </UI.Swipeable.Action>
@@ -675,11 +682,9 @@ function SessionRowCells({
         {POINTER_ROWS && !attention && card.session.awaiting_answer && card.session.pending_question?.approval && !card.session.exited_at_ms && (
           <span {...approvalStatus}>Approval</span>
         )}
-        {!POINTER_ROWS && card.tasks.length ? <TaskCount tasks={card.tasks} /> : null}
       </div>
       <div {...(summaryCell ? rowChipCell : oneLineChipCell)}>
-        {/* a source list centres the open tasks on the row beside its chip */}
-        {POINTER_ROWS && card.tasks.length ? <TaskCount tasks={card.tasks} /> : null}
+        {card.tasks.length ? <TaskCount tasks={card.tasks} /> : null}
         {/* a source list shows only the account, model and effort mark, no chip; a natural one only the logo */}
         {POINTER_ROWS ? <SessionMarks session={card.session} logoOnly={density === 'natural'} /> : <SessionRowMeta card={card} scheme={scheme} age={CHIP_AGE} />}
       </div>
@@ -785,7 +790,7 @@ const SessionDisclosure = memo(function SessionDisclosure({
       onPointerUp={stopPress}
     >
       {left === undefined ? (
-        <ChevronRight size={INLINE_DISCLOSURE_GLYPH} strokeWidth={2.25} color={DISCLOSURE_COLOR} style={collapsed ? undefined : OPEN_CHEVRON} />
+        <ChevronRight size={INLINE_DISCLOSURE_GLYPH} strokeWidth={2.25} color={DISCLOSURE_COLOR} style={collapsed ? CLOSED_CHEVRON : OPEN_CHEVRON} />
       ) : (
         <div {...(centered ? centeredDisclosureGlyph : disclosureGlyph)}>
           {collapsed
@@ -896,10 +901,11 @@ const disclosureTarget = style(column, pointerOnly, {
 const DISCLOSURE_GLYPH = 10
 // a parent's chevron sits after its title, turning down when the children show
 const INLINE_DISCLOSURE_GLYPH = 12
-const OPEN_CHEVRON = { transform: 'rotate(90deg)' }
+const CLOSED_CHEVRON = { transform: 'rotate(0deg)', transition: 'transform 220ms ease-out' }
+const OPEN_CHEVRON = { ...CLOSED_CHEVRON, transform: 'rotate(90deg)' }
 const inlineDisclosure = style(column, {
   width: 20, height: 20, marginLeft: -4, flexShrink: 0, alignItems: 'center', justifyContent: 'center',
-  borderRadius: 5, userSelect: 'none', '--one-hit-slop': 6,
+  borderRadius: 5, userSelect: 'none', '--one-hit-slop': { default: 6, touch: 12 },
   backgroundColor: { default: 'transparent', hover: 'var(--color4)' },
 })
 const DISCLOSURE_COLOR = IS_MACOS ? systemColor.secondaryLabel : 'color10'
@@ -1004,8 +1010,8 @@ const ROW_DIM = {
 const TOUCH_TITLE_OPACITY: Record<RowDim, number | undefined> = { none: undefined, idle: 0.76, closed: 0.5, closedSelected: 0.5 }
 function titleFonts(size: { fontSize: unknown; lineHeight: unknown }) {
   const fonts = {} as Record<RowDim, ReturnType<typeof style>>
-  // a source list title hugs its text so a parent's chevron follows it
-  for (const dim of Object.keys(ROW_DIM) as RowDim[]) fonts[dim] = overviewTitleStyle({ ...size, ...ROW_DIM[dim], flexGrow: { default: 0, touch: 1 }, flexBasis: { default: 'auto', touch: 0 } } as never)
+  // a title hugs its text so a parent's chevron follows it
+  for (const dim of Object.keys(ROW_DIM) as RowDim[]) fonts[dim] = overviewTitleStyle({ ...size, ...ROW_DIM[dim], flexGrow: 0, flexBasis: 'auto' } as never)
   return fonts
 }
 // titles take the density's size; on touch a nested agent stays a 14 point line

@@ -40,7 +40,7 @@ export const JumpToLatest = memo(function JumpToLatest({
           </HardwareKeycap>
         </Skinned>
       ) : (
-        <WorkspaceGlassButton testID={id} label={label} systemImage="chevron.down" onPress={onPress}>
+        <WorkspaceGlassButton testID={id} label={label} systemImage="chevron.down" size={37} symbolSize={16} onPress={onPress}>
           <JumpToLatestButton onPress={onPress} />
         </WorkspaceGlassButton>
       )}

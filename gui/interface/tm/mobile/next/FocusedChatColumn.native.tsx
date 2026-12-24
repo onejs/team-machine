@@ -13,6 +13,7 @@ import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useSideInsets } from '~/interface/platform/SideSafeArea'
 import { Terminal } from '~/interface/icons/lucide'
+import { ChatIdentityCapsule, chatIdentityHeight, useChatIdentity } from './ChatIdentity.native'
 import { composerCornerButton, composerCornerButtonOn } from './composerCornerButton'
 import {
   useSessionActivity,
@@ -50,7 +51,7 @@ import { useStableCallback } from '../../useStableCallback'
 import { SessionFeed } from '../SessionFeed'
 import { FocusedChatTerminal } from './FocusedChatTerminal.native'
 import { backFocusedChat, openFocusedChat } from './openFocusedChat'
-import { ChatsTabActive, ShellBottomInset } from './shellListMargin'
+import { ChatsTabActive } from './shellListMargin'
 
 const Swift = iOS
 const EMPTY_ACTIVITY: ActivityItem[] = []
@@ -78,6 +79,7 @@ export type FocusedChatController = {
   canOpenTerminal: boolean
   openTerminal: () => void
   menuActions: MenuAction[]
+  openDiff: () => void
   siblingSheetRef: RefObject<SiblingSheetHandle | null>
 }
 
@@ -163,6 +165,11 @@ export function useFocusedChatController(
     }
     return entries
   }, [parentId, resolvedSessionId]), sameParents)
+  const openDiff = useCallback(() => {
+    if (!resolvedSessionId) return
+    dismissMobileKeyboard()
+    router.push(`/session/${encodeURIComponent(resolvedSessionId)}/diff` as Href)
+  }, [resolvedSessionId, router])
   const rawMenuActions = useMemo(() => {
     if (!session) return []
     const diffFileCount = sessionFileCount
@@ -183,10 +190,7 @@ export function useFocusedChatController(
           ? {
               id: 'open-diff',
               title: `Open Diff (${diffFileCount} ${diffFileCount === 1 ? 'file' : 'files'})`,
-              onSelect: () => {
-                dismissMobileKeyboard()
-                router.push(`/session/${encodeURIComponent(session.id)}/diff` as Href)
-              },
+              onSelect: openDiff,
             }
           : undefined,
       handoffSheet: {
@@ -204,7 +208,7 @@ export function useFocusedChatController(
     return parents.length > 0
       ? [{ kind: 'submenu' as const, id: 'parents', title: 'Parent Sessions', items: parents }, ...actions]
       : actions
-  }, [commands, openChildSession, openCloseReason, openHandoffAdditional, openHandoffReplacement, parentEntries, readRows, router, session, sessionFileCount, stableMenuMachines])
+  }, [commands, openChildSession, openCloseReason, openDiff, openHandoffAdditional, openHandoffReplacement, parentEntries, readRows, session, sessionFileCount, stableMenuMachines])
   // held by content, like the overview's row menus: a session tick elsewhere
   // must not hand the toolbar a new tree for an unchanged chat.
   const menuActions = useStableMenuActions(rawMenuActions, true)
@@ -223,24 +227,19 @@ export function useFocusedChatController(
       canOpenTerminal: terminalAvailable && !terminalOnly,
       openTerminal,
       menuActions,
+      openDiff,
       siblingSheetRef,
     }
-  }, [canGoBack, card, openTerminal, goBack, menuActions, session, siblingSheetRef, terminalAvailable, terminalOnly, terminalShown])
+  }, [canGoBack, card, openTerminal, goBack, menuActions, openDiff, session, siblingSheetRef, terminalAvailable, terminalOnly, terminalShown])
 }
 
-// the bar's title and subtitle, applied to the detail column. the column reaches
-// every edge, so the chat's ground runs under its bar and the Duo's side column.
-export function focusedChatBarStyle(chat: FocusedChatController | undefined) {
-  return {
-    navigationTitleWithText: chat?.title ?? '',
-    navigationSubtitle: chat?.subtitle ?? '',
-    navigationBarTitleDisplayMode: 'inline' as const,
-    // the editor role leads the title, as Notes and Files do: centered, an
-    // iPad's tab bar at the top of the window covers it.
-    toolbarRole: 'editor' as const,
-    ignoresSafeAreaWithSafeAreaRegions: 'container' as const,
-  }
-}
+// the detail column's bar holds only buttons: the chat names itself on the same glass
+// capsule as on the phone. the column reaches every edge, so the chat's ground runs
+// under its bar and the Duo's side column.
+export const FOCUSED_CHAT_BAR_STYLE = {
+  navigationBarTitleDisplayMode: 'inline',
+  ignoresSafeAreaWithSafeAreaRegions: 'container',
+} as const
 
 // the detail column's toolbar: the last-chat back leads and the chat/terminal
 // flip trails. the chat's session actions live in the composer's menu, as on the phone.
@@ -404,6 +403,20 @@ function FocusedChatPage({
     ),
     [chat.menuActions, connection.status, reconnect],
   )
+  const identityTop = Math.max(insets.top - chatIdentityHeight(!!chat.subtitle) - 4, 4)
+  const identity = useChatIdentity({
+    session,
+    launchId: sessionId,
+    menu: useMemo(() => ({ title: chat.title, sessionActions: chat.menuActions }), [chat.menuActions, chat.title]),
+    branchLabel: chat.subtitle,
+    onOpenDiff: chat.openDiff,
+    onOpenSession: openFocusedChat,
+    active,
+    top: frame.y + identityTop,
+    left: frame.x + insets.left,
+    width: frame.width - insets.left - insets.right,
+    bottom: lift,
+  })
   const composerSurface = useMemo(
     () => ({
       active,
@@ -472,6 +485,8 @@ function FocusedChatPage({
           />
         </Activity>
       ) : null}
+      <ChatIdentityCapsule identity={identity} top={identityTop} left={insets.left} right={insets.right} />
+      {identity.card}
       <PortalHost
         name={composerHost}
         style={{ ...overlayAbsoluteFill, left: Math.max(insets.left, sides.left) + readingMargin, right: Math.max(insets.right, sides.right) + readingMargin }}

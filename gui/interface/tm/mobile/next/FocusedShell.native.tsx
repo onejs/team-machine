@@ -62,7 +62,7 @@ import { useRecentChats } from '../mobileChatHistory'
 import { useStableValue } from '../useStableMenuActions'
 import { useCoverDisplay, useFoldable } from '../coverDisplay'
 import { FeedPanel } from './FeedPanel'
-import { closeFeedPanel, openFeedPanel, setFeedPanelHosted } from './feedPanelState'
+import { closeFeedPanel, openFeedPanel, setCardsBeside } from './feedPanelState'
 import { OVERVIEW_HEADER_OPTIONS, OverviewScreen } from '../OverviewScreen.native'
 import { BoardTasks } from './BoardTasks.native'
 import { CodeView } from './CodeView.native'
@@ -70,6 +70,7 @@ import { FeedList, type FeedFilter } from './FeedList.native'
 import { useDock, type DockEntry } from './FocusedChat.native'
 import { Fleet } from './Fleet.native'
 import { ChatsStartup } from './ChatsStartup'
+import { useDockSheetColumn } from './dockSheetColumn'
 import { reselectTab } from '../tabReselect'
 import { mainChatReturnSelection } from '../mainChatOrder'
 import { openFocusedChat, setFocusedShellCoverDisplay, setFocusedShellWide, useListOverChat } from './openFocusedChat'
@@ -193,7 +194,6 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   const { top: windowTopInset, bottom: windowBottomInset } = useSafeAreaInsets()
   const chatsStartup = useContext(ChatsStartup)
   const coverDisplay = useCoverDisplay()
-  const sides = useSideInsets()
   // a regular-width window (the Duo unfolded) shows the chat beside the list.
   const detailShown = useSizeClass().horizontal === 'regular' && !coverDisplay
   const isFocused = useIsFocused()
@@ -217,28 +217,29 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   const listOverChat = useListOverChat()
   const hideTabBar = chatsSelected && (onboardingVisible || (listOverChat && selected.length === 0))
   const besideList = wide || detailShown
-  // the open Duo has no Feed tab: its feed shows over the tab, from the side bar.
-  const feedInPanel = useFoldable() && detailShown
+  // the Duo has no Feed tab: its feed shows over the tab, open or closed.
+  const feedInPanel = useFoldable()
   const inDuoChat = coverDisplay && pathname.startsWith('/duo-chat/')
-  const hasAccessoryRoom = !onboardingVisible && !inDuoChat && (!besideList || selected.length > 0)
+  // the cover display's side rail holds new chat and more, so like a split window it
+  // shows the bar only for a selection
+  const hasAccessoryRoom = !onboardingVisible && !inDuoChat && ((!besideList && !coverDisplay) || selected.length > 0)
   // mount the overview accessory alongside OverviewScreen during 'warming' so
   // swiping back from a cold-restored chat reveals the full overview immediately.
   const accessoryShown = !isChrome && chatsStartup !== 'deferred' && hasAccessoryRoom && !quickDictationActive
   // a phone in the retro or hardware skin trades the floating glass tab bar for the skin's solid one
   const barSkin = wide ? undefined : barSkinOf(skinId)
-  // a phone's tab bar is the dock sheet; skins, the cover display and a split window
+  // a phone's tab bar is the dock sheet; skins and a split window
   // (the unfolded Duo held upright included) keep the native tab bar
-  const sheetDock = !besideList && !barSkin && !isChrome && !coverDisplay
+  const sheetDock = (!besideList || (feedInPanel && detailShown)) && !barSkin && !isChrome
+  // the open Duo's sheet sits over the list and leaves with it
+  const dockHidden = useDockSheetColumn() === 0 && detailShown
   const barShown = !!barSkin && !hideTabBar && !restoringChat
   const barAccessory = barShown && chatsSelected && accessoryShown
   const hasBottomAccessory = (
     accessoryShown || (isChrome && hasAccessoryRoom) || (quickDictationActive && !onboardingVisible)
   )
-  // uikit keeps its own accessory narrow beside the cover display's side rail
-  const coverBar = coverDisplay && !barSkin && !isChrome
-  // the recent-chats bar floats on its own glass, above the dock sheet or beside the rail
-  const floatingAccessory = chatsSelected && accessoryShown && !hideTabBar
-  const dockAccessory = sheetDock && floatingAccessory
+  // the recent-chats bar floats on its own glass above the dock sheet
+  const dockAccessory = sheetDock && chatsSelected && accessoryShown && !hideTabBar
   const bottomOffset = sheetDock
     ? DOCK_MIN_HEIGHT + (dockAccessory ? ACCESSORY_HEIGHT + ACCESSORY_GAP : 0)
     : (coverDisplay ? 0 : BOTTOM_CONTROL_ROW_HEIGHT) + (hasBottomAccessory ? ACCESSORY_HEIGHT + ACCESSORY_GAP : 0)
@@ -248,7 +249,7 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   usePipBottomAvoidance(bottomOffset, avoidBottomBar)
   useMiniToastBottomOffset(chatsSelected && !hideTabBar ? bottomOffset : BOTTOM_CONTROL_ROW_HEIGHT, avoidBottomBar)
   useLayoutEffect(() => setFocusedShellWide(detailShown), [detailShown])
-  useLayoutEffect(() => setFeedPanelHosted(feedInPanel), [feedInPanel])
+  useLayoutEffect(() => setCardsBeside(feedInPanel && detailShown), [detailShown, feedInPanel])
   useLayoutEffect(() => setFocusedShellCoverDisplay(coverDisplay), [coverDisplay])
 
   const newChat = useRef<(() => void) | null>(null)
@@ -256,7 +257,7 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   // a phone's feed is the dock's Home pane; a split window keeps the Feed tab
   const [dockRaise, setDockRaise] = useState<{ id: DockId }>()
   const openFeed = useMemo(
-    () => (sheetDock ? () => setDockRaise({ id: 'home' }) : feedInPanel ? openFeedPanel : besideList ? () => void router.navigate('/feed') : undefined),
+    () => (feedInPanel ? openFeedPanel : sheetDock ? () => setDockRaise({ id: 'home' }) : besideList ? () => void router.navigate('/feed') : undefined),
     [besideList, feedInPanel, router, sheetDock],
   )
   const [shellMenu, setShellMenu] = useState<ShellMenu>()
@@ -268,11 +269,10 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
         menu={shellMenu}
         onNewChat={openNewChat}
         selectionActions={selectionActions}
-        showNewChat={!coverBar && (!isRetro || detailShown)}
-        besideRail={coverBar ? sides.right : undefined}
+        showNewChat={!coverDisplay && (!isRetro || detailShown)}
       />
     ),
-    [coverBar, detailShown, isRetro, sides.right, shellMenu, openNewChat, selectionActions],
+    [coverDisplay, detailShown, isRetro, shellMenu, openNewChat, selectionActions],
   )
 
   const shared = useMemo<FocusedShellShared>(
@@ -331,7 +331,7 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
             ...tabLabel('Chats'),
             headerShown: !detailShown && !isChrome && !onboardingVisible,
             tabBarHidden: sheetDock || hideTabBar || restoringChat ? true : undefined,
-            tabBarBottomAccessory: accessoryShown && !barSkin && !sheetDock && !coverBar ? renderAccessory : undefined,
+            tabBarBottomAccessory: accessoryShown && !barSkin && !sheetDock ? renderAccessory : undefined,
           },
           feed: {
             ...TAB_STACK_HEADER_OPTIONS,
@@ -389,8 +389,7 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
           <Glass radius={999} interactive style={DOCK_ACCESSORY_GLASS}>{renderAccessory()}</Glass>
         </div>
       ) : null}
-      {coverBar && floatingAccessory && shellVisible && !restoringChat ? renderAccessory() : null}
-      {sheetDock && shellVisible && !restoringChat && !onboardingVisible ? <HomeDockSheet current={DOCK_ID_BY_GROUP[group ?? ''] ?? 'home'} raise={dockRaise} /> : null}
+      {sheetDock && !dockHidden && shellVisible && !restoringChat && !onboardingVisible ? <HomeDockSheet current={DOCK_ID_BY_GROUP[group ?? ''] ?? 'home'} raise={dockRaise} /> : null}
     </FocusedShellContext.Provider>
   )
 })
@@ -729,15 +728,11 @@ const ShellAccessory = memo(function ShellAccessory({
   onNewChat,
   selectionActions,
   showNewChat,
-  besideRail,
 }: {
   menu: ShellMenu | undefined
   onNewChat: () => void
   selectionActions?: ShellSelectionActions
   showNewChat: boolean
-  // the cover display's rail holds new chat and more: the bar keeps the chats, on its own
-  // glass clear of the rail's width, and shows only while it has some
-  besideRail?: number
 }) {
   const selected = useMultipleSessions()
   const [chips, setChips] = useState(selected)
@@ -766,7 +761,7 @@ const ShellAccessory = memo(function ShellAccessory({
       }),
     [titles, recentIds],
   )
-  const body = (
+  return (
     <ShellAccessoryBody
       menu={menu}
       onNewChat={onNewChat}
@@ -776,15 +771,7 @@ const ShellAccessory = memo(function ShellAccessory({
       titles={titles}
       recent={recent}
       showNewChat={showNewChat}
-      showMore={besideRail === undefined}
     />
-  )
-  if (besideRail === undefined) return body
-  if (!recent.length && !selected.length) return null
-  return (
-    <div {...dockAccessoryFrame} style={{ bottom: COVER_BAR_BOTTOM, left: COVER_BAR_LEFT, right: besideRail }}>
-      <Glass radius={999} interactive style={DOCK_ACCESSORY_GLASS}>{body}</Glass>
-    </div>
   )
 })
 
@@ -836,7 +823,6 @@ const ShellAccessoryBody = memo(function ShellAccessoryBody({
   titles,
   recent,
   showNewChat,
-  showMore,
 }: {
   menu: ShellMenu | undefined
   onNewChat: () => void
@@ -846,7 +832,6 @@ const ShellAccessoryBody = memo(function ShellAccessoryBody({
   titles: Readonly<Record<string, string>>
   recent: readonly { sessionId: string; title: string }[]
   showNewChat: boolean
-  showMore: boolean
 }) {
   const onSelectionAction = useCallback((id: string) => {
     if (!selectionActions) return
@@ -904,17 +889,15 @@ const ShellAccessoryBody = memo(function ShellAccessoryBody({
         ) : null}
       </div>
       <div className="tm-shell-accessory" data-open={selected.length ? undefined : ''}>
-        {showMore ? (
-          <Swift.Menu
-            testID="shell-more"
-            accessibilityLabel="More"
-            items={menu?.items ?? EMPTY_SHELL_MENU_ITEMS}
-            onAction={onMoreAction}
-            style={styles.accessoryLead}
-          >
-            {moreLabel}
-          </Swift.Menu>
-        ) : null}
+        <Swift.Menu
+          testID="shell-more"
+          accessibilityLabel="More"
+          items={menu?.items ?? EMPTY_SHELL_MENU_ITEMS}
+          onAction={onMoreAction}
+          style={styles.accessoryLead}
+        >
+          {moreLabel}
+        </Swift.Menu>
         <AccessoryChips empty={recent.length === 0}>
           <ChipStrip leading={STRIP_LEADING} trailing={STRIP_TRAILING}>
             {recent.map((chat) => (
@@ -957,10 +940,6 @@ function AccessoryChips({ empty, children }: { empty: boolean; children: ReactNo
 const ACCESSORY_HEIGHT = 52
 const ACCESSORY_BUTTON_WIDTH = 44
 const ACCESSORY_GAP = 8
-// level with the foot of the cover display's side rail
-const COVER_BAR_BOTTOM = 24
-// on the list's text edge
-const COVER_BAR_LEFT = 16
 
 const LEAD_SYMBOL = {
   fontSize: 17,

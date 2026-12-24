@@ -6,6 +6,8 @@ import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
 import { useFloatingPip, usePipSheetAvoidance } from '~/interface/tm/FloatingPip'
 import { usePipOverlayModal } from '~/interface/tm/SharedMobileComposer'
 import { useStableCallback } from '~/interface/tm/useStableCallback'
+import { useDockSheetColumn } from './dockSheetColumn'
+import { useDockSheetPlacement } from './dockSheetPlacement'
 
 // the phone's one bottom sheet. it is presented once above the root stack, so
 // moving between Home's places and a chat never dismisses or re-presents it:
@@ -19,10 +21,13 @@ const BAR_BOTTOM = 4
 export const DOCK_SHEET_MIN_HEIGHT = BAR_TOP + BAR_HEIGHT + BAR_BOTTOM
 export const DOCK_SHEET_MIN = { height: DOCK_SHEET_MIN_HEIGHT } as const
 const DETENTS = [DOCK_SHEET_MIN, 'medium', 'large'] as const
+// over the open Duo's list the resting sheet is as tall as the composer beside it
+const COLUMN_MIN_HEIGHT = 47
+const COLUMN_DETENTS = [{ height: COLUMN_MIN_HEIGHT }, 'medium', 'large'] as const
 export type DockSheetDetent = (typeof DETENTS)[number]
 // the native sheet reports its height detent as a fresh object
 const canonical = (detent: DockSheetDetent): DockSheetDetent =>
-  typeof detent === 'object' && detent.height === DOCK_SHEET_MIN_HEIGHT ? DOCK_SHEET_MIN : detent
+  typeof detent === 'object' ? DOCK_SHEET_MIN : detent
 
 let detent: DockSheetDetent = DOCK_SHEET_MIN
 type DockOwner = { name: string; openRoute: (route: string) => boolean }
@@ -98,6 +103,9 @@ export function DockSheet() {
     })
     return () => cancelAnimationFrame(frame)
   }, [owned, presented])
+  const column = useDockSheetColumn()
+  const detents = column > 0 ? COLUMN_DETENTS : DETENTS
+  useDockSheetPlacement(presented, column, detents[0].height)
   const onDetent = useCallback((next: unknown) => setDockSheetDetent(next as DockSheetDetent), [])
   // the sheet draws above the pip layer, so the pip stops at its resting top
   usePipSheetAvoidance(DOCK_SHEET_MIN_HEIGHT + useSafeAreaInsets().bottom, presented)
@@ -111,11 +119,11 @@ export function DockSheet() {
     <Swift.Sheet
       isPresented
       onIsPresentedChange={keepPresented}
-      presentationDetents={DETENTS}
-      selectedDetent={height}
+      presentationDetents={detents}
+      selectedDetent={height === DOCK_SHEET_MIN ? detents[0] : height}
       onSelectedDetentChange={onDetent}
       interactiveDismissDisabled
-      presentationBackgroundInteraction={{ enabledUpThrough: DOCK_SHEET_MIN }}
+      presentationBackgroundInteraction={{ enabledUpThrough: column > 0 ? 'large' : DOCK_SHEET_MIN }}
       presentationDragIndicator="hidden"
       presentationContentInteraction="scrolls"
     >

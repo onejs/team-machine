@@ -35,6 +35,7 @@ import { shellHeaderMenu, type ShellMenu } from './next/shellMenu'
 import type { ShellSelectionActions } from './next/shellSelectionActions'
 import { Alert } from '~/interface/platform/alert'
 import { ChatsTabActive } from './next/shellListMargin'
+import { DockSheetColumn } from './next/dockSheetColumn'
 import {
   useTeamMachineBoardState,
   useTeamMachineBoardRowReader,
@@ -82,7 +83,7 @@ import { OverviewWorkspaceFilterButton } from './OverviewFilterBar'
 import { SavedSheet } from './SavedSheet.native'
 import {
   FocusedChatDetail,
-  focusedChatBarStyle,
+  FOCUSED_CHAT_BAR_STYLE,
   focusedChatToolbar,
   useFocusedChatController,
 } from './next/FocusedChatColumn.native'
@@ -1743,6 +1744,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   useLayoutEffect(() => setColumnVisibility(restingVisibility), [detailShown, restingVisibility, wideChatSessionId])
   // upright, anything but automatic is the list open over the chat.
   const listOverChat = !wide && detailShown && columnVisibility !== 'automatic'
+  const listShown = wide ? columnVisibility !== 'detailOnly' : listOverChat
   useLayoutEffect(() => {
     setListOverChat(listOverChat)
     return () => setListOverChat(false)
@@ -2041,26 +2043,6 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     [exitDemoMode, handleRefresh, openConnect, openHelp, openSettings, otaUpdate, reconnectMenuSubtitle, reconnectMenuTitle, rowTitle, updateAndReload],
   )
   useEffect(() => onShellMenu(shellMenu), [onShellMenu, shellMenu])
-  // held so a tick that changes no menu input does not rebuild the toolbar's
-  // more-menu node and re-walk its native menu.
-  const listMoreMenu = useMemo(
-    () => (
-      <Swift.Slot width={42} height={30}>
-        <OverviewMoreMenu
-          // a chat beside the list has its own menu in its composer.
-          sessionActions={besideChat ? NO_MENU_ACTIONS : selectedSessionMenuActions}
-          onOpenConnect={openConnect}
-          onOpenSettings={openSettings}
-          onOpenHelp={openHelp}
-          onOpenFleet={setFleetPanel}
-          onRefresh={handleRefresh}
-          reconnectMenuSubtitle={reconnectMenuSubtitle}
-          reconnectMenuTitle={reconnectMenuTitle}
-        />
-      </Swift.Slot>
-    ),
-    [handleRefresh, openConnect, openHelp, openSettings, reconnectMenuSubtitle, reconnectMenuTitle, besideChat, selectedSessionMenuActions]
-  )
   const compactHeader = !detailShown && !showOnboarding
   const retroHeader = isRetro && compactHeader
   // the hardware console's header buttons are its keycaps rather than glass
@@ -2175,6 +2157,30 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     } : undefined,
   }), [closeHeaderSearch, coverRail, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
 
+  // held so a tick that changes no menu input does not rebuild the toolbar's
+  // more-menu node and re-walk its native menu.
+  const listMoreMenu = useMemo(
+    () => (
+      <Swift.Slot width={42} height={30}>
+        <OverviewMoreMenu
+          // a chat beside the list has its own menu in its composer.
+          sessionActions={besideChat ? NO_MENU_ACTIONS : selectedSessionMenuActions}
+          appActions={[
+            { id: 'owner-status', title: statusLabel, onSelect: openOwnerStatus },
+            { id: 'saved', title: 'Saved', onSelect: openSaved },
+          ]}
+          onOpenConnect={openConnect}
+          onOpenSettings={openSettings}
+          onOpenHelp={openHelp}
+          onOpenFleet={setFleetPanel}
+          onRefresh={handleRefresh}
+          reconnectMenuSubtitle={reconnectMenuSubtitle}
+          reconnectMenuTitle={reconnectMenuTitle}
+        />
+      </Swift.Slot>
+    ),
+    [handleRefresh, openConnect, openHelp, openSettings, reconnectMenuSubtitle, reconnectMenuTitle, besideChat, selectedSessionMenuActions, openOwnerStatus, openSaved, statusLabel]
+  )
   const listToolbar = useMemo(
     () => detailShown ? (
       <Swift.Toolbar>
@@ -2184,21 +2190,15 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             <Swift.Button label="New Chat" systemImage="square.and.pencil" onPress={handleCreateSessionShortcut} />
           </Swift.ToolbarItemGroup>
           <Swift.ToolbarItemGroup placement="topBarTrailing">
-            <Swift.Button
-              testID="overview-owner-status-button"
-              label={statusLabel}
-              systemImage={statusSymbol}
-              onPress={openOwnerStatus}
-            />
-            <Swift.Button label="Saved" systemImage="bookmark" onPress={openSaved} />
-            <Swift.Button testID="overview-settings-button" label="Settings" systemImage="gearshape" onPress={openSettings} />
+            {/* the column fits these two beside Search. the system would hide a third, and
+                one that is not a plain button would not even reach its overflow menu */}
             <Swift.Slot width={TOOLBAR_SLOT_SIZE} height={TOOLBAR_SLOT_SIZE}>{workspaceFilter}</Swift.Slot>
             {listMoreMenu}
           </Swift.ToolbarItemGroup>
         </Swift.Toolbar.Content>
       </Swift.Toolbar>
     ) : null,
-    [detailShown, foldable, handleCreateSessionShortcut, listMoreMenu, logoMenu, openOwnerStatus, openSaved, openSettings, statusLabel, statusSymbol, wide, workspaceFilter],
+    [detailShown, handleCreateSessionShortcut, listMoreMenu, logoMenu, wide, workspaceFilter],
   )
   // held on the board's inputs: the bars drive the insets, and the board and
   // pill only rebuild when their own props move, not on each tick.
@@ -2323,8 +2323,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
                       : bars.top + (demoMode ? DEMO_BANNER_INSET : 0),
                     bars.bottom + dockInset + (isChrome ? 74 : 0),
                     hardwareSkin ? 'transparent' : (dark ? '#000000' : '#ffffff'),
-                    detailShown ? (foldable ? undefined : feedCards) : compactHeader && !retroHeader ? homeHeader : undefined,
-                    detailShown ? (foldable ? 0 : FEED_CARD_ROW_HEIGHT) : compactHeader && !retroHeader ? 58 + FEED_CARD_ROW_HEIGHT : 0,
+                    detailShown ? feedCards : compactHeader && !retroHeader ? homeHeader : undefined,
+                    detailShown ? FEED_CARD_ROW_HEIGHT : compactHeader && !retroHeader ? 58 + FEED_CARD_ROW_HEIGHT : 0,
                   )}
                 </OverviewSidebarRowsContext>
               </div>
@@ -2335,7 +2335,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         </BarInsets>
       </UI.SafeArea.Provider>
     ),
-    [barFocused, chromeTopHeader, cloudPill, compactHeader, dark, demoBanner, detailShown, feedCards, foldable, hardwareSkin, homeHeader, isChrome, openOwnerStatus, openSaved, openSettings, renderBoard, retroHeader, statusLabel, statusSymbol, wide, dockInset, workspaceFilter]
+    [barFocused, chromeTopHeader, cloudPill, compactHeader, dark, demoBanner, detailShown, feedCards, hardwareSkin, homeHeader, isChrome, openOwnerStatus, openSaved, openSettings, renderBoard, retroHeader, statusLabel, statusSymbol, wide, dockInset, workspaceFilter]
   )
   const detailActive = isFocused && wideChatController !== undefined
   // held: the split view wrapper re-renders its native view on each new element,
@@ -2380,14 +2380,17 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
               it fills the column absolutely: flex 1 under the column's absolute
               slot grew to the content height, leaving the list nothing to scroll. */}
           {boardColumn}
+          <UI.SafeArea.Provider style={columnMeasure}>
+            <DockSheetColumn shown={listShown} />
+          </UI.SafeArea.Provider>
         </Swift.NavigationSplitView.Sidebar>
-        <Swift.NavigationSplitView.Detail swiftStyle={focusedChatBarStyle(wideChatController)}>
+        <Swift.NavigationSplitView.Detail swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
           {focusedChatToolbar(wideChatController, foldable ? showFeedPanel : undefined)}
           <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
         </Swift.NavigationSplitView.Detail>
       </Swift.NavigationSplitView>
     ) : null,
-    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listToolbar, searchText, setSearchText, showList, splitHeld, wide, wideChatController]
+    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listShown, listToolbar, searchText, setSearchText, showList, splitHeld, wide, wideChatController]
   )
 
   return (
@@ -2493,6 +2496,7 @@ const DEMO_EXIT_BUTTON = { buttonStyle: 'plain', controlSize: 'small', foregroun
 
 // how long after hiding the list a closing Duo can take to send the app away
 const FOLD_LEAVE_MS = 1500
+const columnMeasure = { ...overlayAbsoluteFill, pointerEvents: 'none' } as const
 type SplitVisibility = NonNullable<ComponentProps<typeof Swift.NavigationSplitView>['columnVisibility']>
 // a menu trigger hosted in the shell's toolbar, square like the system's own items.
 // the native sidebar's selected cell: secondarySystemFill in a rounded rect
