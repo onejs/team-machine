@@ -1172,41 +1172,62 @@ pub fn console_aqua_session() -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn macos_console_aqua() -> Option<bool> {
-    use core_foundation::base::TCFType;
-    use core_foundation::string::CFString;
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::{CFString, CFStringRef};
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(c"/dev/console".as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let window_server = unsafe {
-        let pw = libc::getpwnam(c"_windowserver".as_ptr());
-        (!pw.is_null()).then_some((*pw).pw_uid)
-    };
-    if window_server == Some(st.st_uid) {
-        return Some(false);
-    }
 
     #[link(name = "SystemConfiguration", kind = "framework")]
     unsafe extern "C" {
-        fn SCDynamicStoreCopyConsoleUser(
+        fn SCDynamicStoreCopyValue(
             store: *const libc::c_void,
-            uid: *mut libc::uid_t,
-            gid: *mut libc::gid_t,
-        ) -> core_foundation::string::CFStringRef;
+            key: CFStringRef,
+        ) -> core_foundation::base::CFTypeRef;
     }
 
-    let mut uid: libc::uid_t = 0;
-    let name =
-        unsafe { SCDynamicStoreCopyConsoleUser(std::ptr::null(), &mut uid, std::ptr::null_mut()) };
-    if name.is_null() {
+    fn field(dictionary: &CFDictionary, name: &'static str) -> Option<CFType> {
+        let key = CFString::from_static_string(name);
+        let value = dictionary.find(key.as_CFTypeRef())?;
+        Some(unsafe { CFType::wrap_under_get_rule(*value) })
+    }
+
+    let key = CFString::from_static_string("State:/Users/ConsoleUser");
+    let value = unsafe { SCDynamicStoreCopyValue(std::ptr::null(), key.as_concrete_TypeRef()) };
+    if value.is_null() {
         return Some(false);
     }
-    let name = unsafe { CFString::wrap_under_create_rule(name) };
-    if name.to_string().is_empty() || uid != st.st_uid {
-        return Some(false);
-    }
-    Some(true)
+    let value = unsafe { CFType::wrap_under_create_rule(value) };
+    // the summary user at the top can be a switched-away login, even a deleted one, so read the sessions.
+    let sessions = value
+        .downcast_into::<CFDictionary>()
+        .and_then(|user| field(&user, "SessionInfo"))
+        .and_then(|sessions| sessions.downcast_into::<CFArray>());
+    Some(sessions.is_some_and(|sessions| {
+        sessions.iter().any(|session| {
+            let session = unsafe { CFType::wrap_under_get_rule(*session) };
+            let Some(session) = session.downcast_into::<CFDictionary>() else {
+                return false;
+            };
+            let flag = |name| {
+                field(&session, name)
+                    .and_then(|value| value.downcast_into::<CFBoolean>())
+                    .is_some_and(bool::from)
+            };
+            flag("kCGSSessionOnConsoleKey")
+                && flag("kCGSessionLoginDoneKey")
+                && field(&session, "kCGSSessionUserIDKey")
+                    .and_then(|value| value.downcast_into::<CFNumber>())
+                    .and_then(|value| value.to_i64())
+                    == Some(st.st_uid.into())
+        })
+    }))
 }
 
 #[cfg(target_os = "macos")]
