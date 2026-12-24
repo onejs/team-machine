@@ -2364,6 +2364,16 @@ fn runner_grant_leaf(kind: WindowKind, cores: u32, id: &str) -> Result<Option<Ru
     if !controllers.split_whitespace().any(|name| name == "cpu") {
         return Ok(None);
     }
+    // a killed holder, or one whose command outlived it, never removed its leaf.
+    for entry in std::fs::read_dir(&service).into_iter().flatten().flatten() {
+        let holder = entry.file_name().to_str().and_then(|name| {
+            let (pid, _) = name.strip_prefix("tm-window-")?.split_once('-')?;
+            pid.parse().ok()
+        });
+        if holder.is_some_and(|pid| !crate::governor::pid_alive(pid)) {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
     let leaf = RunnerLeaf(format!("{service}/tm-window-{id}").into());
     std::fs::create_dir(&leaf.0)?;
     std::fs::write(
