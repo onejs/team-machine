@@ -16,6 +16,7 @@ const PREFIX = process.env.OTA_R2_PREFIX || 'agentbus-ota'
 const WORKER = nativeUpdates.url
 const PROJECT_ROOT = join(import.meta.dirname, '..')
 const APP_VERSION = readFileSync(join(PROJECT_ROOT, 'app.config.ts'), 'utf8').match(/const version = '([^']+)'/)[1]
+const framework = resolve(process.env.ONE_V3_ROOT ?? join(homedir(), 'contrast'))
 const git = (args: string[]) => execFileSync('git', args, { cwd: PROJECT_ROOT, encoding: 'utf8' }).trim()
 
 export async function publishOTA({
@@ -62,9 +63,8 @@ export async function publishOTA({
     }
   }
 
-  const framework = resolve(process.env.ONE_V3_ROOT ?? join(homedir(), 'contrast'))
-  const { publishIOSUpdate } = await import(
-    pathToFileURL(join(framework, 'packages/one-v3/src/updates/publishIosUpdate.ts')).href
+  const { publishUpdate } = await import(
+    pathToFileURL(join(framework, 'packages/one-v3/src/updates/publishUpdate.ts')).href
   )
   const work = mkdtempSync(join(tmpdir(), 'team-machine-ota-'))
   const out = join(work, 'update')
@@ -135,8 +135,8 @@ export async function publishOTA({
     { cwd: PROJECT_ROOT, env: { ...process.env, ONE_V3_ROOT: framework }, stdio: ['ignore', 'inherit', 'inherit'] },
   ) : undefined
   try {
-    const manifest = await publishIOSUpdate({
-      root: PROJECT_ROOT, out, signingKey, metadata: { gitCommit: GIT_SHA, ...(sourceCommit ? { sourceGitCommit: sourceCommit } : {}) },
+    const manifest = await publishUpdate({
+      target: 'ios', root: PROJECT_ROOT, out, signingKey, metadata: { gitCommit: GIT_SHA, ...(sourceCommit ? { sourceGitCommit: sourceCommit } : {}) },
     })
     if (!upload) {
       console.log('[ota] build-only; artifacts in', work)
@@ -214,4 +214,7 @@ export async function publishOTA({
   }
 }
 
-if (import.meta.main) await publishOTA({ upload: process.argv.includes('--upload') })
+if (import.meta.main) {
+  await (await import(pathToFileURL(join(framework, 'scripts/ops/one-v3-release/host-bun.ts')).href)).enterOneBun()
+  await publishOTA({ upload: process.argv.includes('--upload') })
+}
