@@ -143,9 +143,6 @@ impl FederatedMirrorBatch {
     }
 }
 
-/// caps concurrent idempotent remote reads per (session, kind) to avoid starving the HTTP pool
-pub(super) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
-
 pub(super) struct RemoteDataInflightGuard {
     pub(super) map: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     pub(super) key: String,
@@ -170,7 +167,11 @@ pub(super) fn try_acquire_remote_data_slot(
     map: &Arc<std::sync::Mutex<HashMap<String, u32>>>,
     key: String,
 ) -> Option<RemoteDataInflightGuard> {
-    try_acquire_remote_data_slot_with_limit(map, key, MAX_INFLIGHT_REMOTE_DATA_PER_SESSION)
+    try_acquire_remote_data_slot_with_limit(
+        map,
+        key,
+        federation::MAX_INFLIGHT_REMOTE_DATA_PER_SESSION,
+    )
 }
 
 pub(super) fn try_acquire_remote_data_slot_with_limit(

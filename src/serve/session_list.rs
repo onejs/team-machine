@@ -1224,6 +1224,11 @@ pub(super) async fn machine_complete_sessions_handler(
                 "machine `{machine_id}` runs an older daemon without complete session census"
             )));
         }
+        let _turn = peer
+            .census
+            .acquire()
+            .await
+            .map_err(|err| ApiError::internal(format!("machine census: {err}")))?;
         let payload = peer_data_request(
             &peer,
             &actor,

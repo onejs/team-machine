@@ -5560,7 +5560,9 @@ fn spawn_parent_id(
     allow_implicit: bool,
     current_session: Option<String>,
 ) -> Option<String> {
-    explicit_parent.or_else(|| allow_implicit.then_some(current_session).flatten())
+    explicit_parent
+        .or_else(|| allow_implicit.then_some(current_session).flatten())
+        .map(|parent| crate::succession::current_or_self(&parent))
 }
 
 /// the session that adopts a spawn issued without an explicit parent. a plain command session with no
@@ -12693,6 +12695,19 @@ mod tests {
             Some("operator".to_string()),
             "an owned spawner must adopt what it launches"
         );
+
+        let mut successor = operator.clone();
+        successor.id = "operator-next".to_string();
+        crate::session::write_record(&successor).expect("successor record");
+        operator.successor_id = Some("operator-next".to_string());
+        crate::session::write_record(&operator).expect("replaced record");
+        assert_eq!(
+            spawn_parent_id(Some("operator".to_string()), true, None),
+            Some("operator-next".to_string()),
+            "a launch under a replaced parent belongs to its replacement"
+        );
+        operator.successor_id = None;
+        crate::session::write_record(&operator).expect("operator record");
 
         guard.set_var("TM_SESSION", "operator");
         assert_eq!(

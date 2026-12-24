@@ -4,7 +4,8 @@ import { isAbsolute, join } from 'node:path'
 
 // pressure gives one serial pass more time.
 // args: seconds between discovery passes (default 1800), retired backlog alert
-// age in hours (0 disables), hours between reminders (0 sends once).
+// age in hours (0 disables), hours between reminders (0 sends once). a drive with
+// room to spare never alerts.
 
 const second = 1_000
 const hour = 3_600_000
@@ -13,6 +14,8 @@ const checkTreePrefix = '.tm-retired-check-tree-'
 const bins = ['.trash', '.archive']
 // dry-run custody checks per bin and pass; later overdue entries count as backlog.
 const custodyChecks = 10
+// a drive with more room than this lets deletes wait for measurements and builds, so an old entry is no fault.
+const roomyFraction = 0.2
 
 type Policy = { maintenance_free_disk_gib: number | null; worktree_root: string | null; storage_fallback_root: string | null }
 type Entry = { name: string; path: string; retired_at: number; v2: boolean }
@@ -70,6 +73,15 @@ function checkTrees(root: string): Entry[] {
       return []
     }
   })
+}
+
+export function roomy(root: string) {
+  try {
+    const fs = statfsSync(root)
+    return fs.bavail > fs.blocks * roomyFraction
+  } catch {
+    return false
+  }
 }
 
 const salvageFailed = (entry: Entry) => {
@@ -140,6 +152,7 @@ export default (async ({ ctx, args, state, events }) => {
   async function alertBacklog(found: string[], now: number) {
     const breaches: Breach[] = []
     for (const root of found) {
+      if (roomy(root)) continue
       for (const bin of bins) {
         const found = await breach(join(root, bin), retiredEntries(join(root, bin)), alertMs, now, true)
         if (found) breaches.push(found)

@@ -1825,6 +1825,9 @@ fn unknown_target_refusal(
     )
 }
 
+/// caps concurrent idempotent remote reads per (session, kind) to avoid starving the HTTP pool
+pub(crate) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
+
 /// holds an outbound channel to the peer's `/federation` WS, the mirrored remote sessions, and
 /// liveness. `event` frames from the peer are forwarded into the coordinator's broadcast bus.
 pub struct PeerFanout {
@@ -1849,6 +1852,9 @@ pub struct PeerFanout {
     /// until a full `SessionSync` arrives, `sessions` holds only what came since the reconnect, so
     /// missing rows are not evidence those sessions ended.
     synced: std::sync::atomic::AtomicBool,
+    /// the owner refuses reads past its per-key limit, and a refused census drops that machine's
+    /// sessions from the list, so callers past the limit wait here instead.
+    pub census: tokio::sync::Semaphore,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1918,6 +1924,7 @@ impl PeerFanout {
             pending: Mutex::new(HashMap::new()),
             connected: std::sync::atomic::AtomicBool::new(true),
             synced: std::sync::atomic::AtomicBool::new(false),
+            census: tokio::sync::Semaphore::new(MAX_INFLIGHT_REMOTE_DATA_PER_SESSION as usize),
         }
     }
 

@@ -810,13 +810,13 @@ pub struct DiskRow {
     /// `frontier-cap` when parked listings outgrew the checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption: Option<String>,
-    /// the walk lost its folder subtotals, so a folder absent from `details` may still be large.
+    /// this complete walk sized every folder within reach, so one absent from `details` is small.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub details_missing: bool,
+    pub folders_known: bool,
 }
 
 /// large folders beneath the measured roots, sized by the same walks. never accounting, growth or
-/// a cleanup premise. a complete root without `details_missing` holds no other folder within
+/// a cleanup premise. a complete root with `folders_known` holds no other folder within
 /// `depth` levels that reached `floor_bytes`, unless `truncated`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DiskDetails {
@@ -839,7 +839,7 @@ impl DiskDetails {
                 !row.path.ancestors().skip(1).any(|above| {
                     roots.get(above).is_some_and(|root| {
                         root.status == "complete"
-                            && !root.details_missing
+                            && root.folders_known
                             && root.observed_at_ms > row.observed_at_ms
                     })
                 })
@@ -2317,8 +2317,10 @@ struct TraversalState {
     relist_index: HashMap<PathBuf, usize>,
     /// the root's own listing changed and restarted this pass.
     root_changed: bool,
-    /// subtotals of the folders being walked; none once they no longer fit the progress file.
-    folders: Option<HashMap<PathBuf, OpenFolder>>,
+    /// subtotals of the folders being walked.
+    folders: HashMap<PathBuf, OpenFolder>,
+    /// no open folder's subtotal was lost to an older or full progress file.
+    folders_known: bool,
     /// the folder holding the entry being visited.
     visiting: Option<PathBuf>,
     /// folders at or above the floor that this pass finished.
@@ -2389,7 +2391,7 @@ fn relist_weight(root: &Path, dir: &Path) -> usize {
 impl TraversalState {
     fn folder(&mut self, dir: Option<&Path>) -> Option<&mut OpenFolder> {
         let dir = tracked_folder(&self.root, dir?)?;
-        self.folders.as_mut()?.get_mut(dir)
+        self.folders.get_mut(dir)
     }
 
     fn hold(&mut self, dir: Option<&Path>) {
@@ -2408,16 +2410,14 @@ impl TraversalState {
     /// charge a visited entry to its folder; a directory near the root opens a folder of its own.
     fn charge_folder(&mut self, path: &Path, is_dir: bool, bytes: u64, shared: u64) {
         if is_dir && tracked_folder(&self.root, path) == Some(path) {
-            if let Some(folders) = &mut self.folders {
-                let folder = OpenFolder {
-                    opened_at_ms: crate::events::now_ms(),
-                    bytes,
-                    left: 1,
-                    ..OpenFolder::default()
-                };
-                folders.insert(path.to_path_buf(), folder);
-                self.visiting = Some(path.to_path_buf());
-            }
+            let folder = OpenFolder {
+                opened_at_ms: crate::events::now_ms(),
+                bytes,
+                left: 1,
+                ..OpenFolder::default()
+            };
+            self.folders.insert(path.to_path_buf(), folder);
+            self.visiting = Some(path.to_path_buf());
         } else if let Some(folder) = self.folder(path.parent()) {
             folder.bytes = folder.bytes.saturating_add(bytes);
             folder.shared = folder.shared.saturating_add(shared);
@@ -2431,17 +2431,14 @@ impl TraversalState {
             let Some(dir) = tracked_folder(&self.root, &dir).map(Path::to_path_buf) else {
                 return;
             };
-            let Some(folders) = &mut self.folders else {
-                return;
-            };
-            let Some(folder) = folders.get_mut(&dir) else {
+            let Some(folder) = self.folders.get_mut(&dir) else {
                 return;
             };
             folder.left -= 1;
             if folder.left > 0 {
                 return;
             }
-            let closed = folders.remove(&dir).expect("folder just read");
+            let closed = self.folders.remove(&dir).expect("folder just read");
             if let Some(above) = self.folder(dir.parent()) {
                 above.bytes = above.bytes.saturating_add(closed.bytes);
                 above.shared = above.shared.saturating_add(closed.shared);
@@ -2465,9 +2462,7 @@ impl TraversalState {
 
     /// recount what each open folder still waits for after the frontier was replaced.
     fn recount_folders(&mut self) {
-        let Some(mut folders) = self.folders.take() else {
-            return;
-        };
+        let mut folders = std::mem::take(&mut self.folders);
         for folder in folders.values_mut() {
             folder.left = 0;
         }
@@ -2483,7 +2478,7 @@ impl TraversalState {
                 folder.left += 1;
             }
         }
-        self.folders = Some(folders);
+        self.folders = folders;
     }
 
     fn push_pending(&mut self, path: PathBuf) {
@@ -2566,16 +2561,14 @@ impl TraversalState {
         }
         // open folders beneath `dir` hold part of `counted`; the folder holding `dir` has the rest.
         let mut rest = counted;
-        if let Some(folders) = &mut self.folders {
-            folders.retain(|path, folder| {
-                let dropped = below(path);
-                if dropped {
-                    rest[0] = rest[0].saturating_sub(folder.bytes);
-                    rest[1] = rest[1].saturating_sub(folder.shared);
-                }
-                !dropped
-            });
-        }
+        self.folders.retain(|path, folder| {
+            let dropped = below(path);
+            if dropped {
+                rest[0] = rest[0].saturating_sub(folder.bytes);
+                rest[1] = rest[1].saturating_sub(folder.shared);
+            }
+            !dropped
+        });
         if let Some(folder) = self.folder(Some(dir)) {
             folder.bytes = folder.bytes.saturating_sub(rest[0]);
             folder.shared = folder.shared.saturating_sub(rest[1]);
@@ -2613,7 +2606,8 @@ impl TraversalState {
             root_dev,
             relist_index: HashMap::new(),
             root_changed: false,
-            folders: Some(HashMap::new()),
+            folders: HashMap::new(),
+            folders_known: true,
             visiting: None,
             details: Vec::new(),
         };
@@ -2898,7 +2892,7 @@ fn blank_row(path: &Path) -> DiskRow {
         previous_bytes: None,
         delta_bytes: None,
         interruption: None,
-        details_missing: false,
+        folders_known: false,
     }
 }
 
@@ -2966,8 +2960,10 @@ struct RootProgress {
     shared: u64,
     updated_at_ms: u64,
     /// open folder subtotals, relative to `path`; dropped when they would not fit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folders: Option<Vec<(PathBuf, OpenFolder)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<(PathBuf, OpenFolder)>,
+    #[serde(default)]
+    folders_known: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -3000,7 +2996,7 @@ fn root_progress_fits(progress: &RootProgress) -> bool {
             .relist
             .iter()
             .all(|entry| relative_inside(&entry.dir))
-        && (progress.folders.iter().flatten()).all(|(dir, _)| relative_inside(dir))
+        && (progress.folders.iter()).all(|(dir, _)| relative_inside(dir))
 }
 
 /// unreadable, corrupt, versioned-away or oversize pause state restarts the
@@ -3117,11 +3113,10 @@ fn resume_state(
         root_dev: root.dev(),
         relist_index: HashMap::new(),
         root_changed: false,
-        folders: resume.folders.as_ref().map(|folders| {
-            (folders.iter())
-                .map(|(dir, folder)| (path.join(dir), folder.clone()))
-                .collect()
-        }),
+        folders: (resume.folders.iter())
+            .map(|(dir, folder)| (path.join(dir), folder.clone()))
+            .collect(),
+        folders_known: resume.folders_known,
         visiting: None,
         details: Vec::new(),
     };
@@ -3161,13 +3156,11 @@ fn pause_progress(
             ..entry.clone()
         });
     }
-    let folders = state.folders.as_ref().map(|folders| {
-        (folders.iter())
-            .filter_map(|(dir, folder)| {
-                Some((dir.strip_prefix(path).ok()?.to_path_buf(), folder.clone()))
-            })
-            .collect()
-    });
+    let folders = (state.folders.iter())
+        .filter_map(|(dir, folder)| {
+            Some((dir.strip_prefix(path).ok()?.to_path_buf(), folder.clone()))
+        })
+        .collect();
     let mut progress = RootProgress {
         started_at_ms: state.started_at_ms,
         path: path.to_path_buf(),
@@ -3180,9 +3173,11 @@ fn pause_progress(
         shared: state.shared,
         updated_at_ms: now_ms,
         folders,
+        folders_known: state.folders_known,
     };
     if serde_json::to_vec(&progress).map_or(true, |bytes| bytes.len() > MAX_ROOT_PROGRESS_BYTES) {
-        progress.folders = None;
+        progress.folders.clear();
+        progress.folders_known = false;
     }
     if root_progress_fits(&progress) {
         Some(progress)
@@ -3220,7 +3215,7 @@ fn measure_resumable(
         TraversalEnd::Complete { bytes } => {
             row.bytes = Some(bytes);
             row.status = "complete".into();
-            row.details_missing = state.folders.is_none();
+            row.folders_known = state.folders_known;
             (row, None)
         }
         TraversalEnd::PausedSave { status } => {
@@ -3303,7 +3298,7 @@ fn measure_plan_resumable(
                 row.partial_bytes = earlier.partial_bytes;
                 row.previous_bytes = earlier.previous_bytes;
                 row.delta_bytes = earlier.delta_bytes;
-                row.details_missing = earlier.details_missing;
+                row.folders_known = earlier.folders_known;
             }
             if let Some(saved) = old_progress.get(path) {
                 row.partial_bytes = Some(saved.bytes);
@@ -3681,6 +3676,33 @@ mod tests {
             .map(|path| (path.to_path_buf(), fresh(path)))
             .collect();
         assert_eq!(sized, measured, "each folder matches a walk of its own");
+
+        // a checkpoint without subtotals still sizes the folders opened after it
+        let (mut resume, mut late, mut lost) = (None::<RootProgress>, Vec::new(), false);
+        let row = loop {
+            let mut budget = ScanBudget {
+                deadline: Instant::now() + Duration::from_secs(10),
+                remaining: 8,
+                pace: None,
+            };
+            let (row, paused, details) =
+                measure_resumable(root, &mut budget, resume.as_ref(), crate::events::now_ms());
+            if lost {
+                late.extend(details);
+            }
+            let Some(mut paused) = paused else { break row };
+            if !lost && !paused.folders.is_empty() {
+                paused.folders.clear();
+                paused.folders_known = false;
+                lost = true;
+            }
+            resume = Some(paused);
+        };
+        assert!(lost && !late.is_empty() && !row.folders_known);
+        assert_eq!(row.bytes, Some(fresh(root)));
+        for folder in late {
+            assert_eq!(folder.bytes, Some(fresh(&folder.path)));
+        }
     }
 
     #[test]
@@ -3699,7 +3721,8 @@ mod tests {
             relist: Vec::new(),
             shared: 0,
             updated_at_ms,
-            folders: None,
+            folders: Vec::new(),
+            folders_known: false,
         };
         // emptied after the checkpoint began
         let emptied = resume_state(

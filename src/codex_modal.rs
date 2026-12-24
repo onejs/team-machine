@@ -390,6 +390,28 @@ pub(crate) fn parse_claude_pause_dialog(screen: &[String]) -> Option<ParsedDialo
     Some(ParsedDialog { prompt, options })
 }
 
+/// Claude asks before a `/model` or `/effort` that drops the conversation's cache, and nothing else
+/// tells the session it is waiting. true only while the question is the last thing drawn and its
+/// yes row is selected, so Enter confirms it; a copy quoted in output has the input box beneath it.
+pub fn claude_switch_awaits_enter(screen: &[String]) -> bool {
+    let Some(body) = screen
+        .iter()
+        .rposition(|row| row.trim().starts_with("Your next response will be slower"))
+    else {
+        return false;
+    };
+    let below = &screen[body + 1..];
+    let options: Vec<_> = below
+        .iter()
+        .filter_map(|row| parse_option_row(row))
+        .collect();
+    matches!(&options[..], [yes, no]
+        if yes.selected
+            && yes.option.label.starts_with("Yes, switch to ")
+            && no.option.label == "No, go back")
+        && !below.iter().any(|row| row.trim_start().starts_with('─'))
+}
+
 /// its search box takes every keystroke as filter text, so a paste typed there is never a prompt.
 pub fn claude_settings_panel(screen: &[String]) -> bool {
     screen.iter().any(|row| {
@@ -468,6 +490,24 @@ mod tests {
 
     fn rows(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cached_model_switch_is_confirmed_only_while_its_yes_row_is_selected() {
+        // recorded from Claude Code 2.1.357
+        let drawn = "\x1b[2J\x1b[H❯ /model fable\r\x1b[2B▔▔▔▔▔▔▔▔\r\x1b[2C\x1b[1B\x1b[1mSwitch model?\x1b[22m\x1b[39m\x1b[K\r\x1b[2C\x1b[1B\x1b[38;5;248mYour next response will be slower and use more tokens\r\x1b[5C\x1b[1B\x1b[39m\x1b[K\r\x1b[2C\x1b[1BThis conversation is cached for the\x1b[39Gcurrent\x1b[47Gmodel.\x1b[54GSwitching\x1b[64Gto\x1b[67G\x1b[1mFable 5.2\x1b[77G\x1b[22mmeans\x1b[83Gthe\x1b[87Gfull\x1b[92Ghistory\x1b[100Ggets\x1b[105Gre-read.\r\x1b[5C\x1b[1B\x1b[K\r\x1b[2C\x1b[1B\x1b[38;5;153m❯\x1b[5G\x1b[38;5;248m1. \x1b[38;5;153mYes, switch to Fable 5.2\r\x1b[1B\x1b[39m \x1b[3G  \x1b[38;5;248m2. \x1b[39mNo, go back\x1b[K\r\x1b[1B\x1b[K\r\x1b[1B  \x1b[38;5;248menter to confirm · esc to cancel\x1b[39m\x1b[K";
+        let screen = crate::terminal_engine::render_inferred(drawn.as_bytes()).screen;
+        assert!(claude_switch_awaits_enter(&screen), "{screen:#?}");
+
+        let mut declining = screen.clone();
+        for row in &mut declining {
+            *row = row.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+        }
+        assert!(!claude_switch_awaits_enter(&declining));
+
+        let mut quoted = screen;
+        quoted.extend(rows(&["────────────", "❯ ", "────────────"]));
+        assert!(!claude_switch_awaits_enter(&quoted));
     }
 
     #[test]

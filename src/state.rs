@@ -775,6 +775,13 @@ impl StateMachine {
         }
     }
 
+    pub(crate) fn claude_switch_awaits_enter(&self) -> bool {
+        let inner = self.inner.lock().expect("state machine poisoned");
+        crate::codex_modal::claude_switch_awaits_enter(
+            &crate::terminal_engine::render_inferred(&inner.dialog_ring).screen,
+        )
+    }
+
     /// callers sending a key that is destructive against an idle composer need terminal freshness even when native activity says running.
     pub fn ms_since_last_chunk(&self) -> u64 {
         let inner = self.inner.lock().expect("state machine poisoned");

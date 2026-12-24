@@ -2751,6 +2751,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
 
             if let Some(model) = model {
                 let text = format!("/model {model}");
+                let submitted_at = SubmittedAt::now(ctx.record);
                 let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
                 write_submitted_turn_locked(&mut **writer, ctx.harness, &text, true)?;
                 ctx.human_input.mark_submitted();
@@ -2764,9 +2765,11 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                     None,
                     None,
                 );
+                confirm_claude_switch(&ctx, &text, submitted_at)?;
             }
             if let Some(effort) = effort {
                 let text = format!("/effort {effort}");
+                let submitted_at = SubmittedAt::now(ctx.record);
                 let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
                 write_submitted_turn_locked(&mut **writer, ctx.harness, &text, true)?;
                 ctx.human_input.mark_submitted();
@@ -2780,6 +2783,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                     None,
                     None,
                 );
+                confirm_claude_switch(&ctx, &text, submitted_at)?;
             }
             write_control_response(&mut stream, b"ok\n")?;
             return Ok(());
@@ -3173,6 +3177,9 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             actor.clone(),
         );
     }
+    if kind == "command" && enter {
+        confirm_claude_switch(&ctx, &text, submitted_at)?;
+    }
     if kind != "command" && enter && !text.trim().is_empty() {
         ctx.state_machine.clear_question_matching(request_id);
         state::persist_state_to_record(ctx.record, &ctx.state_machine.snapshot());
@@ -3456,6 +3463,42 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
 pub(crate) fn composer_holds_unsubmitted_human_input(human_input: &HumanInputState) -> bool {
     human_input.has_unsubmitted_input() || human_input.pending()
 }
+
+/// answers the question Claude asks before a model or effort change that drops its cache: whoever sent
+/// the command already decided. returns once the change shows, so a following command is never typed into the question.
+fn confirm_claude_switch(ctx: &StreamCtx<'_>, text: &str, submitted_at: SubmittedAt) -> Result<()> {
+    if ctx.harness != Harness::Claude
+        || !(text.starts_with("/model ") || text.starts_with("/effort "))
+    {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + CLAUDE_SWITCH_WINDOW;
+    let mut confirmed = false;
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        // Claude places words with cursor moves, so stripped text loses its spaces.
+        let drawn: String = crate::pty::read_attempt_pty_tail_stripped(
+            &ctx.record.pty_log_path,
+            ctx.record.pty_attempt_start_offset.max(submitted_at.pty),
+            16 * 1024,
+        )
+        .split_whitespace()
+        .collect();
+        if !confirmed && drawn.contains("Yes,switchto") {
+            let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
+            if ctx.state_machine.claude_switch_awaits_enter() {
+                write_all_to_pty(&mut **writer, b"\r").context("failed to confirm the switch")?;
+                flush_pty(&mut **writer).context("failed to confirm the switch")?;
+                confirmed = true;
+            }
+        } else if drawn.contains("Setmodelto") || drawn.contains("Seteffortlevelto") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+const CLAUDE_SWITCH_WINDOW: Duration = Duration::from_secs(3);
 
 fn agy_eligibility_failure_since(record: &SessionRecord, since: u64) -> Option<&'static str> {
     let tail = crate::pty::read_attempt_pty_tail_stripped(
