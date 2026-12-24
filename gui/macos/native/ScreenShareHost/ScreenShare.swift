@@ -8,7 +8,9 @@ import SwiftUI
   func toggleKeyboard(_ id: String) { screens.object(forKey: id as NSString)?.toggleKeyboard() }
   func toggleZoom(_ id: String) { screens.object(forKey: id as NSString)?.toggleZoom() }
   func saveCredential(_ host: String, _ username: String, _ password: String) throws {
-    try ScreenShareKeychain.save(host: host, credential: ScreenShareCredential(username: username, password: password))
+    let credential = ScreenShareCredential(username: username, password: password)
+    try ScreenShareKeychain.save(host: host, credential: credential)
+    ScreenShareKeychain.keepTyped(host: host, credential: credential)
   }
   func forgetCredential(_ host: String) { ScreenShareKeychain.delete(host: host) }
 }
@@ -16,6 +18,7 @@ import SwiftUI
 public struct ScreenShare: View {
   let instanceId: String
   let host: String
+  let address: String
   let tunnelURL: String
   let attempt: Int
   let pointerMode: String
@@ -39,13 +42,13 @@ private struct ScreenSurface: NSViewRepresentable {
   func updateNSView(_ view: ScreenShareView, context: Context) {
     view.onStatus = props.onStatus
     view.onZoom = props.onZoom
-    view.configure(host: props.host, tunnelURL: props.tunnelURL, attempt: props.attempt)
+    view.configure(host: props.host, address: props.address, tunnelURL: props.tunnelURL, attempt: props.attempt)
   }
 
   static func dismantleNSView(_ view: ScreenShareView, coordinator: String) {
     screens.removeObject(forKey: coordinator as NSString)
     view.onStatus = nil
     view.onZoom = nil
-    view.configure(host: "", tunnelURL: "", attempt: 0)
+    view.configure(host: "", address: "", tunnelURL: "", attempt: 0)
   }
 }

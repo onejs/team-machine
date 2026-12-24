@@ -9,6 +9,8 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
 
   private var host = ""
   private var tunnelURL = ""
+  private var address = ""
+  private var route = ""
   private var tunnel: ScreenShareTunnel?
   private var attempt = 0
   private var authentication: LAContext?
@@ -45,7 +47,8 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
     framebufferView?.frame = NSRect(origin: .zero, size: bounds.size)
   }
 
-  func configure(host: String, tunnelURL: String, attempt: Int) {
+  func configure(host: String, address: String, tunnelURL: String, attempt: Int) {
+    self.address = address
     self.tunnelURL = tunnelURL
     guard host != self.host || attempt != self.attempt else { return }
     self.host = host
@@ -71,6 +74,15 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
     let target = host
     let context = LAContext()
     authentication = context
+    if let typed = ScreenShareKeychain.takeTyped(host: target) {
+      credential = typed
+      onStatus?("connecting", nil)
+      return connect(context: context)
+    }
+    guard ScreenShareKeychain.hasSaved(host: target) else {
+      onStatus?("needsCredential", nil)
+      return
+    }
     onStatus?("authenticating", nil)
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Show the screen of \(target)") { [weak self] ok, error in
       DispatchQueue.main.async {
@@ -102,13 +114,14 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
       onStatus?("error", "Not connected to Team Machine.")
       return
     }
-    let tunnel = ScreenShareTunnel(url: url)
+    let tunnel = ScreenShareTunnel(url: url, address: address)
     self.tunnel = tunnel
     tunnel.open { [weak self] result in
       guard let self, self.tunnel === tunnel, self.authentication === context else { return }
       switch result {
-      case .success(let port):
-        let connection = ScreenShareConnection.make(port: port, displayLink: false, scalesToFit: true)
+      case .success(let endpoint):
+        self.route = endpoint.route
+        let connection = ScreenShareConnection.make(endpoint, displayLink: false, scalesToFit: true)
         self.connection = connection
         connection.delegate = self
         connection.connect()
@@ -184,7 +197,7 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
       view.connection(connection, didUpdateFramebuffer: framebuffer, x: x, y: y, width: width, height: height)
       if !self.showingPicture {
         self.showingPicture = true
-        self.onStatus?("connected", nil)
+        self.onStatus?("connected", self.route)
       }
     }
   }

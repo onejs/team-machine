@@ -2,8 +2,8 @@ import LocalAuthentication
 import RoyalVNCKit
 import UIKit
 
-// a fleet mac's screen over apple screen sharing (rfb on 5900), reached through the
-// fleet daemon this app is connected to. every connect passes face id first, and the
+// a fleet mac's screen over apple screen sharing (rfb on 5900), reached directly or
+// through the fleet daemon this app is connected to. every connect passes face id first, and the
 // mac account login it signs in with lives in the keychain behind that same check, so
 // a stolen unlocked phone still cannot open a screen. the login goes to the mac
 // through apple's own account authentication (rfb security type 30), never the short
@@ -16,6 +16,8 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   // the daemon socket that carries this mac's screen; the host label keys the saved
   // login and names the machine.
   private var tunnelURL = ""
+  private var address = ""
+  private var route = ""
   private var tunnel: ScreenShareTunnel?
   private var attempt = 0
   private var connection: VNCConnection?
@@ -108,8 +110,9 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
     scrollView.zoom(to: CGRect(x: pointer.x - size.width / 2, y: pointer.y - size.height / 2, width: size.width, height: size.height), animated: true)
   }
 
-  public func setTunnelURL(_ next: String) {
-    tunnelURL = next
+  public func setRoutes(address: String, tunnelURL: String) {
+    self.address = address
+    self.tunnelURL = tunnelURL
   }
 
   public func setHost(_ next: String) {
@@ -142,8 +145,13 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   private func restart() {
     disconnect()
     guard window != nil, !host.isEmpty else { return }
-    emit("authenticating")
     let target = host
+    if let typed = ScreenShareKeychain.takeTyped(host: target) {
+      credential = typed
+      return connect(to: target)
+    }
+    guard ScreenShareKeychain.hasSaved(host: target) else { return emit("needsCredential") }
+    emit("authenticating")
     let context = LAContext()
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Show the screen of \(target)") { ok, error in
       DispatchQueue.main.async {
@@ -175,12 +183,14 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
       emit("error", message: "Not connected to Team Machine.")
       return
     }
-    let tunnel = ScreenShareTunnel(url: url)
+    let tunnel = ScreenShareTunnel(url: url, address: address)
     self.tunnel = tunnel
     tunnel.open { result in
       guard self.tunnel === tunnel else { return }
       switch result {
-      case .success(let port): self.open(port: port)
+      case .success(let endpoint):
+        self.route = endpoint.route
+        self.open(endpoint)
       case .failure(let failure):
         self.tunnel = nil
         self.emit(failure.status, message: failure.message)
@@ -188,11 +198,11 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
     }
   }
 
-  private func open(port: UInt16) {
+  private func open(_ endpoint: ScreenShareTunnel.Endpoint) {
     let settings = VNCConnection.Settings(
       isDebugLoggingEnabled: false,
-      hostname: "127.0.0.1",
-      port: port,
+      hostname: endpoint.host,
+      port: endpoint.port,
       isShared: true,
       isScalingEnabled: false,
       useDisplayLink: false,
@@ -280,7 +290,7 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
         self.imageView.image = UIImage(cgImage: image)
         if !self.showingPicture {
           self.showingPicture = true
-          self.emit("connected")
+          self.emit("connected", message: self.route)
         }
       }
     }
@@ -562,6 +572,28 @@ enum ScreenShareKeychain {
       query[kSecAttrAccessGroup as String] = group
     }
     return query
+  }
+
+  // the login just typed, for the attempt that follows it: typing it already proved
+  // who is there, so that attempt does not ask for touch id or face id as well.
+  @MainActor private static var typed: (host: String, credential: ScreenShareCredential)?
+
+  @MainActor static func takeTyped(host: String) -> ScreenShareCredential? {
+    defer { typed = nil }
+    return typed?.host == host ? typed?.credential : nil
+  }
+
+  @MainActor static func keepTyped(host: String, credential: ScreenShareCredential) {
+    typed = (host, credential)
+  }
+
+  // whether a login is saved, without asking anyone to unlock it.
+  static func hasSaved(host: String) -> Bool {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    var query = item(for: host)
+    query[kSecUseAuthenticationContext as String] = context
+    return SecItemCopyMatching(query as CFDictionary, nil) != errSecItemNotFound
   }
 
   // nil only when this host has no saved login; any other keychain failure throws, so it

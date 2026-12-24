@@ -10,4 +10,4 @@ export declare const ScreenShareCommands: {
   forgetCredential(host: string): Promise<void>
 }
 
-export declare function ScreenShare(props: { instanceId: string; host: string; tunnelURL: string; attempt: number; pointerMode: string; onStatus: (value0: string, value1: string | null) => void; onZoom: (value0: boolean) => void; style?: InlineStyle }): ReactElement
+export declare function ScreenShare(props: { instanceId: string; host: string; address: string; tunnelURL: string; attempt: number; pointerMode: string; onStatus: (value0: string, value1: string | null) => void; onZoom: (value0: boolean) => void; style?: InlineStyle }): ReactElement

@@ -2,10 +2,12 @@ import { Loader } from '~/interface/Loader'
 import { style, systemColor } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ScreenShareView, ScreenShareCredentials, type ScreenShareStatus, type ScreenShareViewRef } from 'tm-native'
 import { IS_MACOS } from '~/features/tm/platform'
 import { TeamMachineClient } from '~/features/tm/api'
+import { loadConnectionProfile } from '~/features/tm/connectionProfile'
+import { fleetTailnetAddress } from '~/features/tm/fleetEndpoints'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
 import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import { GlassIconButton } from '../../GlassIconButton'
@@ -48,7 +50,7 @@ const STATUS_TEXT: Record<Status, string> = {
   error: 'Could not connect',
 }
 
-// the fleet daemon dials the mac, so neither of these is about this device's network.
+// both the direct and the carried connection failed, so neither is about this device's network.
 const REACH_ADVICE: Partial<Record<Status, (host: string) => string>> = {
   unreachable: (host) =>
     `${host} did not answer. Check that it is awake and online, then try again.`,
@@ -74,6 +76,7 @@ export function RemoteScreen({ host, onClose }: { host: string; onClose?: () => 
   const connected = status === 'connected'
   const advice = REACH_ADVICE[status]?.(host) ?? message
   const connection = useTeamMachineConnectionValue()
+  const address = useMemo(() => fleetTailnetAddress(loadConnectionProfile()?.fleetEndpoints, host) ?? host, [host])
   const tunnelURL = new TeamMachineClient(
     { baseUrl: connection.url, token: connection.token ?? '', pin: connection.pin ?? '' },
     'daemon'
@@ -124,6 +127,7 @@ export function RemoteScreen({ host, onClose }: { host: string; onClose?: () => 
         ref={viewRef}
         style={overlayAbsoluteFill}
         host={host}
+        address={address}
         tunnelURL={tunnelURL}
         attempt={attempt}
         pointerMode={pointerMode}

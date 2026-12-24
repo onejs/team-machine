@@ -4,11 +4,11 @@ import RoyalVNCKit
 import Security
 
 enum ScreenShareConnection {
-  static func make(port: UInt16, displayLink: Bool, scalesToFit: Bool = false) -> VNCConnection {
+  static func make(_ endpoint: ScreenShareTunnel.Endpoint, displayLink: Bool, scalesToFit: Bool = false) -> VNCConnection {
     let settings = VNCConnection.Settings(
       isDebugLoggingEnabled: false,
-      hostname: "127.0.0.1",
-      port: port,
+      hostname: endpoint.host,
+      port: endpoint.port,
       isShared: true,
       isScalingEnabled: scalesToFit,
       useDisplayLink: displayLink,
@@ -28,6 +28,28 @@ struct ScreenShareCredential: Codable {
 
 enum ScreenShareKeychain {
   private static let service = "team-machine.screen-share"
+
+  // the login just typed, for the attempt that follows it: typing it already proved
+  // who is there, so that attempt does not ask for touch id or face id as well.
+  @MainActor private static var typed: (host: String, credential: ScreenShareCredential)?
+
+  @MainActor static func takeTyped(host: String) -> ScreenShareCredential? {
+    defer { typed = nil }
+    return typed?.host == host ? typed?.credential : nil
+  }
+
+  @MainActor static func keepTyped(host: String, credential: ScreenShareCredential) {
+    typed = (host, credential)
+  }
+
+  // whether a login is saved, without asking anyone to unlock it.
+  static func hasSaved(host: String) -> Bool {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    var query = item(for: host)
+    query[kSecUseAuthenticationContext as String] = context
+    return SecItemCopyMatching(query as CFDictionary, nil) != errSecItemNotFound
+  }
 
   // nil only when this host has no saved login; any other keychain failure throws, so it
   // shows as an error instead of asking for the login again.
