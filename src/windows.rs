@@ -152,9 +152,6 @@ pub struct WindowEntry {
     pub command_started_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
-    /// when its waiter last judged that the host cannot start it ([`waits_on_windows`]); the Linux builders stop holding other work back for a request stamped within the last minute.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_held_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_wait: Option<QuietWait>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1052,7 +1049,6 @@ impl BackgroundWindow {
             borrowed_quiet: false,
             command_started_ms: Some(now),
             waiting_for: None,
-            window_held_ms: None,
             quiet_wait: None,
             noise_wait: false,
             unavailable: false,
@@ -1977,32 +1973,6 @@ pub fn waits_on_cpu_idle(
         ..measured.clone()
     };
     me.kind == WindowKind::Heavy && decide(state, me, policy, &idle) == Decision::Grant
-}
-
-/// release and landing work queues at this priority or above.
-const KEEPS_CORES_PRIORITY: i32 = 95;
-
-/// a waiting heavy request the host cannot start: the windows' memory budget holds it, or it keeps its place behind an earlier request even with every core idle and memory free. work outside the windows takes nothing it could use now. the first in line at release priority still counts as waiting on the host, so its cores are free the moment the budget opens.
-pub fn waits_on_windows(
-    state: &WindowState,
-    me: &WindowEntry,
-    policy: &MachinePolicy,
-    measured: &Measured,
-) -> bool {
-    if me.kind != WindowKind::Heavy {
-        return false;
-    }
-    if heavy_ahead(state, me, policy, measured.now_ms, |_| false).is_none() {
-        return memory_wait(state, me, policy).is_some()
-            && me.priority.max(me.boost.unwrap_or(i32::MIN)) < KEEPS_CORES_PRIORITY;
-    }
-    let roomy = Measured {
-        cpu_idle_percent: Some(100.0),
-        memory_pressure: Some(MemoryPressureLevel::Normal),
-        memory_available_bytes: Some(u64::MAX),
-        ..measured.clone()
-    };
-    matches!(decide(state, me, policy, &roomy), Decision::Wait(_))
 }
 
 pub fn quiet_waits_on_noise(
@@ -3664,7 +3634,6 @@ mod tests {
             borrowed_quiet: false,
             command_started_ms: None,
             waiting_for: None,
-            window_held_ms: None,
             quiet_wait: None,
             noise_wait: false,
             unavailable: false,
@@ -3842,69 +3811,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn a_request_the_host_cannot_start_stops_counting_as_waiting_on_it() {
-        let mut policy = crate::config_engine::machine_policy(
-            &Default::default(),
-            &Default::default(),
-            "test",
-            "test",
-        );
-        policy.heavy_memory_mib = Some(8192);
-        policy.heavy_backfill_secs = 0;
-        let busy = Measured {
-            cores: 16,
-            host: MeasuredHost::default(),
-            governor_paused_jobs: 0,
-            recovery_idle_percent: 10.0,
-            cpu_idle_percent: Some(5.0),
-            gpu_busy_percent: None,
-            free_disk_gib: Some(100.0),
-            home_free_disk_gib: Some(100.0),
-            memory_pressure: Some(MemoryPressureLevel::Normal),
-            memory_available_bytes: Some(8 * 1024 * 1024 * 1024),
-            load_1m: None,
-            io_stalled_processes: None,
-            now_ms: 1_000,
-        };
-        let mut holder = entry("holder", WindowKind::Heavy);
-        holder.cores = 2;
-        holder.memory_mib = 6144;
-        holder.granted_ms = Some(10);
-        let mut head = entry("head", WindowKind::Heavy);
-        head.cores = 2;
-        head.memory_mib = 4096;
-        head.priority = 50;
-        let mut behind = entry("behind", WindowKind::Heavy);
-        behind.cores = 2;
-        behind.memory_mib = 1024;
-        behind.priority = 50;
-        let mut state = WindowState {
-            grants: vec![holder],
-            pending: vec![head.clone(), behind.clone()],
-            ..Default::default()
-        };
-        let held = |state: &WindowState, me: &WindowEntry| {
-            super::waits_on_windows(state, me, &policy, &busy)
-        };
-        // the budget holds the head, and the one behind keeps its place: no free core starts either.
-        assert!(held(&state, &head));
-        assert!(held(&state, &behind));
-        // release work first in line keeps its cores free for when the budget opens.
-        state.pending[0].priority = 95;
-        assert!(!held(&state, &state.pending[0]));
-        assert!(held(&state, &behind));
-        state.pending[0].priority = 50;
-        // the budget opens: the head now waits only on the busy host.
-        state.grants.clear();
-        assert!(matches!(
-            decide(&state, &head, &policy, &busy),
-            Decision::Wait(_)
-        ));
-        assert!(!held(&state, &head));
-        assert!(held(&state, &behind));
     }
 
     #[test]

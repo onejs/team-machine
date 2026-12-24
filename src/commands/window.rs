@@ -1026,7 +1026,6 @@ fn run_in_window_terms(
         borrowed_quiet: false,
         command_started_ms: None,
         waiting_for: None,
-        window_held_ms: None,
         quiet_wait: (kind == WindowKind::Quiet).then(|| windows::QuietWait::new(timeout)),
         noise_wait: false,
         unavailable: false,
@@ -1632,9 +1631,6 @@ fn run_in_window_terms(
                 Decision::Wait(reason) | Decision::Drain(reason) => {
                     if let Some(entry) = state.pending.iter_mut().find(|entry| entry.id == me.id) {
                         entry.waiting_for = Some(reason.clone());
-                        entry.window_held_ms = (matches!(decision, Decision::Wait(_))
-                            && windows::waits_on_windows(&view, me, admission_policy, &measured))
-                        .then_some(measured.now_ms);
                         entry.noise_wait = noise_wait;
                         entry.unavailable = unavailable;
                         entry.quiet_deferred = quiet_deferred;

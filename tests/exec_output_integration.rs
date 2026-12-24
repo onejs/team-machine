@@ -67,7 +67,7 @@ fn isolated_command(home: &Path) -> Command {
     command
         .env("TM_HOME", home)
         .env("HOME", home)
-        .env("TMPDIR", home)
+        .env("TMPDIR", "/tmp")
         .env("CODEX_HOME", home.join("empty-codex"))
         .current_dir(home)
         .stdin(Stdio::null());
@@ -224,7 +224,9 @@ fn local_short_command_preserves_success_and_failure_receipts() {
     for (slug, script, code, expected) in [
         (
             "short-success-probe",
-            "printf 'MARKER-OK'; exit 0",
+            // the command also knows when its own limit ends.
+            "left=$((TM_EXEC_OUTER_DEADLINE_MS / 1000 - $(date +%s))); \
+             [ $left -ge 0 ] && [ $left -le 10 ] && printf 'MARKER-OK'",
             0,
             "MARKER-OK",
         ),
@@ -673,7 +675,9 @@ impl Owner {
         machine: &str,
         exec: bool,
     ) -> Command {
-        std::fs::write(tm_machine::paths::daemon_runtime_path_at(&home, "serve.info").unwrap(), serde_json::to_vec(&json!({"pid": std::process::id(), "addr": format!("127.0.0.1:{}", self.port), "token": null})).unwrap()).unwrap();
+        let info = tm_machine::paths::daemon_runtime_path_at(home, "serve.info").unwrap();
+        std::fs::create_dir_all(info.parent().unwrap()).unwrap();
+        std::fs::write(info, serde_json::to_vec(&json!({"pid": std::process::id(), "addr": format!("127.0.0.1:{}", self.port), "token": null})).unwrap()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_tm"));
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("TM_") {

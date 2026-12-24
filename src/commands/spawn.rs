@@ -3180,6 +3180,15 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
     {
         request.prompt_override = Some(AGENT_KICKOFF_PROMPT.to_string());
     }
+    // the command is stopped at this time, so it can refuse work that cannot fit.
+    if request.wait && request.is_raw_command() {
+        let limit = request.wait_timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
+        let left = limit.saturating_sub(launched_at.elapsed());
+        request
+            .env
+            .entry("TM_EXEC_OUTER_DEADLINE_MS".to_string())
+            .or_insert_with(|| (crate::events::now_ms() + left.as_millis() as u64).to_string());
+    }
     let mut placement = placement;
     // candidates whose confirmed startup failure moved this launch along: reported in the final receipt and
     // recorded as placement blockers.
