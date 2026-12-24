@@ -2707,6 +2707,11 @@ fn enrich_provider_limit_from_rows(record: &mut SessionRecord, events: &[Event])
             }
         })
         .or_else(|| {
+            // another session's refusal says nothing about a claude session: its model can still have
+            // quota, and a held one works on while its mail waits and others take over its job.
+            if record.harness == Harness::Claude {
+                return None;
+            }
             let (reason, reset_at_ms, checked_at_ms) =
                 record.launch_account.as_ref().and_then(|launch| {
                     crate::accounts::launch_account_provider_limit(launch, model.as_deref())
@@ -7908,6 +7913,29 @@ mod tests {
                 },
             )],
         );
+        assert!(record.provider_limit_wedge.is_none());
+        // another session on the same login was refused.
+        record.launch_account = Some(crate::accounts::LaunchAccountMetadata {
+            provider: "claude".into(),
+            requested: "personal".into(),
+            strategy: Default::default(),
+            pool: Vec::new(),
+            name: Some("personal".into()),
+            home: None,
+            service_tier: None,
+            fallback_reason: None,
+            status_at_start: crate::accounts::AccountStatus::Unknown,
+            project_id: None,
+        });
+        crate::accounts::record_quota_refusal_with_reset(
+            record.launch_account.as_ref().unwrap(),
+            "You've hit your session limit",
+            true,
+            None,
+            Some(now_ms() + 3_600_000),
+        )
+        .unwrap();
+        enrich_provider_limit_from_rows(&mut record, &[]);
         assert!(record.provider_limit_wedge.is_none());
         enrich_provider_limit_from_rows(
             &mut record,
