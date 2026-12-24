@@ -31,6 +31,7 @@ const memberPath = '/api/access/member'
 type MemberSocket = {
   member: true
   upstream?: WebSocket
+  waiting?: string[]
   deadline?: ReturnType<typeof setTimeout>
   heartbeat?: ReturnType<typeof setInterval>
 }
@@ -223,12 +224,19 @@ export function startCapabilitySidecar(options: {
       message(socket, message) {
         const data = socket.data
         if ('member' in data) {
-          if (data.upstream || typeof message !== 'string' || message.length > 8192) return socket.close(1008)
+          if (typeof message !== 'string' || message.length > CAPABILITY_STREAM_MAX_CHUNK_BYTES) return socket.close(1008)
+          // only a machine sharing through this relay sends more than its first packet. the daemon ends the rest.
+          if (data.upstream) {
+            if (data.upstream.readyState === WEBSOCKET_OPEN) return void data.upstream.send(message)
+            return void (data.waiting ??= []).push(message) > 8 && socket.close(1008)
+          }
+          if (message.length > 8192) return socket.close(1008)
           const upstream = data.upstream = new WebSocket(streamURL.href)
           upstream.onopen = () => {
             clearTimeout(data.deadline)
             data.heartbeat = startWebSocketHeartbeat(socket, 60_000)
-            upstream.send(message)
+            for (const text of [message, ...(data.waiting ?? [])]) upstream.send(text)
+            data.waiting = undefined
           }
           upstream.onmessage = event => {
             if (typeof event.data !== 'string' || socket.send(event.data) <= 0) socket.close(1011)
@@ -334,7 +342,7 @@ async function forwardMember(request: Request, url: URL) {
     redirect: 'error', signal: AbortSignal.timeout(10_000),
   })
   return new Response(result.ok ? result.body : null, {
-    status: result.ok ? 200 : 404, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    status: result.ok ? 200 : result.status === 504 ? 504 : 404, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   })
 }
 

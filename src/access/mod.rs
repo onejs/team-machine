@@ -10,6 +10,7 @@ use crate::{
     session::{self, SessionRecord, now_ms},
 };
 
+pub(crate) mod host;
 pub(crate) mod member;
 pub(crate) use member::{Packet, exchange, join};
 

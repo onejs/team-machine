@@ -1,3 +1,5 @@
+import * as One from 'one'
+import { EVERYONE, openPeopleSheet } from '../../access/PeopleSheet'
 import { useSystemScheme } from 'one'
 import * as UI from 'one/ui'
 import { memo, useState } from 'react'
@@ -87,6 +89,7 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
     const app: MenuAction[] = [
       { id: 'row-title', title: overviewRowTitleToggleLabel(rowTitle), onSelect: toggleOverviewRowTitle },
       ...(onOpenSettings ? [{ id: 'settings', title: 'Settings', onSelect: onOpenSettings }] : []),
+      ...(One.platform === 'ios' ? [{ id: 'people', title: 'People', onSelect: () => openPeopleSheet(EVERYONE) }] : []),
       ...(onOpenHelp ? [{ id: 'help', title: 'Help', onSelect: onOpenHelp }] : []),
       ...(onOpenFleet ? [{
         kind: 'submenu' as const,

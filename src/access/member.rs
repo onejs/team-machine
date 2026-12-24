@@ -37,6 +37,21 @@ pub(super) struct Device {
     pub person: String,
     key: [u8; 32],
     clock: u64,
+    // ids this device answers for through our relay
+    #[serde(default)]
+    pub routes: BTreeSet<String>,
+}
+
+#[cfg(test)]
+impl Device {
+    pub fn for_test(person: &str) -> Self {
+        Self {
+            person: person.into(),
+            key: rand::random(),
+            clock: 0,
+            routes: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,7 +115,14 @@ impl Registry {
         grant: Option<Grant>,
         ttl: u64,
     ) -> Result<Value> {
-        let origin = crate::commands::cloud_writer::relay_origin()?;
+        let origin = match crate::commands::cloud_writer::own_relay_origin()? {
+            Some(origin) => origin,
+            None => {
+                membership()?
+                    .context("join the other person's invite first, or enable the relay")?
+                    .origin
+            }
+        };
         let invite = id("i");
         let private = rand::random();
         let link = Link {
@@ -177,6 +199,7 @@ pub(crate) fn exchange(packet: Packet) -> Result<(Option<String>, Packet)> {
                 person: invitation.person.clone(),
                 key: k,
                 clock: 0,
+                routes: BTreeSet::new(),
             },
             number,
             choices: choices.into_iter().collect::<Vec<_>>().try_into().unwrap(),
@@ -196,11 +219,15 @@ pub(crate) fn exchange(packet: Packet) -> Result<(Option<String>, Packet)> {
     ))
 }
 
-#[derive(Serialize, Deserialize)]
-struct Membership {
+#[derive(PartialEq, Serialize, Deserialize)]
+pub(super) struct Membership {
     origin: String,
     device: String,
     key: [u8; 32],
+}
+
+pub(super) fn membership() -> Result<Option<Membership>> {
+    paths::read_json_opt(&paths::state_dir()?.join("membership.json"))
 }
 
 pub(crate) fn join(link: &str) -> Result<Value> {
@@ -228,14 +255,17 @@ pub(crate) fn join(link: &str) -> Result<Value> {
     };
     let result = membership.call(packet)?;
     paths::atomic_write_json_private(&paths::state_dir()?.join("membership.json"), &membership)?;
+    CHANGES.send_replace(());
     Ok(result)
 }
 
 impl Membership {
     fn endpoint(&self) -> Result<reqwest::Url> {
         let mut url = reqwest::Url::parse(&self.origin)?;
+        // a debug build can link two daemons on one machine
+        let local = cfg!(debug_assertions) && url.host_str() == Some("127.0.0.1");
         ensure!(
-            url.scheme() == "https"
+            (url.scheme() == "https" || local)
                 && url.host_str().is_some()
                 && url.username().is_empty()
                 && url.password().is_none()
@@ -246,6 +276,18 @@ impl Membership {
         );
         url.set_path("/api/access/member");
         Ok(url)
+    }
+    pub fn stream_endpoint(&self) -> Result<reqwest::Url> {
+        let mut url = self.endpoint()?;
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .map_err(|_| anyhow::anyhow!("invalid relay origin"))?;
+        Ok(url)
+    }
+    pub fn seal(&self, mut value: Value) -> Result<Packet> {
+        ensure!(value.is_object(), "invalid request");
+        value["clock"] = json!(now_ms());
+        Packet::seal(self.device.clone(), &self.key, &self.device, value)
     }
     fn call(&self, packet: Packet) -> Result<Value> {
         let result: Packet = reqwest::blocking::Client::builder()
@@ -261,17 +303,9 @@ impl Membership {
     }
 }
 
-pub(crate) fn request(mut value: Value) -> Result<Value> {
-    let member: Membership = paths::read_json_opt(&paths::state_dir()?.join("membership.json"))?
-        .context("no membership")?;
-    ensure!(value.is_object(), "invalid request");
-    value["clock"] = json!(now_ms());
-    member.call(Packet::seal(
-        member.device.clone(),
-        &member.key,
-        &member.device,
-        value,
-    )?)
+pub(crate) fn request(value: Value) -> Result<Value> {
+    let member = membership()?.context("no membership")?;
+    member.call(member.seal(value)?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -641,6 +675,7 @@ impl Catalog {
 pub(crate) enum Subscription {
     Chat(View),
     List(Catalog),
+    Host(String),
 }
 
 impl Packet {
@@ -692,6 +727,9 @@ impl Subscription {
                 expires: None,
             }));
         }
+        if request["op"] == "host" {
+            return Ok(Self::Host(packet.id));
+        }
         ensure!(request["op"] == "view", "unavailable");
         let target = request["target"]
             .as_str()
@@ -742,16 +780,12 @@ pub(crate) async fn subscribe(mut client: axum::extract::ws::WebSocket) -> Resul
     else {
         return Ok(());
     };
-    let mut value: Value = serde_json::from_str(&text)?;
+    let value: Value = serde_json::from_str(&text)?;
     ensure!(value["op"] == "view", "expected view");
-    value["clock"] = json!(now_ms());
-    let member: Membership = paths::read_json_opt(&paths::state_dir()?.join("membership.json"))?
-        .context("no membership")?;
-    let packet = Packet::seal(member.device.clone(), &member.key, &member.device, value)?;
-    let mut url = member.endpoint()?;
-    url.set_scheme("wss")
-        .map_err(|_| anyhow::anyhow!("invalid relay origin"))?;
-    let (mut remote, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+    let member = membership()?.context("no membership")?;
+    let packet = member.seal(value)?;
+    let (mut remote, _) =
+        tokio_tungstenite::connect_async(member.stream_endpoint()?.as_str()).await?;
     remote
         .send(Message::Text(serde_json::to_string(&packet)?.into()))
         .await?;
@@ -797,6 +831,7 @@ fn revocation_invalidates_encrypted_commands_and_queued_prompts_across_regrant()
                 person: "alex".into(),
                 key,
                 clock: 0,
+                routes: BTreeSet::new(),
             },
         );
         db.commit().unwrap();

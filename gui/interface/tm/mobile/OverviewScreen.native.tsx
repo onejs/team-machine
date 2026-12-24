@@ -3,6 +3,7 @@ import {
   revertMobileVoiceAgentDoubleTap,
 } from '../mobileVoiceActivity'
 import { openMultipleQuickDictation, openQuickDictation, QuickDictationHost } from './QuickDictationBar.native'
+import { EVERYONE, openPeopleSheet } from '../access/PeopleSheet'
 import { getComposerDraft, stashComposerDraft } from '../composerDrafts'
 import { showToast } from '~/interface/platform/toast'
 import {
@@ -2042,6 +2043,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             ...(One.platform === 'ios'
               ? [{ type: 'action' as const, id: 'changelog', title: 'Changelog', systemImage: 'doc.text' as const }]
               : []),
+            ...(One.platform === 'ios'
+              ? [{ type: 'action' as const, id: 'people', title: 'People', systemImage: 'person.2' as const }]
+              : []),
             { type: 'action', id: 'help', title: 'Help', systemImage: 'questionmark.circle' },
             {
               type: 'submenu',
@@ -2078,6 +2082,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         else if (id === 'ota-update') void updateAndReload()
         else if (id === 'changelog') void presentOtaChangelog()
         else if (id === 'settings') openSettings()
+        else if (id === 'people') openPeopleSheet(EVERYONE)
         else if (id === 'help') openHelp()
         else if (id === 'exit-demo') exitDemoMode()
         else if (id === 'refresh') void handleRefresh()

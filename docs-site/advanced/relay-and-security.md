@@ -31,6 +31,10 @@ tm app relay device approve <request-id>
 tm app relay device revoke <device-id>
 ```
 
+## Sharing with someone else
+
+`tm app access invite <name>` prints a link for one person, and `tm app access grant` chooses the projects and chats they can see. Making the first invite needs a relay. Someone who joined your invite with `tm app access join` can invite you back without one: their machine keeps a connection to your relay, which passes their chats along without being able to read them. Removing the person ends that connection.
+
 ## Daemon authentication and permission sets
 
 Once the daemon listens beyond loopback (`tm daemon install --bind 0.0.0.0`), every request needs a bearer token. Each session also runs under a named permission set, a `permissions` entry in `fleet.ts` that lists what it may do: `fleet.observe`, task writes, spawns, sending messages. An agent picks the permission set for its sessions, and the daemon enforces it on CLI, HTTP API and MCP calls.

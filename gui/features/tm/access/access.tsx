@@ -42,8 +42,8 @@ export function useAccessActions() {
     return grantsFor(state, id).find((row) => row.root === id)?.scope ?? `item:${id}`
   }
   return {
-    invitePerson: (name: string, target: { id: string }) =>
-      new TeamMachineClient().invitePerson(name, scopeFor(target.id)),
+    invitePerson: (name: string, target?: { id: string }) =>
+      new TeamMachineClient().invitePerson(name, target && scopeFor(target.id)),
     setAccess(person: string, target: { id: string }, level: AccessLevel | null) {
       const scope =
         grantsFor(state, target.id).find((row) => row.person === person && row.root === target.id)?.scope ??

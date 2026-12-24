@@ -1,5 +1,5 @@
 use super::*;
-use crate::access::{self, Edit, Packet};
+use crate::access::{self, Edit, Packet, host::Destination};
 
 pub(super) fn owner(state: &AppState, actor: &crate::authorization::Actor) -> Result<(), ApiError> {
     if !actor.kind.is_human()
@@ -8,11 +8,7 @@ pub(super) fn owner(state: &AppState, actor: &crate::authorization::Actor) -> Re
     {
         return Err(ApiError::forbidden("owner required"));
     }
-    require_actor(
-        actor,
-        crate::authorization::Action::MachineAdmin,
-        &crate::authorization::Resource::machine(state.machine_id.to_string()),
-    )
+    super::auth::require_remote_access(state, actor, crate::authorization::Action::MachineAdmin)
 }
 
 pub(super) async fn edit(
@@ -44,6 +40,20 @@ pub(super) async fn member(
     State(state): State<AppState>,
     axum::Json(packet): axum::Json<Packet>,
 ) -> Result<axum::Json<Packet>, ApiError> {
+    let packet = match access::host::open(packet, false)
+        .await
+        .map_err(|_| ApiError::not_found("unavailable"))?
+    {
+        Destination::Here(packet) => packet,
+        Destination::Away => return Err(ApiError::gateway_timeout("machine away")),
+        Destination::Linked(mut stream) => {
+            return match time::timeout(Duration::from_secs(9), stream.next()).await {
+                Ok(Some(Some(packet))) => Ok(axum::Json(packet)),
+                Ok(Some(None)) => Err(ApiError::not_found("unavailable")),
+                _ => Err(ApiError::gateway_timeout("machine away")),
+            };
+        }
+    };
     let join = packet.public.is_some();
     let mut changes = access::CHANGES.subscribe();
     let (catalog, response) = tokio::task::spawn_blocking(move || access::exchange(packet))
@@ -86,7 +96,7 @@ pub(super) async fn stream(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.max_message_size(8192)
+    ws.max_message_size(access::host::MAX_FRAME)
         .on_upgrade(move |socket| async move {
             let _ = stream_view(state, socket).await;
         })
@@ -99,10 +109,27 @@ async fn stream_view(state: AppState, mut socket: WebSocket) -> anyhow::Result<(
     else {
         return Ok(());
     };
-    let packet = serde_json::from_str(&text)?;
+    anyhow::ensure!(text.len() <= 8192, "request too large");
+    let packet = match access::host::open(serde_json::from_str(&text)?, true).await? {
+        Destination::Here(packet) => packet,
+        Destination::Away => return Ok(()),
+        Destination::Linked(mut stream) => {
+            loop {
+                tokio::select! {
+                    _=socket.recv()=>break,
+                    frame=stream.next()=>{
+                        let Some(Some(frame))=frame else {break};
+                        socket.send(Message::Text(serde_json::to_string(&frame)?.into())).await?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    };
     use access::member::Subscription;
     let mut view = match tokio::task::spawn_blocking(move || Subscription::open(packet)).await?? {
         Subscription::Chat(view) => view,
+        Subscription::Host(device) => return access::host::relay(device, socket).await,
         Subscription::List(mut catalog) => {
             let mut sessions = access::member::SESSIONS.subscribe();
             loop {

@@ -2028,6 +2028,13 @@ async fn run_async(
     };
 
     tokio::spawn(local_server_scan_loop(state.clone(), bound.port()));
+    tokio::spawn(crate::access::host::keep_reachable(
+        if bound.ip().is_unspecified() {
+            (std::net::Ipv4Addr::LOCALHOST, bound.port()).into()
+        } else {
+            bound
+        },
+    ));
 
     let (sites_mirror_tx, sites_mirror_rx) = watch::channel(Vec::new());
     tokio::spawn(sites_reconcile_loop(state.clone(), sites_mirror_tx));

@@ -8,6 +8,7 @@ import {
   useAccessActions,
   useAccess,
   useSelfMachineId,
+  type AccessInvite,
   type AccessLevel,
   type AccessPerson,
 } from '~/features/tm/access/access'
@@ -22,7 +23,8 @@ import { NativeFormSheet } from '../NativeFormSheet'
 const Swift = iOS
 
 // the item whose People sheet is open. one sheet serves every row's menu.
-export type PeopleTarget = { id: string; title: string; kind: 'chat' | 'bot' | 'project'; helpers: boolean }
+export type PeopleTarget = { id: string; title: string; kind: 'chat' | 'bot' | 'project' | 'everyone'; helpers: boolean }
+export const EVERYONE: PeopleTarget = { id: 'everyone', title: 'People', kind: 'everyone', helpers: false }
 let target: PeopleTarget | null = null
 const listeners = new Set<() => void>()
 const subscribe = (listener: () => void) => {
@@ -68,14 +70,65 @@ export function PeopleSheetHost() {
       onBack={viewing ? () => setPerson(undefined) : undefined}
     >
       {open && viewing ? <PersonPage person={viewing} onRemoved={() => setPerson(undefined)} /> : null}
-      {open && !viewing ? <AccessPage target={open} onOpenPerson={setPerson} /> : null}
+      {open && !viewing && open.kind === 'everyone' ? <EveryonePage onOpenPerson={setPerson} /> : null}
+      {open && !viewing && open.kind !== 'everyone' ? <AccessPage target={open} onOpenPerson={setPerson} /> : null}
     </NativeFormSheet>
+  )
+}
+
+function useInvite(target?: PeopleTarget) {
+  const { invitePerson } = useAccessActions()
+  return () =>
+    Alert.prompt('Invite Someone New', 'Their name', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Invite',
+        onPress: (value) => {
+          const name = value?.trim()
+          if (name) void invitePerson(name, target)
+            .then(({ link }) => shareContent({ message: link }))
+            .catch(error => Alert.alert('Could not invite', String(error)))
+        },
+      },
+    ])
+}
+
+function Invitations({ invites }: { invites: readonly AccessInvite[] }) {
+  const { match, removePerson } = useAccessActions()
+  return invites.map(invite => (
+    <Swift.Section key={invite.id} title={invite.choices ? `Match the number on ${invite.name}’s device` : `Invited ${invite.name}`}>
+      {invite.choices?.map(number => (
+        <Swift.Button key={number} label={String(number)} onPress={() => match(invite.id, number)} />
+      ))}
+      <Swift.Button label="Cancel invitation" buttonRole="destructive" onPress={() => removePerson(invite.id)} />
+    </Swift.Section>
+  ))
+}
+
+function EveryonePage({ onOpenPerson }: { onOpenPerson: (id: string) => void }) {
+  const state = useAccess()
+  const invite = useInvite()
+  return (
+    <Swift.List testID="people-sheet-everyone" listStyle="insetGrouped" style={{ flex: 1 }}>
+      <Invitations invites={state.invites} />
+      <Swift.Section footer="People see only the projects and chats you share with them.">
+        {state.people.map((person) => {
+          const shared = state.grants.filter((grant) => grant.person === person.id && grant.root === grant.target)
+          return (
+            <Swift.Button key={person.id} testID={`people-sheet-person-${person.id}`} onPress={() => onOpenPerson(person.id)}>
+              <PersonLabel name={person.name} detail={shared.map((grant) => grant.title).join(', ') || 'Nothing shared yet'} />
+            </Swift.Button>
+          )
+        })}
+        <Swift.Button testID="people-sheet-add" label="Invite Someone New…" systemImage="person.badge.plus" onPress={invite} />
+      </Swift.Section>
+    </Swift.List>
   )
 }
 
 function AccessPage({ target, onOpenPerson }: { target: PeopleTarget; onOpenPerson: (id: string) => void }) {
   const state = useAccess()
-  const { invitePerson, match, setAccess, setIncludeHelpers, removePerson } = useAccessActions()
+  const { setAccess, setIncludeHelpers } = useAccessActions()
   const grants = grantsFor(state, target.id)
   const invites = state.invites.filter(invite =>
     target.kind === 'project' ? invite.scope === target.id : !invite.scope?.startsWith('project:')
@@ -93,29 +146,10 @@ function AccessPage({ target, onOpenPerson }: { target: PeopleTarget; onOpenPers
         target.helpers && !helpers ? `${who} sees everything ${target.title} says, including what it reports from its helpers. Helper chats stay hidden.` : undefined,
         writes ? `Messages go to ${target.title}, which acts with its own permissions on your accounts.` : undefined,
       ].filter(Boolean).join(' ')
-  const invite = () =>
-    Alert.prompt('Invite Someone New', 'Their name', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Invite',
-        onPress: (value) => {
-          const name = value?.trim()
-          if (name) void invitePerson(name, target)
-            .then(({ link }) => shareContent({ message: link }))
-            .catch(error => Alert.alert('Could not invite', String(error)))
-        },
-      },
-    ])
+  const invite = useInvite(target)
   return (
     <Swift.List testID="people-sheet" listStyle="insetGrouped" style={{ flex: 1 }}>
-      {invites.map(invite => (
-        <Swift.Section key={invite.id} title={invite.choices ? `Match the number on ${invite.name}’s device` : `Invited ${invite.name}`}>
-          {invite.choices?.map(number => (
-            <Swift.Button key={number} label={String(number)} onPress={() => match(invite.id, number)} />
-          ))}
-          <Swift.Button label="Cancel invitation" buttonRole="destructive" onPress={() => removePerson(invite.id)} />
-        </Swift.Section>
-      ))}
+      <Invitations invites={invites} />
       <Swift.Section title="People" footer={target.helpers && direct.length ? undefined : note || undefined}>
         <PersonLabel name="You" detail="Owner" />
         {state.people.map((person) => {

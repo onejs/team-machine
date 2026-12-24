@@ -85,14 +85,14 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         "/api/access",
         Principal,
         LocalMachine,
-        [MachineAdmin]
+        [MachineRemoteAccess, MachineAdmin]
     ),
     rule!(
         "POST",
         "/api/access/request",
         Principal,
         LocalMachine,
-        [MachineAdmin]
+        [MachineRemoteAccess, MachineAdmin]
     ),
     rule!(
         "POST",
@@ -113,7 +113,7 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         "/api/access/request",
         Principal,
         LocalMachine,
-        [MachineAdmin]
+        [MachineRemoteAccess, MachineAdmin]
     ),
     rule!("GET", "/health", Public, ActionPublic, []),
     rule!("GET", "/doc", Transport, ActionPublic, []),

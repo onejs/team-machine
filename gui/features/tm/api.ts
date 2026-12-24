@@ -1162,7 +1162,7 @@ export class TeamMachineClient {
   readonly pin?: string
   private readonly route: 'active' | 'daemon'
 
-  async invitePerson(name: string, scope: string) {
+  async invitePerson(name: string, scope?: string) {
     return this.post<{ link: string }>('/api/access', { op: 'invite', name, scope, level: 'read' })
   }
 

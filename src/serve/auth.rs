@@ -41,7 +41,7 @@ fn require_local_owner(
     require_remote_access(state, actor, action)
 }
 
-fn require_remote_access(
+pub(super) fn require_remote_access(
     state: &AppState,
     actor: &crate::authorization::Actor,
     admin: crate::authorization::Action,
