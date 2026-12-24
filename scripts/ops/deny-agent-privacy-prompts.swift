@@ -98,6 +98,10 @@ func textLines(in capture: [String: Any], within bounds: CGRect? = nil, level: V
   return (image, request.regionOfInterest, lines)
 }
 
+func imageShowsText(_ capture: [String: Any]) -> Bool {
+  textLines(in: capture).map { !$0.lines.isEmpty } ?? true
+}
+
 func readPrompt(in capture: [String: Any], within bounds: CGRect? = nil) -> PromptImage? {
   // accurate OCR can compile neural engine models even with a CPU request. keep it for buttons and 1x misses.
   if bounds == nil, let quick = textLines(in: capture, level: .fast),
@@ -144,6 +148,8 @@ func requester(_ question: String) -> String {
 }
 
 var unansweredPrompts: [String] = []
+// a frame that shows no question or ignores its button has no live prompt behind it.
+var stuckPrompts = Set<Int>()
 
 // a posted click can leave the dialog up, so only a closed window counts as answered.
 func confirmClosed(_ id: Int, _ button: String, _ question: String) {
@@ -152,9 +158,8 @@ func confirmClosed(_ id: Int, _ button: String, _ question: String) {
           visible.contains(where: { $0[kCGWindowNumber as String] as? Int == id }) else { return }
     usleep(100_000)
   }
-  let report = "window \(id): left for the user: \(question) (still open after pressing \(button))"
-  unansweredPrompts.append(report)
-  print(report)
+  stuckPrompts.insert(id)
+  print("window \(id): still open after pressing \(button): \(question)")
 }
 
 func answerFromScreen(window id: Int, bounds: CGRect, question: String) -> Bool {
@@ -650,16 +655,6 @@ for window in prompts {
     print("window \(id): glass backing of prompt window \(id - 1)")
     continue
   }
-  // the backing can outlive its alert: it stays on screen, 75pt wider on each side, with the closed panel hidden (ci-64, 2026-12-21).
-  let closedPanel = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []).first {
-    $0[kCGWindowOwnerPID as String] as? Int == pid && $0[kCGWindowNumber as String] as? Int == id - 1
-      && $0[kCGWindowIsOnscreen as String] as? Bool != true
-  }
-  if elements.isEmpty, let panel = closedPanel?[kCGWindowBounds as String] as? NSDictionary, let panelFrame = CGRect(dictionaryRepresentation: panel),
-     let backing = window[kCGWindowBounds as String] as? NSDictionary, CGRect(dictionaryRepresentation: backing) == panelFrame.insetBy(dx: -75, dy: -75) {
-    print("window \(id): glass backing of closed prompt window \(id - 1)")
-    continue
-  }
   if elements.isEmpty {
     // the presenter launch anchors the log search even after the requester exits.
     func unreadable(_ reason: String) -> String {
@@ -707,6 +702,24 @@ for window in prompts {
         continue
       }
       if !unavailable, let bounds, answerKnownPrompt(window: id, bounds: bounds) { continue }
+      // the backing can outlive its alert: it stays on screen, 75pt wider on each side, with the closed panel hidden (ci-64, 2026-12-21).
+      // a live prompt can hide its panel the same way, so only one that shows no question is a leftover (studio-64, 2026-12-24).
+      let closedPanel = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []).first {
+        $0[kCGWindowOwnerPID as String] as? Int == pid && $0[kCGWindowNumber as String] as? Int == id - 1
+          && $0[kCGWindowIsOnscreen as String] as? Bool != true
+      }
+      if let bounds, let panel = closedPanel?[kCGWindowBounds as String] as? NSDictionary, let panelFrame = CGRect(dictionaryRepresentation: panel),
+         bounds == panelFrame.insetBy(dx: -75, dy: -75) {
+        // a frame that cannot be captured alone is read from the screen.
+        if !captureValid, case let .removableVolume(question, _)? =
+             readPrompt(in: cua("get_desktop_state", ["session": session, "max_image_dimension": 0]), within: bounds),
+           answerFromScreen(window: id, bounds: bounds, question: question) { continue }
+        if !captureValid || !imageShowsText(image) {
+          stuckPrompts.insert(id)
+          print("window \(id): glass backing of closed prompt window \(id - 1)")
+          continue
+        }
+      }
       let report = unreadable(unavailable ? "capture unavailable" : "no question on screen")
       unansweredPrompts.append(report)
       print(report)
@@ -745,6 +758,13 @@ for window in prompts {
   if dry { print("window \(id): would \(verb): \(question)"); continue }
   let result = cua("click", ["pid": pid, "window_id": id, "element_token": token, "session": session])
   print("window \(id): \(verb == "allow" ? "allowed" : "denied"): \(question) (\(result["summary"] ?? result["refusal"] ?? "no reply"))")
+}
+// the presenter restarts on the next request, so end it once nothing but stuck frames is left on it.
+if let stuck = prompts.first(where: { stuckPrompts.contains($0[kCGWindowNumber as String] as? Int ?? -1) }),
+   let visible = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]],
+   visible.filter({ $0[kCGWindowOwnerName as String] as? String == "UserNotificationCenter" })
+     .allSatisfy({ stuckPrompts.contains($0[kCGWindowNumber as String] as? Int ?? -1) }) {
+  try endDialogHelper([stuck], executable: "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter", label: "stuck prompt")
 }
 let closeCuaSession = {
   if needsCua { _ = cua("end_session", ["session": session]) }

@@ -52,7 +52,7 @@ let openCount = 0
 let active: OpenMeasure | undefined
 // a chat whose rows are not local yet waits on a sync pull. the pushes and pulls
 // around an open tell a slow network from a query queued behind other sync work.
-type SyncRequest = { kind: 'push' | 'pull'; start: number; headers?: number }
+type SyncRequest = { kind: 'push' | 'pull'; start: number; headers?: number; read?: number; bytes?: number }
 const syncRequests: SyncRequest[] = []
 let installed = false
 let lagTimer: ReturnType<typeof setInterval> | undefined
@@ -98,10 +98,11 @@ function finishOpen(measure: OpenMeasure) {
     selectedMs: since('selected'),
     completeMs: since('complete'),
     rowsMs: since('rows'),
-    // [kind, start, response headers] of each sync request in flight between the tap and the rows
+    // [kind, start, response headers, body read and decoded, body bytes on the wire] of each
+    // sync request in flight between the tap and the rows
     sync: syncRequests
-      .filter((request) => request.start <= rowsAt && (request.headers ?? rowsAt) >= measure.startedAt)
-      .map((request) => [request.kind, offset(request.start), offset(request.headers)]),
+      .filter((request) => request.start <= rowsAt && (request.read ?? request.headers ?? rowsAt) >= measure.startedAt)
+      .map((request) => [request.kind, offset(request.start), offset(request.headers), offset(request.read), request.bytes ?? null]),
     lagMaxMs: Math.round(measure.lagMaxMs),
     heapMB: hermesStats().heapMB,
   }
@@ -151,9 +152,16 @@ export function markSyncRequest(kind: SyncRequest['kind']) {
   const request: SyncRequest = { kind, start: performance.now() }
   syncRequests.push(request)
   if (syncRequests.length > 8) syncRequests.shift()
-  return () => {
+  return (response: Response) => {
     request.headers = performance.now()
+    request.bytes = Number(response.headers.get('content-length')) || undefined
   }
+}
+
+// call once a pull's answer is read and decoded; pulls run one at a time
+export function markPullRead() {
+  const request = syncRequests.findLast((entry) => entry.kind === 'pull')
+  if (request?.headers !== undefined) request.read ??= performance.now()
 }
 
 let terminalFlip: { sessionId: string; at: number } | undefined

@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type {
@@ -26,7 +26,7 @@ import {
   readRegularCredential,
   toBlob,
 } from './lib/credentials'
-import { checked, nativeHarness, pathBinary, run } from './lib/native'
+import { checked, inUse, nativeHarness, pathBinary, run } from './lib/native'
 
 const MUSE_AUTH_FILE = 'config/muse/auth.json'
 const VERSION_FILE = '.muse-version'
@@ -86,6 +86,14 @@ function updateMuse(ctx: ScriptContext, launcher: string, install = false) {
     const quoted = `'${vendorLauncher.replaceAll("'", "'\\''")}'`
     writeFileSync(publicLauncher, `#!/bin/sh\nexport MUSE_NO_AUTO_UPDATE=1 MUSE_LAUNCHER_INSTALL=0\nexec ${quoted} "$@"\n`, { mode: 0o755 })
     renameSync(publicLauncher, launcher)
+    // the newest older binary stays: a launcher that read its name before this update may be about to exec it.
+    const age = (entry: string) => lstatSync(join(dir, entry)).mtimeMs
+    const older = readdirSync(dir)
+      .filter((entry) => entry.startsWith('muse-bin-') && entry !== basename(dest))
+      .sort((a, b) => age(b) - age(a))
+    for (const entry of older.slice(1)) {
+      if (!inUse(ctx, join(dir, entry))) rmSync(join(dir, entry), { force: true })
+    }
   } finally {
     rmSync(stage, { recursive: true, force: true })
   }

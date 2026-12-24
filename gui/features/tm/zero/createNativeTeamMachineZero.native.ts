@@ -15,7 +15,7 @@ import { forgetLiveWake, gateLiveWake } from './scrollUpdates'
 import { isAppInUse } from '../appInUse'
 import { rewriteDirectDaemonPullBody } from './daemonQueryTransform'
 import { manageNativeZeroConnection } from './nativeZeroConnection'
-import { markSyncRequest } from '../perfProbe'
+import { markPullRead, markSyncRequest } from '../perfProbe'
 import './core'
 
 // limesync's fallback pull interval is 5 minutes and orez-wake does not enforce
@@ -78,7 +78,7 @@ export async function createNativeTeamMachineZero(options: {
         ...nextInit,
         credentials: cloud?.credentials ?? nextInit?.credentials,
       })
-      answered?.()
+      answered?.(response)
       if (response.status === 401 || response.status === 403) {
         throw new NativeZeroAuthError(
           String(input).includes('/push?') ? 'mutate' : 'query',
@@ -101,7 +101,11 @@ export async function createNativeTeamMachineZero(options: {
   let server = options.server
   let orez = route(server)
   const transport: typeof orez = {
-    pull: (...args) => orez.pull(...args),
+    async pull(...args) {
+      const answer = await orez.pull(...args)
+      markPullRead()
+      return answer
+    },
     push: (...args) => orez.push(...args),
     subscribeWake(identity, request) {
       const gated = gateLiveWake(request)

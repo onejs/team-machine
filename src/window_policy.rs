@@ -116,6 +116,8 @@ pub(crate) struct Decision {
     pub maximum_load_per_core: Option<f64>,
     /// cores a heavy window reserves when neither `--cores` nor its profile names them.
     heavy_cores: Option<std::num::NonZeroU32>,
+    /// a request given at least this priority starts through `decision: wait`; every other limit still holds it.
+    pass_priority: Option<i32>,
 }
 
 impl Default for Decision {
@@ -132,6 +134,7 @@ impl Default for Decision {
             maximum_io_stalled_processes: None,
             maximum_load_per_core: None,
             heavy_cores: None,
+            pass_priority: None,
         }
     }
 }
@@ -194,6 +197,11 @@ impl Decision {
             Verdict::Allow => None,
             Verdict::Wait => Some(&self.reason),
         }
+    }
+
+    pub(crate) fn wait_at(&self, priority: i32) -> Option<&str> {
+        self.wait()
+            .filter(|_| self.pass_priority.is_none_or(|pass| priority < pass))
     }
 }
 

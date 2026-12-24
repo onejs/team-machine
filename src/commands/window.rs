@@ -130,6 +130,9 @@ fn launcher_gone(launcher: Option<libc::pid_t>) -> bool {
 }
 /// how often a waiting request re-checks the gate and the machine.
 const POLL: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "macos")]
+const UNNICED_PRIORITY: i32 = 95;
 /// consecutive failed window rule runs a waiter rides out before it gives up.
 const POLICY_RETRIES: u32 = 120;
 /// how often an unchanged admission blocker is repeated to the caller.
@@ -2699,8 +2702,9 @@ fn run_command(
             }
         }
     }
+    // landing and release work keeps the default: niced, its granted cores go to any plain command.
     #[cfg(target_os = "macos")]
-    if kind == WindowKind::Heavy {
+    if kind == WindowKind::Heavy && me.priority < UNNICED_PRIORITY {
         // lower scheduling priority is inherited; excess CPU reserves later capacity.
         unsafe {
             child.pre_exec(|| {

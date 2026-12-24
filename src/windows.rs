@@ -1605,7 +1605,10 @@ pub fn decide(
     if me.kind == WindowKind::Heavy
         && !light
         && blocker.is_none()
-        && let Some(reason) = measured.host.admission.wait()
+        && let Some(reason) = measured
+            .host
+            .admission
+            .wait_at(me.priority.max(me.boost.unwrap_or(i32::MIN)))
     {
         return Decision::Wait(reason.to_owned());
     }
@@ -3071,6 +3074,29 @@ mod tests {
             let mut probe = build.clone();
             probe.narrow = true;
             assert_eq!(decide(&state, &probe, &policy, &measured), Decision::Grant);
+            measured.host.admission = serde_json::from_value(serde_json::json!({
+                "decision": "wait", "reason": "load is over its per core limit",
+                "heavy_idle_percent": 0.0, "pass_priority": 95,
+            }))
+            .unwrap();
+            assert!(matches!(
+                decide(&state, &build, &policy, &measured),
+                Decision::Wait(_)
+            ));
+            let mut release = build.clone();
+            release.id = "release".into();
+            release.priority = 95;
+            state.pending.push(release.clone());
+            assert_eq!(
+                decide(&state, &release, &policy, &measured),
+                Decision::Grant
+            );
+            release.cores = 17;
+            assert!(matches!(
+                decide(&state, &release, &policy, &measured),
+                Decision::Refuse(_)
+            ));
+            state.pending.pop();
             measured.load_1m = Some(30.0);
             measured.host.admission = Default::default();
             assert_eq!(decide(&state, &build, &policy, &measured), Decision::Grant);
