@@ -2651,6 +2651,26 @@ pub fn process_started_ms(pid: u32) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// wall clock start of a process. `process_started_ms` counts clock ticks since boot on linux.
+pub(crate) fn process_began(pid: u32) -> Option<std::time::SystemTime> {
+    let started = process_started_ms(pid)?;
+    #[cfg(target_os = "macos")]
+    let since_epoch = std::time::Duration::from_millis(started);
+    #[cfg(not(target_os = "macos"))]
+    let since_epoch = {
+        let stat = fs::read_to_string("/proc/stat").ok()?;
+        let boot: u64 = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        std::time::Duration::from_secs(boot + started.checked_div(ticks)?)
+    };
+    Some(std::time::UNIX_EPOCH + since_epoch)
+}
+
 pub(crate) fn screen_recording_refusal(grant: Option<bool>) -> Option<&'static str> {
     match grant {
         Some(true) => None,

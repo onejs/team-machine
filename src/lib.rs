@@ -930,8 +930,14 @@ mod tests {
         let _second = serve::acquire_serve_gate().unwrap();
         let pidfile = paths::daemon_runtime_path("serve.pid").unwrap();
         std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
-        std::fs::write(pidfile, std::process::id().to_string()).unwrap();
+        std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
         assert!(serve::ensure_serve_pidfile_available().is_err());
+        // a file from before a reboot names a pid that another process has now.
+        std::fs::File::open(&pidfile)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        assert!(serve::ensure_serve_pidfile_available().is_ok());
     }
 
     #[test]

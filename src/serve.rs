@@ -2525,12 +2525,22 @@ pub(crate) fn ensure_serve_pidfile_available() -> Result<()> {
     ensure_pidfile_available(&pidfile_path()?)
 }
 
+/// the live daemon that wrote this pidfile. a pid that began after the file was written belongs to
+/// another process: a crash or reboot leaves the file behind and the pid gets reused.
+pub(crate) fn pidfile_owner(path: &FsPath) -> Option<i32> {
+    let pid = fs::read_to_string(path).ok()?.trim().parse::<i32>().ok()?;
+    if pid <= 0 || !pid_is_live(pid) {
+        return None;
+    }
+    let written = fs::metadata(path).and_then(|file| file.modified()).ok();
+    let reused = written
+        .zip(crate::windows::process_began(pid as u32))
+        .is_some_and(|(written, began)| began > written + std::time::Duration::from_secs(60));
+    (!reused).then_some(pid)
+}
+
 fn ensure_pidfile_available(path: &FsPath) -> Result<()> {
-    if let Ok(existing) = fs::read_to_string(path)
-        && let Ok(pid) = existing.trim().parse::<i32>()
-        && pid > 0
-        && pid_is_live(pid)
-    {
+    if let Some(pid) = pidfile_owner(path) {
         bail!(
             "another `tm daemon serve` appears to be running (pid {pid}). Stop it or remove {} to retry.",
             path.display()

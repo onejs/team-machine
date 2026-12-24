@@ -3471,13 +3471,10 @@ fn home_dir() -> Result<PathBuf> {
 /// and port. no-op if none is running.
 fn stop_manual_serve(state: &Path) -> Result<()> {
     let pidfile = crate::paths::daemon_runtime_path_at(state, "serve.pid")?;
-    let Ok(text) = std::fs::read_to_string(&pidfile) else {
+    let Some(pid) = crate::serve::pidfile_owner(&pidfile) else {
         return Ok(());
     };
-    let Ok(pid) = text.trim().parse::<i32>() else {
-        return Ok(());
-    };
-    if pid <= 0 || pid == std::process::id() as i32 || !pid_is_live(pid) {
+    if pid == std::process::id() as i32 {
         return Ok(());
     }
     println!("stopping running `tm daemon serve` (pid {pid}) so the daemon can take over…");
