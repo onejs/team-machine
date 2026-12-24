@@ -1,0 +1,159 @@
+import Foundation
+import Network
+
+// carries a mac's screen sharing stream over the app's own connection to a fleet
+// daemon, which dials the mac. this device needs no route of its own to that mac.
+// the rfb client only speaks tcp, so it connects to a loopback port that takes one
+// connection and closes.
+final class ScreenShareTunnel: NSObject, URLSessionWebSocketDelegate {
+  struct Failure: Error {
+    let status: String
+    let message: String
+  }
+
+  private static let connectTimeout: TimeInterval = 15
+  private let queue = DispatchQueue(label: "team-machine.screen-share-tunnel")
+  private let url: URL
+  private var session: URLSession?
+  private var socket: URLSessionWebSocketTask?
+  private var listener: NWListener?
+  private var local: NWConnection?
+  private var completion: ((Result<UInt16, Failure>) -> Void)?
+
+  init(url: URL) {
+    self.url = url
+  }
+
+  // completes on the main queue, once the mac itself has answered.
+  func open(_ completion: @escaping (Result<UInt16, Failure>) -> Void) {
+    queue.async {
+      self.completion = completion
+      let configuration = URLSessionConfiguration.ephemeral
+      // an unchanging screen sends nothing, which must not count as a timeout.
+      configuration.timeoutIntervalForRequest = 24 * 60 * 60
+      let delegateQueue = OperationQueue()
+      delegateQueue.underlyingQueue = self.queue
+      let session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+      let socket = session.webSocketTask(with: self.url)
+      self.session = session
+      self.socket = socket
+      socket.resume()
+      // the mac speaks first in rfb, so the first bytes prove the whole path.
+      socket.receive { result in
+        self.queue.async {
+          switch result {
+          case .success(.data(let greeting)): self.listen(greeting: greeting)
+          case .success: self.fail("error", "Unexpected answer from the fleet daemon.")
+          case .failure(let error): self.failFromSocket(error)
+          }
+        }
+      }
+      self.queue.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
+        self?.fail("unreachable", "No answer after \(Int(Self.connectTimeout)) seconds.")
+      }
+    }
+  }
+
+  func close() {
+    queue.async { self.tearDown() }
+  }
+
+  private func listen(greeting: Data) {
+    guard completion != nil else { return }
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    let listener: NWListener
+    do {
+      listener = try NWListener(using: parameters)
+    } catch {
+      return fail("error", error.localizedDescription)
+    }
+    self.listener = listener
+    listener.stateUpdateHandler = { [weak self, weak listener] state in
+      guard let self, let listener else { return }
+      switch state {
+      case .ready:
+        if let port = listener.port?.rawValue { self.finish(.success(port)) }
+      case .failed(let error):
+        self.fail("error", error.localizedDescription)
+      default: break
+      }
+    }
+    listener.newConnectionHandler = { [weak self] connection in
+      guard let self, self.local == nil else { return connection.cancel() }
+      self.local = connection
+      self.listener?.cancel()
+      self.listener = nil
+      connection.start(queue: self.queue)
+      self.deliver(greeting)
+      self.sendNext()
+    }
+    listener.start(queue: queue)
+  }
+
+  // one message in flight each way, so a slow side holds the other back instead of
+  // piling the picture up in memory.
+  private func deliver(_ data: Data) {
+    local?.send(content: data, completion: .contentProcessed { [weak self] error in
+      guard let self else { return }
+      if error != nil { return self.tearDown() }
+      self.socket?.receive { result in
+        self.queue.async {
+          guard case .success(.data(let next)) = result else { return self.tearDown() }
+          self.deliver(next)
+        }
+      }
+    })
+  }
+
+  private func sendNext() {
+    local?.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+      guard let self else { return }
+      guard let data, !data.isEmpty, error == nil else { return self.tearDown() }
+      self.socket?.send(.data(data)) { error in
+        self.queue.async {
+          if error != nil || isComplete { return self.tearDown() }
+          self.sendNext()
+        }
+      }
+    }
+  }
+
+  // the daemon's close codes: 4001 the mac refused, 4002 the mac did not answer.
+  private func failFromSocket(_ error: Error) {
+    // a daemon from before this route existed answers the handshake with an error.
+    if let status = (socket?.response as? HTTPURLResponse)?.statusCode, status == 403 || status == 404 {
+      return fail("error", "Update Team Machine on your computer, then try again.")
+    }
+    let reason = socket?.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+    switch socket?.closeCode.rawValue {
+    case 4001: fail("refused", reason ?? "")
+    case 4002: fail("unreachable", reason ?? "")
+    default: fail("error", error.localizedDescription)
+    }
+  }
+
+  private func fail(_ status: String, _ message: String) {
+    guard completion != nil else { return }
+    finish(.failure(Failure(status: status, message: message)))
+    tearDown()
+  }
+
+  private func finish(_ result: Result<UInt16, Failure>) {
+    guard let completion else { return }
+    self.completion = nil
+    DispatchQueue.main.async { completion(result) }
+  }
+
+  private func tearDown() {
+    completion = nil
+    listener?.cancel()
+    listener = nil
+    local?.cancel()
+    local = nil
+    socket?.cancel(with: .goingAway, reason: nil)
+    socket = nil
+    session?.invalidateAndCancel()
+    session = nil
+  }
+}

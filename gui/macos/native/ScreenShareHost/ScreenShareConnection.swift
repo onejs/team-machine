@@ -1,37 +1,14 @@
 import Foundation
 import LocalAuthentication
-import Network
 import RoyalVNCKit
 import Security
 
 enum ScreenShareConnection {
-  static func resolve(_ name: String) -> String? {
-    var hints = addrinfo()
-    hints.ai_flags = AI_DEFAULT
-    hints.ai_family = AF_UNSPEC
-    hints.ai_socktype = SOCK_STREAM
-    var list: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(name, nil, &hints, &list) == 0, let first = list else { return nil }
-    defer { freeaddrinfo(list) }
-    var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-    guard getnameinfo(first.pointee.ai_addr, first.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
-    return String(cString: buffer)
-  }
-
-  // a connection that never reached the mac: "refused" when nothing listens on 5900
-  // (screen sharing off), "unreachable" when nothing answers (tailscale off on this
-  // device, or the mac asleep). anything else came from the mac itself.
-  static func reach(_ error: VNCError) -> String? {
-    guard case .connection(.failed(let underlying)) = error else { return nil }
-    if case .posix(.ECONNREFUSED)? = underlying as? NWError { return "refused" }
-    return "unreachable"
-  }
-
-  static func make(address: String, displayLink: Bool, scalesToFit: Bool = false) -> VNCConnection {
+  static func make(port: UInt16, displayLink: Bool, scalesToFit: Bool = false) -> VNCConnection {
     let settings = VNCConnection.Settings(
       isDebugLoggingEnabled: false,
-      hostname: address,
-      port: 5900,
+      hostname: "127.0.0.1",
+      port: port,
       isShared: true,
       isScalingEnabled: scalesToFit,
       useDisplayLink: displayLink,

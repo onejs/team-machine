@@ -1470,6 +1470,13 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
     ),
     rule!(
         "GET",
+        "/ws/screen",
+        Principal,
+        HandlerResolved,
+        [MachineAdmin]
+    ),
+    rule!(
+        "GET",
         "/ws",
         Principal,
         HandlerResolved,

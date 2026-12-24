@@ -1178,14 +1178,14 @@ export class TeamMachineClient {
     this.route = route
   }
 
-  wsUrl() {
+  wsUrl(path = '/ws', query: Record<string, string> = {}) {
     requireLiveTransport()
     if (this.route === 'active') requireDaemonConnection('daemon WebSocket')
     // RN's URL has getter-only `protocol`/`pathname` (assignment throws), so build
     // the ws/wss URL by string transform instead of mutating a URL object. The WS
     // handshake can't carry headers, so token + tunnel PIN both ride the query.
-    const wsBase = this.baseUrl.replace(/^http/, 'ws') + '/ws'
-    const params: string[] = []
+    const wsBase = this.baseUrl.replace(/^http/, 'ws') + path
+    const params = Object.entries(query).map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
     if (this.token) params.push(`access_token=${encodeURIComponent(this.token)}`)
     if (this.pin) params.push(`agentbus_pin=${encodeURIComponent(this.pin)}`)
     return params.length ? `${wsBase}?${params.join('&')}` : wsBase

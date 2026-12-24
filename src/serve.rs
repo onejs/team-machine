@@ -20,6 +20,7 @@ mod metadata;
 mod network;
 mod peer_requests;
 mod projects;
+mod screen;
 mod session_control;
 mod session_detail;
 mod session_list;
@@ -50,6 +51,7 @@ use metadata::*;
 use network::*;
 use peer_requests::*;
 use projects::*;
+use screen::*;
 use session_control::*;
 use session_detail::*;
 use session_list::*;
@@ -1389,6 +1391,7 @@ fn routed_app(state: &AppState) -> RoutedApp {
         .route("/api/fleet/waits-open", get(fleet_waits_open_handler))
         .route("/server-tunnel", get(server_tunnel_handler))
         .route("/ws/attach", get(ws_handler))
+        .route("/ws/screen", get(screen_ws_handler))
         .route("/ws", get(ws_handler));
 
     #[cfg(debug_assertions)]

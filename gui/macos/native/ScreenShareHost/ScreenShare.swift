@@ -16,6 +16,7 @@ import SwiftUI
 public struct ScreenShare: View {
   let instanceId: String
   let host: String
+  let tunnelURL: String
   let attempt: Int
   let pointerMode: String
   let onStatus: (String, String?) -> Void
@@ -38,13 +39,13 @@ private struct ScreenSurface: NSViewRepresentable {
   func updateNSView(_ view: ScreenShareView, context: Context) {
     view.onStatus = props.onStatus
     view.onZoom = props.onZoom
-    view.configure(host: props.host, attempt: props.attempt)
+    view.configure(host: props.host, tunnelURL: props.tunnelURL, attempt: props.attempt)
   }
 
   static func dismantleNSView(_ view: ScreenShareView, coordinator: String) {
     screens.removeObject(forKey: coordinator as NSString)
     view.onStatus = nil
     view.onZoom = nil
-    view.configure(host: "", attempt: 0)
+    view.configure(host: "", tunnelURL: "", attempt: 0)
   }
 }

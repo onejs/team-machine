@@ -1,21 +1,22 @@
 import LocalAuthentication
-import Network
 import RoyalVNCKit
 import UIKit
 
-// a fleet mac's screen over apple screen sharing (rfb on 5900, reached across the
-// tailnet). every connect passes face id first, and the mac account login it signs
-// in with lives in the keychain behind that same check, so a stolen unlocked phone
-// still cannot open a screen. the login goes to the mac through apple's own
-// account authentication (rfb security type 30), never the short legacy vnc
-// password.
+// a fleet mac's screen over apple screen sharing (rfb on 5900), reached through the
+// fleet daemon this app is connected to. every connect passes face id first, and the
+// mac account login it signs in with lives in the keychain behind that same check, so
+// a stolen unlocked phone still cannot open a screen. the login goes to the mac
+// through apple's own account authentication (rfb security type 30), never the short
+// legacy vnc password.
 public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewDelegate, UIKeyInput {
   public var onStatus: ((String, String?) -> Void)?
   public var onZoom: ((Bool) -> Void)?
 
   private var host = ""
-  // where to connect; the host label keys the saved login and names the machine.
-  private var address = ""
+  // the daemon socket that carries this mac's screen; the host label keys the saved
+  // login and names the machine.
+  private var tunnelURL = ""
+  private var tunnel: ScreenShareTunnel?
   private var attempt = 0
   private var connection: VNCConnection?
   private var credential: ScreenShareCredential?
@@ -107,8 +108,8 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
     scrollView.zoom(to: CGRect(x: pointer.x - size.width / 2, y: pointer.y - size.height / 2, width: size.width, height: size.height), animated: true)
   }
 
-  public func setAddress(_ next: String) {
-    address = next
+  public func setTunnelURL(_ next: String) {
+    tunnelURL = next
   }
 
   public func setHost(_ next: String) {
@@ -148,7 +149,7 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
       DispatchQueue.main.async {
         guard self.host == target, self.window != nil else { return }
         guard ok else {
-          self.emit("locked", message: error?.localizedDescription ?? "Face ID did not pass")
+          self.emit("locked", message: error?.localizedDescription ?? "Authentication failed")
           return
         }
         let stored: ScreenShareCredential?
@@ -170,41 +171,28 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
 
   private func connect(to target: String) {
     emit("connecting")
-    // machines go by their short tailnet names. network.framework does not apply
-    // dns search domains to a single label, so resolve through getaddrinfo, which
-    // does, and hand rfb the address.
-    let name = address.isEmpty ? target : address
-    DispatchQueue.global(qos: .userInitiated).async {
-      let address = Self.resolve(name)
-      DispatchQueue.main.async {
-        guard self.host == target, self.credential != nil else { return }
-        guard let address else {
-          self.emit("error", message: "Could not find \(target) on the tailnet.")
-          return
-        }
-        self.open(address)
+    guard let url = URL(string: tunnelURL) else {
+      emit("error", message: "Not connected to Team Machine.")
+      return
+    }
+    let tunnel = ScreenShareTunnel(url: url)
+    self.tunnel = tunnel
+    tunnel.open { result in
+      guard self.tunnel === tunnel else { return }
+      switch result {
+      case .success(let port): self.open(port: port)
+      case .failure(let failure):
+        self.tunnel = nil
+        self.emit(failure.status, message: failure.message)
       }
     }
   }
 
-  private static func resolve(_ name: String) -> String? {
-    var hints = addrinfo()
-    hints.ai_flags = AI_DEFAULT
-    hints.ai_family = AF_UNSPEC
-    hints.ai_socktype = SOCK_STREAM
-    var list: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(name, nil, &hints, &list) == 0, let first = list else { return nil }
-    defer { freeaddrinfo(list) }
-    var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-    guard getnameinfo(first.pointee.ai_addr, first.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
-    return String(cString: buffer)
-  }
-
-  private func open(_ address: String) {
+  private func open(port: UInt16) {
     let settings = VNCConnection.Settings(
       isDebugLoggingEnabled: false,
-      hostname: address,
-      port: 5900,
+      hostname: "127.0.0.1",
+      port: port,
       isShared: true,
       isScalingEnabled: false,
       useDisplayLink: false,
@@ -224,6 +212,8 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
     resignFirstResponder()
     connection?.disconnect()
     connection = nil
+    tunnel?.close()
+    tunnel = nil
     credential = nil
   }
 
@@ -242,13 +232,9 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
       case .disconnecting: break
       case .disconnected:
         self.connection = nil
-        if let error = connectionState.error as? VNCError, let reach = ScreenShareFailure.reach(error) {
-          self.emit(reach)
-          return
-        }
         switch connectionState.error {
         case let error as VNCError where error.isAuthenticationError:
-          self.emit("error", message: "\(self.host) did not accept this login.")
+          self.emit("error", message: "\(self.host) did not accept this login. Check the account name and password.")
         case let error as VNCError where !error.shouldDisplayToUser:
           self.emit("disconnected")
         case let error?:
@@ -553,17 +539,6 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
 
   public func toggleKeyboard() {
     if isFirstResponder { resignFirstResponder() } else { becomeFirstResponder() }
-  }
-}
-
-// a connection that never reached the mac: "refused" when nothing listens on 5900
-// (screen sharing off), "unreachable" when nothing answers (tailscale off on this
-// device, or the mac asleep). anything else came from the mac itself.
-enum ScreenShareFailure {
-  static func reach(_ error: VNCError) -> String? {
-    guard case .connection(.failed(let underlying)) = error else { return nil }
-    if case .posix(.ECONNREFUSED)? = underlying as? NWError { return "refused" }
-    return "unreachable"
   }
 }
 
