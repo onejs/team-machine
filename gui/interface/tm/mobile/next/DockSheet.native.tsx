@@ -5,6 +5,7 @@ import { column, fill } from '~/interface/layout'
 import { useWhatsNewOpen } from '~/interface/platform/ota-update-notification'
 import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
 import { useFloatingPip, usePipSheetAvoidance } from '~/interface/tm/FloatingPip'
+import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { usePipOverlayModal } from '~/interface/tm/SharedMobileComposer'
 import { useStableCallback } from '~/interface/tm/useStableCallback'
 import { useDockBesideChat } from './dockSheetColumn'
@@ -46,6 +47,8 @@ const readFront = () => owners.at(-1)?.name
 export function setDockSheetDetent(next: DockSheetDetent | ((current: DockSheetDetent) => DockSheetDetent)) {
   const value = canonical(typeof next === 'function' ? next(detent) : next)
   if (value === detent) return
+  // a sheet rising from rest takes over from whatever was being typed
+  if (detent === DOCK_SHEET_MIN) dismissMobileKeyboard()
   detent = value
   emit()
 }
