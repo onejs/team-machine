@@ -8480,7 +8480,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
             }
             let permissions = args.permissions.or_else(|| {
                 (args.who.is_empty() && args.agent.is_none() && group.is_none())
-                    .then(|| "global:worker".to_string())
+                    .then(|| crate::launch_plan::implicit_run_permissions(&snapshot))
             });
             let wait_timeout = args
                 .wait_timeout
