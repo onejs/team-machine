@@ -907,10 +907,10 @@ if (viablePrepared && preparedPair && !state.prepared) {
   save()
 }
 // prepare newer sources during the cooldown and keep the last finished build for the install slot.
-// a phone that just locked usually unlocks before another build would finish, so keep retrying first.
+// a locked phone takes no install, so keep retrying the finished build and refresh it once an hour.
 const waitingToInstall = Date.now() < (state.installAfter ?? 0)
-const justLocked = state.unreachable?.native && Date.now() - state.unreachable.since < 30 * 60_000
-const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall || justLocked)
+const heldByLock = state.unreachable?.native && Date.now() - Math.max(state.unreachable.since, state.observedAt ?? 0) < 60 * 60_000
+const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall || heldByLock)
 const frameworkSHA = canReusePrepared ? preparedFramework : latestFramework
 const appSHA = canReusePrepared ? preparedApp : advertisedApp
 const sources = `${frameworkSHA} ${appSHA}`
