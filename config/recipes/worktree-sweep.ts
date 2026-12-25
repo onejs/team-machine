@@ -15,7 +15,8 @@ const bins = ['.trash', '.archive']
 // dry-run custody checks per bin and pass; later overdue entries count as backlog.
 const custodyChecks = 10
 // a drive with more room than this lets deletes wait for measurements and builds, so an old entry is no fault.
-const roomyFraction = 0.2
+// external drives start draining at speed below this (external_used_percent.start in ops/disk.yaml).
+const roomyFraction = 0.15
 
 type Policy = { maintenance_free_disk_gib: number | null; worktree_root: string | null; storage_fallback_root: string | null }
 type Entry = { name: string; path: string; retired_at: number; v2: boolean }
