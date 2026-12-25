@@ -4,7 +4,7 @@ import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
 import { AgentPauseButton, useAgentPauseControl } from './agentPause'
 import { ParkedResumeButton } from './parkedResume'
 import { createContext, memo, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
-import { One, style, systemColor } from 'one'
+import { One, style, systemColor, type SFSymbolName } from 'one'
 import { Skinned } from 'one/skin'
 import * as UI from 'one/ui'
 import { Gestures, useGesture } from 'one/gestures'
@@ -608,16 +608,18 @@ function RowSwipeActions({
 }) {
   const shelf = retro ? 'retro.timeline.shelf' : undefined
   const reply = NATIVE_TOUCH && !!onStartVoice
+  // the retro shelf keeps its words
+  const icon = (name: SFSymbolName) => retro ? undefined : { icon: name }
   return (
     <UI.Swipeable.Root>
       <UI.Swipeable.Actions edge="trailing">
         {onCloseSession ? (
-          <UI.Swipeable.Action destructive color={retro ? '#903d48' : undefined} onAction={() => onCloseSession(sessionId)}>
+          <UI.Swipeable.Action destructive ios={icon('xmark')} color={retro ? '#903d48' : undefined} onAction={() => onCloseSession(sessionId)}>
             Close
           </UI.Swipeable.Action>
         ) : null}
         {onStartVoice ? (
-          <UI.Swipeable.Action skin={shelf} color={retro ? RETRO_BAR : '#8e8e93'} onAction={() => onStartVoice(sessionId)}>
+          <UI.Swipeable.Action skin={shelf} ios={icon('mic.fill')} color={retro ? RETRO_BAR : '#8e8e93'} onAction={() => onStartVoice(sessionId)}>
             Voice
           </UI.Swipeable.Action>
         ) : null}
@@ -630,12 +632,12 @@ function RowSwipeActions({
           }}>{reply ? 'Reply' : 'Open chat'}</UI.Swipeable.Action>
         ) : null}
         {onAddSession ? (
-          <UI.Swipeable.Action skin={shelf} color={retro ? '#41556a' : '#af52de'} onAction={() => onAddSession(sessionId)}>
+          <UI.Swipeable.Action skin={shelf} ios={icon('plus')} color={retro ? '#41556a' : '#af52de'} onAction={() => onAddSession(sessionId)}>
             Add
           </UI.Swipeable.Action>
         ) : null}
         {agentPause ? (
-          <UI.Swipeable.Action skin={shelf} color={retro ? '#536477' : '#ff9500'} onAction={agentPause.toggle}>
+          <UI.Swipeable.Action skin={shelf} ios={icon(agentPause.paused ? 'play.fill' : 'pause.fill')} color={retro ? '#536477' : '#ff9500'} onAction={agentPause.toggle}>
             {agentPause.paused ? 'Resume' : 'Pause'}
           </UI.Swipeable.Action>
         ) : null}
