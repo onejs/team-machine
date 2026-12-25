@@ -244,6 +244,9 @@ test('mutation recovery pulls omit rowsPatch across Zero and isolated edge', asy
     const oldClientGroupID = await zero1.clientGroupID
     view1.destroy()
     await zero1.close()
+    // the old client may pull its own query before its push fails; only recovery pulls follow its close
+    pullRequests.length = 0
+    pullResponses.length = 0
 
     failPushes = false
     zero2 = new Zero({

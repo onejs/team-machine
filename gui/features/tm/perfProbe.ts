@@ -2,7 +2,7 @@ import { readBattery, recordToDeviceLog } from './deviceLog'
 import { installRollingProfiler } from './rollingProfiler'
 
 // measures the phone's slow taps and slow growth: how long a chat takes from tap to
-// rows, how long the JS thread stalls, and how big the Hermes heap gets. samples
+// rows, and how long the JS thread stalls. samples
 // and chat opens go to the durable device log and the diagnostics dump.
 
 const LAG_TICK_MS = 250
@@ -11,7 +11,6 @@ const MAX_SAMPLES = 360
 const MAX_OPENS = 80
 const DUMP_ITEMS = 40
 const OPEN_TIMEOUT_MS = 8_000
-const MB = 1024 * 1024
 
 type Milestone =
   | 'frame'
@@ -33,14 +32,6 @@ type OpenMeasure = {
   marks: Partial<Record<Milestone, number>>
   lagMaxMs: number
   timer: ReturnType<typeof setTimeout>
-}
-
-type HermesStats = {
-  js_allocatedBytes?: number
-  js_heapSize?: number
-  js_vaSize?: number
-  js_numGCs?: number
-  js_gcTime?: number
 }
 
 const startedAt = performance.now()
@@ -65,17 +56,13 @@ export function setChatBesideList(next: boolean) {
   chatBesideList = next
 }
 
-function hermesStats(): Record<string, number> {
-  const hermes = (globalThis as { HermesInternal?: { getInstrumentedStats?: () => HermesStats } }).HermesInternal
-  const stats = hermes?.getInstrumentedStats?.()
-  if (!stats) return {}
-  return {
-    allocatedMB: Math.round(((stats.js_allocatedBytes ?? 0) / MB) * 10) / 10,
-    heapMB: Math.round(((stats.js_heapSize ?? 0) / MB) * 10) / 10,
-    vaMB: Math.round(((stats.js_vaSize ?? 0) / MB) * 10) / 10,
-    gcs: stats.js_numGCs ?? 0,
-    gcMs: Math.round(stats.js_gcTime ?? 0),
-  }
+// the same small sum every time, so a longer one means the phone is running its processor slower
+function fixedSumUs() {
+  const start = performance.now()
+  let sum = 1
+  for (let step = 0; step < 5_000; step++) sum = (sum * 31 + step) | 0
+  const elapsed = Math.round((performance.now() - start) * 1000)
+  return sum === 0 ? -elapsed : elapsed
 }
 
 function emit(name: string, details: Record<string, unknown>) {
@@ -110,7 +97,7 @@ function finishOpen(measure: OpenMeasure) {
       .filter((request) => request.start <= rowsAt && (request.read ?? request.headers ?? rowsAt) >= measure.startedAt)
       .map((request) => [request.kind, offset(request.start), offset(request.headers), offset(request.read), request.bytes ?? null]),
     lagMaxMs: Math.round(measure.lagMaxMs),
-    heapMB: hermesStats().heapMB,
+    fixedSumUs: fixedSumUs(),
   }
   opens.push(record)
   if (opens.length > MAX_OPENS) opens.splice(0, opens.length - MAX_OPENS)
@@ -180,7 +167,7 @@ export function markTerminalFlip(sessionId: string) {
 // one terminal connect: how long each stage took, so a slow one shows where
 export function recordTerminalConnect(record: Record<string, unknown>) {
   const sinceFlipMs = terminalFlip && terminalFlip.sessionId === record.sessionId ? Math.round(performance.now() - terminalFlip.at) : null
-  const entry = { ...record, sinceFlipMs, upS: Math.round((performance.now() - startedAt) / 1000), heapMB: hermesStats().heapMB }
+  const entry = { ...record, sinceFlipMs, upS: Math.round((performance.now() - startedAt) / 1000) }
   terminals.push(entry)
   if (terminals.length > MAX_OPENS) terminals.splice(0, terminals.length - MAX_OPENS)
   emit('perf.terminal_connect', entry)
@@ -193,7 +180,7 @@ function takeSample() {
     lagOver100: window.over100,
     lagOver500: window.over500,
     opens: openCount,
-    ...hermesStats(),
+    fixedSumUs: fixedSumUs(),
   }
   window = { lagMaxMs: 0, over100: 0, over500: 0 }
   samples.push(sample)
