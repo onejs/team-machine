@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -135,6 +136,12 @@ pub struct WindowEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     pub command: String,
+    /// `command` without folders, numbers and hashes, so runs of one job share a name ([`job_kind`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_kind: String,
+    /// what runs of this [`WindowEntry::job_kind`] needed before; caps the memory booked, never raises it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_memory_mib: Option<u64>,
     /// the argument vector (`command` is its space-joined display form). `Some(empty)` for a label that is not a launched command (maintenance windows). [`read_state`] fills `None` from a whitespace split of `command`, so no consumer sees it.
     #[serde(default)]
     pub argv: Option<Vec<String>>,
@@ -209,9 +216,13 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+fn asked_priority(entry: &WindowEntry) -> i32 {
+    entry.priority.max(entry.boost.unwrap_or(i32::MIN))
+}
+
 /// priority plus one step per aging period waited; zero disables aging.
 pub(crate) fn effective_priority(entry: &WindowEntry, policy: &MachinePolicy, now_ms: u64) -> i64 {
-    let base = i64::from(entry.priority.max(entry.boost.unwrap_or(i32::MIN)));
+    let base = i64::from(asked_priority(entry));
     let periods = match policy.priority_aging_secs {
         0 => 0,
         secs => now_ms.saturating_sub(entry.since_ms) / (secs * 1000),
@@ -1052,6 +1063,8 @@ impl BackgroundWindow {
             members: Vec::new(),
             session: None,
             command: command.into(),
+            job_kind: String::new(),
+            expected_memory_mib: None,
             argv: Some(Vec::new()),
             since_ms: now,
             granted_ms: Some(now),
@@ -1514,8 +1527,7 @@ pub fn decide(
                 beside
             };
             if !light
-                && let Some(who) =
-                    heavy_ahead(state, me, policy, measured.now_ms, fits_beside_blocked)
+                && let Some(who) = heavy_ahead(state, me, policy, measured, fits_beside_blocked)
             {
                 return Decision::Wait(format!("an earlier heavy request goes first ({who})"));
             }
@@ -1627,7 +1639,7 @@ pub fn decide(
         && let Some(reason) = measured
             .host
             .admission
-            .wait_at(me.priority.max(me.boost.unwrap_or(i32::MIN)))
+            .wait_at(asked_priority(me), me.cores)
     {
         return Decision::Wait(reason.to_owned());
     }
@@ -1777,9 +1789,17 @@ fn heavy_ahead(
     state: &WindowState,
     me: &WindowEntry,
     policy: &MachinePolicy,
-    now_ms: u64,
+    measured: &Measured,
     mut passes: impl FnMut(&WindowEntry) -> bool,
 ) -> Option<String> {
+    let now_ms = measured.now_ms;
+    let held = |entry: &WindowEntry| {
+        let admission = &measured.host.admission;
+        admission
+            .wait_at(asked_priority(entry), entry.cores)
+            .is_some()
+    };
+    let may_start = !held(me);
     let mine = effective_priority(me, policy, now_ms);
     let my_place = state.pending.iter().position(|p| p.id == me.id);
     state
@@ -1798,6 +1818,8 @@ fn heavy_ahead(
             })
         })
         .filter(|(_, p)| scope_wait(state, p, &[]).is_none())
+        // the policy's hold can end only after work it lets through, so a held request never blocks that work.
+        .filter(|(_, p)| !(may_start && held(p)))
         .find(|(place, p)| {
             let theirs = effective_priority(p, policy, now_ms);
             (theirs > mine || (theirs == mine && my_place.is_none_or(|mine| *place < mine)))
@@ -1903,10 +1925,36 @@ fn browser_wait(me: &WindowEntry, policy: &MachinePolicy) -> Option<String> {
     (live >= limit).then(|| format!("{live} of {limit} browser lanes are held on this host"))
 }
 
+/// the name runs of one job share, whatever their folders, versions and commits.
+pub(crate) fn job_kind(command: &str) -> String {
+    static FOLDERS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"[^\s'"=;]*/"#).expect("folder pattern"));
+    static NUMBERS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b[0-9a-f]{7,}\b|[0-9]+").expect("number pattern"));
+    let named = FOLDERS.replace_all(command, "");
+    let kind = NUMBERS.replace_all(&named, "#");
+    let kind = kind.split_whitespace().collect::<Vec<_>>().join(" ");
+    kind.chars().take(300).collect()
+}
+
+/// the memory configured scripts expect of a job kind, from `state/window-memory.json` (`{kind: MiB}`); without an entry the job books what it asks.
+pub(crate) fn expected_memory_mib(kind: &str) -> Option<u64> {
+    let bytes = fs::read(
+        crate::paths::state_dir()
+            .ok()?
+            .join("state/window-memory.json"),
+    )
+    .ok()?;
+    serde_json::from_slice::<std::collections::HashMap<String, u64>>(&bytes)
+        .ok()?
+        .remove(kind)
+}
+
 pub(crate) fn memory_reservation(entry: &WindowEntry, budget: u64, policy: &MachinePolicy) -> u64 {
     if entry.memory_exempt {
-        0
-    } else if entry.kind == WindowKind::Heavy && !light_heavy(entry) && entry.memory_mib == 0 {
+        return 0;
+    }
+    let asked = if entry.kind == WindowKind::Heavy && !light_heavy(entry) && entry.memory_mib == 0 {
         policy
             .heavy_unsized_memory_mib_per_core
             .map_or(budget, |per_core| {
@@ -1916,7 +1964,10 @@ pub(crate) fn memory_reservation(entry: &WindowEntry, budget: u64, policy: &Mach
             })
     } else {
         entry.memory_mib
-    }
+    };
+    entry
+        .expected_memory_mib
+        .map_or(asked, |expected| expected.min(asked))
 }
 
 /// without a per-core default an unsized heavy request takes the whole memory budget, so any memory a non-service grant holds makes it wait; placement reads this to pass over a builder whose idle cores it could not use.
@@ -1950,7 +2001,8 @@ fn available_memory_floor(me: &WindowEntry, policy: &MachinePolicy) -> u64 {
     policy
         .minimum_available_memory_mib
         .saturating_add(if me.successor_of.is_none() {
-            me.memory_mib
+            me.expected_memory_mib
+                .map_or(me.memory_mib, |expected| expected.min(me.memory_mib))
         } else {
             0
         })
@@ -1965,6 +2017,7 @@ fn memory_wait(state: &WindowState, me: &WindowEntry, policy: &MachinePolicy) ->
     }
     let exclusive = me.kind == WindowKind::Heavy
         && me.memory_mib == 0
+        && me.expected_memory_mib.is_none()
         && policy.heavy_unsized_memory_mib_per_core.is_none();
     let held: u64 = state
         .grants
@@ -2949,6 +3002,7 @@ pub fn summarize(
             .max(),
         quiet: quiet_grant.is_some(),
         quiet_waiting: count(&state.pending, WindowKind::Quiet) > 0,
+        quiet_queued: count(&state.pending, WindowKind::Quiet),
         oldest_waiting_since_ms: state.pending.iter().map(|entry| entry.since_ms).min(),
         oldest_active_since_ms: state
             .grants
@@ -3128,6 +3182,13 @@ mod tests {
                 decide(&state, &build, &policy, &measured),
                 Decision::Wait(_)
             ));
+            let mut small = measured.clone();
+            small.host.admission = serde_json::from_value(serde_json::json!({
+                "decision": "wait", "reason": "a release part runs here",
+                "heavy_idle_percent": 0.0, "pass_priority": 95, "pass_cores": 2,
+            }))
+            .unwrap();
+            assert_eq!(decide(&state, &build, &policy, &small), Decision::Grant);
             let mut release = build.clone();
             release.id = "release".into();
             release.priority = 95;
@@ -3136,6 +3197,21 @@ mod tests {
                 decide(&state, &release, &policy, &measured),
                 Decision::Grant
             );
+            // aged to the same priority the earlier request goes first, unless the policy holds only it.
+            let mut aging = policy.clone();
+            aging.priority_aging_secs = 1;
+            aging.priority_aging_step = 95;
+            aging.priority_aging_ceiling = Some(95);
+            aging.heavy_backfill_secs = 0;
+            assert_eq!(decide(&state, &release, &aging, &measured), Decision::Grant);
+            let open = Measured {
+                host: Default::default(),
+                ..measured.clone()
+            };
+            assert!(matches!(
+                decide(&state, &release, &aging, &open),
+                Decision::Wait(_)
+            ));
             release.cores = 17;
             assert!(matches!(
                 decide(&state, &release, &policy, &measured),
@@ -3721,6 +3797,8 @@ mod tests {
             members: Vec::new(),
             session: None,
             command: "x".into(),
+            job_kind: String::new(),
+            expected_memory_mib: None,
             argv: Some(Vec::new()),
             since_ms: 0,
             granted_ms: None,

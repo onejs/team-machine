@@ -2354,6 +2354,8 @@ esac
             members: Vec::new(),
             session: None,
             command: "tm window run quiet -- probe".into(),
+            job_kind: String::new(),
+            expected_memory_mib: None,
             argv: Some(vec![
                 "tm".into(),
                 "window".into(),

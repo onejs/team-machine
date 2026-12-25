@@ -118,6 +118,8 @@ pub(crate) struct Decision {
     heavy_cores: Option<std::num::NonZeroU32>,
     /// a request given at least this priority starts through `decision: wait`; every other limit still holds it.
     pass_priority: Option<i32>,
+    /// so does a request for at most this many cores.
+    pass_cores: Option<u32>,
 }
 
 impl Default for Decision {
@@ -135,6 +137,7 @@ impl Default for Decision {
             maximum_load_per_core: None,
             heavy_cores: None,
             pass_priority: None,
+            pass_cores: None,
         }
     }
 }
@@ -199,9 +202,11 @@ impl Decision {
         }
     }
 
-    pub(crate) fn wait_at(&self, priority: i32) -> Option<&str> {
-        self.wait()
-            .filter(|_| self.pass_priority.is_none_or(|pass| priority < pass))
+    pub(crate) fn wait_at(&self, priority: i32, cores: u32) -> Option<&str> {
+        self.wait().filter(|_| {
+            self.pass_priority.is_none_or(|pass| priority < pass)
+                && self.pass_cores.is_none_or(|pass| cores > pass)
+        })
     }
 }
 

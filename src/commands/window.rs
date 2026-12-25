@@ -995,6 +995,8 @@ fn run_in_window_terms(
     let pid = std::process::id();
     // the window rule sizes a heavy request that names no cores; it answers on each pass.
     let policy_cores = kind == WindowKind::Heavy && cores == 0;
+    let command_line = command.join(" ");
+    let job_kind = windows::job_kind(&command_line);
     let mut me = WindowEntry {
         id: format!("{pid}-{}", crate::events::now_ms()),
         kind,
@@ -1018,7 +1020,9 @@ fn run_in_window_terms(
         maintenance_reserves_core: false,
         members: Vec::new(),
         session: std::env::var("TM_SESSION").ok(),
-        command: command.join(" "),
+        command: command_line,
+        expected_memory_mib: windows::expected_memory_mib(&job_kind),
+        job_kind,
         argv: Some(command.to_vec()),
         since_ms: crate::events::now_ms(),
         granted_ms: None,
@@ -1886,14 +1890,17 @@ fn run_in_window_terms(
             }
         }
     }
-    if me.memory_mib == 0
-        && let Some(budget) = policy.heavy_memory_mib
-        && windows::memory_reservation(&me, budget, &policy) > 0
-    {
-        eprintln!(
-            "[tm window] default memory reservation: {} MiB; set the job's reservation with tm run --param memory_mib=MIB",
-            windows::memory_reservation(&me, budget, &policy)
-        );
+    if let Some(budget) = policy.heavy_memory_mib {
+        let booked = windows::memory_reservation(&me, budget, &policy);
+        if booked > 0 && me.expected_memory_mib == Some(booked) && booked != me.memory_mib {
+            eprintln!(
+                "[tm window] books {booked} MiB of memory, from what earlier runs of this job needed"
+            );
+        } else if booked > 0 && me.memory_mib == 0 {
+            eprintln!(
+                "[tm window] default memory reservation: {booked} MiB; set the job's reservation with tm run --param memory_mib=MIB"
+            );
+        }
     }
     if beside_idle {
         eprintln!(
@@ -3236,10 +3243,9 @@ struct WindowVerdict {
     #[serde(skip_serializing_if = "Option::is_none")]
     queued_priority: Option<i64>,
     /// healthy busy quiet host eligible for `--pool ... --window quiet --wait`
-    /// FIFO queueing when no host in the pool is immediately free: `(queue_tier, cpu_idle)`
-    /// where tier 0 has a running quiet window with no waiter yet and tier 1 already has a waiter.
+    /// FIFO queueing when no host in the pool is immediately free: `(waiting quiet requests, cpu_idle)`.
     #[serde(skip)]
-    quiet_queue_rank: Option<(u8, f64)>,
+    quiet_queue_rank: Option<(u32, f64)>,
 }
 
 /// rank fresh fleet observations using the same resource floors as the local gate.
@@ -3464,14 +3470,15 @@ fn rank_windows<'a>(
             }
             let idle = idle.unwrap_or(0.0);
             if windows.quiet || windows.quiet_waiting {
-                let (tier, reason) = if windows.quiet_waiting {
-                    (1, "a quiet request is already waiting")
-                } else {
-                    (0, "a quiet window is running")
-                };
+                // an older binary reports that requests wait but not how many.
+                let queued = windows.quiet_queued.max(u32::from(windows.quiet_waiting));
                 return WindowVerdict {
-                    quiet_queue_rank: Some((tier, idle)),
-                    ..wait(reason.into())
+                    quiet_queue_rank: Some((queued, idle)),
+                    ..wait(if queued > 0 {
+                        format!("{queued} quiet request(s) already waiting")
+                    } else {
+                        "a quiet window is running".into()
+                    })
                 };
             }
             if windows.heavy_held == 0 && windows.heavy_waiting == 0 {
@@ -3586,7 +3593,7 @@ fn pick_pool_verdict(
         });
     }
     // when every host in a quiet pool is already running healthy quiet work,
-    // join the least-loaded host's FIFO quiet queue instead of spinning outside
+    // join the shortest FIFO quiet queue, then the least-loaded host, instead of spinning outside
     // all queues where direct --machine callers cut ahead indefinitely.
     if window == WindowKind::Quiet && wait {
         let best = verdicts
@@ -4003,6 +4010,7 @@ mod tests {
             heavy_waiting_priority: None,
             quiet,
             quiet_waiting,
+            quiet_queued: u32::from(quiet_waiting),
             oldest_waiting_since_ms: None,
             oldest_active_since_ms: None,
             quiet_blocks_heavy: Some(quiet_waiting),
@@ -4124,6 +4132,20 @@ mod tests {
                 pick_pool_verdict(&verdicts, WindowKind::Quiet, true).expect("queued host");
             assert_eq!(picked.label, "mac-3");
             assert!(picked.reason.contains("joining quiet queue"));
+            // once all have waiters the shorter queue wins over the idler host
+            let mut long = machine("mac-1", 90.0, 0, 0, true, true);
+            long.load
+                .as_mut()
+                .unwrap()
+                .windows
+                .as_mut()
+                .unwrap()
+                .quiet_queued = 5;
+            let machines = vec![long, machine("mac-2", 70.0, 0, 0, true, true)];
+            let verdicts = rank_quiet(&machines, &decisions, 1_000, false);
+            let picked =
+                pick_pool_verdict(&verdicts, WindowKind::Quiet, true).expect("queued host");
+            assert_eq!(picked.label, "mac-2");
         }
 
         {

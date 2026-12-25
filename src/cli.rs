@@ -8198,7 +8198,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                     json,
                 } => TaskRequest::Create {
                     title,
-                    body,
+                    body: body.map(|text| crate::redaction::strip_typed("tm task create", text)),
                     status,
                     assignees,
                     labels,
@@ -8297,7 +8297,8 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                         owner_status,
                         placement,
                         slot_park: park.or_else(|| unpark.then(String::new)),
-                        body,
+                        body: body
+                            .map(|text| crate::redaction::strip_typed("tm task update", text)),
                         append: match append_file {
                             Some(path) => {
                                 Some(std::fs::read_to_string(&path).with_context(|| {
@@ -8305,7 +8306,8 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                                 })?)
                             }
                             None => append,
-                        },
+                        }
+                        .map(|text| crate::redaction::strip_typed("tm task update", text)),
                         note: note.map(|text| crate::redaction::strip_typed("tm task note", text)),
                         priority,
                         assignees,

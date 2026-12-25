@@ -388,6 +388,9 @@ pub struct WindowSummary {
     /// a quiet window is waiting to start.
     #[serde(default)]
     pub quiet_waiting: bool,
+    /// how many quiet requests wait; zero beside `quiet_waiting` from older binaries.
+    #[serde(default)]
+    pub quiet_queued: u32,
     /// arrival time of the oldest pending window on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_waiting_since_ms: Option<u64>,
