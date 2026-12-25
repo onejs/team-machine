@@ -368,17 +368,15 @@ test('a configured effort enum drives the ladder for an unknown provider', () =>
   // runner schema can express
   expect(effortOptionsForHarness('codex', 'gpt-5.5', 'high', undefined, configured)
     .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh'])
-  // astra runs low..max (~/.team-machine/runners/codex-astra-*.yaml), so the
-  // pie draws five slices. uncatalogued it stopped at the unknown-codex `xhigh`
-  // floor, so an astra session drew its fill against the wrong denominator.
-  // asserted at a MIDDLE effort on purpose: a session already reporting `max`
-  // extends the ladder on its own, which hid this for the top step.
-  expect(effortOptionsForHarness('codex', 'gpt-6-astra', 'medium', undefined, configured)
-    .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  // asserted at a MIDDLE effort on purpose: a session already reporting its top
+  // effort extends the ladder on its own, which hides a missing top step.
+  const ultra = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+  expect(effortOptionsForHarness('codex', 'gpt-6.3-astra', 'medium', undefined, configured)
+    .map((option) => option.id)).toEqual([...ultra, 'persistent'])
   expect(effortOptionsForHarness('codex', 'gpt-6.2-astra', 'medium', undefined, configured)
-    .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    .map((option) => option.id)).toEqual(ultra)
   expect(effortOptionsForHarness('codex', 'gpt-6.2-sol', 'high', undefined, configured)
-    .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    .map((option) => option.id)).toEqual(ultra)
   expect(effortOptionsForHarness('codex', 'gpt-6-luna', 'high', undefined, configured)
     .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
 })

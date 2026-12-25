@@ -1,4 +1,4 @@
-export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const
 
 export type EffortId = (typeof EFFORT_LEVELS)[number]
 
@@ -9,6 +9,7 @@ const EFFORT_LABELS: Record<EffortId, string> = {
   xhigh: 'XHigh',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
 }
 
 export function effortLevelsUpTo(cap: EffortId) {

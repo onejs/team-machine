@@ -1,4 +1,12 @@
-pub const LEVELS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const LEVELS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 
 pub fn canonical(value: &str) -> Option<&'static str> {
     LEVELS.iter().copied().find(|level| *level == value)

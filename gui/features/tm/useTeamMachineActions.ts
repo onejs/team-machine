@@ -1008,6 +1008,7 @@ export function useTeamMachineActions({
       ...(settings.options && Object.keys(settings.options).length
         ? { options: settings.options }
         : null),
+      ...(settings.interrupt ? { interrupt: true } : null),
     };
     const send = async (): Promise<ApiSessionSettingsResponse> => {
       if (activeConnectionMode() !== "edge") return client.updateSessionSettings(session.id, settings);

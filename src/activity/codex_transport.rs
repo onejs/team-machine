@@ -2124,6 +2124,9 @@ struct CodexDeliveryRequest {
     recover_wake: bool,
 }
 
+/// the wire word `control::update_settings` reads as "from the next turn".
+const SETTINGS_NEXT_TURN: &str = "next_turn";
+
 struct CodexSettingsUpdate {
     model: Option<String>,
     effort: Option<String>,
@@ -2275,6 +2278,8 @@ enum CodexDeliveryMethod {
     Start,
     Steer,
     Settings,
+    /// the same change on the turn already running, sent once the thread has taken it.
+    TurnSettings,
     /// `turn/interrupt` for an urgent send that found an active turn; on success the same delivery is re-issued as a `Start` so the message opens a fresh turn.
     Interrupt,
 }
@@ -2577,7 +2582,7 @@ impl CodexDeliveryState {
         let thread_id = self.thread_id.as_deref().expect("delivery thread checked");
         // borrow `pending.text`: an Interrupt re-issues this delivery as a Start once the turn stops, so the text must survive building this frame.
         let (method, params) = match pending.method {
-            CodexDeliveryMethod::Settings => {
+            CodexDeliveryMethod::Settings | CodexDeliveryMethod::TurnSettings => {
                 let settings = pending
                     .settings
                     .as_ref()
@@ -2595,10 +2600,16 @@ impl CodexDeliveryState {
                 if let Some(service_tier) = settings.service_tier.as_deref() {
                     params.insert("serviceTier".to_string(), serde_json::json!(service_tier));
                 }
-                (
-                    "thread/settings/update",
-                    serde_json::Value::Object(params.clone()),
-                )
+                let method = if pending.method == CodexDeliveryMethod::TurnSettings {
+                    params.insert(
+                        "turnId".to_string(),
+                        serde_json::json!(pending.expected_turn_id),
+                    );
+                    "turn/settings/update"
+                } else {
+                    "thread/settings/update"
+                };
+                (method, serde_json::Value::Object(params.clone()))
             }
             CodexDeliveryMethod::Interrupt => (
                 "turn/interrupt",
@@ -2631,7 +2642,9 @@ impl CodexDeliveryState {
                         "turn/steer"
                     }
                     CodexDeliveryMethod::Interrupt => unreachable!("handled above"),
-                    CodexDeliveryMethod::Settings => unreachable!("handled above"),
+                    CodexDeliveryMethod::Settings | CodexDeliveryMethod::TurnSettings => {
+                        unreachable!("handled above")
+                    }
                 };
                 (name, params)
             }
@@ -2675,6 +2688,12 @@ impl CodexDeliveryState {
                 pending.attempts += 1;
                 return CodexServerAction::Retry(self.insert_request(pending));
             }
+            if pending.method == CodexDeliveryMethod::Settings && self.active_turn_id.is_some() {
+                pending.method = CodexDeliveryMethod::TurnSettings;
+                pending.expected_turn_id = self.active_turn_id.clone();
+                pending.attempts += 1;
+                return CodexServerAction::Retry(self.insert_request(pending));
+            }
             if pending.method == CodexDeliveryMethod::Start
                 && let Some(turn_id) = value
                     .pointer("/result/turn/id")
@@ -2683,7 +2702,19 @@ impl CodexDeliveryState {
             {
                 self.active_turn_id = Some(turn_id.to_string());
             }
-            let _ = pending.reply.send(Ok(()));
+            let missed_turn = pending.method == CodexDeliveryMethod::TurnSettings
+                && value.pointer("/result/status") != Some(&serde_json::json!("applied"));
+            let _ = pending.reply.send(if missed_turn {
+                Err(SETTINGS_NEXT_TURN.to_string())
+            } else {
+                Ok(())
+            });
+            return CodexServerAction::Consumed;
+        }
+
+        // the thread already took this change, so a turn that cannot take it leaves it for the next one.
+        if pending.method == CodexDeliveryMethod::TurnSettings {
+            let _ = pending.reply.send(Err(SETTINGS_NEXT_TURN.to_string()));
             return CodexServerAction::Consumed;
         }
 

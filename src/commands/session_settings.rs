@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::config_engine::{OptionValue, ResolvedRunnerSchema};
 use crate::harness::Harness;
 use crate::session::{self, SessionKind, SessionRecord};
+use crate::state::State;
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(untagged)]
@@ -109,6 +110,9 @@ pub struct SessionSettingsRequest {
     pub runner: String,
     #[serde(default)]
     pub options: BTreeMap<String, OptionValue>,
+    /// stop the running turn, change the settings, then have the agent continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
@@ -117,6 +121,7 @@ pub struct SessionSettingsResponse {
     pub options: BTreeMap<String, OptionValue>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub applies: crate::control::SettingsTiming,
 }
 
 pub fn update_live_session(
@@ -297,13 +302,19 @@ pub fn update_live_session(
         .then(|| effort.clone())
         .flatten();
     let service_tier_update = service_tier_changed.then(|| service_tier.clone()).flatten();
+    let mut applies = crate::control::SettingsTiming::Now;
     if model_update.is_some() || effort_update.is_some() || service_tier_update.is_some() {
-        crate::control::update_settings(
+        let stopped = request.interrupt && stop_running_turn(record)?;
+        let changed = crate::control::update_settings(
             &record.socket_path,
             model_update,
             effort_update,
             service_tier_update,
-        )?;
+        );
+        if stopped {
+            crate::commands::control_verbs::resume_single_receipt(&record.id, Some("Continue"))?;
+        }
+        applies = changed?;
     }
 
     record.runner = Some(runner.id.clone());
@@ -337,5 +348,30 @@ pub fn update_live_session(
         options,
         model,
         effort,
+        applies,
     })
+}
+
+/// true once a running turn was interrupted, so the agent is owed a continue even when its end was not seen in time; false when nothing was running.
+fn stop_running_turn(record: &SessionRecord) -> Result<bool> {
+    let running = || {
+        session::load_record(&record.id).map(|mut current| {
+            session::enrich_delivery_state_from_events(&mut current);
+            matches!(
+                current.state,
+                State::Running | State::Thinking | State::ToolCall
+            )
+        })
+    };
+    if !running()? {
+        return Ok(false);
+    }
+    crate::commands::control_verbs::interrupt(&crate::commands::control_verbs::Target::Session(
+        record.id.clone(),
+    ))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while running().unwrap_or(false) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(true)
 }

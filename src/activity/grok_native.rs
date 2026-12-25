@@ -344,23 +344,15 @@ fn emit_tool_update(state: &mut GrokNativeState, update: &Json, out: &mut Vec<Gr
         });
     }
     if let Some(content) = update.get("content").and_then(Json::as_array) {
-        for item in content {
-            if item.get("type").and_then(Json::as_str) != Some("diff") {
-                continue;
-            }
-            let Some(path) = item.get("path").and_then(Json::as_str) else {
-                continue;
-            };
+        for activity in content.iter().filter_map(|item| {
+            super::acp_file_change(
+                item,
+                (!id.is_empty()).then(|| id.to_string()),
+                state.native_session_id.clone(),
+            )
+        }) {
             out.push(GrokEmit::Activity {
-                activity: Activity::FileChange {
-                    path: path.to_string(),
-                    change: FileChangeKind::Modified,
-                    diff: item.get("diff").and_then(Json::as_str).map(str::to_string),
-                    additions: None,
-                    deletions: None,
-                    tool_call_id: (!id.is_empty()).then(|| id.to_string()),
-                    session_id: state.native_session_id.clone(),
-                },
+                activity,
                 turn_id: Some(turn_id.clone()),
             });
         }

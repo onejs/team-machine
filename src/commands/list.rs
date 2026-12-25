@@ -2967,6 +2967,7 @@ options:
                     SessionSettings::Runner(SessionSettingsRequest {
                         runner: "fixture".into(),
                         options: [("service-tier".into(), OptionValue::String(tier.into()))].into(),
+                        interrupt: false,
                     }),
                     &actor,
                 )

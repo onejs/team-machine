@@ -1561,7 +1561,7 @@ pub fn update_settings(
     model: Option<String>,
     effort: Option<String>,
     service_tier: Option<String>,
-) -> Result<i32> {
+) -> Result<SettingsTiming> {
     let reply = write_control_with_timeout(
         socket_path,
         &ControlMessage::UpdateSettings {
@@ -1571,10 +1571,19 @@ pub fn update_settings(
         },
         NATIVE_DELIVERY_CONTROL_TIMEOUT,
     )?;
-    if reply != "ok" {
-        anyhow::bail!("live settings update failed: {reply}");
+    match reply.as_str() {
+        "ok" => Ok(SettingsTiming::Now),
+        "next_turn" => Ok(SettingsTiming::NextTurn),
+        _ => anyhow::bail!("live settings update failed: {reply}"),
     }
-    Ok(0)
+}
+
+/// when a live settings change takes hold: codex moves the running turn, the other harnesses finish it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsTiming {
+    Now,
+    NextTurn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2692,9 +2701,11 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                 let reply = if service_tier.is_some() {
                     format!("{} has no service tier setting", ctx.harness.as_str())
                 } else {
-                    apply(model.clone(), effort.clone())
-                        .err()
-                        .unwrap_or_else(|| "ok".to_string())
+                    match apply(model.clone(), effort.clone()) {
+                        Ok(()) if turn_running(ctx.state_machine) => "next_turn".to_string(),
+                        Ok(()) => "ok".to_string(),
+                        Err(error) => error,
+                    }
                 };
                 write_control_response(&mut stream, reply.replace(['\r', '\n'], " ").as_bytes())?;
                 write_control_response(&mut stream, b"\n")?;
@@ -2738,52 +2749,37 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                 write_control_response(&mut stream, b"the terminal has unsubmitted human input\n")?;
                 return Ok(());
             }
-            if matches!(
-                ctx.state_machine.snapshot().state,
-                state::State::Running | state::State::Thinking | state::State::ToolCall
-            ) {
-                write_control_response(
-                    &mut stream,
-                    b"wait for the current Claude turn to finish\n",
-                )?;
+            // mid-turn, Claude switches models at once, asking first, and holds an effort until the turn ends.
+            let queued = turn_running(ctx.state_machine);
+            let commands: Vec<String> = [("model", model), ("effort", effort)]
+                .into_iter()
+                .filter_map(|(name, value)| value.as_ref().map(|value| format!("/{name} {value}")))
+                .collect();
+            let first_submitted = SubmittedAt::now(ctx.record);
+            for (index, text) in commands.iter().enumerate() {
+                let submitted_at = SubmittedAt::now(ctx.record);
+                let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
+                write_submitted_turn_locked(&mut **writer, ctx.harness, text, true)?;
+                ctx.human_input.mark_submitted();
+                drop(writer);
+                record_injection(
+                    &ctx.events_log,
+                    ctx.harness,
+                    "command",
+                    text,
+                    true,
+                    None,
+                    None,
+                );
+                // a question left open would take the next command as its answer.
+                if !queued || index + 1 < commands.len() {
+                    confirm_claude_switch(&ctx, std::slice::from_ref(text), submitted_at, false)?;
+                }
+            }
+            if queued {
+                confirm_claude_switch(&ctx, &commands, first_submitted, true)?;
+                write_control_response(&mut stream, b"next_turn\n")?;
                 return Ok(());
-            }
-
-            if let Some(model) = model {
-                let text = format!("/model {model}");
-                let submitted_at = SubmittedAt::now(ctx.record);
-                let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
-                write_submitted_turn_locked(&mut **writer, ctx.harness, &text, true)?;
-                ctx.human_input.mark_submitted();
-                drop(writer);
-                record_injection(
-                    &ctx.events_log,
-                    ctx.harness,
-                    "command",
-                    &text,
-                    true,
-                    None,
-                    None,
-                );
-                confirm_claude_switch(&ctx, &text, submitted_at)?;
-            }
-            if let Some(effort) = effort {
-                let text = format!("/effort {effort}");
-                let submitted_at = SubmittedAt::now(ctx.record);
-                let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
-                write_submitted_turn_locked(&mut **writer, ctx.harness, &text, true)?;
-                ctx.human_input.mark_submitted();
-                drop(writer);
-                record_injection(
-                    &ctx.events_log,
-                    ctx.harness,
-                    "command",
-                    &text,
-                    true,
-                    None,
-                    None,
-                );
-                confirm_claude_switch(&ctx, &text, submitted_at)?;
             }
             write_control_response(&mut stream, b"ok\n")?;
             return Ok(());
@@ -3178,7 +3174,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         );
     }
     if kind == "command" && enter {
-        confirm_claude_switch(&ctx, &text, submitted_at)?;
+        let queued = turn_running(ctx.state_machine);
+        confirm_claude_switch(&ctx, std::slice::from_ref(&text), submitted_at, queued)?;
     }
     if kind != "command" && enter && !text.trim().is_empty() {
         ctx.state_machine.clear_question_matching(request_id);
@@ -3466,35 +3463,74 @@ pub(crate) fn composer_holds_unsubmitted_human_input(human_input: &HumanInputSta
 
 /// answers the question Claude asks before a model or effort change that drops its cache: whoever sent
 /// the command already decided. returns once the change shows, so a following command is never typed into the question.
-fn confirm_claude_switch(ctx: &StreamCtx<'_>, text: &str, submitted_at: SubmittedAt) -> Result<()> {
-    if ctx.harness != Harness::Claude
-        || !(text.starts_with("/model ") || text.starts_with("/effort "))
-    {
+fn turn_running(state_machine: &StateMachine) -> bool {
+    matches!(
+        state_machine.snapshot().state,
+        state::State::Running | state::State::Thinking | state::State::ToolCall
+    )
+}
+
+/// answers the question Claude may ask before a `/model` or `/effort` Team Machine typed. `queued`
+/// ones run only when the turn ends, so they are watched from a thread instead of holding the reply.
+fn confirm_claude_switch(
+    ctx: &StreamCtx<'_>,
+    commands: &[String],
+    submitted_at: SubmittedAt,
+    queued: bool,
+) -> Result<()> {
+    let mut results: Vec<&'static str> = commands
+        .iter()
+        .filter_map(|text| match text.split_once(' ')?.0 {
+            "/model" => Some("Setmodelto"),
+            "/effort" => Some("Seteffortlevelto"),
+            _ => None,
+        })
+        .collect();
+    if ctx.harness != Harness::Claude || results.is_empty() {
         return Ok(());
     }
-    let deadline = std::time::Instant::now() + CLAUDE_SWITCH_WINDOW;
-    let mut confirmed = false;
-    while std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-        // Claude places words with cursor moves, so stripped text loses its spaces.
-        let drawn: String = crate::pty::read_attempt_pty_tail_stripped(
-            &ctx.record.pty_log_path,
-            ctx.record.pty_attempt_start_offset.max(submitted_at.pty),
-            16 * 1024,
-        )
-        .split_whitespace()
-        .collect();
-        if !confirmed && drawn.contains("Yes,switchto") {
-            let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
-            if ctx.state_machine.claude_switch_awaits_enter() {
-                write_all_to_pty(&mut **writer, b"\r").context("failed to confirm the switch")?;
-                flush_pty(&mut **writer).context("failed to confirm the switch")?;
-                confirmed = true;
+    let pty_log = ctx.record.pty_log_path.clone();
+    let start = ctx.record.pty_attempt_start_offset.max(submitted_at.pty);
+    let writer = Arc::clone(&ctx.writer);
+    let state_machine = Arc::clone(ctx.state_machine);
+    let mut watch = move || -> Result<()> {
+        let mut quiet_since = std::time::Instant::now();
+        let mut confirmed = false;
+        while !results.is_empty() && quiet_since.elapsed() < CLAUDE_SWITCH_WINDOW {
+            if queued && turn_running(&state_machine) {
+                thread::sleep(Duration::from_millis(500));
+                quiet_since = std::time::Instant::now();
+            } else {
+                thread::sleep(Duration::from_millis(50));
             }
-        } else if drawn.contains("Setmodelto") || drawn.contains("Seteffortlevelto") {
-            break;
+            // Claude places words with cursor moves, so stripped text loses its spaces.
+            let drawn: String =
+                crate::pty::read_attempt_pty_tail_stripped(&pty_log, start, 16 * 1024)
+                    .split_whitespace()
+                    .collect();
+            if !confirmed && drawn.contains("Yes,switchto") {
+                let mut writer = writer.lock().expect("pty writer lock poisoned");
+                if state_machine.claude_switch_awaits_enter() {
+                    write_all_to_pty(&mut **writer, b"\r")
+                        .context("failed to confirm the switch")?;
+                    flush_pty(&mut **writer).context("failed to confirm the switch")?;
+                    confirmed = true;
+                }
+            }
+            let waiting = results.len();
+            results.retain(|result| !drawn.contains(result));
+            confirmed &= results.len() == waiting;
         }
+        Ok(())
+    };
+    if !queued {
+        return watch();
     }
+    thread::spawn(move || {
+        if let Err(error) = watch() {
+            eprintln!("Team Machine: {error:#}");
+        }
+    });
     Ok(())
 }
 

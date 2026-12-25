@@ -222,6 +222,7 @@ struct TranscriptTailer {
     prompts: VecDeque<PromptObservation>,
     last_assistant: Option<(String, String)>,
     stop_assistant: Option<(String, String)>,
+    prompt_at_ms: u64,
 }
 
 struct PromptObservation {
@@ -238,6 +239,7 @@ impl TranscriptTailer {
             prompts: VecDeque::new(),
             last_assistant: None,
             stop_assistant: None,
+            prompt_at_ms: 0,
         }
     }
 
@@ -1084,6 +1086,29 @@ fn drain_hook_transcript_locked(
         }
         emit_activities(sink, vec![activity], "claude_transcript", turn, session_id);
     }
+    // no hook fires for an interrupt. one read after the next prompt opened belongs to the turn before it.
+    let interrupted = rows
+        .iter()
+        .filter_map(|row| interrupted_at_ms(row))
+        .any(|at| at > tailer.prompt_at_ms);
+    if interrupted && let Some(turn_id) = turn_state.lock().expect("turn state poisoned").close() {
+        sink.emit_turn_end(&turn_id, TurnStatus::Interrupted, "claude_transcript");
+    }
+}
+
+fn interrupted_at_ms(row: &str) -> Option<u64> {
+    const NOTICE: &str = "[Request interrupted by user";
+    if !row.contains(NOTICE) {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_str(row).ok()?;
+    let own = row["type"] == "user" && row["isSidechain"] != true && row["agentId"].is_null();
+    let text = row
+        .pointer("/message/content/0/text")
+        .or_else(|| row.pointer("/message/content"))?
+        .as_str()?;
+    (own && text.starts_with(NOTICE))
+        .then(|| crate::timeutil::parse_rfc3339_ms(row["timestamp"].as_str()?))?
 }
 
 fn emit_activities(
@@ -1303,6 +1328,7 @@ fn process_hook_payload_with_gate(
             let mut state = turn_state.lock().expect("turn state poisoned");
             state.open(None)
         };
+        tailer.lock().expect("hook tailer poisoned").prompt_at_ms = crate::session::now_ms();
         if let Some(prev) = previous {
             sink.emit_turn_end(&prev, TurnStatus::Unknown, "claude_hook");
         }

@@ -765,6 +765,7 @@ impl ActivityDecoder {
 
 // native-API harnesses (codex, claude, grok, agy, muse, opencode): the `*_native` modules are the pure decode half, mapping a native event to an [`Activity`]; the `*_transport` modules feed the decoders from a live harness process into the session's [`ActivitySink`], alongside the PTY.
 
+mod acp_diff;
 mod agy_hook;
 mod agy_native;
 mod agy_transport;
@@ -789,6 +790,7 @@ pub(crate) mod usage;
 pub(crate) use usage::totals as usage_totals;
 mod pi_transport;
 
+pub(crate) use acp_diff::acp_file_change;
 pub(crate) use agy_hook::install_session_hooks as install_agy_session_hooks;
 pub use agy_hook::run_agy_hook;
 pub(crate) use agy_hook::{SHELL_HOOK_ENV as AGY_SHELL_HOOK_ENV, shell_env as agy_shell_env};

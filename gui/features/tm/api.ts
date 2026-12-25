@@ -720,6 +720,7 @@ export type ApiResumeCheck = {
 export type ApiSessionSettingsOptions = {
   runner: string
   options?: Record<string, ApiRunnerOptionValue>
+  interrupt?: boolean
 }
 export type ApiSessionSettingsResponse = {
   runner: string

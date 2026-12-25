@@ -18,6 +18,7 @@ import { ChevronDown } from '~/interface/icons/lucide'
 import { RecipeMenu, type RecipeMenuSetting } from './RecipeMenu'
 import { formatMinutes, throttleMinutes } from './chatControlOptions'
 import { showToast } from '../platform/toast'
+import { confirmLiveChange } from './confirmLiveChange'
 import { confirmSessionSpeed, SessionSpeedMark } from './SessionSpeedMark'
 import { COMPOSER_CHIP_FONT_SIZE, COMPOSER_GLYPH, COMPOSER_PILL_HEIGHT } from './style'
 import { toolbarLabel, toolbarPill, toolbarStaticPill, toolbarValue } from './composerToolbar'
@@ -103,10 +104,12 @@ export const ComposerModelChip = memo(function ComposerModelChip({
   const effortName = effortDisplayLabel(selectedEffort)
 
   const applySettings = useCallback((runner: string, options: Record<string, ApiRunnerOptionValue>) => {
-    setUpdating(true)
-    void commands.updateSessionSettings(session, { runner, options })
-      .catch((error) => onError?.(error instanceof Error ? error.message : String(error)))
-      .finally(() => setUpdating(false))
+    confirmLiveChange(session, (interrupt) => {
+      setUpdating(true)
+      void commands.updateSessionSettings(session, { runner, options, interrupt })
+        .catch((error) => onError?.(error instanceof Error ? error.message : String(error)))
+        .finally(() => setUpdating(false))
+    })
   }, [commands, onError, session])
 
   const changeSpeed = (next: string) => {

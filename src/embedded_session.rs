@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar;
 
 use crate::activity::{
-    Activity, ActivitySink, FileChangeKind, QuestionOption, ToolResult, ToolStatus, args_preview,
+    Activity, ActivitySink, QuestionOption, ToolResult, ToolStatus, args_preview,
 };
 use crate::cli::RunRequest;
 use crate::config_engine::{
@@ -1910,28 +1910,16 @@ fn emit_acp_tool_update(
         Confidence::Exact,
         Some(turn_id),
     );
-    if let Some(content) = update.get("content").and_then(Value::as_array) {
-        for item in content {
-            if item.get("type").and_then(Value::as_str) != Some("diff") {
-                continue;
-            }
-            let Some(path) = item.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            sink.emit_with(
-                Activity::FileChange {
-                    path: path.to_string(),
-                    change: FileChangeKind::Modified,
-                    diff: item.get("diff").and_then(Value::as_str).map(str::to_string),
-                    additions: None,
-                    deletions: None,
-                    tool_call_id: Some(id.to_string()),
-                    session_id: None,
-                },
-                source,
-                Confidence::Exact,
-                Some(turn_id),
-            );
+    // grok repeats an edit's diff when the call opens and when it completes.
+    if done
+        && !failed
+        && let Some(content) = update.get("content").and_then(Value::as_array)
+    {
+        for change in content
+            .iter()
+            .filter_map(|item| crate::activity::acp_file_change(item, Some(id.to_string()), None))
+        {
+            sink.emit_with(change, source, Confidence::Exact, Some(turn_id));
         }
     }
 }
