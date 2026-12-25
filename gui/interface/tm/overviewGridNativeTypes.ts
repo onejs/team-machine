@@ -29,6 +29,8 @@ export type OverviewGridProps = {
   // the session the chat pane shows. it differs from the highlighted row only
   // when nothing is selected and the pane shows the configured default chat.
   chatTargetSessionId?: string
+  // a pick changes the chat beside the list instead of pushing one
+  chatBesideList?: boolean
   centerSessionRequest?: { sessionId: string; token: number; direction?: 'up' | 'down' }
   onSelectSession?: (sessionId: string) => void
   onDoubleTapSession?: (sessionId: string) => void

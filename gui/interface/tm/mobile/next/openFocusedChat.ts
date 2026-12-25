@@ -1,9 +1,10 @@
 import { type Href, One, router, routerStore } from 'one'
 import { useSyncExternalStore } from 'react'
-import { markChatTap } from '~/features/tm/perfProbe'
+import { markChatTap, setChatBesideList } from '~/features/tm/perfProbe'
 import { uiState } from '../../uiState'
 import { dismissExpandedPipCards } from '../pipDismiss'
 import { closeFeedPanel } from './feedPanelState'
+import { stepChatHistory } from '../mobileChatHistory'
 import { openPhoneChatRead, releasePhoneChatRead } from '../mobileChatOpenIntent'
 import {
   getMobileOverviewSelectedSessionId,
@@ -37,6 +38,7 @@ function setHistory(next: readonly string[]) {
 // the shell reports whether its split view shows the chat beside the list.
 export function setFocusedShellWide(next: boolean) {
   wide = next
+  setChatBesideList(next)
 }
 
 // on the iPhone Duo's folded cover display, chats push inside the chats tab's
@@ -138,6 +140,18 @@ export function backFocusedChat(isOpen: (sessionId: string) => boolean) {
   while (previous && !isOpen(previous)) previous = rest.pop()
   setHistory(previous ? rest : [])
   if (previous) setMobileOverviewSelectedSessionId(previous)
+}
+
+// the composer's sideways pull beside the list walks the visited chats, as it does on the
+// phone. a step back to a chat the toolbar also leads back to takes the toolbar there too.
+export function stepFocusedChat(direction: 'back' | 'forward', current: string, isOpen: (sessionId: string) => boolean) {
+  const target = stepChatHistory(direction, current, isOpen)
+  if (!target) return false
+  const at = history.lastIndexOf(target)
+  if (at >= 0) setHistory(history.slice(0, at))
+  markChatTap(target)
+  setMobileOverviewSelectedSessionId(target)
+  return true
 }
 
 function subscribe(listener: () => void) {

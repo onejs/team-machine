@@ -1786,6 +1786,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         selectedSessionId={boardSelectedId}
         attention={attention.entries}
         chatTargetSessionId={detailShown ? effectiveTargetId : undefined}
+        chatBesideList={detailShown}
         centerSessionRequest={centerSessionRequest}
         onSelectSession={onSelectSession}
         onDoubleTapSession={onDoubleTapSession}

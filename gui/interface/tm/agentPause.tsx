@@ -3,7 +3,7 @@ import * as UI from 'one/ui'
 import { createContext, memo, useCallback, useContext, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { column } from '~/interface/layout'
 import { Alert } from '~/interface/platform/alert'
-import { useTeamMachineCommands } from '~/features/tm/store'
+import { useTeamMachineCommands, type TeamMachineCommands } from '~/features/tm/store'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import type { OverviewCard } from './overviewModel'
 
@@ -43,43 +43,42 @@ export function useAgentPauseControl(sessionId: string, row?: AgentPauseCard): A
   )
 }
 
+// every pause explains itself first: it holds input, it never stops the agent.
+// resuming needs no confirmation.
+export function setSessionPaused(
+  { pauseSession, sendToSession }: Pick<TeamMachineCommands, 'pauseSession' | 'sendToSession'>,
+  sessionId: string,
+  label: string,
+  paused: boolean,
+) {
+  const apply = (compact = false) => {
+    void One.Haptics.selection()
+    const work = compact
+      ? sendToSession(sessionId, '/compact').then(() => pauseSession(sessionId, 'pause'))
+      : pauseSession(sessionId, paused ? 'pause' : 'resume')
+    work.catch((error: unknown) => {
+      Alert.alert(
+        paused ? `Couldn't pause ${label}` : `Couldn't resume ${label}`,
+        error instanceof Error ? error.message : String(error),
+      )
+    })
+  }
+  if (!paused) return apply()
+  Alert.alert(`Pause ${label}?`, 'The agent keeps running and still gets your messages, but nothing automated reaches it until you resume it.', [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Pause', onPress: () => apply() },
+    { text: 'Pause and compact', onPress: () => apply(true) },
+  ])
+}
+
 // every live session pauses in place: the session stays up and its row keeps
 // the play control, while the daemon holds what would reach it. an agent's
 // pause is keyed by the agent, so a relaunch stays paused too.
 export const AgentPauseProvider = memo(function AgentPauseProvider({ cards, children }: { cards: readonly AgentPauseCard[]; children: ReactNode }) {
   const { pauseSession, sendToSession } = useTeamMachineCommands()
-
-  const apply = useCallback(
-    (sessionId: string, label: string, paused: boolean, compact = false) => {
-      void One.Haptics.selection()
-      const work = compact
-        ? sendToSession(sessionId, '/compact').then(() => pauseSession(sessionId, 'pause'))
-        : pauseSession(sessionId, paused ? 'pause' : 'resume')
-      work.catch((error: unknown) => {
-        Alert.alert(
-          paused ? `Couldn't pause ${label}` : `Couldn't resume ${label}`,
-          error instanceof Error ? error.message : String(error),
-        )
-      })
-    },
+  const toggle = useCallback<TogglePause>(
+    (sessionId, label, paused) => setSessionPaused({ pauseSession, sendToSession }, sessionId, label, paused),
     [pauseSession, sendToSession],
-  )
-
-  const toggle = useCallback(
-    (sessionId: string, label: string, paused: boolean) => {
-      // every pause explains itself first: it holds input, it never stops
-      // the agent. resuming needs no confirmation.
-      if (!paused) {
-        apply(sessionId, label, false)
-        return
-      }
-      Alert.alert(`Pause ${label}?`, 'The agent keeps running and still gets your messages, but nothing automated reaches it until you resume it.', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Pause', onPress: () => apply(sessionId, label, true) },
-        { text: 'Pause and compact', onPress: () => apply(sessionId, label, true, true) },
-      ])
-    },
-    [apply],
   )
 
   const [store] = useState((): PauseCards => {

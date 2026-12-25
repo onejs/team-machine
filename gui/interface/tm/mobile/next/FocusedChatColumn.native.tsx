@@ -53,7 +53,7 @@ import { useStableMenuActions } from '../useStableMenuActions'
 import { useStableCallback } from '../../useStableCallback'
 import { SessionFeed } from '../SessionFeed'
 import { FocusedChatTerminal } from './FocusedChatTerminal.native'
-import { backFocusedChat, openFocusedChat } from './openFocusedChat'
+import { backFocusedChat, openFocusedChat, stepFocusedChat } from './openFocusedChat'
 import { ChatsTabActive } from './shellListMargin'
 
 const Swift = iOS
@@ -380,6 +380,15 @@ function FocusedChatPage({
     (targetId: string, text: string) => deliverReply(commands, targetId, text),
     [commands],
   )
+  // with no earlier chat, a pull back shows a hidden list, as it returns to the list on a phone.
+  const readRows = useTeamMachineSessionsReader()
+  const stepChat = useCallback((direction: 'back' | 'forward') => {
+    void One.Haptics.selection()
+    const moved = stepFocusedChat(direction, sessionId, (id) => readRows().some((row) => row.id === id))
+    if (!moved && direction === 'back') onShowList?.()
+  }, [onShowList, readRows, sessionId])
+  const backChat = useCallback(() => stepChat('back'), [stepChat])
+  const forwardChat = useCallback(() => stepChat('forward'), [stepChat])
   const { spawnTargets, newChatMenuItems } = useSpawnMenuItems()
   const { workflowMenu, handleWorkflowSelect } = useOverviewWorkflowRun({
     connectionStatus: connection.status,
@@ -452,8 +461,11 @@ function FocusedChatPage({
       workflowMenu,
       onWorkflowSelect: handleWorkflowSelect,
       onSubmit,
+      onSwipeBack: backChat,
+      onSwipeForward: forwardChat,
+      swipeBackWithContent: true,
     }),
-    [active, composerHost, composerRight, connection.status, frame, handleWorkflowSelect, insets, lift, moreMenu, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
+    [active, backChat, composerHost, composerRight, connection.status, forwardChat, frame, handleWorkflowSelect, insets, lift, moreMenu, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
   )
   useSharedMobileComposerSurface('next', composerSurface)
   // the system opens a hidden list only from the screen's outer few points, so a

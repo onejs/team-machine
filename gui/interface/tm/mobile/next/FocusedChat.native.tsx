@@ -2,7 +2,7 @@ import { useVoiceMode } from '~/features/voice/voiceMode'
 import { VoiceModeControl } from '../../VoiceModeControl'
 import { deliverReply } from '../../replyDelivery'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
-import { chatHistoryBack, chatHistoryForward, recordChatVisit } from '../mobileChatHistory'
+import { recordChatVisit, stepChatHistory } from '../mobileChatHistory'
 import { type Href, One, type ScrollHandle, type SFSymbolName, Stack, useHeaderHeight, useIsFocused, useNavigation, useRouter, useSafeAreaCornerRadius, useSystemScheme, style, systemColor } from 'one'
 import { Skinned } from 'one/skin'
 import { ChromeDisplayBezel, ChromeDockShell } from '~/interface/skins/ChromeBezelOverlay'
@@ -419,21 +419,13 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
   }, [closeChat, isFocused, openId, pendingLaunch])
   const navigateChat = useCallback((direction: 'back' | 'forward') => {
     void One.Haptics.selection()
-    // a chat closed since it was visited drops out of the way back, and a
-    // launch recorded under its pending id resolves to the chat it became.
-    const reachable = (id: string) => {
-      const resolved = resolvedPendingSessionId(id)
-      return resolved !== openIdRef.current && readRosterSessions().some((row) => row.id === resolved)
-    }
-    const step = direction === 'back' ? chatHistoryBack : chatHistoryForward
-    let previous = step()
-    while (previous && !reachable(previous)) previous = step()
+    const previous = stepChatHistory(direction, openIdRef.current, (id) => readRosterSessions().some((row) => row.id === id))
     if (!previous) {
       if (direction === 'back') closeChat()
       return
     }
     setDetent(BOARD_MIN)
-    startTransition(() => setOpenId(resolvedPendingSessionId(previous)))
+    startTransition(() => setOpenId(previous))
   }, [closeChat, openIdRef, readRosterSessions, setOpenId])
   const backChat = useCallback(() => navigateChat('back'), [navigateChat])
   const forwardChat = useCallback(() => navigateChat('forward'), [navigateChat])

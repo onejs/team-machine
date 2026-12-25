@@ -4,6 +4,7 @@ import { column } from '~/interface/layout'
 import { memo, useState, type ReactElement } from 'react'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { renderMenuActions, type MenuAction } from './menuActions'
+import { multipleSelectionEnabled, selectMultipleSession } from './mobile/multiSelection'
 import { sessionMenuSections } from './sessionMenuSections'
 
 // a row's long-press menu builds its items only while open (UIKit's willShow opens
@@ -36,7 +37,9 @@ export const OverviewRowMenu = memo(function OverviewRowMenu({
       <UI.ContextMenu.Trigger {...rowTrigger}>{children}</UI.ContextMenu.Trigger>
       {actions?.length ? (
         <UI.ContextMenu.Popup className="tm-menu">
-          {renderMenuActions(sessionMenuSections(actions))}
+          {renderMenuActions(sessionMenuSections(actions, multipleSelectionEnabled()
+            ? { prepend: [{ id: 'select-session', title: 'Select', onSelect: () => selectMultipleSession(session.id) }] }
+            : undefined))}
         </UI.ContextMenu.Popup>
       ) : CLOSED_POPUP}
     </UI.ContextMenu.Root>

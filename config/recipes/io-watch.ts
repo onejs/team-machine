@@ -80,6 +80,9 @@ export default (({ args, ctx }) => {
     if (!io || !stat) continue
     const written = Number(io.match(/^write_bytes: (\d+)$/m)?.[1] ?? 0)
     if (written < 2 ** 30) continue
+    // a runner listener sums every job it ran, and jobs shorter than a sample interval cannot be discounted.
+    // a job that writes too much is sampled under its own pid.
+    if (readText(`/proc/${pid}/cmdline`)?.includes('Runner.Listener')) continue
     const key = `${pid}:${stat.start}`
     const kept = (previous.samples[key] ?? []).filter(([at]) => now - at <= windowMs + 1_800_000)
     samples[key] = [...kept, [now, written]]

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { resolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
 import { NavigationHistory } from '../navigationHistory'
 
 // last-visited chat history for the mobile composer. every selection change
@@ -46,6 +47,21 @@ export function chatHistoryBackPast(sessionId: string): string | undefined {
 
 export function chatHistoryForward(): string | undefined {
   return moved(history.goForward()?.sessionId)
+}
+
+// walks to the nearest visited chat that is still open and not the one showing. a launch
+// recorded under its pending id resolves to the chat it became.
+export function stepChatHistory(
+  direction: 'back' | 'forward',
+  current: string | undefined,
+  isOpen: (sessionId: string) => boolean,
+): string | undefined {
+  const step = direction === 'back' ? chatHistoryBack : chatHistoryForward
+  for (let visited = step(); visited; visited = step()) {
+    const id = resolvedPendingSessionId(visited)
+    if (id !== current && isOpen(id)) return id
+  }
+  return undefined
 }
 
 function subscribe(listener: () => void) {

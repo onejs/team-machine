@@ -597,8 +597,8 @@ const ChatStatusControl = memo(function ChatStatusControl({
         ...(pause
           ? [
               paused
-                ? { id: 'resume', title: 'Resume Incoming', icon: 'play.circle' as const, onSelect: pause.toggle }
-                : { id: 'pause', title: 'Pause Incoming', icon: 'pause.circle' as const, onSelect: pause.toggle },
+                ? { id: 'resume', title: 'Resume', icon: 'play.circle' as const, onSelect: pause.toggle }
+                : { id: 'pause', title: 'Pause', icon: 'pause.circle' as const, onSelect: pause.toggle },
             ]
           : []),
         {

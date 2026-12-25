@@ -12,7 +12,7 @@ import { column, fill, pointerOnly, row, singleLine, textSize, touchOnly } from 
 import { OverviewRowMenu } from './OverviewRowMenu'
 import { OverviewChatTitle, overviewTitleStyle } from './OverviewChatTitle'
 import { usePendingHandoff } from '~/features/tm/pendingSessionLaunch'
-import { multipleSelectionEnabled, removeMultipleSession, selectMultipleSession, useMultipleSelectionMark } from './mobile/multiSelection'
+import { removeMultipleSession, selectMultipleSession, useMultipleSelectionMark } from './mobile/multiSelection'
 import { SessionRowMeta } from './SessionRowMeta'
 import {
   shellCommandPreview,
@@ -294,7 +294,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
 
   if (!swipeable) return rowWithMenu
   return (
-    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession} childrenCollapsed={childrenCollapsed} onToggleChildren={onToggleChildren}>
+    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession}>
       {rowWithMenu}
     </RowSwipeActions>
   )
@@ -579,15 +579,14 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   )
   if (!swipeable) return rowWithMenu
   return (
-    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession} childrenCollapsed={childrenCollapsed} onToggleChildren={onToggleChildren}>
+    <RowSwipeActions sessionId={card.sessionId} retro={retro} openChat={openChat} agentPause={agentPause} onCloseSession={onCloseSession} onStartVoice={onStartVoice} onAddSession={onAddSession}>
       {rowWithMenu}
     </RowSwipeActions>
   )
 })
 
 // uikit's swipe actions, ordered outermost first so a full swipe runs the
-// deepest one: closing on the trailing edge, and on the leading showing or hiding the
-// children, else selecting or adding one.
+// deepest one: closing on the trailing edge, adding a child on the leading.
 function RowSwipeActions({
   sessionId,
   retro,
@@ -596,8 +595,6 @@ function RowSwipeActions({
   onCloseSession,
   onStartVoice,
   onAddSession,
-  childrenCollapsed,
-  onToggleChildren,
   children,
 }: {
   sessionId: string
@@ -607,8 +604,6 @@ function RowSwipeActions({
   onCloseSession?: (sessionId: string) => void
   onStartVoice?: (sessionId: string) => void
   onAddSession?: (sessionId: string) => void
-  childrenCollapsed: boolean
-  onToggleChildren?: (sessionId: string) => void
   children: ReactNode
 }) {
   const shelf = retro ? 'retro.timeline.shelf' : undefined
@@ -633,15 +628,6 @@ function RowSwipeActions({
             openChat(sessionId)
             if (reply) requestComposerFocus(sessionId)
           }}>{reply ? 'Reply' : 'Open chat'}</UI.Swipeable.Action>
-        ) : null}
-        {onToggleChildren ? (
-          <UI.Swipeable.Action skin={shelf} color={retro ? RETRO_BAR : '#30b0c7'} onAction={() => onToggleChildren(sessionId)}>
-            {childrenCollapsed ? 'Expand' : 'Collapse'}
-          </UI.Swipeable.Action>
-        ) : multipleSelectionEnabled() ? (
-          <UI.Swipeable.Action skin={shelf} color={retro ? '#354759' : '#0a84ff'} onAction={() => selectMultipleSession(sessionId)}>
-            Select
-          </UI.Swipeable.Action>
         ) : null}
         {onAddSession ? (
           <UI.Swipeable.Action skin={shelf} color={retro ? '#41556a' : '#af52de'} onAction={() => onAddSession(sessionId)}>

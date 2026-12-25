@@ -443,6 +443,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   committedSelection,
   onScrubActiveChange,
   chatTargetSessionId,
+  chatBesideList,
   centerSessionRequest,
   onSelectSession,
   onDoubleTapSession,
@@ -569,6 +570,9 @@ export const OverviewGrid = memo(function OverviewGrid({
   }, [])
   const startupSettled = useMacStartupSettled()
   const preloadPhoneChats = oneNative && active && publishMainOrder
+  // a press readies the chat a tap would push. beside the list that would take the chat
+  // on screen out of its conversation at the start of every scroll.
+  const preparePressedChat = preloadPhoneChats && !chatBesideList
   // the chats list keeps the transcripts on screen warm so opening one is a warm switch
   const preloadVisibleChatRows = preloadPhoneChats || ((IS_MACOS || IS_WEB) && startupSettled && active && publishMainOrder)
   const feedPage = useFeedHistoryConfig().page
@@ -1059,7 +1063,7 @@ export const OverviewGrid = memo(function OverviewGrid({
       }
       return
     }
-    if (!pressIntent || !preloadPhoneChats || choosingParent) return
+    if (!pressIntent || choosingParent) return
     const item = listItems[index]
     if (!item || (item.type !== 'card' && item.type !== 'child') || overviewListItemKey(item) !== key) return
     const sessionId = item.card.sessionId
@@ -1068,7 +1072,7 @@ export const OverviewGrid = memo(function OverviewGrid({
     preparePhoneChatRead(sessionId)
   })
   useLayoutEffect(() => {
-    if (!preloadPhoneChats) return
+    if (!preparePressedChat) return
     const board = boardRef.current
     board?.addEventListener('one:table-highlight', warmHighlightedChat)
     return () => {
@@ -1077,7 +1081,7 @@ export const OverviewGrid = memo(function OverviewGrid({
       pressedChat.current = undefined
       if (pressed) releasePhoneChatPress(pressed.sessionId)
     }
-  }, [preloadPhoneChats, warmHighlightedChat])
+  }, [preparePressedChat, warmHighlightedChat])
 
   const listHeader = useMemo(
     () =>

@@ -58,6 +58,12 @@ let installed = false
 let lagTimer: ReturnType<typeof setInterval> | undefined
 let lastLagTickAt = 0
 let window = { lagMaxMs: 0, over100: 0, over500: 0 }
+// an unfolded Duo shows the chat beside the list on the same route the folded one shows the list alone
+let chatBesideList = false
+
+export function setChatBesideList(next: boolean) {
+  chatBesideList = next
+}
 
 function hermesStats(): Record<string, number> {
   const hermes = (globalThis as { HermesInternal?: { getInstrumentedStats?: () => HermesStats } }).HermesInternal
@@ -226,7 +232,7 @@ export function installPerfProbe() {
   if (active) startLagSampling()
   setInterval(takeSample, SAMPLE_MS)
   takeSample()
-  installRollingProfiler(emit, (enabled, foreground) => {
+  installRollingProfiler((name, details) => emit(name, { ...details, chatBesideList }), (enabled, foreground) => {
     continuousLag = enabled && foreground
     if (!foreground && active) finishOpen(active)
     if (continuousLag) startLagSampling()

@@ -30,6 +30,8 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   // still deliver nothing, and that must not read as a black screen.
   private var showingPicture = false
   private var renderPending = false
+  private var changedFramebuffer: VNCFramebuffer?
+  private let pictureQueue = DispatchQueue(label: "team-machine.screen-share.picture", qos: .userInitiated)
   private var dragging = false
   // trackpad mode moves the mac's pointer by the finger's motion from anywhere on
   // the phone and clicks where the pointer is; touch mode clicks under the finger.
@@ -279,21 +281,50 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   }
 
   public func connection(_ connection: VNCConnection, didUpdateFramebuffer framebuffer: VNCFramebuffer, x: UInt16, y: UInt16, width: UInt16, height: UInt16) {
-    // updates arrive per rectangle, often many per frame; draw once per main-queue
-    // turn from the whole framebuffer.
+    // updates arrive per rectangle, often many per frame; one picture of the whole
+    // framebuffer is made at a time, and changes during it start the next.
     DispatchQueue.main.async {
-      guard !self.renderPending else { return }
-      self.renderPending = true
+      guard connection === self.connection else { return }
+      self.changedFramebuffer = framebuffer
+      self.drawChanges()
+    }
+  }
+
+  private func drawChanges() {
+    guard !renderPending, let connection, let framebuffer = changedFramebuffer else { return }
+    changedFramebuffer = nil
+    renderPending = true
+    pictureQueue.async {
+      let image = Self.picture(of: framebuffer)
       DispatchQueue.main.async {
         self.renderPending = false
-        guard let image = framebuffer.cgImage else { return }
-        self.imageView.image = UIImage(cgImage: image)
-        if !self.showingPicture {
-          self.showingPicture = true
-          self.emit("connected", message: self.route)
+        if connection === self.connection, let image {
+          self.imageView.image = image
+          if !self.showingPicture {
+            self.showingPicture = true
+            self.emit("connected", message: self.route)
+          }
         }
+        self.drawChanges()
       }
     }
+  }
+
+  // the library's own cgImage goes through core image, which reloads its shader archives
+  // from disk for every picture. the framebuffer is already plain 32-bit bgra.
+  private nonisolated static func picture(of framebuffer: VNCFramebuffer) -> UIImage? {
+    let width = Int(framebuffer.size.width)
+    let height = Int(framebuffer.size.height)
+    guard width > 0, height > 0 else { return nil }
+    return CGContext(
+      data: framebuffer.surfaceAddress,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: framebuffer.surfaceByteCount / height,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    )?.makeImage().flatMap { UIImage(cgImage: $0).preparingForDisplay() }
   }
 
   public func connection(_ connection: VNCConnection, didUpdateCursor cursor: VNCCursor) {

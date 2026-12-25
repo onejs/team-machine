@@ -1428,7 +1428,15 @@ fn run_in_window_terms(
             );
             // quiet timing keeps lending only to truly idle jobs; a heavy
             // request also sits beside light jobs, since measured CPU gates it.
-            let mut lent = if kind == WindowKind::Heavy {
+            // a simulator runs outside its job's tree, so the job reads idle while it
+            // holds memory. eight such jobs on three slots filled pro-64's swap.
+            let mut lent = if kind == WindowKind::Heavy
+                && measured
+                    .memory_pressure
+                    .is_some_and(|level| level > MemoryPressureLevel::Normal)
+            {
+                Default::default()
+            } else if kind == WindowKind::Heavy {
                 state.lent_to_heavy(
                     measured.now_ms,
                     configured.idle_heavy_lend_ms,

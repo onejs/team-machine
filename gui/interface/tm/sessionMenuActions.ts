@@ -10,6 +10,7 @@ import type { FloatingPipApi } from './FloatingPip'
 import { sessionDisplaySlug } from './workspaceModel'
 import { hideFeedback, showFeedback } from '~/interface/platform/toastFeedback'
 import { closeSessions } from './closeSessions'
+import { setSessionPaused } from './agentPause'
 import { machineMoveTargets } from './mobile/sessionPlacementTargets'
 
 type SessionMenuCommands = Pick<
@@ -24,6 +25,8 @@ type SessionMenuCommands = Pick<
   | 'renameSession'
   | 'handoffReplaceSession'
   | 'setSessionFinalUpdates'
+  | 'pauseSession'
+  | 'sendToSession'
 >
 
 // resuming can come back under a new id, which the caller opens.
@@ -115,6 +118,15 @@ export function sessionMenuActions({
       id: taskAction.id,
       title: taskAction.title,
       onSelect: taskAction.onSelect,
+    })
+  }
+
+  if (isLive(session)) {
+    const paused = session.paused === true
+    actions.push({
+      id: 'pause-session',
+      title: paused ? 'Resume' : 'Pause',
+      onSelect: () => setSessionPaused(commands, sessionId, sessionTitle(session), !paused),
     })
   }
 
