@@ -34,3 +34,11 @@ test('a queued quiet window warns the work it will pause', () => {
   const plan = decideGovernor(state(0, [job(1)], { local_idle_percent: 60, quiet_waiting: true, clocks: { sustained_start_ms: null, recovery_start_ms: null, last_cleared_ms: null, last_action_ms: null, was_under_floor: false } }))
   expect([plan.decision, pids(plan.warn), plan.pause]).toEqual(['apply', [1], null])
 })
+
+test('a short dip keeps the stretch, a minute above the floor ends it', () => {
+  const dip = decideGovernor(state(120_000, [job(1), job(2)], { local_idle_percent: 25 }))
+  const later = (ms: number, local_idle_percent: number) =>
+    decideGovernor(state(0, [job(1), job(2)], { observed_at_ms: 1_000_000 + ms, local_idle_percent, clocks: { ...dip.clocks } }))
+  expect([dip.pause, later(45_000, 25).clocks.sustained_start_ms, later(60_000, 25).clocks.sustained_start_ms]).toEqual([null, 880_000, null])
+  expect(later(60_000, 3).pause?.root_pid).toBe(1)
+})

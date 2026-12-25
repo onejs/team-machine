@@ -48,6 +48,8 @@ const IDLE_FLOOR = 10
 const RECOVERY_IDLE = IDLE_FLOOR + 10
 const WARN_MS = 60_000
 const SUSTAINED_MS = 180_000
+// a full machine dips above its floor for a few seconds at a time. only a longer dip ends the stretch.
+const DIP_MS = 60_000
 const HOT_CPU_PERCENT = 1
 const COMMAND_GRACE_SECS = 30
 const COMMAND_CPU_PERCENT = 50
@@ -78,9 +80,12 @@ export function decideGovernor(state: GovernorState) {
     warn: [] as Action[],
   }
 
-  if (!underFloor && !quietSoon && !queuePressure && state.paused_count === 0) {
-    clocks.sustained_start_ms = null
+  if (!underFloor) {
+    if (clocks.was_under_floor) clocks.last_cleared_ms = now
     clocks.was_under_floor = false
+    if (clocks.last_cleared_ms === null || now - clocks.last_cleared_ms >= DIP_MS) clocks.sustained_start_ms = null
+  }
+  if (!underFloor && !quietSoon && !queuePressure && state.paused_count === 0) {
     return { ...base, reason: 'No held jobs or CPU pressure' }
   }
 
@@ -129,9 +134,6 @@ export function decideGovernor(state: GovernorState) {
   }
 
   if (!underFloor) {
-    clocks.sustained_start_ms = null
-    if (clocks.was_under_floor) clocks.last_cleared_ms = now
-    clocks.was_under_floor = false
     base.warn = warnNext(true, undefined)
     if (idle >= RECOVERY_IDLE) {
       const recoveredSince = clocks.recovery_start_ms ??= now

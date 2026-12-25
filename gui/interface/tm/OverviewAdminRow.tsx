@@ -23,6 +23,7 @@ import { SessionMarks, sessionModelEffortLabel } from './SessionModelChip'
 import { nowMs } from '~/features/tm/now'
 import {
   CHILD_TITLE_GAP,
+  OVERVIEW_TOUCH_ROWS,
   POINTER_ROW_INSET,
   POINTER_ROW_PADDING,
   pointerOutlineGutter,
@@ -206,13 +207,13 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
               state={{ selected: !!selected || reparentState === 'source' }}
               {...(retro ? retroTimelineRowFrame : selected || listHandlesSelection ? rowFrame : interactiveRowFrame)}
               style={retro ? { opacity: reparentState === 'invalid' ? 0.35 : undefined } : {
-                ...(sidebar && { marginLeft: sidebar.inset, marginRight: sidebar.inset, borderRadius: sidebar.radius, paddingLeft: 8, paddingRight: 8 }),
+                ...(sidebar && { marginLeft: sidebar.inset, marginRight: sidebar.inset, borderRadius: sidebar.radius, paddingLeft: 8 + TOUCH_DISCLOSURE_COLUMN, paddingRight: 8 }),
                 backgroundColor: selectedBg,
                 opacity: reparentState === 'invalid' ? 0.35 : paused ? 0.5 : undefined,
               }}
             >
-              {onToggleChildren && retro ? (
-                <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} left={0} />
+              {onToggleChildren && (retro || OVERVIEW_TOUCH_ROWS) ? (
+                <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} left={retro ? 0 : (sidebar ? 8 : 12) + TOUCH_DISCLOSURE_COLUMN} touch={!retro} />
               ) : null}
               {retro ? (
                 <RetroTimelineCells
@@ -241,7 +242,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                 }
                 summaryCell={rowSummaryCell}
                 summaryText={rowSummaryText[dim]}
-                disclosure={onToggleChildren ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
+                disclosure={onToggleChildren && !OVERVIEW_TOUCH_ROWS ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
               >
                 {accessory}
               </SessionRowCells>}
@@ -496,7 +497,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
           {...(retro ? retroTimelineRowFrame : selected || listHandlesSelection ? frame.still : frame.interactive)}
           style={retro ? { opacity: reparentState === 'invalid' ? 0.35 : undefined } : {
             ...(sidebar && {
-              paddingLeft: depth ? undefined : 8,
+              paddingLeft: depth ? undefined : 8 + TOUCH_DISCLOSURE_COLUMN,
               paddingRight: 8,
               marginLeft: sidebar.inset,
               marginRight: sidebar.inset,
@@ -517,6 +518,15 @@ export const OverviewChildRow = memo(function OverviewChildRow({
               // a retro nested row's triangle fills the room its smaller avatar leaves
               left={12}
               centered={POINTER_ROWS}
+            />
+          ) : null}
+          {!retro && depth && onToggleChildren && OVERVIEW_TOUCH_ROWS ? (
+            <SessionDisclosure
+              sessionId={card.sessionId}
+              collapsed={childrenCollapsed}
+              onToggle={onToggleChildren}
+              left={touchOutlineGutter(depth, sidebar?.inset) + CHILD_TITLE_GAP}
+              touch
             />
           ) : null}
           {retro ? (
@@ -553,7 +563,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
                 title={childTitle}
                 summaryCell={POINTER_ROWS || touchNested ? null : rowSummaryCell}
                 summaryText={rowSummaryText.none}
-                disclosure={depth && onToggleChildren ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
+                disclosure={depth && onToggleChildren && !OVERVIEW_TOUCH_ROWS ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
               />
             </div>
           )}
@@ -764,6 +774,7 @@ const SessionDisclosure = memo(function SessionDisclosure({
   onToggle,
   left,
   centered = false,
+  touch = false,
 }: {
   sessionId: string
   collapsed: boolean
@@ -772,6 +783,8 @@ const SessionDisclosure = memo(function SessionDisclosure({
   left?: number
   // a one-line row centres the glyph on its height rather than on a first line
   centered?: boolean
+  // a touch row's chevron, in the column that ends where the title starts, at `left`
+  touch?: boolean
 }) {
   const toggle = useCallback((event: { stopPropagation: () => void }) => {
     event.stopPropagation()
@@ -779,8 +792,8 @@ const SessionDisclosure = memo(function SessionDisclosure({
   }, [onToggle, sessionId])
   return (
     <div
-      {...(left === undefined ? inlineDisclosure : centered ? centeredDisclosureTarget : disclosureTarget)}
-      style={left === undefined ? undefined : { left }}
+      {...(left === undefined ? inlineDisclosure : touch ? touchDisclosureTarget : centered ? centeredDisclosureTarget : disclosureTarget)}
+      style={left === undefined ? undefined : { left: touch ? left - TOUCH_DISCLOSURE_LEAD : left }}
       data-testid={`overview-row-disclosure:${sessionId}`}
       role="button"
       aria-label={collapsed ? 'Show child sessions' : 'Hide child sessions'}
@@ -789,7 +802,7 @@ const SessionDisclosure = memo(function SessionDisclosure({
       onPointerDown={stopPress}
       onPointerUp={stopPress}
     >
-      {left === undefined ? (
+      {left === undefined || touch ? (
         <ChevronRight size={INLINE_DISCLOSURE_GLYPH} strokeWidth={2.25} color={DISCLOSURE_COLOR} style={collapsed ? CLOSED_CHEVRON : OPEN_CHEVRON} />
       ) : (
         <div {...(centered ? centeredDisclosureGlyph : disclosureGlyph)}>
@@ -808,10 +821,12 @@ const stopPress = (event: { stopPropagation: () => void }) => event.stopPropagat
 // outline column, the disclosure's included; a touch row steps 15 points a level.
 // the row gap after the lead lands the text on its level's column.
 const OUTLINE_STEP = 8
+// a touch row holds this much before its title for a parent's chevron, so every title shares one edge
+const TOUCH_DISCLOSURE_COLUMN = 18
 const OUTLINE_GAP = 7
 export { pointerOutlineGutter }
 export function touchOutlineGutter(depth: number, inset = 0) {
-  return (inset ? 8 : 13) + Math.min(depth, 4) * (OUTLINE_STEP + OUTLINE_GAP) - OUTLINE_GAP
+  return (inset ? 8 : 13) + TOUCH_DISCLOSURE_COLUMN + Math.min(depth, 4) * (OUTLINE_STEP + OUTLINE_GAP) - OUTLINE_GAP
 }
 // a nested row's lead from the list edge, for rows without a chevron column
 export function OutlineIndent({ depth }: { depth: number }) {
@@ -908,6 +923,12 @@ const inlineDisclosure = style(column, {
   borderRadius: 5, userSelect: 'none', '--one-hit-slop': { default: 6, touch: 12 },
   backgroundColor: { default: 'transparent', hover: 'var(--color4)' },
 })
+// the row's full height, from its edge to just inside the title
+const TOUCH_DISCLOSURE_LEAD = TOUCH_DISCLOSURE_COLUMN + 12
+const touchDisclosureTarget = style(column, {
+  position: 'absolute', top: 0, bottom: 0, width: TOUCH_DISCLOSURE_LEAD + 6, paddingLeft: 11, zIndex: 1,
+  alignItems: 'flex-start', justifyContent: 'center', userSelect: 'none',
+})
 const DISCLOSURE_COLOR = IS_MACOS ? systemColor.secondaryLabel : 'color10'
 const disclosureGlyph = style(column, {
   width: RETRO_DISCLOSURE_COLUMN, height: 16, marginTop: 6, alignItems: 'center', justifyContent: 'center',
@@ -976,7 +997,7 @@ const rowFrame = style(rowCells, {
   minHeight: 'var(--density-row)',
   ...rowTextLift,
   paddingBottom: { ...rowTextLift.paddingBottom, touch: 2 },
-  paddingLeft: { default: POINTER_ROW_PADDING, touch: 'var(--c-space-3)' },
+  paddingLeft: { default: POINTER_ROW_PADDING, touch: 12 + TOUCH_DISCLOSURE_COLUMN },
   paddingRight: { default: POINTER_ROW_PADDING, touch: 'var(--c-space-3)' },
   marginLeft: { default: POINTER_ROW_INSET, touch: 0 },
   marginRight: { default: POINTER_ROW_INSET, touch: 0 },
@@ -1040,7 +1061,7 @@ function childFrameStyles(depth: number) {
   const still = style(row, {
     position: 'relative', gap: CHILD_TITLE_GAP, outlineWidth: { focus: 0 }, alignItems: 'center',
     height: depth ? 'var(--density-nested-row)' : 'var(--density-child-row)',
-    paddingLeft: { default: depth ? 0 : POINTER_ROW_PADDING, touch: depth ? 0 : 'var(--c-space-3)' },
+    paddingLeft: { default: depth ? 0 : POINTER_ROW_PADDING, touch: depth ? 0 : 12 + TOUCH_DISCLOSURE_COLUMN },
     paddingRight: { default: POINTER_ROW_PADDING, touch: 'var(--c-space-3)' },
     marginLeft: { default: POINTER_ROW_INSET, touch: 0 },
     marginRight: { default: POINTER_ROW_INSET, touch: 0 },
