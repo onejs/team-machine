@@ -975,6 +975,20 @@ fn validate_rule_effort(rule: &Rule, cwd: &Path) -> Option<String> {
     engine.value.validate_effort_level(&rule.effort).err()
 }
 
+/// a live session other than `id` that answers to `slug`.
+pub(crate) fn slug_held_by_other(id: &str, slug: &str) -> Result<bool> {
+    let other = |r_id: &str, r_slug: Option<&str>| r_id != id && r_slug == Some(slug);
+    Ok(local_live_sessions()?
+        .iter()
+        .any(|r| session::is_record_live(r) && other(&r.id, r.slug.as_deref()))
+        || read_fleet_live_sessions().is_some_and(|census| {
+            census
+                .sessions
+                .iter()
+                .any(|r| other(&r.id, r.slug.as_deref()))
+        }))
+}
+
 pub(crate) fn rebind_renamed_lead(
     record: &SessionRecord,
     old_slug: Option<&str>,
@@ -2848,6 +2862,9 @@ fn select_with_terminal<'a>(
         .into_iter()
         .flat_map(|engine| engine.execution_targets.keys())
         .collect();
+    // the lead's machine can drop out of the census for a moment, so its slug always counts as taken.
+    let mut taken_slugs = live_slugs(sessions, &fleet);
+    taken_slugs.insert(rule.lead.as_str());
     let input = serde_json::json!({
         "lane": rule.lane, "limit": rule.limit, "max": rule.max, "group": rule.group,
         "effort": rule.effort, "who": rule.who, "compact_at": rule.compact_at,
@@ -2856,7 +2873,7 @@ fn select_with_terminal<'a>(
         "placement": lane_placement, "in_place": lane_placement == Placement::Workspace,
         "shared_execution_target": shared_target,
         "now_ms": session::now_ms(), "status": statuses, "tasks": facts,
-        "workers": workers, "live_slugs": live_slugs(sessions, &fleet), "starting": starting,
+        "workers": workers, "live_slugs": taken_slugs, "starting": starting,
         "launches": state.settled_at, "last_error": state.last_error,
     });
     let plan: Plan = staff(rule, &input)?;
@@ -5077,6 +5094,29 @@ mod tests {
                         .as_str()
                         .is_some_and(|r| r.contains("claimed by live-author"))
             }));
+
+            // the census misses the configured lead here, and its slug still launches nobody.
+            let lead_series: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let mut row = row.as_ref().clone();
+                    if row.id == series.id {
+                        row.assignees = vec![rule.lead.clone()];
+                    }
+                    Arc::new(row)
+                })
+                .collect();
+            let sel = select(
+                &rule,
+                &lead_series,
+                &lead,
+                std::slice::from_ref(&lead),
+                &RuntimeState::default(),
+                "m1",
+                &|| Some(vec![]),
+            )
+            .unwrap();
+            assert!(sel.ready.is_empty());
 
             let fence = SeriesFence {
                 rule: rule.clone(),

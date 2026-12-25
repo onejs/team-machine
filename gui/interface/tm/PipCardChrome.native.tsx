@@ -42,7 +42,7 @@ export function PipSheetShadow({
 // the shadow a card drawn small as a tile casts, for a layer drawn at `scale`
 // so it lands at the tile's size
 export function pipTileShadow(scale: number) {
-  return `0 ${4 / scale}px ${12 / scale}px light-dark(rgba(0, 0, 0, 0.2), rgba(0, 0, 0, 0.45))`
+  return `0 ${4.4 / scale}px ${12 / scale}px light-dark(rgba(0, 0, 0, 0.15), rgba(0, 0, 0, 0.45))`
 }
 
 export function PipSheetGlass({ children, radius = DECK_SHEET_RADIUS }: { children?: ReactNode; radius?: number }) {

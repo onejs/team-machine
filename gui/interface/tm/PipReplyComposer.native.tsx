@@ -1,8 +1,12 @@
-import { memo, useCallback, useId, useMemo } from 'react'
+import { memo, useCallback, useId, useMemo, type ReactNode } from 'react'
 import type { Value } from 'one'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
+import { sfSymbolIcon } from '~/interface/icons/sfSymbolIcon'
 import type { SessionRow } from '~/features/tm/zeroSchema'
+import type { MobileVoiceRequest } from './useComposerVoice'
 import { useSharedMobileComposerSurface } from './SharedMobileComposer'
+
+const WriteIcon = sfSymbolIcon('keyboard')
 
 // the deck places the chat's own glass composer inside the card. drafts and
 // dictation keep the shared logic.
@@ -25,6 +29,8 @@ export const PipReplyComposer = memo(function PipReplyComposer({
   onYouDoIt,
   onStopHere,
   morphProgress,
+  restActions,
+  voiceRequest,
 }: {
   active: boolean
   host?: string
@@ -47,6 +53,9 @@ export const PipReplyComposer = memo(function PipReplyComposer({
   onYouDoIt?: () => void
   onStopHere?: () => void
   morphProgress?: Value<number>
+  restActions?: ReactNode
+  // starts dictating as the bar arrives
+  voiceRequest?: MobileVoiceRequest
 }) {
   const surfaceId = useId()
   const connection = useTeamMachineConnectionValue()
@@ -77,8 +86,10 @@ export const PipReplyComposer = memo(function PipReplyComposer({
     idleSingleLine: true,
     externalPayloadReady: replyReady,
     reactions,
+    restActions: restActions ? { write: <WriteIcon size={20} />, content: restActions } : undefined,
+    voiceRequest,
     onSubmit: submit,
-  }), [active, host, hidden, connection.status, reactions, replyReady, frameLeftInset, frameRightInset, lift, morphProgress, resolvedSessionId, session, submit, sideInset])
+  }), [voiceRequest, restActions, active, host, hidden, connection.status, reactions, replyReady, frameLeftInset, frameRightInset, lift, morphProgress, resolvedSessionId, session, submit, sideInset])
   useSharedMobileComposerSurface(`pip-reply:${surfaceId}`, surface)
   return null
 })

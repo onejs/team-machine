@@ -28,7 +28,7 @@ export const DECK_ACTION_COMPACT_H = 44
 // the sheet's rounded bottom corners eat into the last row, so the sheet runs a
 // little past the buttons to keep that row reading as tall as the first.
 const DECK_SHEET_FOOT = 6
-export const DECK_ACTIONS_H = 2 * DECK_ACTION_CELL_H + DECK_SHEET_FOOT
+export const DECK_ACTIONS_H = DECK_ACTION_CELL_H + DECK_SHEET_FOOT
 // the outer glass rounds about 15% less than the card.
 export const DECK_SHEET_RADIUS = 27
 export function pipDeckHost(stackKey: number, part: 'actions' | 'reply') {
@@ -38,7 +38,7 @@ export function deckActionsCompact(screen: Screen) {
   return screen.w > screen.h && screen.h < COMPACT_MAX_HEIGHT
 }
 export function deckActionsHeight(screen: Screen) {
-  return deckActionsCompact(screen) ? DECK_ACTION_COMPACT_H : 2 * DECK_ACTION_CELL_H
+  return deckActionsCompact(screen) ? DECK_ACTION_COMPACT_H : DECK_ACTION_CELL_H
 }
 export function deckSheetFoot(screen: Screen) {
   return deckActionsCompact(screen) ? 0 : DECK_SHEET_FOOT

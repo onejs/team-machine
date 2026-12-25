@@ -194,6 +194,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   reactions,
   modelSession,
   sideInset,
+  restActions,
 }: {
   // the native dock's keyboard and swipe motion; a page-docked composer has none
   composerMotion?: MotionStyle
@@ -281,6 +282,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   // the chat whose model chip takes the leading slot when there are no reactions
   modelSession?: SessionRow
   sideInset?: number
+  restActions?: { write: ReactNode; content: ReactNode }
 }) {
   const scheme = useSystemScheme()
   const talking = !!useVoiceMode()
@@ -306,6 +308,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   const isCreateSession = !hasComposerContent && !!onCreateSession
   const retroReply = retro && glass && !isCreateSession
   const retroReplySheet = retroReply && !collapsed
+  const iconBar = restActions !== undefined && glass && collapsed && !hasComposerContent && !retro && !hardwareSkin && !voiceVisuallyActive && !voiceRecording
   // the glass input's shell opens to the field's height on the chat's spring: a
   // new line waits under its clip while the card and glass grow around it. the
   // chrome reports the height it is settling to, so the feed moves once.
@@ -463,7 +466,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   ) : null
   const controlStripButtons = (
     <>
-      <ComposerPlusMenu
+      {iconBar ? null : <ComposerPlusMenu
         canAttach={canAttach}
         onAttach={onAttach}
         onStartDraft={onStartDraft}
@@ -479,7 +482,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
         sessionId={sessionId}
         onAttachSkill={(name) => updateDraft(`/${name} `)}
         color={raised}
-      />
+      />}
       {glass ? null : undoClearButton}
       {/* a spoken conversation has the microphone */}
       {talking ? null : <VoiceButton
@@ -661,6 +664,8 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
       // keep the mask mounted so growing to the line cap preserves focus.
       style={{
         overflow: collapsed ? undefined : 'hidden',
+        opacity: iconBar ? 0 : 1,
+        pointerEvents: iconBar ? 'none' : undefined,
         maskImage: showTopFadeMask ? GLASS_TOP_FADE_MASK : GLASS_OPAQUE_MASK,
       }}
     >
@@ -817,7 +822,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
               motion={glassMotion?.controls}
               style={hardwareSkin ? { height: 37, bottom: 9, left: 11, right: 11 } : undefined}
             >
-              <div ref={glassLeftRef} className="tm-composer-row">
+              <div ref={glassLeftRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 2 } : undefined}>
                 {hardwareSkin ? (
                   <Skinned skin="composer.keywell">
                     {reactions ? <HardwareKeycap as="div">{reactionsMenu}</HardwareKeycap> : reactionsMenu}
@@ -833,11 +838,16 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
                     {draftTarget}
                     {collapsed ? null : attachmentsButton}
                     {undoClearButton}
+                    {iconBar && restActions ? (
+                      <button type="button" className="tm-composer-icon-button" aria-label="Write a reply" data-testid="mobile-composer-write" onClick={() => inputRef.current?.focus()}>
+                        {restActions.write}
+                      </button>
+                    ) : null}
                   </>
                 )}
               </div>
-              <div className="tm-composer-spacer" />
-              <div ref={glassRightRef} className="tm-composer-row">
+              {iconBar && restActions ? <div className="tm-composer-rest-actions">{restActions.content}</div> : <div className="tm-composer-spacer" />}
+              <div ref={glassRightRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 1 } : undefined}>
                 {hardwareSkin ? (
                   <Skinned skin="composer.keywell">
                     {controlsLeadingContent}

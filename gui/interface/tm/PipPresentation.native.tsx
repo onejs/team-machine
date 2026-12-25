@@ -71,8 +71,7 @@ export function PipActionRows({ compact, primary, secondary }: PipActionRowsProp
         <ActionRow>{[...primary, ...secondary]}</ActionRow>
       ) : (
         <>
-          <ActionRow variant="primary">{primary}</ActionRow>
-          <div {...actionRule} />
+          {primary.length ? <><ActionRow variant="primary">{primary}</ActionRow><div {...actionRule} /></> : null}
           <ActionRow variant="secondary">{secondary}</ActionRow>
         </>
       )}

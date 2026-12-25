@@ -180,6 +180,20 @@
   pointer-events: none;
 }
 
+.tm-composer-glass-controls > .tm-composer-rest-actions {
+  /* four of the card's own icons between two to write and one to talk */
+  flex: 4;
+  height: 34px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.tm-composer-glass-controls > .tm-composer-row[data-even] {
+  gap: 0;
+  justify-content: space-around;
+}
+
 .tm-composer-card[data-retro-reply] .tm-composer-body {
   padding-inline: 12px;
 }

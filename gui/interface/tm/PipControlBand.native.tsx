@@ -197,7 +197,8 @@ export type PipBandTitle = { title: string; subtitle: string }
 
 // portrait uses two rows of labeled actions. landscape uses one row of icons.
 export const PipControlBand = memo(function PipControlBand({
-  compact = false,
+  bar = false,
+  compact: compactRow = false,
   onArchive,
   archiveLabel,
   onMinimize,
@@ -213,6 +214,8 @@ export const PipControlBand = memo(function PipControlBand({
   onClearAll,
   browser,
 }: {
+  // only the content's own actions, as icons for the card's bar.
+  bar?: boolean
   // one row of icons, for a landscape screen.
   compact?: boolean
   onArchive?: () => void
@@ -235,6 +238,7 @@ export const PipControlBand = memo(function PipControlBand({
   onOpenChat?: () => void
   browser?: PipDeckActions['browser']
 }) {
+  const compact = compactRow || bar
   const palette = useAppTheme()
   const hardware = useAppSkinId() === 'hardware'
   const ink = palette.color12
@@ -257,12 +261,12 @@ export const PipControlBand = memo(function PipControlBand({
     </ActionCell>,
     <div {...browserMenu} key="more">
       <iOS.Menu
-        style={{ width: '100%', height: compact ? DECK_ACTION_COMPACT_H : DECK_ACTION_CELL_H }}
+        style={{ width: '100%', height: bar ? 34 : compact ? DECK_ACTION_COMPACT_H : DECK_ACTION_CELL_H }}
         accessibilityLabel="More browser actions"
         items={browserActions.filter(({ select }) => select).map(({ id, title }) => ({ type: 'action', id, title }))}
         onAction={(id) => browserActions.find((action) => action.id === id)?.select?.()}
       >
-        <div {...actionCellDisabled}>
+        <div {...actionCellDisabled} style={{ opacity: 1 }}>
           <div {...actionCellIcon}>
             <Ellipsis size={CELL_ICON} color={ink as never} />
           </div>
@@ -331,10 +335,27 @@ export const PipControlBand = memo(function PipControlBand({
       <X size={CELL_ICON_BOXED} color={clearInk as never} strokeWidth={2.2} />
     </ActionCell>,
   ]
-  return <PipActionRows compact={compact} primary={content} secondary={window} />
+  if (bar) return <>{content.map((cell) => <div {...barSlot} key={cell.key}>{cell}</div>)}</>
+  return <PipActionRows compact={compact} primary={compact ? content : []} secondary={window} />
 })
+export const barSlot = style(column, fill, { position: 'relative', height: 34 })
 
-const CELL_ICON = 17
+// a card's bar where there is no reply to write: its content actions alone
+export function PipContentBar({ children }: { children: ReactNode }) {
+  return (
+    <div {...contentBar}>
+      <Glass radius={24} style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }} />
+      <div {...contentBarRow}>{children}</div>
+    </div>
+  )
+}
+const contentBar = style({ position: 'absolute', left: DECK_COMPOSER_CARD_INSET, right: DECK_COMPOSER_CARD_INSET, bottom: DECK_COMPOSER_CARD_INSET, height: 48 })
+const contentBarRow = style(row, { position: 'absolute', left: 8, right: 8, top: 7, height: 34, alignItems: 'center' })
+export function PipBarIcon({ label, onPress, children }: { label: string; onPress?: () => void; children: ReactNode }) {
+  return <div {...barSlot}><ActionCell compact label={label} onPress={onPress}>{children}</ActionCell></div>
+}
+
+const CELL_ICON = 18
 // solid-outline square and X glyphs read visually heavier than open strokes at the same pixel box.
 const CELL_ICON_BOXED = 15.5
 

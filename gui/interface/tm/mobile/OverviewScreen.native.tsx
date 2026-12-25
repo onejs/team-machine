@@ -2117,16 +2117,28 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           identifier: 'shell-more',
           label: 'More',
           icon: { type: 'sfSymbol' as const, name: 'ellipsis' as const },
-          menu: shellHeaderMenu(shellMenu),
+          // status notes sit in here to keep the rail at four buttons beside the feed's
+          menu: {
+            items: [
+              { type: 'action' as const, label: statusLabel, icon: { type: 'sfSymbol' as const, name: statusSymbol }, onClick: openOwnerStatus },
+              ...shellHeaderMenu(shellMenu).items,
+            ],
+          },
         },
-      ] : []),
-      {
-        type: 'button',
+        {
+          type: 'button' as const,
+          identifier: 'shell-feed',
+          label: 'Feed',
+          icon: { type: 'sfSymbol' as const, name: 'newspaper' as const },
+          onClick: showFeedPanel,
+        },
+      ] : [{
+        type: 'button' as const,
         identifier: 'overview-owner-status-button',
         label: statusLabel,
-        icon: { type: 'sfSymbol', name: statusSymbol },
+        icon: { type: 'sfSymbol' as const, name: statusSymbol },
         onClick: openOwnerStatus,
-      },
+      }]),
       {
         type: 'button',
         label: 'Saved',

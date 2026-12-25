@@ -178,6 +178,8 @@ export type MobileComposerProps = {
   reactions?: ComposerReactions
   // a chat leads with its model chip where a surface has no reactions
   modelControl?: boolean
+  // at rest the bar shows these icons instead of its input, until someone writes
+  restActions?: { write: ReactNode; content: ReactNode }
   // left and right inset of the floating composer from the screen edges. a
   // surface drawn inside a narrower frame (the pip card) passes that frame's.
   sideInset?: number
@@ -282,6 +284,7 @@ export const MobileComposer = memo(function MobileComposer({
   appearance = 'default',
   reactions,
   modelControl = false,
+  restActions,
   sideInset,
   restingLift,
   keyboardGap,
@@ -1802,6 +1805,7 @@ export const MobileComposer = memo(function MobileComposer({
       appearance={appearance}
       reactions={reactions}
       modelSession={modelControl ? session : undefined}
+      restActions={restActions}
       sideInset={sideInset}
     />
     {needsRecentSendTargets ? (

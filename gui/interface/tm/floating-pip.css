@@ -61,7 +61,7 @@
 }
 
 .tm-pip-shadow {
-  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 9px 18px light-dark(rgba(0, 0, 0, 0.135), rgba(0, 0, 0, 0.18));
 }
 
 .tm-pip-sheet-header {

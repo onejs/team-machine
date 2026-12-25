@@ -22,7 +22,7 @@ const LIVE_SHEET = { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0,
 
 // the expanded card's sheet, header and body at the card's own size: a still
 // copy a caller scales down whole, or with its actions as `footer` a live card.
-export function PipCardFace({ header, children, footer }: { header: ReactNode; children: ReactNode; footer?: ReactNode }) {
+export function PipCardFace({ header, children, footer, bar }: { header: ReactNode; children: ReactNode; footer?: ReactNode; bar?: ReactNode }) {
   const { width, headerH, bodyH } = usePipCardFace()
   const height = headerH + bodyH + (footer ? DECK_ACTIONS_H : 0)
   const sheet = { height, borderRadius: DECK_SHEET_RADIUS, overflow: 'hidden' } as const
@@ -39,7 +39,8 @@ export function PipCardFace({ header, children, footer }: { header: ReactNode; c
       <div className="tm-pip-clip" style={surface}>
         <div className="tm-pip-content" style={{ width, height: bodyH }}>{children}</div>
       </div>
-      {footer ? <div style={{ position: 'absolute', zIndex: 3, top: headerH + bodyH, left: 0, right: 0, height: 2 * DECK_ACTION_CELL_H, display: 'flex', flexDirection: 'column' }}>{footer}</div> : null}
+      {bar ? <div style={{ position: 'absolute', zIndex: 4, top: headerH, left: 0, right: 0, height: bodyH, pointerEvents: 'box-none' as never }}>{bar}</div> : null}
+      {footer ? <div style={{ position: 'absolute', zIndex: 3, top: headerH + bodyH, left: 0, right: 0, height: DECK_ACTION_CELL_H, display: 'flex', flexDirection: 'column' }}>{footer}</div> : null}
     </div>
   )
 }

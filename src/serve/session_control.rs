@@ -971,9 +971,16 @@ pub(super) async fn rename_local_session(
     let (old_slug, record) = tokio::task::spawn_blocking(move || {
         let old_slug = session::load_record(&id).ok().and_then(|r| r.slug);
         let record = session::rename_slug(&id, &name)?;
-        if let Some(new_slug) = record.slug.as_deref()
+        // a lane rule follows the rename only when it named this session: a second live session
+        // under the old slug is the lead it means.
+        if let (Some(old), Some(new_slug)) = (old_slug.as_deref(), record.slug.as_deref())
             && let Err(error) =
-                crate::task_slots::rebind_renamed_lead(&record, old_slug.as_deref(), new_slug)
+                crate::task_slots::slug_held_by_other(&record.id, old).and_then(|held| {
+                    if held {
+                        return Ok(0);
+                    }
+                    crate::task_slots::rebind_renamed_lead(&record, Some(old), new_slug)
+                })
         {
             tracing::warn!(session = %record.id, "rebind slot rules after rename: {error:#}");
         }

@@ -8,7 +8,7 @@ import { Portal } from '~/interface/platform/overlayPortals'
 import { recordPacedDiagnosticEvent } from '~/features/tm/diagnostics'
 import { useTeamMachineCommands } from '~/features/tm/store'
 import { deliverReply } from './replyDelivery'
-import { PipControlBand } from './PipControlBand'
+import { PipContentBar, PipControlBand } from './PipControlBand.native'
 import { DONE_MESSAGE, STOP_HERE_MESSAGE, YOU_DO_IT_MESSAGE } from './composerReactions'
 import { PipReplyComposer } from './PipReplyComposer.native'
 import { useSharedMobileComposerEngagement } from './SharedMobileComposer'
@@ -260,6 +260,10 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
     return { opacity: multiply(subtract(1, effectiveMorph), leaving) }
   }, [archiveKey, archiveProgress, effectiveMorph, stackCount, stackKey])
   const bandRef = useGesture(rowPan)
+  const { onOpen, openLabel, onDownload, onSave, saved, browser } = actions
+  const barActions = useMemo(() => deckActionsCompact(screen) ? undefined : (
+    <PipControlBand bar onCopy={copyText === undefined ? undefined : copy} onOpen={onOpen} openLabel={openLabel} onDownload={onDownload} onSave={onSave} saved={saved} browser={browser} />
+  ), [browser, copy, copyText, onDownload, onOpen, onSave, openLabel, saved, screen])
   const actionsHost = pipDeckHost(stackKey, 'actions')
 
   return (
@@ -303,6 +307,7 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
           sessionId={actions.replyOnly ? cardId : chatSessionId}
           session={reply ? undefined : chatSession}
           replyReady={actions.replyReady}
+          restActions={barActions}
           onSend={sendReply}
           onApprove={actions.approvalMessage ? approve : undefined}
           onReject={actions.rejectionMessage ? reject : undefined}
@@ -310,7 +315,11 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
           onYouDoIt={actions.replyOnly ? undefined : youDoIt}
           onStopHere={actions.replyOnly ? undefined : stopHere}
         />
-      ) : null}
+      ) : deckHidden || !barActions ? null : (
+        <Portal hostName={pipDeckHost(stackKey, 'reply')} name={pipDeckHost(stackKey, 'reply')}>
+          <div className="tm-pip-deck-band" style={{ pointerEvents: 'box-none' as never }} motion={bandMotion}><PipContentBar>{barActions}</PipContentBar></div>
+        </Portal>
+      )}
     </>
   )
 })

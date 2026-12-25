@@ -1,7 +1,7 @@
 import { One, useSafeAreaFrame, useSafeAreaInsets } from 'one'
 import { iOS } from 'one/ios'
 import * as UI from 'one/ui'
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { downloadOrShareItem } from '~/features/share/shareDownload'
 import { useFeedCleared } from '~/features/tm/feed/cleared'
 import { isFeedCleared, type FeedEntry } from '~/features/tm/feed/model'
@@ -14,20 +14,29 @@ import { openExternalUrl } from '~/interface/platform/siteActions'
 import { displayPath } from '../../displayPath'
 import { filterFeedEntries } from '../../feedPip'
 import { FeedPipFace } from '../../feedPipFace.native'
-import { DECK_ACTIONS_H, DECK_HEADER_H, DECK_SHEET_RADIUS } from '../../floatingPipStack'
+import { DECK_ACTIONS_H, DECK_COMPOSER_CARD_INSET, DECK_HEADER_H, DECK_SHEET_RADIUS } from '../../floatingPipStack'
 import { MiniWebView } from '../../MiniWebView'
 import { pipTileShadow } from '../../PipCardChrome.native'
 import { PipCardFaceContext } from '../../PipCardFace.native'
-import { PipControlBand } from '../../PipControlBand'
+import { PipReplyComposer } from '../../PipReplyComposer.native'
+import { barSlot, PipBarIcon, PipContentBar, PipControlBand } from '../../PipControlBand.native'
+import { requestComposerFocus } from '../../composerFocus'
+import { DONE_MESSAGE, STOP_HERE_MESSAGE, YOU_DO_IT_MESSAGE } from '../../composerReactions'
+import { useFeedReply } from '../../feedReply'
+import type { MobileVoiceRequest } from '../../useComposerVoice'
+import { sfSymbolIcon } from '~/interface/icons/sfSymbolIcon'
 import { resolveSharePipOptions, shareFloatingSurface } from '../../sharePip'
+import { ComposerReactionsMenu } from '~/one-ui/ComposerReactionsMenu'
 import { relativeTime } from '../../textUtils'
 import { useNowTick } from '../../useNowTick'
 import { useShareQuickLook } from '../../useShareQuickLook.native'
 import type { ShellTab } from '../../workspace/sections'
 import { useIsTabActive } from '../../workspace/workspaceSignals'
 import { WorkspaceGlassButton } from '~/ui/WorkspaceGlass'
+import { PortalHost } from '~/interface/platform/overlayPortals'
 import { scheduleWhenIdle } from '~/interface/platform/scheduleWhenIdle'
 import { closeFeedPanel, useFeedPanel } from './feedPanelState'
+import { DOCK_SHEET_MIN_HEIGHT } from './DockSheet.native'
 import { openFocusedChat } from './openFocusedChat'
 import './feed-panel.css'
 
@@ -113,7 +122,19 @@ function FeedPanelRow({ closing }: { closing: boolean }) {
   const frame = useSafeAreaFrame()
   const row = useRef<HTMLDivElement>(null)
   const top = Math.max(insets.top, EDGE)
-  const height = frame.height - top - Math.max(insets.bottom, EDGE)
+  // the dock stays in front, so the cards end above it as a floating one does
+  const height = frame.height - top - insets.bottom - DOCK_SHEET_MIN_HEIGHT - CARD_GAP
+  // the card the message bar stands in, and what was tapped to bring it there
+  const [reply, setReply] = useState<{ key: string; voiceRequest?: MobileVoiceRequest }>()
+  const replying = useMemo(() => ({
+    lift: frame.height - top - height + DECK_ACTIONS_H + DECK_COMPOSER_CARD_INSET,
+    screenHeight: frame.height,
+    voiceRequest: reply?.voiceRequest,
+  }), [frame.height, height, reply, top])
+  const onReply = useCallback((key: string, sessionId: string, action: 'focus' | 'start') => {
+    setReply({ key, voiceRequest: action === 'start' ? { sessionId, action, token: Date.now() } : undefined })
+    if (action === 'focus') requestComposerFocus(sessionId)
+  }, [])
   const face = useMemo(
     () => ({ width: CARD_W, headerH: DECK_HEADER_H, bodyH: height - DECK_HEADER_H - DECK_ACTIONS_H, compact: false }),
     [height],
@@ -257,7 +278,7 @@ function FeedPanelRow({ closing }: { closing: boolean }) {
                 }}
               >
                 {built.has(entry.key) ? (
-                  <FeedPanelCard entry={entry} time={relativeTime(entry.timestamp, now)} paged={paged.has(entry.key)} />
+                  <FeedPanelCard entry={entry} time={relativeTime(entry.timestamp, now)} paged={paged.has(entry.key)} replying={reply?.key === entry.key ? replying : undefined} onReply={onReply} />
                 ) : null}
               </div>
             ))}
@@ -290,7 +311,18 @@ function FeedPanelRow({ closing }: { closing: boolean }) {
   )
 }
 
-const FeedPanelCard = memo(function FeedPanelCard({ entry, time, paged }: { entry: FeedEntry; time: string; paged: boolean }) {
+const WriteIcon = sfSymbolIcon('keyboard')
+const DictateIcon = sfSymbolIcon('mic')
+
+type Replying = { lift: number; screenHeight: number; voiceRequest?: MobileVoiceRequest }
+
+const FeedPanelCard = memo(function FeedPanelCard({ entry, time, paged, replying, onReply }: {
+  entry: FeedEntry
+  time: string
+  paged: boolean
+  replying?: Replying
+  onReply: (key: string, sessionId: string, action: 'focus' | 'start') => void
+}) {
   const connection = useTeamMachineConnectionValue()
   const item = entry.share
   const web = shareFloatingSurface(item) === 'web'
@@ -312,8 +344,10 @@ const FeedPanelCard = memo(function FeedPanelCard({ entry, time, paged }: { entr
       openLinksExternally
     />
   ) : null
-  const footer = (
+  const { reply, approvalMessage } = useFeedReply(entry)
+  const content = (
     <PipControlBand
+      bar
       onCopy={copyText ? () => {
         void One.Clipboard.setString(copyText)
         void One.Haptics.impact('soft')
@@ -329,6 +363,51 @@ const FeedPanelCard = memo(function FeedPanelCard({ entry, time, paged }: { entr
       }}
       saved={entry.saved}
       onDownload={item ? () => void downloadOrShareItem(item) : undefined}
+    />
+  )
+  const react = (text: string) => () => void reply(text).catch(() => {})
+  const reactions = {
+    onApprove: react(approvalMessage),
+    onReject: react('Rejected.'),
+    onDone: react(DONE_MESSAGE),
+    onYouDoIt: react(YOU_DO_IT_MESSAGE),
+    onStopHere: react(STOP_HERE_MESSAGE),
+  }
+  const composerHost = `feed-reply:${entry.key}`
+  // the app has one message bar, so it stands in the card being answered and the
+  // others show the same icons until one is tapped.
+  const bar = replying && sessionId ? (
+    <>
+      <PortalHost name={composerHost} style={{ position: 'absolute', left: 0, right: 0, bottom: DECK_COMPOSER_CARD_INSET - replying.lift, height: replying.screenHeight }} />
+      <PipReplyComposer
+        active
+        host={composerHost}
+        hidden={false}
+        lift={replying.lift}
+        sideInset={DECK_COMPOSER_CARD_INSET}
+        frameLeftInset={0}
+        frameRightInset={0}
+        sessionId={sessionId}
+        onSend={reply}
+        {...reactions}
+        restActions={content}
+        voiceRequest={replying.voiceRequest}
+      />
+    </>
+  ) : (
+    <PipContentBar>
+      {sessionId ? (
+        <>
+          <div {...barSlot}><ComposerReactionsMenu reactions={reactions} color="var(--color12)" width={38} height={34} /></div>
+          <PipBarIcon label="Write a reply" onPress={() => onReply(entry.key, sessionId, 'focus')}><WriteIcon size={20} /></PipBarIcon>
+        </>
+      ) : null}
+      {content}
+      {sessionId ? <PipBarIcon label="Dictate a reply" onPress={() => onReply(entry.key, sessionId, 'start')}><DictateIcon size={18} /></PipBarIcon> : null}
+    </PipContentBar>
+  )
+  const footer = (
+    <PipControlBand
       onMinimize={closeFeedPanel}
       onOpenChat={sessionId ? () => void openFocusedChat(sessionId) : undefined}
       onArchive={() => {
@@ -340,7 +419,7 @@ const FeedPanelCard = memo(function FeedPanelCard({ entry, time, paged }: { entr
   )
   return (
     <>
-      <FeedPipFace entry={entry} time={time} page={page} footer={footer} />
+      <FeedPipFace entry={entry} time={time} page={page} footer={footer} bar={bar} />
       {element}
     </>
   )
