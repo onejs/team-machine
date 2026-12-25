@@ -219,8 +219,6 @@ function RootRouteStack() {
         <Stack.Screen key="terminal" name="session/[id]/terminal" options={chatOptions} />,
         ...(One.platform === 'ios' ? [
           <Stack.Screen key="sessionCommit" name="session/[id]/commit/[sha]" options={PUSHED_DETAIL} />,
-          <Stack.Screen key="sessionCodeFolder" name="session/[id]/code/folder/[projectId]/[path]" options={PUSHED_CODE} />,
-          <Stack.Screen key="sessionCodeFile" name="session/[id]/code/file/[projectId]/[path]" options={PUSHED_CODE} />,
           <Stack.Screen key="sessionMachine" name="session/[id]/machine/[machineId]" options={PUSHED_DETAIL} />,
         ] : []),
       ]}

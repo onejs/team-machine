@@ -1,6 +1,7 @@
-import { One, systemColor } from 'one'
+import { One, style, systemColor } from 'one'
 import { iOS } from 'one/ios'
-import { memo, useCallback, useMemo } from 'react'
+import { memo, useCallback, useMemo, type ReactNode } from 'react'
+import { column, fill } from '~/interface/layout'
 import { activeWaitsBySession } from '~/features/tm/data/session/queries'
 import { useSessionActivity, useTeamMachineCommands, useTeamMachineRosterSession, useTeamMachineSessionsSelector } from '~/features/tm/store'
 import { isLive, sessionStatus } from '~/features/tm/sessionView'
@@ -16,12 +17,26 @@ import { openFeedEventDetail } from '../feedEventDetail'
 import { liveChildrenForSession, sameLiveChildren, shareSymbol, useChatAttachments } from '../RecentSharesRow'
 import { buildSessionChat, extractActiveTools } from '../sessionFeedModel'
 import { openSessionTerminal } from './openSessionTerminal'
+import { useSheetEdges } from './SheetStack.native'
 
 const Swift = iOS
 
-// the drawer's glass shows through: the list draws no ground of its own.
+// the drawer's glass shows through: neither the list nor its rows draw a ground.
 const PANE_LIST = { scrollContentBackground: 'hidden' } as const
+// a plain list's rows already start this far in
+const ROW_INSET = 16
+const paneFrame = style(column, fill)
 const SECONDARY = { foregroundStyle: systemColor.secondaryLabel } as const
+const NOTE = { ...SECONDARY, font: 'footnote', listRowSeparator: { visibility: 'hidden', edges: 'bottom' } } as const
+
+function PaneList({ testID, children }: { testID: string; children: ReactNode }) {
+  const { paddingLeft, paddingRight } = useSheetEdges()
+  return (
+    <div {...paneFrame} style={{ paddingLeft: paddingLeft - ROW_INSET, paddingRight: paddingRight - ROW_INSET }}>
+      <Swift.List listStyle="plain" style={{ flex: 1 }} swiftStyle={PANE_LIST} testID={testID}>{children}</Swift.List>
+    </div>
+  )
+}
 
 // the open chat's own controls, each a settings row whose value opens its choices.
 export const BoardSettings = memo(function BoardSettings({ sessionId }: { sessionId: string }) {
@@ -38,17 +53,17 @@ export const BoardSettings = memo(function BoardSettings({ sessionId }: { sessio
   }, [])
   if (!controls) {
     return (
-      <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={PANE_LIST} testID="next-board-settings">
+      <PaneList testID="next-board-settings">
         <Swift.Section>
           <Swift.Text text="This chat has no settings." swiftStyle={SECONDARY} />
         </Swift.Section>
-      </Swift.List>
+      </PaneList>
     )
   }
   const minutes = controls.throttle_ms / 60_000
   return (
-    <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={PANE_LIST} testID="next-board-settings">
-      <Swift.Section footer="Throttle batches agent messages and wakes; your own messages always arrive at once.">
+    <PaneList testID="next-board-settings">
+      <Swift.Section>
         <NativeChoice
           label="Throttle"
           menu
@@ -87,8 +102,9 @@ export const BoardSettings = memo(function BoardSettings({ sessionId }: { sessio
             onSelect={(choice) => void apply('final messages', () => setSessionFinalUpdates(sessionId, choice === 'on'))}
           />
         ) : null}
+        <Swift.Text text="Throttle batches agent messages and wakes; your own messages always arrive at once." swiftStyle={NOTE} />
       </Swift.Section>
-    </Swift.List>
+    </PaneList>
   )
 })
 
@@ -99,7 +115,7 @@ export const BoardAttachments = memo(function BoardAttachments({ sessionId }: { 
   const transcriptShares = useMemo(() => (activity ?? []).flatMap((item) => (item.share ? [item.share] : [])), [activity])
   const shares = useChatAttachments(sessionId, transcriptShares)
   return (
-    <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={PANE_LIST} testID="next-board-attachments">
+    <PaneList testID="next-board-attachments">
       <Swift.Section>
         {shares.length === 0 ? <Swift.Text text="Nothing shared in this chat yet." swiftStyle={SECONDARY} /> : null}
         {shares.map((item) => (
@@ -111,7 +127,7 @@ export const BoardAttachments = memo(function BoardAttachments({ sessionId }: { 
           />
         ))}
       </Swift.Section>
-    </Swift.List>
+    </PaneList>
   )
 })
 
@@ -135,7 +151,7 @@ export const BoardActivity = memo(function BoardActivity({ active, sessionId }: 
   const now = useNowTick(30_000, active && waits.length > 0)
   const empty = activeTools.length === 0 && waits.length === 0 && jobs.length === 0
   return (
-    <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={PANE_LIST} testID="next-board-activity">
+    <PaneList testID="next-board-activity">
       {empty ? (
         <Swift.Section>
           <Swift.Text text={live ? 'Nothing running besides the chat.' : 'This chat is not running.'} swiftStyle={SECONDARY} />
@@ -175,6 +191,6 @@ export const BoardActivity = memo(function BoardActivity({ active, sessionId }: 
           ))}
         </Swift.Section>
       ) : null}
-    </Swift.List>
+    </PaneList>
   )
 })

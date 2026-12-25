@@ -20,6 +20,7 @@ import { feedDayHeadings, feedShareKindLabel, filterFeedEntries, type FeedFilter
 import { PortraitSharePreview, RowExcerpt, rowExcerptOf, ShareRowPreview, shareLook, useShareDetail } from '../../ShareCard.native'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { SegmentChoice } from './SegmentChoice.native'
+import { SHEET_EDGE } from './SheetStack.native'
 import { displayPath } from '../../displayPath'
 import { prefetchShareText } from '../../shareFileResource.native'
 import { shareMimeType } from '../../shareMedia'
@@ -48,7 +49,6 @@ const FILTERS: { value: FeedFilter; label: string }[] = [
 // sheet's tasks and code do.
 const CHAT_FILTERS: typeof FILTERS = [{ value: 'chat', label: 'Chat' }, ...FILTERS]
 const FEED_LIST_LIMIT = 150
-const DRAWER_INSET = 16
 const NO_ACTIONS = [] as const
 const feedPage = style(column, fill)
 const feedControls = style(column, { flexShrink: 0, paddingBottom: 4 })
@@ -259,7 +259,7 @@ const FeedListContent = memo(function FeedListContent({
     if (sessionId) return
     return onTabReselect('feed', jumpToTop)
   }, [jumpToTop, sessionId])
-  const sideInset = grid ? GRID_PAD : sessionId ? DRAWER_INSET : 0
+  const sideInset = grid ? GRID_PAD : 0
   // the hardware console's tab shows its metal plate through the page
   const onPlate = useAppSkinId() === 'hardware'
   const listContentStyle = useMemo(
@@ -333,8 +333,8 @@ const FeedListContent = memo(function FeedListContent({
           {...feedControls}
           style={{
             paddingTop: (title ? headerHeight : 0) + 8,
-            paddingLeft: insets.left + DRAWER_INSET,
-            paddingRight: insets.right + DRAWER_INSET,
+            paddingLeft: insets.left + SHEET_EDGE,
+            paddingRight: insets.right + SHEET_EDGE,
           }}
         >
           <SegmentChoice
@@ -924,8 +924,8 @@ const FeedRow = memo(function FeedRow({
 
 // Mail's layout: the unread dot centers in a gutter the text clears, and the
 // separator starts where the text does.
-const ROW_GUTTER = 32
-const ROW_TRAILING = 16
+const ROW_GUTTER = SHEET_EDGE
+const ROW_TRAILING = SHEET_EDGE
 const TITLE_LINE = 22
 const DETAIL_LINE = 20
 const ROW_PADDING_TOP = 10
@@ -942,7 +942,7 @@ const rowPress = style(row, {
   backgroundColor: { default: 'transparent', active: systemColor.tertiarySystemFill },
 })
 const rowGutter = style(row, { width: ROW_GUTTER, height: TITLE_LINE, flexShrink: 0, alignItems: 'center', justifyContent: 'center' })
-const unreadDot = style({ width: 10, height: 10, borderRadius: 5, backgroundColor: systemColor.systemBlue })
+const unreadDot = style({ width: 8, height: 8, borderRadius: 4, backgroundColor: systemColor.systemBlue })
 const rowContent = style(column, fill, { gap: 2, minWidth: 0 })
 const titleLine = style(row, { alignItems: 'flex-start', gap: 6, minWidth: 0 })
 const rowTitle = style(text, singleLine, fill, { fontFamily: 'var(--f-family)', fontSize: 17, lineHeight: `${TITLE_LINE}px`, fontWeight: 600, color: systemColor.label })
@@ -950,7 +950,7 @@ const rowTime = style(text, singleLine, { flexShrink: 0, fontFamily: 'var(--f-fa
 const detailLine = style(row, { alignItems: 'center', gap: 5, minWidth: 0 })
 const detailText = style(text, singleLine, fill, { fontFamily: 'var(--f-family)', fontSize: 15, lineHeight: `${DETAIL_LINE}px`, color: systemColor.secondaryLabel })
 const rowBody = style(column, { gap: 8, paddingTop: 2 })
-const separator = style({ height: 'var(--hairline)', marginLeft: ROW_GUTTER, backgroundColor: systemColor.separator })
+const separator = style({ height: 'var(--hairline)', marginLeft: ROW_GUTTER, marginRight: ROW_TRAILING, backgroundColor: systemColor.separator })
 const DONE = { opacity: 0.8 } as const
 const SECONDARY_TEXT = { color: systemColor.secondaryLabel } as const
 const ALERT_TEXT = { color: systemColor.systemOrange } as const

@@ -4,7 +4,7 @@ import { isCloudRouteEnvelope } from "../encryption/routeEnvelope";
 
 export const CLOUD_CONTROL_VERSION = 1 as const;
 export const CLOUD_COMMAND_SUITE = "XChaCha20-Poly1305-HKDF-SHA256" as const;
-export const CLOUD_MACHINE_LEASE_INTERVAL_MS = 15_000;
+export const CLOUD_MACHINE_LEASE_INTERVAL_MS = 45_000;
 
 // spawn carries eight 256KB files; vault saves carry base64 credential envelopes.
 export function cloudCommandPayloadMaxBytes(kind: unknown): number {

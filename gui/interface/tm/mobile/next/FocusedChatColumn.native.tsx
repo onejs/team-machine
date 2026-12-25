@@ -55,6 +55,8 @@ import { SessionFeed } from '../SessionFeed'
 import { FocusedChatTerminal } from './FocusedChatTerminal.native'
 import { backFocusedChat, openFocusedChat, stepFocusedChat } from './openFocusedChat'
 import { ChatsTabActive } from './shellListMargin'
+import { useChatSidePage } from './chatSidePage'
+import { ChatSidePages } from './SheetStack.native'
 
 const Swift = iOS
 const EMPTY_ACTIVITY: ActivityItem[] = []
@@ -287,31 +289,28 @@ export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active:
   // the shell's other tabs sit beside the chats tab under the same navigation
   // focus, so the composer, which floats above the whole app, also waits for it.
   const chatsTab = useContext(ChatsTabActive)
-  const active = shown && chatsTab
+  const reading = useChatSidePage().open
+  const active = shown && chatsTab && !reading
   // the system background, as a native detail column draws it: black in dark
   // runs on into the Duo's side column with no seam.
   const ground = systemColor.systemBackground
   const { width: windowWidth } = useWindowSize()
   const sides = useSideInsets()
   const windowBottom = useSafeAreaInsets().bottom
-  if (!chat) {
-    return (
-      <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, backgroundColor: ground }}>
-        <DividerLine />
-      </UI.SafeArea.Provider>
-    )
-  }
   // the column reaches every edge of the window, its sidebar floating over its
   // leading side. the page's own safe-area provider reads the column's insets off
   // the hosting view: the sidebar, the title bar and the Duo's side column.
   return (
     <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, backgroundColor: ground }}>
       {/* the detail page owns the feed, terminal and composer host for one chat. */}
-      <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} onShowList={onShowList} />
-      <DividerLine />
+      {chat ? <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} onShowList={onShowList} /> : null}
+      {DIVIDER}
+      <ChatSidePages ground={ground} divider={DIVIDER} />
     </UI.SafeArea.Provider>
   )
 })
+
+const DIVIDER = <DividerLine />
 
 // the split view draws nothing between its columns. the line marks where they
 // meet, which is also what a finger drags to resize them.

@@ -100,9 +100,7 @@ export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id
     setDetent('large')
   }, [raise, raiseSeen, setDetent])
   const raised = detent !== DOCK_MIN
-  // over the open Duo's list the sheet clears the side column, so its panes read their own insets
   const beside = useDockBesideChat()
-  const PaneArea = beside ? UI.SafeArea.Provider : 'div'
   // a page opened from a raised pane (a chat, a task, a machine) pushes under the sheet, so the sheet lowers for it
   const focused = useIsFocused()
   const wasFocused = useRef(focused)
@@ -145,13 +143,14 @@ export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id
           {/* at rest Chats is the page underneath, so no icon reads as selected */}
           <DockRow selected={raised ? view : undefined} onPressStart={onPressStart} onPress={onPress} />
         </div>
-        <PaneArea {...paneArea}>
+        {/* over the open Duo's list the sheet clears the side column, so its panes read their own insets */}
+        <UI.SafeArea.Provider {...paneArea}>
           {mounted.map((id) => (
             <Activity key={id} mode={id === view ? 'visible' : 'hidden'}>
               <DockPane id={id} active={raised && id === view} />
             </Activity>
           ))}
-        </PaneArea>
+        </UI.SafeArea.Provider>
       </div>
     </DockSheetContent>
   )

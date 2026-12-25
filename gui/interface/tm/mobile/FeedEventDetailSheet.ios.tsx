@@ -107,7 +107,6 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
           worktreeId={diff.worktreeId}
           refreshKey={0}
           connection={connection}
-          insets={insets}
         />
       ) : detail?.filePath ? (
         <WorkspaceFileDetail key={detail.filePath} path={detail.filePath} image={image} file={file} source={source} loadingDiff={loadingDiff} inlineDiff={detail.fileDiff} bottomInset={insets.bottom + 18} />

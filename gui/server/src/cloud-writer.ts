@@ -415,7 +415,7 @@ export async function runCloudWriter() {
           randomBytes: secureRandom,
           enqueue: capabilityControlPlane.enqueue,
           waitForCommand: capabilityControlPlane.waitForCommand,
-          deadlineMs: CLOUD_MACHINE_LEASE_INTERVAL_MS,
+          deadlineMs: 15_000,
         }),
         install: daemonConnection.installFleetMembership,
       })
@@ -730,7 +730,7 @@ export async function runCloudWriter() {
       currentKey,
       randomBytes: secureRandom,
       transport,
-      byId: (id) => zero.materialize(queries.fleetTask.fleetTaskById({ id }) as never) as never,
+      byId: (id) => zero.materialize(queries.fleetTask.fleetTaskById({ id }) as never, { ttl: 0 }) as never,
       page: (query) => zero.materialize(queries.fleetTask.fleetTasksPage(query) as never, { ttl: 0 }) as never,
       put: (put) => zero.mutate(mutators.fleet_task.put(put)).server,
     }))

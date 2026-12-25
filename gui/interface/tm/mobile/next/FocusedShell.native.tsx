@@ -70,7 +70,7 @@ import { FeedList, type FeedFilter } from './FeedList.native'
 import { useDock, type DockEntry } from './FocusedChat.native'
 import { Fleet } from './Fleet.native'
 import { ChatsStartup } from './ChatsStartup'
-import { useDockBesideChat } from './dockSheetColumn'
+import { useDockColumnHidden } from './dockSheetColumn'
 import { reselectTab } from '../tabReselect'
 import { mainChatReturnSelection } from '../mainChatOrder'
 import { openFocusedChat, setFocusedShellCoverDisplay, setFocusedShellWide, useListOverChat } from './openFocusedChat'
@@ -230,9 +230,10 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   const barSkin = wide ? undefined : barSkinOf(skinId)
   // a phone's tab bar is the dock sheet; skins and a split window
   // (the unfolded Duo held upright included) keep the native tab bar
-  const sheetDock = (!besideList || (feedInPanel && detailShown)) && !barSkin && !isChrome
+  // a Duo has it folded and open, so it holds through the turn between them
+  const sheetDock = (!besideList || feedInPanel) && !barSkin && !isChrome
   // the open Duo's sheet sits over the list and leaves with it
-  const dockHidden = !useDockBesideChat() && detailShown
+  const dockHidden = useDockColumnHidden()
   const barShown = !!barSkin && !hideTabBar && !restoringChat
   const barAccessory = barShown && chatsSelected && accessoryShown
   const hasBottomAccessory = (

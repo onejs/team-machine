@@ -55,6 +55,7 @@ import { NativeFormSheet } from '../../NativeFormSheet.ios'
 import { TabStack } from './TabStack.native'
 import { OverviewStat, OverviewStats } from './OverviewStats.native'
 import { InsetListRow } from './InsetListRow.native'
+import { SHEET_EDGE, useSheetEdges } from './SheetStack.native'
 import { column, fill, row, singleLine } from '~/interface/layout'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { MachineResourceChart } from './MachineResourceTrend.native'
@@ -330,10 +331,10 @@ const DashboardContent = memo(function DashboardContent({
   const renderItem = useCallback((item: DashboardListItem) => {
     switch (item.kind) {
       case 'heading':
-        return <div {...dashboardHeading} style={FOOTNOTE}>{item.title}</div>
+        return <div {...(inTab ? dashboardHeading : sheetHeading)} style={FOOTNOTE}>{item.title}</div>
       case 'no-machines':
         return (
-          <InsetListRow first last gap={0}>
+          <InsetListRow first last gap={0} flat={!inTab}>
             <div style={{ font: '-apple-system-body', color: systemColor.secondaryLabel }}>No machines connected</div>
           </InsetListRow>
         )
@@ -344,14 +345,15 @@ const DashboardContent = memo(function DashboardContent({
       case 'provider':
         return <div {...providerLabel} style={FOOTNOTE}>{item.title}</div>
     }
-  }, [renderAccount, renderMachine])
+  }, [inTab, renderAccount, renderMachine, tileColumns])
   const listContentInset = useMemo(
     () => ({ top: inTab ? insets.top + 8 : 8, bottom: insets.bottom }),
     [inTab, insets.bottom, insets.top],
   )
+  const edges = useSheetEdges()
   const listContentStyle = useMemo(
-    () => ({ paddingLeft: insets.left + 20, paddingRight: insets.right + 20, paddingBottom: 12 }),
-    [insets.left, insets.right],
+    () => ({ ...edges, paddingBottom: 12 }),
+    [edges],
   )
   const listRefresh = useMemo(
     () => (inTab ? { refreshing: pullRefreshing, offset: insets.top, onRefresh: handlePullRefresh } : undefined),
@@ -393,7 +395,7 @@ const DashboardContent = memo(function DashboardContent({
   const listFooter = useMemo(() => initialRead === 'loading' ? undefined : (
     <>
       {accounts.error ? (
-        <InsetListRow first last gap={0}>
+        <InsetListRow first last gap={0} flat={!inTab}>
           <Swift.Label label={`Couldn't load accounts: ${accounts.error}`} systemImage="exclamationmark.triangle" />
         </InsetListRow>
       ) : null}
@@ -401,7 +403,7 @@ const DashboardContent = memo(function DashboardContent({
         <div {...dashboardFooter} style={FOOTNOTE}>Tap an account to pause it, refresh its usage or limit it to specific agents.</div>
       ) : null}
       {!accounts.syncing || accounts.error ? (
-        <InsetListRow first last>
+        <InsetListRow first last flat={!inTab}>
           <div {...addAccountRow}>
             <Swift.Button
               testID="dashboard-add-account"
@@ -417,7 +419,7 @@ const DashboardContent = memo(function DashboardContent({
         </InsetListRow>
       ) : null}
     </>
-  ), [accounts.error, accounts.syncing, all.length, initialRead, online.length])
+  ), [accounts.error, accounts.syncing, all.length, inTab, initialRead, online.length])
   const list = (
     <UI.VirtualList
       ref={listRef}
@@ -582,11 +584,14 @@ const dashboardItemKey = (item: DashboardListItem) => item.key
 // the inset grouped rows' leading inset: headers, the overview, tile contents
 // and account rows all start on it.
 const dashboardHeading = style({ color: systemColor.secondaryLabel, padding: '12px 0 6px' })
+// a sheet's tiles bring no padding of their own above their names
+const sheetHeading = style(dashboardHeading, { paddingBottom: 12 })
 const dashboardFooter = style({ color: systemColor.secondaryLabel, padding: '6px 0 0' })
 
 function TileRow({ testID, columns, children }: { testID?: string; columns: number; children: ReactNode[] }) {
+  const ground = useContext(TileGround)
   return (
-    <div {...tileRow} data-testid={testID}>
+    <div {...(ground === 'tab' ? tileRow : tileRowSheet)} data-testid={testID}>
       {children.map((child, index) => (
         <div key={index} {...tileCell}>{child}</div>
       ))}
@@ -627,8 +632,8 @@ function Meter({ value, tint, figure }: { value: number | null; tint: (typeof ST
   )
 }
 
-// a tile takes the ground of the list's own cards: white on the tab's gray,
-// and the cells' translucent fill on the chat sheet's glass.
+// a tile takes the ground of the list's own cards: white on the tab's gray. on a sheet's
+// glass it has none, and its text starts on the sheet's own edge.
 const TileGround = createContext<'tab' | 'sheet'>('tab')
 
 function Tile({
@@ -851,6 +856,7 @@ const progressTrackFlex = style(progressTrack, { flex: 1, minWidth: 0 })
 const progressTrackFull = style(progressTrack, { width: '100%' })
 const progressFill = style({ height: '100%', borderRadius: 2 })
 const tileRow = style(row, { alignItems: 'stretch', gap: TILE_GAP, paddingBottom: TILE_GAP })
+const tileRowSheet = style(tileRow, { gap: SHEET_EDGE, paddingBottom: SHEET_EDGE })
 const tileCell = style(row, { alignItems: 'stretch', flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 })
 const tileSpacer = style({ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 })
 const tileBase = style(column, fill, {
@@ -868,9 +874,9 @@ const tileBase = style(column, fill, {
 })
 const compactTileBase = style(tileBase, { minHeight: 74, gap: 6 })
 const tileTab = style(tileBase, { backgroundColor: systemColor.secondarySystemGroupedBackground })
-const tileSheet = style(tileBase, { backgroundColor: systemColor.tertiarySystemFill })
+const tileSheet = style(tileBase, { padding: 0, minHeight: 0, borderRadius: 0, backgroundColor: 'transparent' })
 const compactTileTab = style(compactTileBase, { backgroundColor: systemColor.secondarySystemGroupedBackground })
-const compactTileSheet = style(compactTileBase, { backgroundColor: systemColor.tertiarySystemFill })
+const compactTileSheet = style(tileSheet, { gap: 6 })
 const tileHeader = style(row, { alignItems: 'center', gap: 5 })
 const tileTitle = style(singleLine, fill, { fontSize: 15, fontWeight: '600', lineHeight: '19px', color: systemColor.label })
 const tileBadgeBox = style(row, { alignItems: 'center', flexShrink: 0 })

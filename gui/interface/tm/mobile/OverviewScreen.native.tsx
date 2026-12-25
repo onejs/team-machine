@@ -36,7 +36,7 @@ import { shellHeaderMenu, type ShellMenu } from './next/shellMenu'
 import type { ShellSelectionActions } from './next/shellSelectionActions'
 import { Alert } from '~/interface/platform/alert'
 import { ChatsTabActive } from './next/shellListMargin'
-import { DockSheetColumn } from './next/dockSheetColumn'
+import { DockSheetColumn, setDockColumnHidden } from './next/dockSheetColumn'
 import {
   useTeamMachineBoardState,
   useTeamMachineBoardRowReader,
@@ -1724,13 +1724,14 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   const restingVisibility: SplitVisibility = wide ? 'all' : 'automatic'
   const [columnVisibility, setColumnVisibility] = useState<SplitVisibility>(restingVisibility)
   const handleColumnVisibility = useStableCallback((next: SplitVisibility) => {
-    // folded, the split shows one column and reports the other as hidden
-    if (!detailShown) return
+    // folded, the split shows one column and reports the other as hidden. with the app away
+    // the system lays it out at other sizes and reports the list hidden at those
+    if (!detailShown || One.AppState.current() !== 'active') return
     if (next === 'detailOnly') listHiddenAt.current = Date.now()
     setColumnVisibility(next === 'detailOnly' && !wide ? 'automatic' : next)
   })
-  // folding the Duo hides the list too. with the app away, or leaving as the
-  // Duo closes, that report reads as a tap on the toggle, so coming back undoes it.
+  // folding the Duo hides the list too. leaving as the Duo closes, that report reads
+  // as a tap on the toggle, so coming back undoes it.
   const listHiddenAt = useRef(0)
   const showList = useStableCallback(() => setColumnVisibility('all'))
   const restoreList = useStableCallback(() => setColumnVisibility(restingVisibility))
@@ -1748,6 +1749,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // upright, anything but automatic is the list open over the chat.
   const listOverChat = !wide && detailShown && columnVisibility !== 'automatic'
   const listShown = wide ? columnVisibility !== 'detailOnly' : listOverChat
+  useLayoutEffect(() => setDockColumnHidden(detailShown && !listShown), [detailShown, listShown])
   useLayoutEffect(() => {
     setListOverChat(listOverChat)
     return () => setListOverChat(false)
@@ -2401,8 +2403,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           </UI.SafeArea.Provider>
         </Swift.NavigationSplitView.Sidebar>
         <Swift.NavigationSplitView.Detail swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
-          {focusedChatToolbar(wideChatController, chatVoice, foldable ? showFeedPanel : undefined)}
-          <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
+          {/* its own stack, so a page opened from the sheet over the list slides in over the chat */}
+          <Swift.NavigationStack swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
+            {focusedChatToolbar(wideChatController, chatVoice, foldable ? showFeedPanel : undefined)}
+            <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
+          </Swift.NavigationStack>
         </Swift.NavigationSplitView.Detail>
       </Swift.NavigationSplitView>
     ) : null,
