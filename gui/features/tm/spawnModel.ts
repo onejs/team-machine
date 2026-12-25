@@ -172,7 +172,7 @@ const CODEX_MODEL_CATALOG = [
   { id: 'gpt-6.2-sol', label: 'Sol', maxEffort: 'max' },
   { id: 'gpt-6-astra', label: 'Astra', maxEffort: 'max' },
   { id: 'gpt-6.1-terra', label: 'Terra', maxEffort: 'max' },
-  { id: 'gpt-6-luna', label: 'Luna', maxEffort: 'xhigh' },
+  { id: 'gpt-6-luna', label: 'Luna', maxEffort: 'max' },
   { id: 'gpt-5.6-sol', label: 'Sol', maxEffort: 'max' },
   { id: 'gpt-5.6-luna', label: 'Luna', maxEffort: 'max' },
   { id: 'gpt-5.5', label: 'GPT 5.5', maxEffort: 'xhigh' },

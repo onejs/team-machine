@@ -380,7 +380,7 @@ test('a configured effort enum drives the ladder for an unknown provider', () =>
   expect(effortOptionsForHarness('codex', 'gpt-6.2-sol', 'high', undefined, configured)
     .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
   expect(effortOptionsForHarness('codex', 'gpt-6-luna', 'high', undefined, configured)
-    .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh'])
+    .map((option) => option.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
 })
 
 // the pie draws one slice per step the model actually offers and fills up to the

@@ -1,7 +1,7 @@
 import { One, useKeyboardValues } from 'one'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { createContext, memo, startTransition, useCallback, useContext, useEffect, useId, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
-import { dismissKeyboard, onMobileKeyboardEvent } from '~/interface/tm/mobile/keyboardControl'
+import { dismissKeyboard, onMobileKeyboardEvent, useKeyboardOpen } from '~/interface/tm/mobile/keyboardControl'
 import './floating-pip.css'
 import { style, useSafeAreaInsets, useWindowSize } from 'one'
 import { Values, useValue } from 'one/values'
@@ -388,10 +388,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   const cover = useCoverDisplay()
   const sideColumn = useFoldable() && insets.right > 0
   const { height: keyboardHeight, visible: keyboardVisible } = useKeyboardValues()
-  const keyboardOpen = useSyncExternalStore(
-    useCallback((listener: () => void) => keyboardVisible.subscribe(listener), [keyboardVisible]),
-    () => keyboardVisible.get() > 0,
-  )
+  const keyboardOpen = useKeyboardOpen()
   const dockRight = sideColumn && !keyboardOpen ? 0 : insets.right
   const railButtons = Math.min(cover ? 4 : 3, ...Object.values(avoidances).map((avoidance) => avoidance.edge === 'rail' ? avoidance.buttons : Infinity))
   const railBottom = sideColumn && !keyboardOpen ? (cover ? RAIL_TOP_COVER : RAIL_TOP_OPEN) + railButtons * RAIL_BUTTON : 0

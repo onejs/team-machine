@@ -30,6 +30,9 @@ type OpenMeasure = {
   index: number
   startedAt: number
   marks: Partial<Record<Milestone, number>>
+  tapSumUs: number
+  press: typeof pressKind
+  mountedSumUs?: number
   lagMaxMs: number
   timer: ReturnType<typeof setTimeout>
 }
@@ -60,9 +63,35 @@ export function setChatBesideList(next: boolean) {
 function fixedSumUs() {
   const start = performance.now()
   let sum = 1
-  for (let step = 0; step < 5_000; step++) sum = (sum * 31 + step) | 0
+  for (let step = 0; step < 10_000; step++) sum = (sum * 31 + step) | 0
   const elapsed = Math.round((performance.now() - start) * 1000)
   return sum === 0 ? -elapsed : elapsed
+}
+
+// minutes after launch a phone runs its processor at half speed between touches. every other
+// press works while the finger is still down, and each open logs which kind it was, to show
+// whether that raises the speed before the tap lands.
+let presses = 0
+let pressKind: 'plain' | 'warmed' | undefined
+let warmUntil = 0
+
+export function markListPress() {
+  if (!continuousLag) return
+  pressKind = (presses += 1) % 2 ? 'plain' : 'warmed'
+  if (pressKind === 'plain') return
+  warmUntil = performance.now() + 140
+  const work = () => {
+    const sliceEnd = performance.now() + 4
+    if (sliceEnd > warmUntil) return
+    while (performance.now() < sliceEnd) fixedSumUs()
+    setTimeout(work, 0)
+  }
+  work()
+}
+
+// a release or a scroll ends the press's work at its next slice
+export function endListPress() {
+  warmUntil = 0
 }
 
 function emit(name: string, details: Record<string, unknown>) {
@@ -97,6 +126,9 @@ function finishOpen(measure: OpenMeasure) {
       .filter((request) => request.start <= rowsAt && (request.read ?? request.headers ?? rowsAt) >= measure.startedAt)
       .map((request) => [request.kind, offset(request.start), offset(request.headers), offset(request.read), request.bytes ?? null]),
     lagMaxMs: Math.round(measure.lagMaxMs),
+    press: measure.press,
+    tapSumUs: measure.tapSumUs,
+    mountedSumUs: measure.mountedSumUs,
     fixedSumUs: fixedSumUs(),
   }
   opens.push(record)
@@ -112,12 +144,15 @@ export function markChatTap(sessionId: string) {
   const measure: OpenMeasure = {
     sessionId,
     index: (openCount += 1),
+    tapSumUs: fixedSumUs(),
+    press: pressKind,
     startedAt: performance.now(),
     marks: {},
     lagMaxMs: 0,
     timer: setTimeout(() => finishOpen(measure), OPEN_TIMEOUT_MS),
   }
   active = measure
+  pressKind = undefined
   if (installed) startLagSampling()
   // two frames of JS time: how long until the thread is free to render
   requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -130,6 +165,7 @@ export function markChatMilestone(sessionId: string, milestone: Milestone, at = 
   if (!measure || measure.sessionId !== sessionId || measure.marks[milestone] !== undefined) return
   if (milestone === 'rows') measureOpenLag(at)
   measure.marks[milestone] = at
+  if (milestone === 'mounted') measure.mountedSumUs = fixedSumUs()
   if (measure.marks.rows === undefined) return
   if (measure.marks.rowsDeferred !== undefined && measure.marks.rowsRendered === undefined) return
   if (measure.marks.firstFrame !== undefined && measure.marks.frame !== undefined) {

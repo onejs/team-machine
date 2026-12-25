@@ -27,6 +27,7 @@ import { cancelScrollUpdate, deferWhileScrolling, useZeroScrollActivity } from '
 import { preloadLiveQueryView, useZeroLiveRuntime } from '~/features/tm/zeroClient'
 import { subscribeForegroundRemint } from '~/features/tm/zeroForegroundRemint'
 import { nowMs } from '~/features/tm/now'
+import { endListPress, markListPress } from '~/features/tm/perfProbe'
 import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { settleComposerFocus } from './composerFocus'
 import { useLatestRef, useStableCallback } from './useStableCallback'
@@ -1056,6 +1057,7 @@ export const OverviewGrid = memo(function OverviewGrid({
         typeof key !== 'string' || typeof active !== 'boolean') return
     const pressIntent = 'pressIntent' in detail && detail.pressIntent === true
     if (!active) {
+      endListPress()
       const pressed = pressedChat.current
       if (pressIntent && pressed?.key === key) {
         pressedChat.current = undefined
@@ -1070,6 +1072,7 @@ export const OverviewGrid = memo(function OverviewGrid({
     pressedChat.current = { key, sessionId }
     cancelPendingPreload()
     preparePhoneChatRead(sessionId)
+    markListPress()
   })
   useLayoutEffect(() => {
     if (!preparePressedChat) return
