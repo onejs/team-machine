@@ -1,8 +1,11 @@
 import { style } from 'one'
-import { demoAnswer } from '~/features/tm/demoFixture'
+import { buildDemoFixture, demoAnswer } from '~/features/tm/demoFixture'
 import { DEMO_QUESTION } from '~/features/tm/demoWorkspace'
-import type { ActivityItem } from '~/features/tm/types'
+import { buildFixtureRows } from '~/features/tm/fixtureRows'
+import type { ActivityItem, PlanStep } from '~/features/tm/types'
+import type { SessionRow } from '~/features/tm/zeroSchema'
 import { column } from '~/interface/layout'
+import { ChatRequestCard, type ChatRequest } from '~/interface/tm/ChatRequest'
 import { HandoffDividerRow, PendingHandoffRow } from '~/interface/tm/mobile/PendingHandoffRow'
 import { renderChatRow } from '~/interface/tm/mobile/SessionFeed'
 import { PHONE_CHAT_ACTIVITY } from '~/interface/tm/mobile/phoneChatFixture'
@@ -54,17 +57,14 @@ const ACTIVITY: ActivityItem[] = [
   say('Fixed the cursor and landed it.'),
 ]
 
-// agy's checklist: each update_steps call restates the list, and the row keeps the newest
-const steps = (...status: string[]) => item('tool', 'Run update_steps', JSON.stringify({
-  steps: ['Read the tile cache', 'Bound the cache by bytes', 'Run bun run test:map', 'Write up the hit rate'].map((title, index) => ({ title, status: status[index] ?? 'pending' })),
-}), 'done')
+// the agent's to-do list, part way through
+const STEPS: PlanStep[] = ['Read the tile cache', 'Bound the cache by bytes', 'Run bun run test:map', 'Write up the hit rate']
+  .map((title, index) => ({ title, status: index < 2 ? 'done' : index === 2 ? 'active' : 'pending' }))
 const PLAN = buildSessionChatSegments([
   item('user', 'user', 'Size the tile cache by bytes and measure the hit rate.', 'done'),
-  steps('in_progress'),
   read('src/map/cache.ts'),
-  steps('done', 'in_progress'),
+  { ...item('plan', 'plan', ''), steps: STEPS },
   run('bun run test:map', 'running'),
-  steps('done', 'done', 'in_progress'),
 ], false, false).timelineRows
 
 const { timelineRows } = buildSessionChatSegments(ACTIVITY, false, false)
@@ -80,6 +80,31 @@ const TYPICAL = buildSessionChatSegments(
   true,
   false,
 ).timelineRows
+
+// Claude's own prompts, as the daemon reads them off its screen
+const asker = buildFixtureRows(buildDemoFixture().mock).sessions[0] as SessionRow
+const ASKS: { id: string; request: ChatRequest }[] = [
+  { id: 'ask-plan', request: {
+    request_id: 'ask-plan',
+    prompt: 'Would you like to proceed?',
+    options: [
+      { label: 'Yes, and switch to BYPASS PERMISSIONS (no further prompts) for this session' },
+      { label: 'Yes, manually approve edits' },
+    ],
+    accepts_text: true,
+  } },
+  { id: 'ask-command', request: {
+    request_id: 'ask-command',
+    prompt: 'Do you want to proceed?\nBash command\nRun the tile cache tests\nbun run test:map',
+    options: [
+      { label: 'Yes' },
+      { label: 'Yes, and don’t ask again for bun run test:map' },
+      { label: 'Yes, and switch to auto mode' },
+      { label: 'No' },
+    ],
+    approval: true,
+  } },
+]
 
 const board = style(column, { flexShrink: 0, gap: 16, paddingTop: 24, backgroundColor: 'var(--background)' })
 
@@ -100,6 +125,11 @@ export default function ChatDesignRoute() {
         <PendingHandoffRow handoff={{ sourceId: 'handoff', fromLabel: 'Opus', fromHarness: 'claude', toLabel: 'Sol', toHarness: 'codex' }} />
         <HandoffDividerRow from={{ label: 'Opus', harness: 'claude' }} to={{ label: 'Sol', harness: 'codex' }} tsMs={t0 + 240_000} />
       </div>
+      {ASKS.map(({ id, request }) => (
+        <div key={id} {...column} data-testid={id}>
+          <ChatRequestCard session={asker} request={request} />
+        </div>
+      ))}
       {OPEN ? (
         <div {...column} data-testid="rows-open">
           {renderChatRow(OPEN, () => {}, { compactMac: false, sessionId: 'rows', disclosed: true })}

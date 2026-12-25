@@ -116,6 +116,9 @@ pub struct PendingQuestion {
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approval: bool,
+    /// a typed message answers it too, as what to change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1875,7 +1878,7 @@ fn enrich_live_sign_in_gate(record: &mut SessionRecord, events: &[Event]) {
         prompt: crate::redaction::redact(&reason),
         options: None,
         request_id: Some("sign-in".to_string()),
-        approval: false,
+        ..Default::default()
     });
 }
 
@@ -1915,7 +1918,7 @@ pub(crate) fn enrich_live_activity(record: &mut SessionRecord, events: &[Event])
                             Activity::FileChange { .. } | Activity::SessionDiff { .. } => {
                                 Some(SessionActivityStatus::Coding)
                             }
-                            Activity::AccountQuotaRefusal { .. } => None,
+                            Activity::Plan { .. } | Activity::AccountQuotaRefusal { .. } => None,
                         },
                         Event::TurnStart { .. } => Some(SessionActivityStatus::Thinking),
                         _ => None,

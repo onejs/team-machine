@@ -35,9 +35,12 @@ export function LaunchWhoPicker({
   effort,
   speeds,
   speed,
+  approvals,
+  approval,
   onModel,
   onEffort,
   onSpeed,
+  onApproval,
   chip = false,
 }: {
   providers: readonly LaunchWhoProvider[]
@@ -47,9 +50,12 @@ export function LaunchWhoPicker({
   effort?: string
   speeds: readonly RecipeMenuOption[]
   speed: string
+  approvals: readonly RecipeMenuOption[]
+  approval?: string
   onModel: (provider: string, model: string | undefined) => void
   onEffort: (effort: string | undefined) => void
   onSpeed: (speed: string) => void
+  onApproval: (approval: string) => void
   // drawn as the composer's model chip rather than a form row
   chip?: boolean
 }) {
@@ -82,6 +88,9 @@ export function LaunchWhoPicker({
           model={selected}
           effort={effort}
           speed={speed}
+          approvals={approvals}
+          approval={approval}
+          onApproval={onApproval}
           modelName={modelName}
           effortName={effortName}
           disabled={false}
@@ -108,11 +117,13 @@ export function LaunchWhoPicker({
       speeds={speeds}
       speed={speed}
       onSpeed={onSpeed}
+      settings={[{ key: 'mode', label: 'Mode', options: approvals, value: approval, onChange: onApproval }]}
     />
   )
   if (chip) {
     return menu(
-      <ModelChipLabel harness={provider} model={modelName} effort={effortName} speed={speed} hasChoice plain />,
+      <ModelChipLabel harness={provider} model={modelName} effort={effortName} speed={speed} hasChoice plain
+        mode={approval === approvals[0]?.id ? undefined : approvals.find((option) => option.id === approval)?.label} />,
       'tm-menu-trigger',
       'top',
     )

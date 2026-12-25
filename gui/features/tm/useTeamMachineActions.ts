@@ -601,8 +601,8 @@ export function useTeamMachineActions({
         return;
       }
       if (route === "answer" && session?.pending_question) {
-        const { request_id, options } = session.pending_question;
-        if (options?.length) throw new Error("Choose an option in the pending request.");
+        const { request_id, options, accepts_text } = session.pending_question;
+        if (options?.length && !accepts_text) throw new Error("Choose an option in the pending request.");
         return answerSession(sessionId, { label: trimmed, requestId: request_id });
       }
       notifySessionSend(sessionId);

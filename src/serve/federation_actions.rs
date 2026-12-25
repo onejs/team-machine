@@ -3209,6 +3209,15 @@ pub(super) fn apply_local_data_request(
             serde_json::to_value(turns).context("serialize turns")
         }
         DataRequestKind::Output => {
+            let query: OutputQuery = if params.is_null() {
+                Default::default()
+            } else {
+                serde_json::from_value(params).context("decode output query")?
+            };
+            if let Some(call_id) = &query.call_id {
+                let read = read_tool_output(session_id, call_id, query.seen.as_deref())?;
+                return serde_json::to_value(read).context("serialize tool output");
+            }
             let record = session::load_record(session_id)?;
             let events = crate::events::read_all_shared(&record.events_path)?;
             let turns = crate::turns::build_turns(&events);

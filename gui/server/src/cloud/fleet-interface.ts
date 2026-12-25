@@ -1244,7 +1244,7 @@ function mapFetchRequest(input: CapabilityFetchRequest): {
         queryOf(args, ['last', 'offset', 'limit', 'since_ms', 'user_messages_only']),
       )
     case 'session_output':
-      return sessionFetch(sessionTarget(), 'output', queryOf(args, []))
+      return sessionFetch(sessionTarget(), 'output', queryOf(args, ['call_id', 'seen']))
     case 'session_changes':
       return sessionFetch(sessionTarget(), 'changes', queryOf(args, []))
     case 'session_secret':

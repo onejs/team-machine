@@ -7,10 +7,13 @@ export type ComposerRecipePopUpsProps = {
   model?: string | null
   effort?: string | null
   speed: string
+  approvals: readonly ComposerRecipeOption[]
+  approval?: string
   modelName: string
   effortName?: string
   disabled: boolean
   onModel: (id: string) => void
   onEffort: (id: string) => void
   onSpeed: (id: string) => void
+  onApproval: (id: string) => void
 }

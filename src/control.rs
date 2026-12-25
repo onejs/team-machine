@@ -120,6 +120,8 @@ pub enum ControlMessage {
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     /// Stop the active provider-native turn with codex's own `turn/interrupt`.
     /// Never starts a turn, and never falls back to a PTY escape.
@@ -205,13 +207,20 @@ pub struct TermHooks {
     /// non-canonical across its write through this fd. `None` where there is
     /// no live PTY (embedded sessions).
     pub pty_master_fd: Option<Arc<OwnedFd>>,
-    /// a runner that changes model and effort live through its own agent
+    /// a runner that changes its settings live through its own agent
     /// protocol (embedded ACP). `None` leaves the harness's own path.
     pub settings: Option<TermSettingsHook>,
 }
 
+#[derive(Default)]
+pub struct LiveSettings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub approval: Option<String>,
+}
+
 pub type TermSettingsHook =
-    Arc<dyn Fn(Option<String>, Option<String>) -> std::result::Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(LiveSettings) -> std::result::Result<(), String> + Send + Sync>;
 
 pub const TERM_ATTACH_MAGIC: &[u8] = b"team-machine-term-attach-v1\n";
 const TERM_ATTACH_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -1561,6 +1570,7 @@ pub fn update_settings(
     model: Option<String>,
     effort: Option<String>,
     service_tier: Option<String>,
+    approval: Option<String>,
 ) -> Result<SettingsTiming> {
     let reply = write_control_with_timeout(
         socket_path,
@@ -1568,6 +1578,7 @@ pub fn update_settings(
             model,
             effort,
             service_tier,
+            approval,
         },
         NATIVE_DELIVERY_CONTROL_TIMEOUT,
     )?;
@@ -2706,18 +2717,35 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             model,
             effort,
             service_tier,
+            approval,
         } => {
-            for value in [model, effort, service_tier].into_iter().flatten() {
+            for value in [model, effort, service_tier, approval]
+                .into_iter()
+                .flatten()
+            {
                 if value.contains('\r') || value.contains('\n') {
                     write_control_response(&mut stream, b"invalid setting value\n")?;
                     return Ok(());
                 }
             }
-            if let Some(apply) = ctx.term.and_then(|term| term.settings.as_ref()) {
+            let term_settings = ctx.term.and_then(|term| term.settings.as_ref());
+            if approval.is_some() && ctx.harness != Harness::Claude && term_settings.is_none() {
+                let reply = format!(
+                    "{} cannot change its permissions in a running chat\n",
+                    ctx.harness.as_str()
+                );
+                write_control_response(&mut stream, reply.as_bytes())?;
+                return Ok(());
+            }
+            if let Some(apply) = term_settings {
                 let reply = if service_tier.is_some() {
                     format!("{} has no service tier setting", ctx.harness.as_str())
                 } else {
-                    match apply(model.clone(), effort.clone()) {
+                    match apply(LiveSettings {
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        approval: approval.clone(),
+                    }) {
                         Ok(()) if turn_running(ctx.state_machine) => "next_turn".to_string(),
                         Ok(()) => "ok".to_string(),
                         Err(error) => error,
@@ -2763,6 +2791,17 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             }
             if ctx.human_input.pending() {
                 write_control_response(&mut stream, b"the terminal has unsubmitted human input\n")?;
+                return Ok(());
+            }
+            if let Some(mode) = approval
+                && let Err(error) = set_claude_mode(&ctx, mode)
+            {
+                let reply = format!("{error:#}").replace(['\r', '\n'], " ");
+                write_control_response(&mut stream, format!("{reply}\n").as_bytes())?;
+                return Ok(());
+            }
+            if model.is_none() && effort.is_none() {
+                write_control_response(&mut stream, b"ok\n")?;
                 return Ok(());
             }
             // mid-turn, Claude switches models at once, asking first, and holds an effort until the turn ends.
@@ -3488,6 +3527,38 @@ fn turn_running(state_machine: &StateMachine) -> bool {
 
 /// answers the question Claude may ask before a `/model` or `/effort` Team Machine typed. `queued`
 /// ones run only when the turn ends, so they are watched from a thread instead of holding the reply.
+/// shift+tab is Claude's one control for this, so every press is checked against its mode line.
+fn set_claude_mode(ctx: &StreamCtx<'_>, target: &str) -> Result<()> {
+    let mut mode = ctx
+        .state_machine
+        .claude_mode()
+        .context("Claude is showing a prompt. Answer it first.")?;
+    let first = mode;
+    while mode != target {
+        {
+            let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
+            write_all_to_pty(&mut **writer, b"\x1b[Z")?;
+            flush_pty(&mut **writer)?;
+        }
+        let deadline = std::time::Instant::now() + CLAUDE_MODE_WINDOW;
+        mode = loop {
+            match ctx.state_machine.claude_mode() {
+                Some(next) if next != mode => break next,
+                _ if std::time::Instant::now() >= deadline => {
+                    bail!("Claude did not change its permission mode")
+                }
+                _ => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        if mode == first {
+            bail!("this chat does not offer that permission mode");
+        }
+    }
+    Ok(())
+}
+
+const CLAUDE_MODE_WINDOW: Duration = Duration::from_millis(1500);
+
 fn confirm_claude_switch(
     ctx: &StreamCtx<'_>,
     commands: &[String],
@@ -3828,10 +3899,19 @@ fn write_screen_answer(
     if !enter {
         return Ok(());
     }
+    let typed = state.answer_is_typed(label);
     // confirm the caret after navigation so an ignored arrow cannot submit the default.
     let deadline = std::time::Instant::now() + Duration::from_millis(600);
     while let Some(movement) = state.answer_request_keys(request_id, label)? {
         if movement.is_empty() {
+            if typed {
+                let line = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                write_all_to_pty(writer, line.as_bytes())?;
+                flush_pty(writer)?;
+                if let Some(delay) = Harness::Claude.submit_after_text_delay(&line) {
+                    thread::sleep(delay);
+                }
+            }
             write_all_to_pty(writer, b"\r")?;
             return flush_pty(writer);
         }

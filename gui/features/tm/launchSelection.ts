@@ -732,7 +732,7 @@ function selectedAxesCompatible(runner: ApiRunner, modelId: string, reasoning: s
     ? runner.options.model.values.find((choice) => choice.value === modelId)
     : undefined
   const allowedEffort = modelChoice?.compatible_with.effort ?? modelChoice?.compatible_with.reasoning
-  if (allowedEffort && !allowedEffort.includes(reasoning)) return false
+  if (allowedEffort?.length && !allowedEffort.includes(reasoning)) return false
   const reasoningOption = runner.options.effort ? 'effort' : 'reasoning'
   const reasoningChoice = runner.options[reasoningOption]?.type === 'enum'
     ? runner.options[reasoningOption]?.values.find((choice) => choice.value === reasoning)

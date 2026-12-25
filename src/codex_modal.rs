@@ -43,6 +43,8 @@ pub struct ParsedOption {
 pub struct ParsedDialog {
     pub prompt: String,
     pub options: Vec<ParsedOption>,
+    /// the row that takes typed text instead of being a choice.
+    pub reply: Option<u64>,
 }
 
 /// only the two known downgrade prompts are classified; every other selection dialog (a `/model`
@@ -217,7 +219,106 @@ pub fn parse_dialog(screen: &[String]) -> Option<ParsedDialog> {
     } else {
         prompt_rows.join(" — ")
     };
-    Some(ParsedDialog { prompt, options })
+    Some(ParsedDialog {
+        prompt,
+        options,
+        reply: None,
+    })
+}
+
+/// Claude's plan and permission prompts, which no transcript row or structured question carries:
+/// ```text
+/// ────────────
+///  Bash command
+///  Create an empty file
+/// ╌╌╌╌╌╌╌╌╌╌╌╌
+///  touch /tmp/a
+/// ╌╌╌╌╌╌╌╌╌╌╌╌
+///  Do you want to proceed?
+///  ❯ 1. Yes
+///    2. No
+///  tab to amend · esc to cancel
+/// ```
+pub(crate) fn parse_claude_permission_dialog(screen: &[String]) -> Option<ParsedDialog> {
+    let ask = screen.iter().rposition(|row| {
+        let row = row.trim();
+        row == CLAUDE_PLAN_ASK || row.starts_with("Do you want to ")
+    })?;
+    let mut options: Vec<ParsedOption> = Vec::new();
+    let mut label_open = false;
+    let mut footer = false;
+    if input_box_in(&screen[ask + 1..]) {
+        return None;
+    }
+    for row in &screen[ask + 1..] {
+        let trimmed = row.trim();
+        if trimmed.contains("esc to cancel") {
+            footer = true;
+            break;
+        }
+        if let Some(option) = parse_option_row(row) {
+            options.push(option);
+            label_open = true;
+        } else if trimmed.is_empty() || trimmed.starts_with("shift+tab") {
+            label_open = false;
+        } else if label_open && let Some(last) = options.last_mut() {
+            let rest = trimmed.trim_end_matches("(shift+tab)").trim_end();
+            last.option.label = format!("{} {rest}", last.option.label);
+        }
+    }
+    if !footer
+        || options.len() < 2
+        || !options.iter().any(|option| option.selected)
+        || options
+            .iter()
+            .enumerate()
+            .any(|(index, option)| option.ordinal != index as u64 + 1)
+    {
+        return None;
+    }
+    let first = screen[..ask]
+        .iter()
+        .rposition(|row| row.trim_start().starts_with(['─', '▔']))
+        .map_or(0, |rule| rule + 1);
+    let mut rows: Vec<&str> = screen[first..ask]
+        .iter()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty() && !row.starts_with('╌'))
+        .collect();
+    // the hook posts the whole plan as a message, and the screen may only hold its end.
+    let plan = screen[ask].trim() == CLAUDE_PLAN_ASK;
+    if plan {
+        rows.clear();
+    } else if rows.len() > CLAUDE_PERMISSION_ROWS {
+        rows.truncate(CLAUDE_PERMISSION_ROWS);
+        rows.push("…");
+    }
+    rows.insert(0, screen[ask].trim());
+    let reply = options
+        .last()
+        .filter(|option| plan && option.option.label.starts_with("Tell Claude"))
+        .map(|option| option.ordinal);
+    Some(ParsedDialog {
+        prompt: rows.join("\n"),
+        options,
+        reply,
+    })
+}
+
+const CLAUDE_PLAN_ASK: &str = "Would you like to proceed?";
+
+/// a live prompt of Claude's replaces its input box, so a box beneath one means the prompt is quoted text. a rule alone does not: a named chat draws its name in one under every prompt.
+fn input_box_in(rows: &[String]) -> bool {
+    rows.iter()
+        .any(|row| row.trim_start().starts_with('❯') && parse_option_row(row).is_none())
+}
+
+/// enough to judge a command or name a file; an edit's whole diff belongs to the terminal.
+const CLAUDE_PERMISSION_ROWS: usize = 14;
+
+/// whichever of Claude's prompts is on screen.
+pub(crate) fn parse_claude_dialog(screen: &[String]) -> Option<ParsedDialog> {
+    parse_claude_pause_dialog(screen).or_else(|| parse_claude_permission_dialog(screen))
 }
 
 fn is_approval_heading(prompt: &str) -> bool {
@@ -238,17 +339,27 @@ impl ParsedDialog {
         let mut matching = self
             .options
             .iter()
-            .filter(|option| option.option.label == label);
-        let target = matching.next()?;
+            .filter(|option| Some(option.ordinal) != self.reply && option.option.label == label);
+        let target = match matching.next() {
+            Some(target) => target.ordinal,
+            None => self.reply?,
+        };
         if matching.next().is_some() {
             return None;
         }
-        let key = if target.ordinal > selected.ordinal {
+        let key = if target > selected.ordinal {
             b"\x1b[B"
         } else {
             b"\x1b[A"
         };
-        Some(key.repeat(target.ordinal.abs_diff(selected.ordinal) as usize))
+        Some(key.repeat(target.abs_diff(selected.ordinal) as usize))
+    }
+
+    pub(crate) fn choices(&self) -> impl Iterator<Item = &QuestionOption> {
+        self.options
+            .iter()
+            .filter(|option| Some(option.ordinal) != self.reply)
+            .map(|option| &option.option)
     }
 
     pub fn into_pending_question(self) -> PendingQuestion {
@@ -260,8 +371,9 @@ impl ParsedDialog {
                     .starts_with("Switch to Default and start coding")
             });
         PendingQuestion {
+            options: Some(self.choices().cloned().collect()),
+            accepts_text: self.reply.is_some(),
             prompt: self.prompt,
-            options: Some(self.options.into_iter().map(|o| o.option).collect()),
             approval,
             ..Default::default()
         }
@@ -339,16 +451,19 @@ const CLAUDE_PAUSE_PHRASE: &str = "safeguards flagged this session";
 /// stays open and a waiting parent would sleep to its deadline. rendered, it is a rule row, the
 /// title, the flag text and numbered options with only status rows below; a copy quoted in a
 /// session's output has the input box beneath it and never matches.
-pub fn claude_pause_dialog(screen: &[String]) -> Option<PendingQuestion> {
-    let dialog = parse_claude_pause_dialog(screen)?;
+pub fn claude_dialog(screen: &[String]) -> Option<PendingQuestion> {
+    let dialog = parse_claude_dialog(screen)?;
     Some(PendingQuestion {
-        approval: true,
+        approval: dialog.prompt != CLAUDE_PLAN_ASK,
         ..dialog.into_pending_question()
     })
 }
 
 pub(crate) fn parse_claude_pause_dialog(screen: &[String]) -> Option<ParsedDialog> {
     let title = claude_pause_title_row(screen)?;
+    if input_box_in(&screen[title + 1..]) {
+        return None;
+    }
     let mut flagged = None;
     let mut details = None;
     let mut options: Vec<ParsedOption> = Vec::new();
@@ -362,9 +477,6 @@ pub(crate) fn parse_claude_pause_dialog(screen: &[String]) -> Option<ParsedDialo
             continue;
         }
         if !options.is_empty() {
-            if trimmed.starts_with('─') {
-                return None;
-            }
             continue;
         }
         if flagged.is_none() && trimmed.contains(CLAUDE_PAUSE_PHRASE) {
@@ -387,7 +499,11 @@ pub(crate) fn parse_claude_pause_dialog(screen: &[String]) -> Option<ParsedDialo
         Some(details) => format!("Session paused: {flagged} {details}"),
         None => format!("Session paused: {flagged}"),
     };
-    Some(ParsedDialog { prompt, options })
+    Some(ParsedDialog {
+        prompt,
+        options,
+        reply: None,
+    })
 }
 
 /// Claude asks before a `/model` or `/effort` that drops the conversation's cache, and nothing else
@@ -409,7 +525,48 @@ pub fn claude_switch_awaits_enter(screen: &[String]) -> bool {
         if yes.selected
             && yes.option.label.starts_with("Yes, switch to ")
             && no.option.label == "No, go back")
-        && !below.iter().any(|row| row.trim_start().starts_with('─'))
+        && !input_box_in(below)
+}
+
+/// each permission mode of Claude's: our option value, its `--permission-mode`, and its mode line.
+const CLAUDE_MODES: [(&str, &str, &str); 5] = [
+    ("bypass", "bypassPermissions", "bypass permissions on"),
+    ("auto", "auto", "auto mode on"),
+    ("ask", "manual", "manual mode on"),
+    ("accept-edits", "acceptEdits", "accept edits on"),
+    ("plan", "plan", "plan mode on"),
+];
+
+pub(crate) fn claude_mode_flag(value: &str) -> Option<&'static str> {
+    CLAUDE_MODES
+        .iter()
+        .find(|(option, ..)| *option == value)
+        .map(|(_, flag, _)| *flag)
+}
+
+/// hooks still report manual mode by its older name.
+pub(crate) fn claude_mode_from_hook(mode: &str) -> Option<&'static str> {
+    CLAUDE_MODES
+        .iter()
+        .find(|(_, flag, _)| *flag == mode || (mode == "default" && *flag == "manual"))
+        .map(|(option, ..)| *option)
+}
+
+/// the mode line sits under the input box, and a prompt replaces both.
+pub(crate) fn claude_mode_on_screen(screen: &[String]) -> Option<&'static str> {
+    screen
+        .iter()
+        .rev()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .take(6)
+        .find_map(|row| {
+            let row = row.trim_start_matches(['⏸', '⏵', ' ']);
+            CLAUDE_MODES
+                .iter()
+                .find(|(.., line)| row.starts_with(line))
+                .map(|(option, ..)| *option)
+        })
 }
 
 /// its search box takes every keystroke as filter text, so a paste typed there is never a prompt.
@@ -603,6 +760,82 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn claude_plan_and_permission_prompts_become_answerable_questions() {
+        // both recorded from Claude Code 2.1.358
+        let plan = rows(&[
+            "▔▔▔▔▔▔▔▔",
+            " Ready to code?",
+            " Here is Claude's plan:",
+            "╌╌╌╌╌╌╌╌",
+            " 1. Create /tmp/hello-plan.txt",
+            "╌╌╌╌╌╌╌╌",
+            " Would you like to proceed?",
+            "",
+            " ❯ 1. Yes, and switch to BYPASS PERMISSIONS (no further",
+            "      prompts) for this session",
+            "   2. Yes, manually approve edits",
+            "   3. Tell Claude what to change",
+            "      shift+tab to approve with this feedback",
+            "",
+            " ctrl+g to edit in VS Code · plan.md · esc to cancel",
+        ]);
+        let dialog = parse_claude_permission_dialog(&plan).expect("plan prompt");
+        assert_eq!(
+            dialog
+                .selection_keys("Yes, manually approve edits")
+                .as_deref(),
+            Some(&b"\x1b[B"[..])
+        );
+        assert_eq!(
+            dialog.selection_keys("use a .md file instead").as_deref(),
+            Some(&b"\x1b[B\x1b[B"[..])
+        );
+        let question = claude_dialog(&plan).expect("plan question");
+        assert!(question.accepts_text && !question.approval);
+        assert_eq!(
+            question.options.as_deref().map(|options| options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>()),
+            Some(vec![
+                "Yes, and switch to BYPASS PERMISSIONS (no further prompts) for this session",
+                "Yes, manually approve edits",
+            ])
+        );
+
+        let command = rows(&[
+            "────────────",
+            " Bash command",
+            " Create empty file /tmp/a",
+            "╌╌╌╌╌╌╌╌╌╌╌╌",
+            " touch /tmp/a",
+            "╌╌╌╌╌╌╌╌╌╌╌╌",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and always allow access to /tmp from this project",
+            "   3. No",
+            " tab to amend · esc to cancel",
+        ]);
+        let question = claude_dialog(&command).expect("permission question");
+        assert!(question.approval && !question.accepts_text);
+        assert_eq!(
+            question.prompt,
+            "Do you want to proceed?\nBash command\nCreate empty file /tmp/a\ntouch /tmp/a"
+        );
+        let dialog = parse_claude_permission_dialog(&command).expect("permission prompt");
+        assert_eq!(dialog.selection_keys("Never"), None);
+
+        // a named chat draws its name in a rule beneath the prompt.
+        let mut named = command;
+        named.push("──────── add-a-file ─".to_string());
+        assert!(claude_dialog(&named).is_some());
+
+        let mut quoted = named;
+        quoted.extend(rows(&["❯ ", "────────────"]));
+        assert_eq!(claude_dialog(&quoted), None);
     }
 
     fn fleet_ranks() -> Vec<tm_policy::ModelRank> {

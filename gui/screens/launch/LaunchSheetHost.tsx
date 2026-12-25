@@ -472,6 +472,8 @@ export function useLaunchForm({
     harness: spawn.profile.harness,
     serviceTier: spawn.profile.serviceTier,
     speedOptions: spawn.speedOptions,
+    approval: spawn.profile.approval,
+    approvalOptions: spawn.approvalOptions,
     compactAt: spawn.compactAt,
     compactWindow,
     machines: machineOptions,
@@ -548,6 +550,7 @@ export function useLaunchForm({
     },
     onHarnessChange: (harness) => spawn.patchProfile({ harness }),
     onSpeedChange: (serviceTier) => spawn.patchProfile({ serviceTier }),
+    onApprovalChange: (approval) => spawn.patchProfile({ approval }),
     onCompactAtChange: spawn.setCompactAt,
     onCreate: create,
     checkout: {

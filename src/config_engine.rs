@@ -9489,6 +9489,25 @@ pub(crate) fn resolve_enum_value(schema: &RunnerOptionSchema, raw: &str) -> Opti
     }
 }
 
+/// a selected value that allows none of another option's values has no such setting.
+pub(crate) fn drop_unavailable_options(
+    schemas: &BTreeMap<String, RunnerOptionSchema>,
+    selected: &mut BTreeMap<String, OptionValue>,
+) {
+    let unavailable: Vec<&String> = selected
+        .iter()
+        .filter_map(|(id, value)| {
+            let choices = &schemas.get(id)?.values;
+            choices.iter().find(|choice| &choice.value == value)
+        })
+        .flat_map(|choice| &choice.compatible_with)
+        .filter_map(|(other_id, allowed)| allowed.is_empty().then_some(other_id))
+        .collect();
+    for id in unavailable {
+        selected.remove(id);
+    }
+}
+
 pub(crate) fn option_compatibility_errors(
     schemas: &BTreeMap<String, RunnerOptionSchema>,
     selected: &BTreeMap<String, OptionValue>,

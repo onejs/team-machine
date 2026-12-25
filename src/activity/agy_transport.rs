@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::ActivitySink;
 use super::agy_hook;
 use super::agy_native::{
-    AgyNativeState, AgyStep, MODEL_STREAMING, STATUS_ERROR, STEP_MODEL, STEP_TOOL, STEP_USER,
-    extract_assistant_text, process_step, step_is_settled,
+    AgyNativeState, AgyStep, MODEL_STREAMING, STATUS_ERROR, STEP_MODEL, STEP_TASK, STEP_TOOL,
+    STEP_USER, extract_assistant_text, process_step, step_is_settled,
 };
 use super::streaming_text;
 
@@ -321,6 +321,25 @@ pub(crate) fn agy_home(provider_env: &std::collections::BTreeMap<String, String>
         ["AGY_HOME", "TM_AGY_HOME"],
         ".gemini/antigravity-cli",
     )
+}
+
+/// what each helper sent back, by the call that started it. acp says only that it started.
+pub(crate) fn helper_reports(native_id: &str) -> Vec<(String, String)> {
+    let home = agy_home(&Default::default());
+    let read = || -> rusqlite::Result<Vec<Vec<u8>>> {
+        let conn = open_readonly(&conversation_db_path(&home, native_id))?;
+        let mut steps = conn.prepare(
+            "SELECT step_payload FROM steps
+             WHERE idx > (SELECT MAX(idx) FROM steps) - 300
+               AND (step_type = ?1
+                    OR (step_type = ?2 AND instr(step_payload, CAST('invoke_subagent' AS BLOB)) > 0))
+             ORDER BY idx",
+        )?;
+        steps
+            .query_map(params![STEP_TASK, STEP_TOOL], |row| row.get(0))?
+            .collect()
+    };
+    super::agy_native::helper_reports(&read().unwrap_or_default())
 }
 
 fn conversations_dir(home: &Path) -> PathBuf {

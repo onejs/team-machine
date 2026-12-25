@@ -20,7 +20,7 @@ import { useAppSkinId } from '~/interface/skins/skinPref'
 import { Icons } from '~/interface/icons'
 import { AlertCircle, Bell, Bot, Check, ChevronDown, ChevronRight, Code, FileDiff, FileText, GitBranch, Globe, ListChecks, Play, RefreshCw, Reply, Search, Send, Share, Square, Terminal, Timer } from '~/interface/icons/lucide'
 import { Component, createContext, memo, startTransition, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from 'react'
-import type { ActivityItem, ActivityOption, ShareItem } from '~/features/tm/types'
+import type { ActivityItem, ActivityOption, PlanStep, ShareItem } from '~/features/tm/types'
 import { sharedMarkdownParts } from '~/features/tm/feed/sharedMarkdown'
 import { useOptionalSessionMentionRowsReader, useOptionalTeamMachineConnectionValue, useSessionMentionRows, useSessionStopsActivity, useSessionStreaming, useTeamMachineCommands, useTeamMachineConnected, useTeamMachineSessionsSelector, type TeamMachineSessions } from '~/features/tm/store'
 import { onSessionSend } from '~/features/tm/useTeamMachineActions'
@@ -78,7 +78,6 @@ import {
   type FeedEntry,
   type FileBurstEntry,
   type ChatRow,
-  type PlanStep,
   type FleetChip,
   type FleetCommandVerb,
   type ShareReplyRef,

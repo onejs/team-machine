@@ -729,6 +729,14 @@ for window in prompts {
           continue
         }
       }
+      // an ssh command that scripts an app leaves its request open after it exits. nothing waits for the answer.
+      if captureValid, let running = try processList(), !running.contains(where: { $0.hasSuffix("osascript") }),
+         let text = textLines(in: image)?.lines.map({ $0.text.string }).joined(separator: " "),
+         text.contains("sshd-keygen-wrapper"), text.contains("wants access to control") {
+        stuckPrompts.insert(id)
+        print("window \(id): abandoned ssh request to control an app")
+        continue
+      }
       let report = unreadable(unavailable ? "capture unavailable" : "no question on screen")
       unansweredPrompts.append(report)
       print(report)

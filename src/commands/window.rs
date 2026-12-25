@@ -133,6 +133,8 @@ const POLL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "macos")]
 const UNNICED_PRIORITY: i32 = 95;
+/// what an agent's heavy window asks for when it names no priority: before bulk publishing, after every CI lane.
+const AGENT_PRIORITY: i32 = 6;
 /// consecutive failed window rule runs a waiter rides out before it gives up.
 const POLICY_RETRIES: u32 = 120;
 /// how often an unchanged admission blocker is repeated to the caller.
@@ -997,6 +999,7 @@ fn run_in_window_terms(
     let policy_cores = kind == WindowKind::Heavy && cores == 0;
     let command_line = command.join(" ");
     let job_kind = windows::job_kind(&command_line);
+    let session = std::env::var("TM_SESSION").ok();
     let mut me = WindowEntry {
         id: format!("{pid}-{}", crate::events::now_ms()),
         kind,
@@ -1019,7 +1022,7 @@ fn run_in_window_terms(
         pgid: None,
         maintenance_reserves_core: false,
         members: Vec::new(),
-        session: std::env::var("TM_SESSION").ok(),
+        session: session.clone(),
         command: command_line,
         expected_memory_mib: windows::expected_memory_mib(&job_kind),
         job_kind,
@@ -1045,7 +1048,10 @@ fn run_in_window_terms(
         requires_console: requires.contains(&tm_policy::HostRequirement::Console),
         movable,
         service,
-        priority: priority.unwrap_or(0),
+        priority: priority.unwrap_or(match (kind, &session) {
+            (WindowKind::Heavy, Some(_)) => AGENT_PRIORITY,
+            _ => 0,
+        }),
         boost: None,
         memory_mib: memory_mib.unwrap_or(0),
         memory_exempt: profile.as_ref().is_some_and(|p| p.memory_exempt),

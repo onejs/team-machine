@@ -93,6 +93,10 @@ enum CodexEmit {
         activity: super::Activity,
         turn_id: Option<String>,
     },
+    Output {
+        call_id: String,
+        text: String,
+    },
 }
 
 impl CodexEmit {
@@ -106,6 +110,7 @@ impl CodexEmit {
                 crate::events::Confidence::Exact,
                 turn_id.as_deref(),
             ),
+            CodexEmit::Output { call_id, text } => sink.tool_output(&call_id, &text, false),
         }
     }
 }
@@ -1327,6 +1332,15 @@ fn codex_close_tool_call(
     let session_id = state.native_session_id.clone();
     let call_id = call_id.map(str::to_string);
     let (mut out, turn_id) = state.ensure_turn();
+    if let Some(call_id) = &call_id
+        && !is_apply_patch_tool(&tool)
+        && let Some(text) = codex_output_text(&item["output"])
+    {
+        out.push(CodexEmit::Output {
+            call_id: call_id.clone(),
+            text,
+        });
+    }
     out.push(CodexEmit::Activity {
         activity: Activity::ToolCall {
             call_id: call_id.clone(),
@@ -1355,6 +1369,33 @@ fn codex_close_tool_call(
         }
     }
     out
+}
+
+/// what a call printed, without the status lines codex writes above it. a script's own command results arrive as json.
+fn codex_output_text(output: &serde_json::Value) -> Option<String> {
+    let parts = output
+        .as_array()
+        .map_or(std::slice::from_ref(output), Vec::as_slice);
+    let printed: Vec<String> = parts
+        .iter()
+        .filter_map(super::tool_output::plain_text)
+        .filter_map(|part| {
+            let part = match part.split_once("\nOutput:\n") {
+                Some((status, rest))
+                    if status.contains("Wall time") && status.lines().count() < 8 =>
+                {
+                    rest.to_string()
+                }
+                _ => part,
+            };
+            let part = serde_json::from_str::<serde_json::Value>(&part)
+                .ok()
+                .and_then(|result| result["output"].as_str().map(str::to_string))
+                .unwrap_or(part);
+            (!part.trim().is_empty()).then_some(part)
+        })
+        .collect();
+    (!printed.is_empty()).then(|| printed.join("\n"))
 }
 
 /// codex carries failure as `output.success` (a bool, or `{ "success": false, ... }`); absent is success, so a missing flag never drops a real edit.
@@ -2434,6 +2475,40 @@ impl CodexDeliveryState {
                         self.active_turn_id = Some(turn_id.to_string());
                     }
                 }
+                Some("item/completed") if value["params"]["item"]["type"] == "reasoning" => {
+                    if let Some(sink) = &self.activity_sink
+                        && let Some(text) =
+                            super::tool_output::plain_text(&value["params"]["item"]["summary"])
+                    {
+                        sink.thinking(&format!("{text}\n"));
+                    }
+                }
+                Some("item/started" | "item/completed")
+                    if matches!(
+                        value["params"]["item"]["type"].as_str(),
+                        Some("collabAgentToolCall" | "subAgentActivity")
+                    ) =>
+                {
+                    if let Some(sink) = &self.activity_sink {
+                        sink.codex_helpers(
+                            &value["params"]["item"],
+                            CODEX_APP_SERVER_SOURCE,
+                            value["params"]["turnId"].as_str(),
+                        );
+                    }
+                }
+                Some("turn/plan/updated") => {
+                    if let Some(sink) = &self.activity_sink
+                        && let Some(steps) = super::plan_steps(&value["params"])
+                    {
+                        sink.emit_with(
+                            Activity::Plan { steps },
+                            CODEX_APP_SERVER_SOURCE,
+                            crate::events::Confidence::Exact,
+                            value["params"]["turnId"].as_str(),
+                        );
+                    }
+                }
                 Some("error")
                     if value
                         .pointer("/params/willRetry")
@@ -3123,6 +3198,60 @@ impl CodexStreamingText {
     }
 }
 
+/// what the running commands have printed, written out once a second for a reader who opens one.
+struct CodexCommandOutput {
+    calls: HashMap<String, (String, bool)>,
+    flushed: Instant,
+}
+
+impl CodexCommandOutput {
+    const KEPT_BYTES: usize = 512 * 1024;
+
+    fn handle_server_frame(&mut self, value: &serde_json::Value, sink: &ActivitySink) {
+        let params = &value["params"];
+        match value["method"].as_str() {
+            Some("item/commandExecution/outputDelta") => {
+                let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str())
+                else {
+                    return;
+                };
+                let (text, unsaved) = self.calls.entry(id.to_string()).or_default();
+                text.push_str(delta);
+                *unsaved = true;
+                if text.len() > Self::KEPT_BYTES * 2 {
+                    text.drain(..text.floor_char_boundary(text.len() - Self::KEPT_BYTES));
+                }
+            }
+            Some("item/completed") if params["item"]["type"] == "commandExecution" => {
+                let Some(id) = params["item"]["id"].as_str() else {
+                    return;
+                };
+                let streamed = self.calls.remove(id).map(|(text, _)| text);
+                if let Some(text) = params["item"]["aggregatedOutput"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or(streamed)
+                {
+                    sink.tool_output(id, &text, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn flush(&mut self, sink: &ActivitySink) {
+        if self.flushed.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.flushed = Instant::now();
+        for (id, (text, unsaved)) in &mut self.calls {
+            if std::mem::take(unsaved) {
+                sink.tool_output(id, text, true);
+            }
+        }
+    }
+}
+
 // the first turn waits for native history acceptance; this request belongs to the relay, so its acknowledgement never reaches the tui delivery state.
 #[derive(Default)]
 struct CodexHistorySeed {
@@ -3549,6 +3678,10 @@ async fn run_relay(
     let mut child_lines = TokioBufReader::new(child_stdout).lines();
 
     let mut streaming = CodexStreamingText::new(streaming_path);
+    let mut command_output = CodexCommandOutput {
+        calls: HashMap::new(),
+        flushed: Instant::now(),
+    };
     let model_api_names = model_api_tool_names(&dynamic_tools);
     let mut skills_request = None;
     let mut delivery = CodexDeliveryState::with_ready(delivery_ready, activity_sink.clone());
@@ -3644,6 +3777,9 @@ async fn run_relay(
                             }
                             if delivery.frame_is_for_session_thread(&value) {
                                 streaming.handle_server_frame(&value);
+                                if let Some(sink) = &activity_sink {
+                                    command_output.handle_server_frame(&value, sink);
+                                }
                                 if !dynamic_tools.is_empty() {
                                     expire_model_api_dynamic_tool_calls(&value, &dynamic_tool_calls);
                                 }
@@ -3741,6 +3877,9 @@ async fn run_relay(
             }
             _ = flush.tick() => {
                 streaming.flush();
+                if let Some(sink) = &activity_sink {
+                    command_output.flush(sink);
+                }
                 if let Some(line) = delivery.prepare_wake_recovery(Instant::now(), || {
                     crate::session::load_record(&tui_mail.session_id)
                         .and_then(|record| crate::pause::is_paused(&record))
@@ -4543,6 +4682,19 @@ for line in sys.stdin:
     }
 
     /// the envelope parser must pull the right path and kind from every hunk kind and count `+`/`-` body lines.
+    #[test]
+    fn a_calls_output_drops_codexs_status_lines() {
+        let script = serde_json::json!([
+            {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+            {"type": "input_text", "text": "{\"exit_code\":0,\"output\":\"one\\ntwo\"}"},
+        ]);
+        assert_eq!(codex_output_text(&script).as_deref(), Some("one\ntwo"));
+        let command = serde_json::json!(
+            "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nthree"
+        );
+        assert_eq!(codex_output_text(&command).as_deref(), Some("three"));
+    }
+
     #[test]
     fn apply_patch_envelope_parses_add_update_delete_and_rename() {
         let patch = "*** Begin Patch\n\

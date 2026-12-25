@@ -363,6 +363,32 @@ fn process_tool(state: &mut AgyNativeState, step: &AgyStep) -> Vec<AgyEmit> {
     out
 }
 
+/// pairs the call that started each helper with the message the helper sent back.
+pub(crate) fn helper_reports(payloads: &[Vec<u8>]) -> Vec<(String, String)> {
+    let mut calls = std::collections::HashMap::new();
+    let mut reports = Vec::new();
+    for payload in payloads {
+        let strings = proto_utf8_strings(payload);
+        if let Some(message) = strings.iter().find(|text| text.starts_with("[Message] "))
+            && let Some((sender, text)) = message
+                .split_once("sender=")
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .and_then(|(sender, rest)| Some((sender, rest.split_once("content=")?.1)))
+        {
+            if let Some(call_id) = calls.get(sender) {
+                reports.push((String::clone(call_id), text.to_string()));
+            }
+        } else if let Some(helper) = strings.iter().find_map(|text| {
+            let (_, id) = text.split_once("\"conversationId\":")?;
+            id.split('"').nth(1).map(str::to_string)
+        }) && let Some((call_id, ..)) = extract_tool(&strings)
+        {
+            calls.insert(helper, call_id);
+        }
+    }
+    reports
+}
+
 fn process_task(state: &mut AgyNativeState, payload: &[u8]) -> Vec<AgyEmit> {
     let strings = proto_utf8_strings(payload);
     let Some((call_id, tool, _)) = extract_tool(&strings) else {

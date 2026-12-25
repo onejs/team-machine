@@ -143,6 +143,7 @@ export function conversationOrderKind(item: ActivityItem): ConversationOrderKind
     case 'assistant':
       return 'assistant'
     case 'tool':
+    case 'plan':
     case 'file':
     case 'state':
     case 'control':

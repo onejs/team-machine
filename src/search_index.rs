@@ -1965,7 +1965,7 @@ fn event_documents(
                         false,
                         None,
                     ),
-                    Activity::ModelUsage { .. } => return None,
+                    Activity::ModelUsage { .. } | Activity::Plan { .. } => return None,
                 },
                 Event::Send {
                     ts_ms, text, actor, ..

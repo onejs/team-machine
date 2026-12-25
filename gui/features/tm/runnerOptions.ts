@@ -9,7 +9,16 @@ export function resolvedRunnerOptionValues(
   overrides: Readonly<Record<string, ApiRunnerOptionValue>> = {},
   agentDefaults: Readonly<Record<string, ApiRunnerOptionValue>> = {},
 ): Record<string, ApiRunnerOptionValue> {
-  return runner ? { ...runner.defaults, ...agentDefaults, ...overrides } : {}
+  if (!runner) return {}
+  const selected = { ...runner.defaults, ...agentDefaults, ...overrides }
+  for (const [optionId, schema] of Object.entries(runner.options ?? {})) {
+    const choice = schema.values.find((candidate) => candidate.value === selected[optionId])
+    // a choice that allows none of another option's values has no such setting.
+    for (const [otherId, allowed] of Object.entries(choice?.compatible_with ?? {})) {
+      if (!allowed.length) delete selected[otherId]
+    }
+  }
+  return selected
 }
 
 export function runnerOptionChoices(
@@ -94,10 +103,9 @@ export function runnerOptionOverridesForValues(
   runner: ApiRunner,
   requested: Readonly<Record<string, ApiRunnerOptionValue | undefined>>,
 ): Record<string, ApiRunnerOptionValue> | undefined {
-  const selected = { ...runner.defaults }
-  for (const [optionId, value] of Object.entries(requested)) {
-    if (value !== undefined) selected[optionId] = value
-  }
+  const selected = resolvedRunnerOptionValues(runner, Object.fromEntries(
+    Object.entries(requested).flatMap(([optionId, value]) => value === undefined ? [] : [[optionId, value]]),
+  ))
 
   const overrides: Record<string, ApiRunnerOptionValue> = {}
   for (const [optionId, value] of Object.entries(requested)) {
@@ -108,6 +116,7 @@ export function runnerOptionOverridesForValues(
       continue
     }
     if (!runnerOptionAccepts(schema.type, schema.values, value)) return undefined
+    if (selected[optionId] === undefined) continue
     if (
       schema.type === 'enum'
       && !runnerOptionChoices(runner, optionId, selected).some((choice) => choice.value === value)

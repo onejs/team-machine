@@ -24,10 +24,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Effective canonical agents for a repository context. Project definitions
-         *     replace same-named globals and qualified global ids remain addressable.
-         */
+        /** effective canonical agents for a repo context; project definitions override same-named globals */
         get: operations["agents_handler"];
         put?: never;
         post?: never;
@@ -110,11 +107,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Apply a signed context bundle locally or route it over the authenticated
-         *     coordinator-to-peer federation channel. The peer does its own target
-         *     mapping and ownership preflight before acknowledging success.
-         */
+        /** applies a signed context bundle locally or routes it to a paired peer */
         post: operations["context_deploy_handler"];
         delete?: never;
         options?: never;
@@ -975,11 +968,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * move one session under another. every CLI routes this mutation through the
-         *     fleet coordinator, whose lock covers both the cross-machine ancestry check
-         *     and the durable write on the child's owning daemon.
-         */
+        /** Reparent one session under another through the coordinator's serialized ancestry/write lock. */
         post: operations["organize_handler"];
         delete?: never;
         options?: never;
@@ -1054,6 +1043,23 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["respawn_settle_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{id}/secrets/{secret_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** a value `tm app secret --show` keeps on its machine. never redacted: the owner asked to see exactly this. `no-store` keeps it out of every cache. */
+        get: operations["shown_secret_handler"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1401,10 +1407,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * `POST /api/task-lane-sync` — a CLI process that saved a task asks the
-         *     daemon to queue the lane sync that publishes it. Returns once queued.
-         */
+        /** Queue a lane sync to publish saved task changes. */
         post: operations["task_lane_sync_handler"];
         delete?: never;
         options?: never;
@@ -1421,15 +1424,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * `POST /api/task-updates` — `tm task update` with several ids: one caller
-         *     lane lookup resolves every id before any write, each task is authorized
-         *     separately, and the same patch is applied in request order under one
-         *     write deadline. Writes stay local-first: each lane publishes once, after
-         *     the last write, rather than once per task. A task that fails stops the
-         *     batch with the CLI's error; tasks before it stay written and publish.
-         *     The response lists the updated records in request order.
-         */
+        /** Apply one update patch across several task ids under one write deadline. */
         post: operations["task_batch_update_handler"];
         delete?: never;
         options?: never;
@@ -1444,15 +1439,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * `GET /api/tasks` — the reconciled File-backend task set (Zero is the primary
-         *     read lane; this exists for CLI/debug parity). Filters narrow the body so
-         *     lookups by id, exact title, label or openness stay bounded as the backlog
-         *     grows; every filter given must match. A request with `cwd` returns an object
-         *     containing `tasks`, `directories`, `partial`, `errors` and `freshness`.
-         *     Partial results are suitable for text output only: JSON clients must fail
-         *     instead of presenting `tasks` as a complete listing when `partial` is true.
-         */
+        /** List reconciled file-backend tasks with optional CLI lane filters. */
         get: operations["tasks_list_handler"];
         put?: never;
         /** `POST /api/tasks` — create a task; returns the full record (id included). */
@@ -1470,10 +1457,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Read the same merged task that `tm task show` reads, without scanning all
-         *     task records. The caller's cwd keeps project and global lane precedence.
-         */
+        /** Read a single merged task using project-then-global lane precedence. */
         get: operations["task_get_handler"];
         put?: never;
         /** `POST /api/tasks/{id}` — update a task (status/title/body/assignees/claim). */
@@ -1514,13 +1498,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * `POST /api/tasks/{id}/publish` — `tm task publish`: push the task's refs and
-         *     answer only once the origin has taken them. The caller's `cwd` resolves the
-         *     task like the CLI (project lane first, then global, abbreviated ids
-         *     expanded). A failed publication is an error whose local write stays queued
-         *     for the detached sync.
-         */
+        /** Push a task's refs and wait for origin acknowledgement. */
         post: operations["task_publish_handler"];
         delete?: never;
         options?: never;
@@ -1715,7 +1693,6 @@ export interface components {
             subject?: string | null;
         };
         AccountModelQuotaRefusal: {
-            /** @description null identifies the provider's default model. */
             model?: string | null;
             /** Format: int64 */
             observed_at_ms: number;
@@ -1741,21 +1718,13 @@ export interface components {
             available_primary_percent?: number | null;
             /** Format: double */
             available_secondary_percent?: number | null;
-            /**
-             * @description Per-model weekly windows, keyed by the label the provider uses for them
-             *     (Claude's `/usage` panel prints one row per capped model). The account's
-             *     headline percentages say nothing about these, so an account with plenty
-             *     of general headroom can still refuse one model. Empty when the provider
-             *     reports no per-model window.
-             */
+            /** @description per-model weekly windows keyed by the provider's label; the headline percentages say nothing about them. */
             available_model_week_percent?: {
                 [key: string]: number;
             };
             /**
              * Format: double
-             * @description Codex usage-credit balance when the provider reports one. Codex keeps
-             *     serving requests from credits after the included window reaches 0%, so
-             *     a used-up window with a balance is billing credits, not stopped.
+             * @description codex keeps serving from credits after the window hits 0%, so a used-up window with a balance is billing, not stopped.
              */
             credits_balance?: number | null;
             /** Format: int64 */
@@ -1771,8 +1740,7 @@ export interface components {
             secondary_reset_at_ms?: number | null;
             /**
              * Format: int64
-             * @description length of the weekly window, which model selection needs to turn a used
-             *     fraction into a burn rate. Absent on readings stored before it existed.
+             * @description weekly window length, which model selection needs to turn a used fraction into a burn rate.
              */
             secondary_window_ms?: number | null;
             /** Format: int64 */
@@ -1850,13 +1818,7 @@ export interface components {
             /** @enum {string} */
             type: "unknown";
         };
-        /**
-         * @description A semantic activity event decoded above the raw PTY stream.
-         *
-         *     `type`-tagged so the wire form is `activity.tool_call`, etc.,
-         *     carried inside [`Event::Activity`]
-         *     in `events.jsonl`.
-         */
+        /** @description a semantic activity event decoded above the raw PTY stream; `type`-tagged so the wire form is `activity.tool_call` etc., carried inside [`Event::Activity`] in `events.jsonl`. */
         Activity: {
             /** @description native identity shared by the running and done edges. */
             call_id?: string | null;
@@ -1888,6 +1850,7 @@ export interface components {
         }) | {
             prompt: string;
             options?: components["schemas"]["QuestionOption"][] | null;
+            approval?: boolean;
             /** @enum {string} */
             type: "question";
         } | {
@@ -1912,6 +1875,10 @@ export interface components {
             message: string;
             /** @enum {string} */
             type: "account_quota_refusal";
+        } | {
+            steps: components["schemas"]["PlanStep"][];
+            /** @enum {string} */
+            type: "plan";
         } | {
             session_id: string;
             files: components["schemas"]["FileDiffSummary"][];
@@ -2043,9 +2010,9 @@ export interface components {
         /** @enum {string} */
         AlertTier: "subtle" | "strong";
         AnswerBody: {
+            request_id?: string | null;
             /**
-             * @description Free-form answer text. Exactly one of `text`, `option_index`, or
-             *     `option_label` must be present.
+             * @description Free-form answer text (mutually exclusive with `option_index` and `option_label`).
              * @example blue
              */
             text?: string | null;
@@ -2060,6 +2027,11 @@ export interface components {
              */
             option_label?: string | null;
             enter?: boolean;
+        };
+        /** @description a command an `approval` guard rule held for the owner (`crate::approval`); only a person answers it. */
+        ApprovalRequest: {
+            command: string;
+            cwd: string;
         };
         ArtifactConfigOverrides: {
             profile?: string | null;
@@ -2080,6 +2052,13 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             path: string;
+        };
+        /** @description the person's Needs attention triage for this chat (see `ChatControls`) */
+        AttentionSettings: {
+            /** Format: int64 */
+            attention_settled_ms?: number | null;
+            /** Format: int64 */
+            attention_snooze_until_ms?: number | null;
         };
         Binding: {
             id: string;
@@ -2241,7 +2220,7 @@ export interface components {
             label: string;
             description?: string | null;
         };
-        /** @description A file mutation attributed to a turn (M2 attributes commits from these). */
+        /** @description File mutation attributed to a turn. */
         Change: {
             /** Format: int64 */
             ts_ms: number;
@@ -2274,6 +2253,7 @@ export interface components {
             /** Format: int64 */
             deletions: number;
             patch?: string | null;
+            patch_too_large?: boolean;
             source_activity_ids: string[];
             tool_call_id?: string | null;
             confidence: components["schemas"]["Confidence"];
@@ -2287,8 +2267,11 @@ export interface components {
             throttle_ms?: number | null;
             next_wake?: boolean;
             restart_policy?: null | components["schemas"]["RestartPolicy"];
-            /** @description "Send final messages to me". unset follows policy `[owner_updates]`. */
             final_updates?: boolean | null;
+            /** Format: int64 */
+            attention_settled_ms?: number | null;
+            /** Format: int64 */
+            attention_snooze_until_ms?: number | null;
         };
         ChunksResponse: {
             chunks: components["schemas"]["SummaryChunk"][];
@@ -2325,14 +2308,9 @@ export interface components {
             op: "command";
         } | {
             session: string;
-            /**
-             * @description Free-form answer text. Exactly one of `text`, `option_index`, or
-             *     `option_label` must be present.
-             */
+            /** @description free-form answer text. exactly one of `text`, `option_index` or `option_label` must be present. */
             text?: string | null;
-            /** @description Zero-based index into the current `pending_question.options` array. */
             option_index?: number | null;
-            /** @description Exact option label from the current `pending_question.options` array. */
             option_label?: string | null;
             enter?: boolean;
             /** @enum {string} */
@@ -2341,11 +2319,7 @@ export interface components {
             session: string;
             viewport: components["schemas"]["Viewport"];
             history?: boolean;
-            /**
-             * @description the attaching client is the one being looked at. it becomes the
-             *     active viewer before the PTY is sized, so the first snapshot is
-             *     already at its width instead of another client's.
-             */
+            /** @description the attaching client is the one being looked at: it becomes the active viewer before the PTY is sized, so the first snapshot is at its width. */
             focus?: boolean;
             /** @enum {string} */
             op: "term.attach";
@@ -2427,24 +2401,11 @@ export interface components {
             retained_start_offset: number;
             history_truncated: boolean;
             text: string;
-            /**
-             * @description The same page as lossless bytes. `text` is a lossy UTF-8 lens; pages
-             *     with malformed bytes must print from here instead of re-encoding the
-             *     replacement characters. Defaulted so old daemons (which omit it)
-             *     still deserialize; consumers fall back to `text` when it is empty.
-             */
+            /** @description lossless bytes: `text` is a lossy UTF-8 lens, so pages with malformed bytes print from here. defaulted for old daemons; consumers fall back to `text` when empty. */
             bytes_b64?: string;
-            /**
-             * @description The session captured its pty output verbatim (no ONLCR translation),
-             *     so these bytes print as-is instead of undoing newline translation.
-             *     Absent (false) on old daemons, whose captures are always cooked.
-             */
+            /** @description verbatim pty output (no ONLCR translation): print as-is. absent (false) on old daemons, whose captures are cooked. */
             pty_raw_output?: boolean;
-            /**
-             * @description a spawn-delivery worker has yet to record the startup outcome; an
-             *     exit seen now can still gain the reason and code of an undelivered
-             *     prompt, so readers wait for it. old daemons omit it.
-             */
+            /** @description a spawn-delivery worker has yet to record the startup outcome, so an exit seen now can still gain the reason and code of an undelivered prompt. old daemons omit it. */
             delivery_pending?: boolean;
             capture_incomplete?: boolean;
             stderr?: null | components["schemas"]["CommandStream"];
@@ -2466,7 +2427,6 @@ export interface components {
             repo_root: string;
             files: components["schemas"]["ChangeSetFile"][];
         };
-        /** @description A commit scored against one session (the `commits` inverse view). */
         CommitLink: {
             sha: string;
             subject: string;
@@ -2475,12 +2435,7 @@ export interface components {
             reasons: string[];
         };
         /**
-         * @description Confidence that an activity row is exact ground-truth.
-         *
-         *     Per `plans/learning-checkpoints.md` design rule #4 ("confidence is
-         *     explicit"): native-hook / session-log / plugin sources are `Exact`;
-         *     the PTY parser is `BestEffort`; structured-but-derived facts (e.g.,
-         *     inferred from a transcript) are `High`.
+         * @description exactness of an activity row (`plans/learning-checkpoints.md` rule #4): native-hook, session-log and plugin sources are `Exact`; the PTY parser is `BestEffort`; derived facts such as transcript inference are `High`.
          * @enum {string}
          */
         Confidence: "exact" | "high" | "best_effort";
@@ -2548,13 +2503,9 @@ export interface components {
             enter?: boolean;
             source_session?: string | null;
             client_message_id?: string | null;
-            /**
-             * @description Explicit GUI chat sends are already a human action in the attached
-             *     terminal view, so they may inject even when that same GUI is attached.
-             *     Default false keeps CLI/WS/federated send on the conservative path.
-             */
+            /** @description Allow injection while GUI terminal views are attached. */
             bypass_attached_human?: boolean;
-            /** @description Mail delivery priority. Ignored for command and answer. */
+            /** @description Mail delivery priority (ignored for command and answer). */
             priority?: components["schemas"]["SendPriority"];
             hold?: null | components["schemas"]["SendHold"];
             cloud_service_sender?: null | components["schemas"]["CloudServiceSender"];
@@ -2592,57 +2543,32 @@ export interface components {
         };
         /** @enum {string} */
         EmbeddedEngine: "fx" | "grok" | "acp";
-        /**
-         * @description Stable public record shared by pair responses, participant network state,
-         *     coordinator peer state, and the future client enrollment lane.
-         */
         EncryptionEnrollmentRecordV1: {
             /** Format: int32 */
             version: number;
             request_id: string;
             algorithm: components["schemas"]["EncryptionKeyAlgorithm"];
-            /** @description Unpadded base64url of the device's 32-byte X25519 public key. */
             public_key: string;
-            /**
-             * Format: int64
-             * @description No current epoch exists until a content key has been created and
-             *     wrapped by an already-active client.
-             */
+            /** Format: int64 */
             current_epoch?: number | null;
             state: components["schemas"]["EncryptionEnrollmentState"];
             pairing_challenge: string;
             identity_signature: string;
         };
-        /** @description The signed encryption portion of a pairing request. */
         EncryptionEnrollmentRequestV1: {
             /** Format: int32 */
             version: number;
             algorithm: components["schemas"]["EncryptionKeyAlgorithm"];
             network_id: string;
-            /** @description Unpadded base64url of the device's 32-byte X25519 public key. */
             public_key: string;
-            /**
-             * @description Unpadded base64url SHA-256 of the one-shot pairing token. This can be
-             *     retained as transcript evidence without retaining the bearer itself.
-             */
             pairing_challenge: string;
-            /** @description Base64 Ed25519 signature over [`pairing_transcript_hash_v1`]. */
             identity_signature: string;
         };
-        /**
-         * @description The lifecycle state of one device's public encryption enrollment record.
-         * @enum {string}
-         */
+        /** @enum {string} */
         EncryptionEnrollmentState: "pending" | "active";
-        /**
-         * @description The encryption key algorithm persisted in [`EncryptionKeypair`].
-         * @enum {string}
-         */
+        /** @enum {string} */
         EncryptionKeyAlgorithm: "X25519";
-        /**
-         * @description What claimed an item's escalation slot.
-         * @enum {string}
-         */
+        /** @enum {string} */
         EscalationKind: "manager_send";
         /** @enum {string} */
         ExplicitResourceKind: "machine" | "project" | "worktree" | "task" | "session" | "spawn_target";
@@ -2655,7 +2581,6 @@ export interface components {
             /** Format: int64 */
             deletions: number;
         };
-        /** @description The literal final assistant output from a session turn. */
         FinalOutput: {
             session_id: string;
             turn_id?: string | null;
@@ -2731,28 +2656,19 @@ export interface components {
         /** @enum {string} */
         HandoffFidelity: "summary" | "full";
         HandoffPromptBody: {
-            /**
-             * @description `summary` (default) carries the rolling summary + a tail of recent
-             *     activity. `full` additionally exports the source's complete denoised
-             *     transcript to a file and points the recipient at it.
-             */
+            /** @description `summary` includes summary + tail; `full` also exports the complete denoised transcript. */
             fidelity?: components["schemas"]["HandoffFidelity"];
-            /**
-             * @description Recent denoised PTY lines to inline. Ignored beyond the inline tail in
-             *     full mode, where the whole transcript goes to the exported file.
-             */
+            /** @description Recent denoised PTY lines to inline. */
             lines?: number;
             /** @description Operator note appended to the prompt. */
             message?: string | null;
         };
         HandoffPromptResponse: {
-            /** @description The rendered prompt to hand the recipient as its first turn. */
             prompt: string;
             summary_headline?: string | null;
-            /** @description Full mode only: where the complete transcript was written. */
+            /** @description Exported transcript path when `fidelity` is `full`. */
             transcript_path?: string | null;
             transcript_rows?: number | null;
-            /** @description The source's uncommitted-work snapshot ref, when one exists. */
             recovery_ref?: string | null;
         };
         /** @enum {string} */
@@ -2786,7 +2702,6 @@ export interface components {
         };
         InboundDeliveryResponse: components["schemas"]["SendDelivery"] & {
             sessionId?: string | null;
-            /** @description an on-demand start was requested; the route stays pending without a thread notice. */
             starting?: boolean;
             receipt?: string | null;
         };
@@ -2795,23 +2710,15 @@ export interface components {
         };
         InboxAnswer: {
             id: string;
-            /**
-             * @description Exactly one of `text` or `optionIndex`. `optionIndex` is the inline-pill path
-             *     (one tap from the list row), `text` is what a reply or interactive share carries back.
-             */
+            /** @description exactly one of `text` or `optionIndex`. */
             text?: string | null;
             optionIndex?: number | null;
-            /** @description Optional structured interactive-share payload (`{ version: 1, shareDigest, answers, note? }`). */
             answerData?: unknown;
         };
         InboxImageRef: {
             share_id: string;
             mime_type?: string | null;
         };
-        /**
-         * @description A stored inbox item. This is the durable source of truth on the machine that
-         *     owns it; the Zero row is a projection of it (`SyncWriter::write_inbox_item_upsert`).
-         */
         InboxItem: {
             itemId: string;
             kind: components["schemas"]["InboxKind"];
@@ -2831,63 +2738,30 @@ export interface components {
             /** Format: int64 */
             answeredAtMs?: number | null;
             answer?: string | null;
-            /** @description Optional structured interactive-share answer payload (`{ version: 1, shareDigest, answers, note? }`). */
             answerData?: unknown;
-            /**
-             * @description why the asker withdrew the question instead of a human answering it.
-             *     a withdrawal settles the decision (`answered_at_ms` is the settle
-             *     time) with no `answer`, so nothing reads it as the owner's choice.
-             */
             withdrawn?: string | null;
             muted?: boolean;
             /** Format: int32 */
             repeatCount?: number;
             /** Format: int64 */
             lastRepeatMs?: number;
-            /**
-             * @description What makes two items "the same item" for repeat collapse. Stored rather
-             *     than recomputed so a change to the digest inputs cannot silently split
-             *     an existing thread's collapsed run.
-             */
+            /** @description what makes two items the same for repeat collapse; stored so a change to the digest inputs cannot split an existing thread's collapsed run. */
             digest?: string;
             /**
              * Format: int64
-             * @description When something CLAIMED this item to hand it to an agent. Store-only, not
-             *     projected: it exists so a rule fires ONCE. Without it, a rule watching
-             *     `after_repeats = 3` would re-send on every repeat past three, which is
-             *     the exact spam the inbox was built to stop.
-             *
-             *     A claim, not a receipt. Read it with `escalated_ok` or an item whose
-             *     hand-off failed looks owned forever.
+             * @description when something claimed this item to hand it to an agent. store-only: it exists so a rule fires once, since `after_repeats = 3` would otherwise re-send on every repeat past three. a claim, not a receipt: read it with `escalated_ok`.
              */
             escalatedAtMs?: number | null;
             escalatedKind?: null | components["schemas"]["EscalationKind"];
-            /**
-             * @description Whether the hand-off actually landed. `None` while it is in flight,
-             *     `Some(false)` when it failed.
-             *
-             *     The claim deliberately survives a failure: clearing it would let the
-             *     reconcile loop and the alert handler both send the moment the daemon
-             *     recovered. So a claim alone does not mean anyone was told, and anything
-             *     asking "is somebody on the hook for this" has to read this field too.
-             */
+            /** @description whether the hand-off landed: `None` in flight, `Some(false)` failed. the claim survives a failure, since clearing it would let the reconcile loop and the alert handler both send on recovery, so "is somebody on the hook" must read this field too. */
             escalatedOk?: boolean | null;
         };
         /** @enum {string} */
         InboxKind: "share" | "update" | "question" | "alert";
-        /**
-         * @description Kind-specific extras. Mirrors `gui/features/tm/inboxPayload.ts`; everything
-         *     a query filters or sorts on is a real column instead.
-         */
         InboxPayload: {
             share_id?: string | null;
             share_kind?: null | components["schemas"]["ShareKind"];
-            /** @description SHA-256 hex digest of a shared file's content, verified when recording structured `answer_data`. */
             share_digest?: string | null;
-            /**
-             * @description on an update, true identifies a completed owner-marker message destined
-             *     for the feed. its `replace_key` is the originating timeline message id.
-             */
             auto_open?: boolean | null;
             url?: string | null;
             path?: string | null;
@@ -2895,16 +2769,11 @@ export interface components {
             options?: components["schemas"]["InboxQuestionOption"][];
             images?: components["schemas"]["InboxImageRef"][];
             replace_key?: string | null;
-            /**
-             * @description whether a caller is still parked on this question: only `--wait` posts
-             *     `true`, a timed-out wait sets it `false`, absent means yes.
-             *
-             *     this controls answer routing and waiter tracking. unanswered questions
-             *     keep their priority and retention regardless of an active waiter;
-             *     only an explicit answer settles the decision.
-             */
+            /** @description whether a caller is still parked on this question: only `--wait` posts `true`, a timed-out wait sets it `false`, absent means yes. it controls answer routing only; unanswered questions keep their priority and retention until an explicit answer settles them. */
             awaiting_answer?: boolean | null;
             secret_request?: null | components["schemas"]["SecretRequest"];
+            secret_shown?: null | components["schemas"]["SecretShown"];
+            approval_request?: null | components["schemas"]["ApprovalRequest"];
         };
         InboxQuestionOption: {
             label: string;
@@ -2915,7 +2784,6 @@ export interface components {
             projectId?: string | null;
             machineId?: string | null;
             unread: number;
-            /** @description unanswered decisions, including questions without an active waiter; wire name retained. */
             blockingQuestions: number;
             muted: boolean;
             /** Format: int64 */
@@ -2968,6 +2836,8 @@ export interface components {
          *     can enter a receipt by construction.
          */
         LaunchReceipt: {
+            launch_parent?: string | null;
+            holder?: string | null;
             /** Format: int64 */
             compact_at?: number | null;
             /** Format: int32 */
@@ -3207,7 +3077,7 @@ export interface components {
              */
             settle?: boolean;
         };
-        /** @description Lightweight machine load signal for federation and `/api/machines`. */
+        /** @description Machine load and reachability snapshot. */
         MachineLoad: {
             operating_system?: string | null;
             /** @description OS product version (e.g. `27.2.1` on macOS) for minimum-OS placement checks. */
@@ -3262,15 +3132,17 @@ export interface components {
              * @description free bytes on HOME, where provider state, logs and simulator data live.
              */
             home_disk_free_bytes?: number | null;
-            /**
-             * @description whether the console user owns a live Aqua session that can draw.
-             *     `false` after WindowServer falls back to the login window while a
-             *     detached gui session still has Dock and Finder. linux omits it.
-             */
+            /** @description Console Aqua availability (`false` on macOS login window; omitted on Linux). */
             console_aqua?: boolean | null;
             /** @description Screen Recording approval for the installed tm-agent executable. */
             agent_screen_recording?: boolean | null;
             work_disk_is_home?: boolean | null;
+            /**
+             * Format: int64
+             * @description total bytes of the job volume when it is a different filesystem from
+             *     HOME; with `disk_free_bytes` it gives that volume's used share.
+             */
+            external_disk_total_bytes?: number | null;
             /** @description mounted local user storage, independent of job-volume admission policy. */
             storage_volumes?: components["schemas"]["StorageVolume"][] | null;
             /**
@@ -3280,9 +3152,7 @@ export interface components {
             stalled_volumes?: components["schemas"]["StalledVolume"][];
             /**
              * Format: int32
-             * @description processes stuck in uninterruptible wait (ps `U` on macOS, `D` on
-             *     linux), almost always blocked on a saturated disk. cpu idle reads high
-             *     while a checkout volume stalls, so placement weighs this beside it.
+             * @description Processes in uninterruptible wait (`U` on macOS, `D` on Linux) indicating stalled storage I/O.
              */
             io_stalled_processes?: number | null;
             /** Format: int32 */
@@ -3293,9 +3163,7 @@ export interface components {
             simulator_claims?: number | null;
             /**
              * Format: int32
-             * @description Live agent sessions that are working or changed state in the last ten
-             *     minutes; shells and hours-idle agents are left out. Placement weighs
-             *     these, since an idle session costs no CPU. `None` is an older binary.
+             * @description Active working sessions (excludes shells and hours-idle agents).
              */
             active_sessions?: number | null;
             /**
@@ -3410,10 +3278,10 @@ export interface components {
         };
         MessengerPostRequest: {
             reuseParent?: boolean;
-            thread?: string | null;
             route?: string | null;
-            /** @description channel for a top-level post; a route reply uses its own channel. */
             channel?: string | null;
+            /** @description with `channel`, the parent message ts of a thread in that channel to reply in */
+            thread?: string | null;
             text: string;
         };
         MessengerPostResponse: {
@@ -3423,7 +3291,6 @@ export interface components {
         };
         MessengerReactRequest: {
             route: string;
-            /** @description emoji name without colons, e.g. `eyes`. */
             emoji: string;
         };
         MessengerRoute: {
@@ -3532,34 +3399,19 @@ export interface components {
              */
             updated_at: number;
         };
-        /** @description The body a joining machine POSTs to `/pair/<token>`. */
         PairRequestBody: {
             machine_id: string;
             label: string;
-            /**
-             * @description The machine's mnemonic preference. The coordinator may replace it when
-             *     no compact ids exist yet and another machine permanently owns it.
-             */
             session_prefix?: string;
             session_prefix_locked?: boolean;
-            /** @description base64 of the joiner's ed25519 public key. */
             pubkey: string;
-            /**
-             * @description Versioned X25519 public-key request, bound to this pairing transcript
-             *     by the joiner's Ed25519 identity.
-             */
             encryption_enrollment: components["schemas"]["EncryptionEnrollmentRequestV1"];
         };
-        /** @description What the coordinator returns on a successful `/pair/<token>`. */
         PairResponseBody: {
             network_id: string;
             machine_token: string;
             trust_fingerprint: string;
             session_prefix: string;
-            /**
-             * @description Public pending/active enrollment state. This never contains a private
-             *     device key, plaintext content key, or wrapped content key.
-             */
             encryption_enrollment: components["schemas"]["EncryptionEnrollmentRecordV1"];
         };
         PauseState: {
@@ -3570,89 +3422,53 @@ export interface components {
         PendingQuestion: {
             prompt: string;
             options?: components["schemas"]["QuestionOption"][] | null;
+            request_id?: string | null;
+            approval?: boolean;
         };
         PermissionScope: components["schemas"]["RelationshipScope"] | {
             kind: components["schemas"]["ExplicitResourceKind"];
             resource: string;
         };
+        PlanStep: {
+            title: string;
+            status: components["schemas"]["PlanStepStatus"];
+        };
+        /** @enum {string} */
+        PlanStepStatus: "pending" | "active" | "done";
         PreflightReport: {
             cwd: string;
             harness_version: string;
-            /**
-             * @description What already guarantees the next turn misses the provider cache. Empty
-             *     means the resumed prompt prefix is byte-identical.
-             */
+            /** @description empty means the resumed prompt prefix is byte-identical. */
             cold_reasons?: string[];
         };
-        /**
-         * @description Authenticated privilege facts about the session that caused this one to
-         *     exist. A remote `tm exec` shell has no model of its own, so the spawning
-         *     daemons attest the originating session's size here and the target applies
-         *     refuse-once-then-allow for a large origin. A client-supplied model string
-         *     is never authority: only a daemon that owns the originating session's
-         *     record may attest these facts, and only the record carries them to a check.
-         */
+        /** @description daemon-attested privilege facts of spawning session; gated session env is never authority. */
         PrivilegeOrigin: {
             session: string;
             model?: string | null;
             effort?: string | null;
             runner?: string | null;
         };
-        /**
-         * @description Cross-machine project identity: the repo's **root commit** plus the caller
-         *     cwd's **path inside the repo**. This is the one definition shared by
-         *     capacity placement (`src/placement.rs`, `src/serve.rs`) and the mobile
-         *     machine picker (`gui/interface/tm/mobile/machinePicker.ts`, which matches
-         *     projects across machines by shared `root_commit`): both sides read the
-         *     same project-row fields (`root_commit` for identity, `git_root`/`cwd`
-         *     for the checkout path). `docs/placement.md` states the rule and names
-         *     the remaining picker/placement disagreements.
-         */
+        /** @description cross-machine project identity: the repo's root commit plus the caller cwd's path inside the repo. one definition shared by capacity placement (`src/placement.rs`, `src/serve.rs`) and the mobile machine picker (`gui/interface/tm/mobile/machinePicker.ts`); `docs/placement.md` states the rule. */
         ProjectIdentity: {
             root_commit: string;
-            /**
-             * @description Repo-relative path from the toplevel to the caller cwd, `""` at the
-             *     root. Always `""` when the caller cwd is inside a linked worktree: a
-             *     worktree cwd maps to the peer's primary checkout unless the peer
-             *     holds that same path as a checkout of the same project.
-             */
+            /** @description repo-relative path from the toplevel to the caller cwd. always `""` inside a linked worktree: that maps to the peer's primary checkout unless the peer holds the same path as a checkout of the project. */
             relpath: string;
-            /** @description The caller cwd was inside a linked worktree (toplevel != primary). */
             from_worktree: boolean;
         };
-        /**
-         * @description A derived project. Sessions, local servers, summaries, and diffs all
-         *     group under one of these.
-         */
         ProjectRecord: {
             project_id: string;
             /**
              * Format: int32
-             * @description durable daemon-assigned palette slot. clients render this replicated
-             *     value directly; they never derive a color from project order or path.
+             * @description durable daemon-assigned palette slot; clients render the replicated value and never derive a color from project order or path.
              */
             color_slot: number;
-            /**
-             * @description Machine the project lives on. `None` reads as "this machine",
-             *     matching [`SessionRecord::machine_id`].
-             */
             machine_id?: string | null;
-            /** @description Display name — repo basename, else cwd basename. */
             name: string;
-            /** @description Canonical working directory the project was derived from. */
             cwd: string;
-            /** @description git toplevel, or `None` outside a work tree. */
             git_root?: string | null;
-            /**
-             * @description The repo's first (parentless) commit — the rename-stable identity
-             *     anchor. `None` outside git / before the first commit.
-             */
             root_commit?: string | null;
-            /** @description Current branch (`None` outside git or in detached HEAD). */
             branch?: string | null;
-            /** @description Current HEAD commit. */
             head?: string | null;
-            /** @description The Team Machine scope (nearest-`.git` basename) — compatibility field. */
             scope: string;
         };
         /** @enum {string} */
@@ -3700,7 +3516,6 @@ export interface components {
             degraded: components["schemas"]["CapabilityDegraded"];
         };
         ProviderLimitWedge: {
-            /** @description true only for a structured account-quota error from the provider. */
             provider_event?: boolean;
             /** Format: int64 */
             detected_at_ms: number;
@@ -3710,10 +3525,6 @@ export interface components {
         };
         ProviderThread: {
             native_session_id: string;
-            /**
-             * @description The run whose turns the thread holds through its end; every run after
-             *     it in the succession chain is the delta a resume must be sent.
-             */
             synced_through_run: string;
             machine_id?: string | null;
         };
@@ -4039,8 +3850,15 @@ export interface components {
         };
         SecretRequest: {
             name: string;
-            /** @description base64url X25519 public key. */
             public_key: string;
+            url?: string | null;
+        };
+        /** @description `tm app secret --show`: the value stays on the posting machine under this item's id; the row carries only what the card draws before a reveal. */
+        SecretShown: {
+            name: string;
+            url?: string | null;
+            /** Format: int64 */
+            expires_at_ms: number;
         };
         /**
          * @description One unit of a segmented summary chunk: a piece of markdown plus an
@@ -4079,8 +3897,8 @@ export interface components {
             kind: "manual";
         };
         /**
-         * @description What one launch asks of selection beyond its group: `--avoid`, `--private`
-         *     and `--contributor`.
+         * @description What one launch asks of selection beyond its group: `--avoid`, `--need`,
+         *     `--private` and `--contributor`.
          */
         SelectionHints: {
             /** @description drop models carrying any of these catalog tags. */
@@ -4170,15 +3988,8 @@ export interface components {
             status: "already_delivered";
         } | {
             reason: string;
-            /**
-             * Format: int64
-             * @description clock deadline, or none when mail waits for the next wake.
-             */
+            /** Format: int64 */
             deliver_at_ms?: number | null;
-            /**
-             * @description How many messages are already queued in the same window, this one
-             *     included. `1` means it opened the window.
-             */
             window_size: number;
             /** @enum {string} */
             status: "throttled";
@@ -4194,13 +4005,7 @@ export interface components {
             /** @enum {string} */
             status: "ack_refused";
         };
-        /**
-         * @description A person's choice to hold a send in the recipient's mailbox instead of
-         *     delivering it now. `turn_end` is due at once, so the idle nudge submits it
-         *     as its own prompt the moment the running turn ends. The others go in when
-         *     anything next wakes the session (released to the idle nudge, so it lands
-         *     after that turn); `deadline` also goes in by the clock if nothing wakes it.
-         */
+        /** @description holds a person's send in the mailbox until `turn_end`, `next_wake`, or `deadline` */
         SendHold: {
             /** @enum {string} */
             until: "turn_end";
@@ -4238,37 +4043,21 @@ export interface components {
             on_limit: components["schemas"]["BudgetAction"];
         };
         SessionControls: {
-            /** @description General prompt/message injection through `POST /send` or WS `send`. */
             send: boolean;
-            /** @description Slash-command injection through `POST /command` or WS `command`. */
             command: boolean;
-            /** @description Question-answer injection through `POST /answer` or WS `answer`. */
             answer: boolean;
-            /** @description `answer` currently accepts `option_index` / `option_label` selectors. */
             answer_options: boolean;
-            /** @description Terminal lens attach/input/resize is available for this session. */
             terminal: boolean;
-            /** @description Session termination through `POST /stop`. */
             stop: boolean;
         };
-        /**
-         * @description Live uncommitted changes plus attributed commits for one session and every
-         *     worker it spawned. `file_count` is the number of files uncommitted right
-         *     now across the distinct checkouts the tree works in — never committed
-         *     files, never files outside a repo. The endpoint builds this once so the
-         *     mobile client does not fan out one expensive Git-history scan per child.
-         */
+        /** @description `file_count` is files uncommitted right now across the distinct checkouts the tree works in, never committed files or files outside a repo. built once per request so the mobile client does not fan out a Git-history scan per child. */
         SessionGitActivity: {
             root_session_id: string;
             file_count: number;
             sessions: components["schemas"]["SessionGitChanges"][];
             commits: components["schemas"]["SessionGitCommit"][];
         };
-        /**
-         * @description One session's live uncommitted files inside a parent/child agent tree: the
-         *     checkout it works in, minus files already claimed by an ancestor sharing
-         *     that checkout, so the tree sums without double-counting.
-         */
+        /** @description one session's live uncommitted files in an agent tree: its checkout minus files already claimed by an ancestor sharing it, so the tree sums without double-counting. */
         SessionGitChanges: {
             session_id: string;
             parent_id?: string | null;
@@ -4276,7 +4065,6 @@ export interface components {
             project_id?: string | null;
             files: components["schemas"]["ChangeSetFile"][];
         };
-        /** @description A recent commit attributed to at least one session in an agent tree. */
         SessionGitCommit: {
             sha: string;
             subject: string;
@@ -4285,7 +4073,6 @@ export interface components {
             project_id?: string | null;
             links: components["schemas"]["SessionGitCommitLink"][];
         };
-        /** @description One session linked to a commit in a parent/child agent tree. */
         SessionGitCommitLink: {
             session_id: string;
             /** Format: double */
@@ -4322,33 +4109,16 @@ export interface components {
         };
         SessionRecord: {
             execution_target?: null | components["schemas"]["Binding"];
-            /** @description documented owner authority for the launch tier. */
             tier_authority?: string | null;
             /** Format: int64 */
             compact_at?: number | null;
             /** Format: int64 */
             compact_at_override?: number | null;
             id: string;
-            /**
-             * @description Machine this session was created on. `None` on records written
-             *     before machine identity existed — read as "this machine".
-             */
             machine_id?: string | null;
-            /**
-             * @description Project identity captured at creation time. Older records omit it and
-             *     read paths derive an effective id from `cwd`.
-             */
             project_id?: string | null;
-            /**
-             * @description Tree identity captured at creation time. Older records omit it and read
-             *     paths derive an effective id when possible.
-             */
             worktree_id?: string | null;
-            /**
-             * Format: int32
-             * @description the `tm _session` process that owns the PTY and session lifecycle.
-             *     older records omit this because legacy ids encoded the wrapper pid.
-             */
+            /** Format: int32 */
             wrapper_pid?: number | null;
             /** Format: int32 */
             pid: number;
@@ -4357,121 +4127,49 @@ export interface components {
             scope?: string;
             harness?: components["schemas"]["Harness"];
             kind?: components["schemas"]["SessionKind"];
-            /**
-             * @description true when `tm _session` owns the PTY with no controlling terminal
-             *     (`tm _session` / daemon-spawned workers). only these can be reaped
-             *     automatically after they sit idle; interactive terminal sessions must
-             *     stay visible until their owner closes them.
-             */
+            /** @description true when `tm _session` owns the PTY with no controlling terminal; only these are reaped after sitting idle, while interactive terminal sessions stay visible until closed. */
             headless?: boolean;
             /**
              * Format: int32
-             * @description Control protocol spoken by this long-lived wrapper. `None` means the
-             *     record predates protocol stamping. It is deliberately not inferred as
-             *     v1 because unstamped live wrappers can exhibit either rollout behavior.
+             * @description control protocol of this long-lived wrapper. `None` means the record predates stamping; not inferred as v1 because unstamped live wrappers can show either rollout behavior.
              */
             wrapper_protocol_version?: number | null;
-            /**
-             * @description Immutable build provenance for the wrapper process that owns this
-             *     session. Older records omit it, which remains visibly unknown.
-             */
             build_sha_short?: string | null;
             build_dirty?: boolean;
-            /** @description Qualified canonical agent definition used by this session. */
             agent?: string | null;
-            /**
-             * @description Qualified effective permission set. Agent sessions retain this beside
-             *     their qualified agent identity so narrowing survives later re-resolution.
-             */
             permissions?: string | null;
-            /**
-             * @description Qualified explicit permission override. When absent, an agent-bound
-             *     session resolves the agent's current permission binding at use time.
-             */
             permission_override?: string | null;
             authorization_token_hash?: string | null;
-            /** @description configured runner used to launch this session. Inline commands omit it. */
             runner?: string | null;
             runner_mode?: null | components["schemas"]["RunnerMode"];
-            /**
-             * @description Fully resolved structured options used to launch `runner`. Persisting
-             *     these values keeps resume, handoff, and clients on the typed runner
-             *     contract instead of reconstructing state from provider arguments.
-             */
             runner_options?: {
                 [key: string]: components["schemas"]["OptionValue"];
             };
             runner_schema?: null | components["schemas"]["ResolvedRunnerSchema"];
-            /**
-             * @description slash commands the agent itself advertises for this session (ACP
-             *     `available_commands_update`), for the composer's command list.
-             */
             agent_commands?: components["schemas"]["AgentCommand"][];
-            /** @description effective configuration revision captured at launch. */
             config_revision?: string | null;
             launch_receipt?: null | components["schemas"]["LaunchReceipt"];
-            /**
-             * @description Repository context used for current use-time resolution. This differs
-             *     from `cwd` when an agent owns a state or explicit path workspace.
-             */
             config_context?: string | null;
-            /**
-             * @description True when the Phase 3 activation reconciler owns this session. Phase 4
-             *     replaces this marker with durable desired-state lifecycle ownership.
-             */
             lifecycle_managed?: boolean;
-            /**
-             * @description A fleet utility session (a `tm exec` remote shell, a deploy canary).
-             *     Its session row still publishes, so remote exec routing and the CLI
-             *     reach it, but it gets no `session_roster` row and so never reaches the
-             *     phone's session list (`specs/mobile-overview-rows.md`). `None` means
-             *     unknown: a cloud row its owner published before the column existed.
-             *     The owner always states the flag, and a record it serializes has
-             *     carried `true` since hiding existed, so an absent field is visible.
-             */
+            /** @description a fleet utility session (a `tm exec` remote shell, a deploy canary): its row publishes so exec routing reaches it, but it gets no `session_roster` row (`specs/mobile-overview-rows.md`). `None` means unknown: a cloud row its owner published before the column existed. */
             roster_hidden?: boolean | null;
             team_run_id?: string | null;
             parent_id?: string | null;
-            /**
-             * @description session that launched this worker. finish uses it when no current parent
-             *     is assigned; stop cascade, reaping, and ownership use `parent_id`.
-             */
             spawner_id?: string | null;
-            /**
-             * @description true once this session has successfully launched a worker child on any
-             *     machine. a lead whose workers all run elsewhere leaves no local child
-             *     record, so the descendant census reads the fleet when this is set.
-             *     written once at spawn success (monotonic, never cleared).
-             */
+            /** @description true once this session launched a worker on any machine: a lead whose workers all run elsewhere leaves no local child record, so the descendant census reads the fleet when this is set. monotonic, never cleared. */
             has_launched_worker?: boolean;
             workflow?: null | components["schemas"]["SessionWorkflow"];
-            /**
-             * @description Keeps sidecar scripts away from this session: model API sessions and
-             *     launches with `--no-sidecars`. Sidecars read it from the session view.
-             */
             sidecars_off?: boolean;
             /**
              * Format: int64
-             * @description Coalescing window for inbound AGENT messages, in ms. `None` (the
-             *     default) delivers every message as it arrives.
-             *
-             *     A session that many agents report to pays one model turn per inbound
-             *     message, and the bill lands on the owner. Set this and the daemon stamps
-             *     each agent's send with the close of the current window instead of waking
-             *     the session; the idle nudge then submits the whole window as one prompt.
-             *     Human and service messages ignore it entirely — see
-             *     [`crate::delivery::SendOrigin`]. Every planned launch defaults to fifteen
-             *     minutes; `tm session inbox throttle` sets it on any session.
+             * @description coalescing window for inbound agent messages, in ms; `None` delivers each as it arrives. a session many agents report to pays one model turn per message, so the daemon stamps each agent send with the close of the current window and the idle nudge submits the whole window as one prompt. human and service messages ignore it ([`crate::delivery::SendOrigin`]). every planned launch defaults to fifteen minutes; `tm session inbox throttle` sets it.
              */
             throttle_interval_ms?: number | null;
             chat_controls?: components["schemas"]["ChatControls"];
             state?: components["schemas"]["State"];
             /**
              * Format: int64
-             * @description First time this session reached an idle composer that can accept
-             *     injected input. A control socket is live earlier, while a booting TUI
-             *     can still discard successful PTY writes. Once set, later running turns
-             *     remain input-ready.
+             * @description first time this session reached an idle composer that can accept injected input. the control socket is live earlier, while a booting TUI can still discard PTY writes. once set, later running turns stay input-ready.
              */
             input_ready_at_ms?: number | null;
             awaiting_answer?: boolean;
@@ -4479,64 +4177,26 @@ export interface components {
             provider_limit_wedge?: null | components["schemas"]["ProviderLimitWedge"];
             /**
              * Format: int64
-             * @description When the current unanswered question started (ms since epoch), enriched
-             *     from the event log. Lets a watcher tell a worker stuck for 20 minutes
-             *     from one mid-dialogue that just re-asked — a stale value is "stuck", a
-             *     fresh one is a live back-and-forth. Only set while `awaiting_answer`.
+             * @description when the current unanswered question started, from the event log: a stale value is "stuck", a fresh one a live back-and-forth. only set while `awaiting_answer`.
              */
             awaiting_since_ms?: number | null;
             latest_summary?: null | components["schemas"]["SummaryPreview"];
             activity_status?: null | components["schemas"]["SessionActivityStatus"];
-            /** @description latest concrete tool or file action, suitable for a dense overview row. */
             last_action?: string | null;
             /** Format: int64 */
             last_action_ts_ms?: number | null;
             /**
              * Format: int64
-             * @description Latest completed assistant prose row. Unlike `last_action_ts_ms`, tool
-             *     calls and file edits never advance this, so clients can use it as an
-             *     honest "the agent said something new" unread cursor.
+             * @description latest completed assistant prose row. unlike `last_action_ts_ms`, tool calls and file edits never advance it, so clients can use it as an honest unread cursor.
              */
             last_agent_message_ts_ms?: number | null;
-            /** @description Display title, initially derived from the first substantive prompt. */
             title?: string | null;
-            /**
-             * @description Compact slug for dense overview/list rows and human session refs. The
-             *     first substantive prompt fixes it for the session's life. Rolling
-             *     summaries describe current activity and never own this identity. The
-             *     canonical id is still `id`; this slug is an alias.
-             */
+            /** @description compact slug for dense rows and human refs, fixed for the session's life by the first substantive prompt. rolling summaries never own it; the canonical id is still `id`. */
             slug?: string | null;
-            /**
-             * @description The slug has become the session's chosen identity/title, so rolling
-             *     summaries must never overwrite it.
-             */
             slug_pinned?: boolean;
-            /**
-             * @description The harness's own session identifier (claude UUID, codex `threadId`,
-             *     opencode `sessionID`), mapped to this Team Machine session. Read-time
-             *     enrichment from the event log via [`enrich_derived_from_events`];
-             *     durable records omit it.
-             */
             harness_session_id?: string | null;
-            /**
-             * @description Every Claude conversation observed for this Team Machine session.
-             *     Stamped at exit so scratch cleanup still works after logs are pruned.
-             */
             claude_session_uuids?: string[];
-            /**
-             * @description The model id the harness reported for this session (claude transcript
-             *     `message.model`, codex `turn_context.model`), when the source exposes
-             *     it. Read-time enrichment from the event log via
-             *     [`enrich_derived_from_events`]; durable records omit it. `None` for
-             *     PTY-parsed harnesses (pi, shells) that carry no model signal.
-             */
             model?: string | null;
-            /**
-             * @description Effective reasoning effort reported by the harness for the latest turn.
-             *     Codex exposes this in `turn_context.effort`; launch argv is the fallback
-             *     before the first turn. Read-time derived like `model`.
-             */
             effort?: string | null;
             privilege_origin?: null | components["schemas"]["PrivilegeOrigin"];
             launch_actor_kind?: null | components["schemas"]["ActorKind"];
@@ -4548,173 +4208,72 @@ export interface components {
             pty_log_path?: string;
             /**
              * Format: int64
-             * @description Logical PTY offset at which *this* attempt's output begins. A relaunch
-             *     that reuses a session id (the coordinator restarts in place, adoption
-             *     resumes a log) appends to the same pty log, so startup-failure
-             *     classification must never read bytes written before this point: a
-             *     previous attempt's `Not logged in` tail otherwise reads as this
-             *     attempt's death and the fresh session is stopped before it can paint.
+             * @description logical PTY offset where this attempt's output begins. a relaunch reusing a session id appends to the same pty log, so startup-failure classification must not read earlier bytes: a previous attempt's `Not logged in` tail would stop the fresh session.
              */
             pty_attempt_start_offset?: number;
-            /**
-             * Format: int64
-             * @description Oldest still-readable logical PTY byte offset. Non-zero means live
-             *     rotation has reclaimed older history; read-time projections populate
-             *     this and federation carries it so truncation is visible fleet-wide.
-             */
+            /** Format: int64 */
             pty_retained_start_offset?: number;
-            /**
-             * @description Loud counterpart to `pty_retained_start_offset`: consumers must never
-             *     mistake a retained tail for the complete session transcript.
-             */
             pty_history_truncated?: boolean;
             pty_history_reaped?: null | components["schemas"]["PtyReapedMarker"];
             pause?: null | components["schemas"]["PauseState"];
-            /**
-             * @description The pty captured output bytes verbatim (output post-processing off),
-             *     so waited readers print them as-is. Older records omit this and read
-             *     as cooked captures, which undo the ONLCR translation on the way out.
-             */
+            /** @description the pty captured output verbatim (post-processing off), so waited readers print it as-is. older records read as cooked captures, which undo ONLCR on the way out. */
             pty_raw_output?: boolean;
             command_streams?: boolean;
-            /**
-             * Format: int64
-             * @description kernel exit observed before the command's output finished draining.
-             */
+            /** Format: int64 */
             command_exit_observed_at_ms?: number | null;
             events_path?: string;
             summary_path?: string;
             /** Format: int64 */
             exited_at_ms?: number | null;
-            /**
-             * Format: int64
-             * @description Latest terminal-window detach that has not subsequently been claimed by
-             *     another terminal lens. Derived from the event log for live records and
-             *     stamped into the archive at finalization. `Some` means `history` should
-             *     describe the session as detached/closed, not as an ordinary idle/live
-             *     session.
-             */
+            /** Format: int64 */
             terminal_detached_at_ms?: number | null;
             /** Format: int32 */
             exit_code?: number | null;
-            /**
-             * @description Human-readable reason a worker died fast or without doing work — a codex
-             *     interactive startup gate (self-update / trust / login) or a generic
-             *     early exit. Classified from the pty-log tail at exit (see
-             *     `classify_silent_exit` in `pty.rs`) and surfaced by list/show so a
-             *     silent exit-0 names its cause instead of reading as "the machine is
-             *     broken" (real incident 2026-07-08). `None` for a normal exit.
-             */
+            /** @description why a worker died fast or without doing work (a codex startup gate, or a generic early exit), classified from the pty-log tail at exit (`classify_silent_exit` in `pty.rs`) so a silent exit-0 names its cause. `None` for a normal exit. */
             exit_reason?: string | null;
-            /**
-             * @description The authoritative startup outcome: true only when the session never got
-             *     going (launch refused, first prompt undelivered, harness startup died).
-             *     `exit_reason` also carries ordinary post-start lifecycle notes such as a
-             *     daemon restart or a closed terminal window, so receipts read this flag
-             *     and never the reason text.
-             */
+            /** @description the authoritative startup outcome: true only when the session never got going. `exit_reason` also carries ordinary post-start notes (daemon restart, closed window), so receipts read this flag, never the reason text. */
             startup_failed?: boolean;
-            /**
-             * @description The `CLAUDE_CONFIG_DIR` active when this session was launched — i.e. the
-             *     user's claude account profile (e.g. `~/.ccs/instances/personal` vs
-             *     `…/work`). Captured from the launching environment, which the daemon
-             *     never saw. `None` when unset (the bare/default profile).
-             */
             claude_config_dir?: string | null;
-            /**
-             * @description Provider/endpoint env captured from the worker's launch environment:
-             *     beyond the OAuth account (`claude_config_dir`), a custom
-             *     `ANTHROPIC_BASE_URL` + token + model aliases (e.g. a deepseek-backed
-             *     `coordinator-ds`/`deepseek-v4`). Empty for a plain Claude-account worker.
-             *     Captured live at launch, so it follows the user freely renaming/swapping
-             *     `c`/`c2`/custom harnesses — there is no static account assumption to go
-             *     stale. Worker sessions only.
-             */
+            /** @description provider/endpoint env captured from the worker's launch environment beyond the OAuth account: a custom `ANTHROPIC_BASE_URL`, token and model aliases. empty for a plain Claude-account worker; captured live so renamed harnesses never go stale. worker sessions only. */
             provider_env?: {
                 [key: string]: string;
             };
             launch_account?: null | components["schemas"]["LaunchAccountMetadata"];
             /**
              * Format: int64
-             * @description When `tm finish` (or the daemon finish backstop) marked this
-             *     session done. The daemon closes it once the grace in
-             *     `finish_grace_ms` elapses, unless a human attaches or a message lands
-             *     first — either clears this marker and the session stays open.
-             *     `None` means never finished (or resumed after a finish, which clears
-             *     it so the grace closer never fires on the new life).
+             * @description when `tm finish` (or the finish backstop) marked the session done. the daemon closes it after `finish_grace_ms` unless a human attaches or a message lands first, either of which clears this. `None` means never finished, or resumed after a finish.
              */
             finished_at_ms?: number | null;
-            /**
-             * Format: int64
-             * @description Grace after `finished_at_ms` before the daemon closes the session.
-             *     `None` uses the owning machine’s `session.finish_grace_ms` setting.
-             */
+            /** Format: int64 */
             finish_grace_ms?: number | null;
-            /**
-             * @description Set only while the finish backstop owns the mark. A real `tm finish`
-             *     may replace this provisional mark with the worker's actual result.
-             */
             finish_backstop?: boolean;
             /**
              * Format: int64
-             * @description When the parent was notified of the finish. The once-guard: a finish
-             *     notifies exactly once even if the daemon re-scans the marked session
-             *     every sweep. Cleared together with `finished_at_ms` on un-finish.
+             * @description the once-guard: a finish notifies the parent exactly once even if the daemon re-scans every sweep. cleared with `finished_at_ms`.
              */
             finish_notified_at_ms?: number | null;
-            /**
-             * @description The parent muted this child's automatic finish notice (`tm run
-             *     --no-finish-notice`, `tm finish-notice <session> --off`). The result,
-             *     handoff, waits and cleanup are recorded exactly as before; only the
-             *     routine message to the parent is skipped. Blockers and open tasks
-             *     that need an owner still notify.
-             */
             finish_notice_muted?: boolean;
-            /**
-             * @description What the finish carried: the handoff file's content, else its message.
-             *     Captured on the owning machine so a successor or parent on any machine
-             *     reads it from the record. Cleared together with `finished_at_ms`.
-             */
             finish_result?: string | null;
             finish_refusal?: null | components["schemas"]["FinishRefusal"];
-            /**
-             * @description Unique launch token minted by the caller that requested this spawn.
-             *     A federated spawn whose reply is lost is resolved by looking this token
-             *     up on the target, so a transport failure can never read as "nothing
-             *     started" and tempt the caller into a duplicate.
-             */
+            /** @description unique launch token minted by the spawn requester: a federated spawn whose reply is lost is resolved by looking the token up on the target, so a transport failure never tempts a duplicate. */
             launch_token?: string | null;
-            /**
-             * @description Exact canonical id of the run this one handed off to, written once by
-             *     the daemon's respawn receipt executor after custody settles. This is the
-             *     durable agent identity: operational addressing follows the chain to the
-             *     newest incarnation, while logs, attribution, exit cleanup and source
-             *     custody keep reading this exact record. A finished or user-stopped
-             *     successor never makes this run current again.
-             */
+            /** @description exact id of the run this one handed off to, written once by the respawn receipt executor after custody settles. operational addressing follows the chain to the newest incarnation, while logs, attribution, cleanup and custody read this exact record; a finished or stopped successor never makes this run current again. */
             successor_id?: string | null;
-            /**
-             * @description The respawn request whose confirmed transition wrote `successor_id`, so
-             *     a repair replays exactly that transition.
-             */
             successor_request_id?: string | null;
             /** Format: int64 */
             successor_committed_at_ms?: number | null;
-            /**
-             * @description Native conversations earlier runs of this agent left on other
-             *     harnesses or accounts, keyed `harness:account` and inherited at each
-             *     succession (see [`crate::provider_threads`]).
-             */
             provider_threads?: {
                 [key: string]: components["schemas"]["ProviderThread"];
             };
         };
-        SessionSettings: components["schemas"]["RestartSettings"] | components["schemas"]["FinalUpdatesSettings"] | components["schemas"]["SessionSettingsRequest"];
+        SessionSettings: components["schemas"]["RestartSettings"] | components["schemas"]["FinalUpdatesSettings"] | components["schemas"]["SessionSettingsRequest"] | components["schemas"]["AttentionSettings"];
         SessionSettingsRequest: {
             runner: string;
             options?: {
                 [key: string]: components["schemas"]["OptionValue"];
             };
+            /** @description stop the running turn, change the settings, then have the agent continue. */
+            interrupt?: boolean;
         };
         SessionSettingsResponse: {
             runner: string;
@@ -4723,13 +4282,11 @@ export interface components {
             };
             model?: string | null;
             effort?: string | null;
+            applies: components["schemas"]["SettingsTiming"];
         };
         SessionView: components["schemas"]["SessionRecord"] & {
-            /** @description The session's owning process/control socket is reachable now. */
             live: boolean;
-            /** @description The session is owned by this daemon, not a federated peer. */
             local: boolean;
-            /** @description Controls currently available for this session on the REST/WS surface. */
             controls: components["schemas"]["SessionControls"];
             last_state_event?: null | components["schemas"]["Value"];
             liveness?: null | components["schemas"]["Liveness"];
@@ -4737,21 +4294,11 @@ export interface components {
             last_interrupt?: null | components["schemas"]["TerminationAttribution"];
             lifecycle_cause?: string | null;
             lifecycle?: null | components["schemas"]["Value"];
-            /**
-             * @description Task whose board receives this agent's updates. Rendered only by the
-             *     owner's single-session view, so `tm task inbox --session` can read it
-             *     for a session on another host.
-             */
+            /** @description rendered only by the owner's single-session view, so `tm task inbox --session` can read it for a session on another host. */
             inbox_task?: string | null;
             paused?: boolean | null;
         };
-        /**
-         * @description Presentation-only ownership for short-lived workers created by a workflow.
-         *
-         *     This is deliberately separate from [`SessionRecord::parent_id`]. Parentage
-         *     controls lifecycle cascades and message routing; workflow ownership only
-         *     tells roster UIs which labeled run should visually contain the worker.
-         */
+        /** @description presentation-only ownership for short-lived workers created by a workflow. separate from [`SessionRecord::parent_id`]: parentage controls lifecycle cascades and routing, this only tells roster UIs which run contains the worker. */
         SessionWorkflow: {
             run_id: string;
             workflow_id: string;
@@ -4759,7 +4306,12 @@ export interface components {
             owner_session_id?: string | null;
         };
         SessionsResponse: components["schemas"]["SessionView"][] | components["schemas"]["SessionLineage"][];
-        SettingsResult: components["schemas"]["RestartSettings"] | components["schemas"]["FinalUpdatesSettings"] | components["schemas"]["SessionSettingsResponse"];
+        SettingsResult: components["schemas"]["RestartSettings"] | components["schemas"]["FinalUpdatesSettings"] | components["schemas"]["SessionSettingsResponse"] | components["schemas"]["AttentionSettings"];
+        /**
+         * @description when a live settings change takes hold: codex moves the running turn, the other harnesses finish it first.
+         * @enum {string}
+         */
+        SettingsTiming: "now" | "next_turn";
         ShareImageDimensions: {
             /** Format: int32 */
             width: number;
@@ -4815,9 +4367,10 @@ export interface components {
             title?: string | null;
             message?: string | null;
         };
-        /** @description One exposed site (`/api/sites` canonical shape). */
+        ShownSecretResponse: {
+            value: string;
+        };
         SiteRecord: {
-            /** @description Stable id, `site-<session_id>-<port>`. */
             site_id: string;
             /**
              * @description the session that exposed it. local owners require a live socket;
@@ -4827,10 +4380,7 @@ export interface components {
             scope: string;
             machine_id?: string | null;
             project_id?: string | null;
-            /**
-             * @description Human-friendly label shown on the tab / card (defaults to the detected
-             *     framework + port, e.g. "Vite · :3000").
-             */
+            /** @description defaults to the detected framework + port, e.g. "Vite · :3000". */
             title: string;
             scheme: string;
             host: string;
@@ -5130,12 +4680,7 @@ export interface components {
          * @enum {string}
          */
         TailnetState: "up" | "stopped" | "needs_login" | "absent" | "unknown";
-        /**
-         * @description `POST /api/task-updates`: one ordinary update applied to many tasks. It
-         *     takes the same fields as the CLI update except `request_id` and a claim of
-         *     more than one task, which are refused: each claim needs its own remote
-         *     lease receipt and a retry id cannot be shared across tasks.
-         */
+        /** @description Apply one ordinary update across multiple tasks under one deadline and batch publish. */
         TaskBatchUpdateBody: components["schemas"]["TaskUpdateBody"] & {
             /** @description Task ids or unambiguous prefixes, resolved from the caller's `cwd`. */
             ids: string[];
@@ -5174,10 +4719,7 @@ export interface components {
              *     project inventory).
              */
             project?: string | null;
-            /**
-             * @description Opt into a publication receipt: the response becomes
-             *     `{task, publication}`. Absent, the response keeps its record shape.
-             */
+            /** @description Opt into a publication receipt (`{task, publication}`) instead of a bare record. */
             receipt?: boolean;
         };
         /**
@@ -5223,13 +4765,7 @@ export interface components {
             session?: string | null;
             /** @description Full commit sha to attach as provenance; abbreviations are rejected. */
             commit?: string | null;
-            /**
-             * @description Caller working directory. Its presence opts into CLI link semantics:
-             *     the caller's project lane selects the task, `sessions`, `commits` and
-             *     `unlink_commits` apply in one request, and the response carries the
-             *     markdown body. A daemon without this field rejects such a request
-             *     because it sees neither `session` nor `commit`.
-             */
+            /** @description Working directory; selects CLI link semantics when present. */
             cwd?: string | null;
             /** @description URL-safe base64 of the caller's Unix working-directory bytes. */
             cwd_bytes?: string | null;
@@ -5239,10 +4775,7 @@ export interface components {
             commits?: string[];
             /** @description Hexadecimal commit shas to remove and tombstone, applied last (requires `cwd`). */
             unlink_commits?: string[];
-            /**
-             * @description Opt into a publication receipt: the response becomes
-             *     `{task, publication}`. Absent, the response keeps its record shape.
-             */
+            /** @description Opt into a publication receipt (`{task, publication}`) instead of a bare record. */
             receipt?: boolean;
         };
         /** @description One note as a reader sees it: when it was written and its text. */
@@ -5385,11 +4918,7 @@ export interface components {
             claim?: string | null;
             /** @description Release any current claim (in_progress → open). */
             release?: boolean;
-            /**
-             * @description Opt into a publication receipt: the response becomes
-             *     `{task, publication}` (`{tasks, publications}` for a batch). Absent,
-             *     the response keeps its record shape, so old clients are unaffected.
-             */
+            /** @description Opt into a publication receipt (`{task, publication}` or `{tasks, publications}`). */
             receipt?: boolean;
         };
         TaskWaitResponse: {
@@ -5552,12 +5081,7 @@ export interface components {
             cause: components["schemas"]["ActionCause"];
             detail?: unknown;
         };
-        /**
-         * @description The atomic ordered timeline snapshot the daemon serves
-         *     (`GET /api/sessions/{id}/timeline`). `next_seq` = highest folded raw
-         *     seq; the client passes it to the WS subscribe so live deltas resume
-         *     exactly where the snapshot ended — no gap, no overlap.
-         */
+        /** @description Ordered timeline snapshot with `next_seq` for seamless WS delta resumption. */
         Timeline: {
             entries: components["schemas"]["TimelineEntry"][];
             /** Format: int64 */
@@ -5566,6 +5090,7 @@ export interface components {
         };
         TimelineActivityItem: {
             id: string;
+            call_id?: string | null;
             kind: string;
             title: string;
             body?: string | null;
@@ -5575,34 +5100,20 @@ export interface components {
             /** Format: int64 */
             seq: number;
         };
-        /**
-         * @description One ordered chat row, owned by the daemon. Built by folding
-         *     `events.jsonl` once in raw line-`seq` order — log order *is* real
-         *     chronological order because the log is append-only. The client never
-         *     re-sorts, never synthesizes timestamps, never matches by body text:
-         *     `seq` is the timeline's primary key and ordering.
-         *
-         *     See `plans/chat-overhaul.md` §3.1. `seq` stability is load-bearing —
-         *     it is the raw 1-based JSONL line index (`events::read_all_indexed`).
-         *     Any future log compaction/rewrite would break entry identity.
-         */
+        /** @description Ordered chat entry; `seq` is the 1-based line order in `events.jsonl` so rewriting logs would break ids. */
         TimelineEntry: {
             /**
              * Format: int64
-             * @description raw JSONL line seq, or the preceding event position for a share or notice.
+             * @description 1-based JSONL line seq (or preceding event position for a share/notice).
              */
             seq: number;
-            /** @description stable id: native `message_id` if present, else `evt-{seq:06}`. */
+            /** @description Native `message_id` if present, else `evt-{seq:06}`. */
             id: string;
-            /**
-             * Format: int64
-             * @description the event's real `ts_ms` — NEVER synthesized.
-             */
+            /** Format: int64 */
             ts_ms: number;
             turn_id?: string | null;
             role: components["schemas"]["TimelineRole"];
             kind: components["schemas"]["TimelineKind"];
-            /** @description markdown body for message/question entries. */
             text?: string | null;
             sender?: null | components["schemas"]["ActionActor"];
             model?: string | null;
@@ -5618,7 +5129,8 @@ export interface components {
             deletions?: number | null;
             tool_call_id?: string | null;
             options?: components["schemas"]["QuestionOption"][] | null;
-            /** @description for `TurnMarker` entries: the turn trigger or end status as a string. */
+            steps?: components["schemas"]["PlanStep"][] | null;
+            /** @description Turn trigger or end status for `TurnMarker` entries. */
             marker?: string | null;
             activity_count?: number | null;
             activity_summary?: null | components["schemas"]["ActivityGroupSummaryCounts"];
@@ -5628,13 +5140,20 @@ export interface components {
          * @description The shape of a timeline entry — how the client should render it.
          * @enum {string}
          */
-        TimelineKind: "message" | "tool_call" | "activity_group" | "share" | "notice" | "file_change" | "question" | "session_diff" | "turn_marker";
-        /**
-         * @description The role of a timeline entry — derived from the `Activity` variant
-         *     (or a turn marker). This is the chat-row's "who/what" axis.
-         * @enum {string}
-         */
+        TimelineKind: "message" | "tool_call" | "activity_group" | "share" | "notice" | "file_change" | "question" | "plan" | "session_diff" | "turn_marker";
+        /** @enum {string} */
         TimelineRole: "assistant" | "user" | "tool" | "question" | "file" | "state";
+        ToolOutput: {
+            text: string;
+            /** @description bytes left out between the start and the end of a long output. */
+            omitted_bytes: number;
+            running: boolean;
+        };
+        ToolOutputRead: {
+            output: components["schemas"]["ToolOutput"];
+            /** @description names this content, for the next read to wait on. */
+            version: string;
+        };
         ToolResult: {
             /** Format: int32 */
             exit_code?: number | null;
@@ -5754,24 +5273,17 @@ export interface components {
         };
         /** @description One conversation turn with the activity rows that reference it. */
         Turn: {
-            /**
-             * @description team-machine-local turn id, or `None` for the synthetic bucket holding
-             *     activity that referenced no turn (e.g. pi PTY rows, or rows written
-             *     before a `TurnStart`).
-             */
+            /** @description Local turn id, or `None` for the orphan bucket. */
             turn_id?: string | null;
             native_turn_id?: string | null;
             trigger?: null | components["schemas"]["TurnTrigger"];
-            /**
-             * @description `None` while the turn is still open (no `TurnEnd` seen), which the wire
-             *     carries as `"running"` so every turn has a status.
-             */
+            /** @description Serialized as `"running"` when `None` (no `TurnEnd` seen yet). */
             status?: string;
             /** Format: int64 */
             started_ms?: number | null;
             /** Format: int64 */
             ended_ms?: number | null;
-            /** @description The harness's reason when the turn failed, from its `TurnEnd`. */
+            /** @description Failure reason from `TurnEnd`. */
             error?: string | null;
             activities: components["schemas"]["TurnActivity"][];
         };
@@ -5782,15 +5294,9 @@ export interface components {
             source: string;
             confidence: components["schemas"]["Confidence"];
         };
-        /**
-         * @description How a conversation turn ended.
-         * @enum {string}
-         */
+        /** @enum {string} */
         TurnStatus: "completed" | "interrupted" | "errored" | "unknown";
-        /**
-         * @description What opened a new conversation turn.
-         * @enum {string}
-         */
+        /** @enum {string} */
         TurnTrigger: "user_prompt" | "user_answer" | "team_machine_send" | "resume" | "unknown";
         UpgradeCompatibility: {
             /** Format: int32 */
@@ -5811,36 +5317,16 @@ export interface components {
             peer_update_protocol_current: number;
             /** Format: int32 */
             peer_upgrade_state_schema: number;
-            /**
-             * @description `tm session respawn` may ask this daemon to ready a replacement and leave the
-             *     original running (`keep_original`). A daemon without it ignores the
-             *     field and stops the original, cascading into its children, so the CLI
-             *     checks this before launching anything.
-             */
+            /** @description supports respawn `keep_original` without stopping predecessor and children */
             respawn_keeps_original: boolean;
-            /**
-             * @description `tm session respawn --idle` may ask this daemon to stage the replacement's
-             *     first prompt as pending context instead of injecting it. A daemon
-             *     without it ignores the field and starts a turn, so the CLI checks
-             *     this before launching anything.
-             */
+            /** @description supports respawn `--idle` staging initial prompt as pending context */
             respawn_idle: boolean;
-            /**
-             * @description `tm session respawn --resume --cwd` may ask this daemon to continue a native
-             *     thread from another managed worktree. A daemon without it ignores the
-             *     field and resumes in place, so the CLI checks this before launching
-             *     anything.
-             */
+            /** @description supports respawn `--resume --cwd` across managed worktrees */
             respawn_cwd: boolean;
-            /**
-             * @description `tm session respawn --resume --cwd --stop-first` may ask this daemon to stop a
-             *     working session first and relocate it. A daemon without it ignores the
-             *     field and refuses the working session until it is idle, so the CLI
-             *     checks this before launching anything.
-             */
+            /** @description supports respawn `--resume --cwd --stop-first` on working sessions */
             respawn_cwd_stop_first: boolean;
             respawn_reboot_guard: boolean;
-            /** @description a respawn may name `target_machine` to launch its fresh successor there. */
+            /** @description supports respawn `target_machine` placement */
             respawn_target_machine: boolean;
         };
         Value: unknown;
@@ -5866,11 +5352,7 @@ export interface components {
             model: string;
             downloaded_model: boolean;
         };
-        /**
-         * @description Resource windows on a machine (docs/placement.md), carried in its
-         *     load sample so placement and fleet status see them. Absent means unknown
-         *     (an older binary), never "no windows held".
-         */
+        /** @description Machine resource windows for placement (`None` fields indicate an older binary). */
         WindowSummary: {
             /**
              * Format: int32
@@ -5903,6 +5385,21 @@ export interface components {
             quiet: boolean;
             /** @description a quiet window is waiting to start. */
             quiet_waiting?: boolean;
+            /**
+             * Format: int32
+             * @description how many quiet requests wait; zero beside `quiet_waiting` from older binaries.
+             */
+            quiet_queued?: number;
+            /**
+             * Format: int64
+             * @description arrival time of the oldest pending window on this machine.
+             */
+            oldest_waiting_since_ms?: number | null;
+            /**
+             * Format: int64
+             * @description arrival time of the oldest work window whose command has started.
+             */
+            oldest_active_since_ms?: number | null;
             /** @description whether the first live quiet waiter blocks a new ordinary heavy request. */
             quiet_blocks_heavy?: boolean | null;
             /**
@@ -5914,6 +5411,12 @@ export interface components {
             heavy_admission_counts?: null | components["schemas"]["HeavyAdmissionCounts"];
             /** @description held grants reserve memory an unsized heavy request needs all of. */
             heavy_memory_full?: boolean;
+            /**
+             * Format: int64
+             * @description memory left of the heavy budget after held and queued requests. `None`
+             *     without a budget or from older binaries.
+             */
+            heavy_free_memory_mib?: number | null;
             /**
              * Format: int64
              * @description when the running quiet window was actually granted, distinct from the
@@ -5997,14 +5500,12 @@ export interface components {
             base?: string | null;
             /** @description stable client command id used to replay the original durable receipt. */
             request_id?: string | null;
+            /** @description finish dependency setup on the checkout held by this create receipt. */
+            prepare?: boolean;
         };
         /** @enum {string} */
-        WorktreeDiffScope: "working_tree" | "target";
+        WorktreeDiffScope: "working_tree" | "target" | "branch";
         WorktreeDirtySummary: {
-            /**
-             * @description `false` when the daemon cannot inspect the path, such as a remote
-             *     peer's working copy or a deleted local checkout.
-             */
             scanned: boolean;
             /** Format: int32 */
             total: number;
@@ -6086,10 +5587,6 @@ export interface components {
         };
         /** @enum {string} */
         WorktreeState: "active" | "paused";
-        /**
-         * @description Server -> client event envelope. `seq` is monotonic per session,
-         *     generated by the fanout. Survives WS reconnect via `cursor.json`.
-         */
         WsEvent: {
             /** Format: int64 */
             seq: number;
@@ -6139,17 +5636,18 @@ export interface components {
             source: string;
             confidence: components["schemas"]["Confidence"];
             text: string;
-            /** @description Harness-reported model id that produced this message, when known. */
             model?: string | null;
-            /**
-             * @description True while the message is still being generated; false (or absent)
-             *     for the final, persisted entry. An empty streaming snapshot clears
-             *     the draft for its turn, or the current subscription if unscoped.
-             *     Streaming frames are transient and never enter events.jsonl.
-             */
+            /** @description true while the message is still being generated; an empty streaming snapshot clears the draft for its turn. streaming frames are transient and never enter events.jsonl. */
             is_streaming?: boolean;
             /** @enum {string} */
             type: "activity.assistant_message";
+        } | {
+            /** Format: int64 */
+            seq: number;
+            session_id: string;
+            text: string;
+            /** @enum {string} */
+            type: "thinking";
         } | {
             /** Format: int64 */
             seq: number;
@@ -6411,14 +5909,8 @@ export interface components {
         } | {
             /** Format: int64 */
             seq: number;
-            /** @description Absent for mutations that target no session (the task lane). */
             session_id?: string | null;
-            /**
-             * @description The id the client minted for its optimistic row, echoed so it can
-             *     mark that exact row failed instead of guessing which one died.
-             */
             client_message_id?: string | null;
-            /** @description Mutator name, e.g. `message|send`. */
             mutation: string;
             message: string;
             /** @enum {string} */
@@ -6427,10 +5919,6 @@ export interface components {
             /** Format: int64 */
             seq: number;
             session_id: string;
-            /**
-             * @description The id the client minted for its optimistic row. A send without one
-             *     draws no row to address and never produces this frame.
-             */
             client_message_id: string;
             delivery: components["schemas"]["SendDelivery"];
             /** @enum {string} */
@@ -6441,26 +5929,10 @@ export interface components {
             title: string;
             message: string;
             tier: components["schemas"]["AlertTier"];
-            /**
-             * @description The session that raised the alert, so the app can deep-link the
-             *     notification tap into that session's chat.
-             */
             session_id?: string | null;
-            /**
-             * @description Human-friendly label for that session (title or slug), so the app
-             *     can show WHICH session sent the alert without a second lookup.
-             */
             session_label?: string | null;
-            /**
-             * @description Machine the alert was raised on, carried from the origin. A machine
-             *     service (a fleet-loop probe, a supervisor) has no session, so this is
-             *     often the only thing that names the sender.
-             */
+            /** @description machine the alert was raised on; a machine service has no session, so this is often the only thing naming the sender. */
             machine?: string | null;
-            /**
-             * @description The share or question this alert announces. The app presents that
-             *     item itself, so it draws no separate banner for it.
-             */
             item_id?: string | null;
             /** @enum {string} */
             type: "alert";
@@ -6543,6 +6015,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AttachmentUploadResponse"];
                 };
+            };
+            /** @description attachment chunk accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description invalid upload */
             400: {
@@ -7543,24 +7022,10 @@ export interface operations {
                 scope?: string | null;
                 all?: boolean;
                 ended?: boolean;
-                /**
-                 * @description Include at most this many recently-stopped sessions (most recent first)
-                 *     alongside the live ones. The GUI sidebar's "inactive" band wants the
-                 *     last handful of exits, not the full `ended=true` history (thousands).
-                 *     Ignored when `ended=true` already returns everything.
-                 */
                 recent_exited?: number;
-                /**
-                 * @description Only consider sessions that stopped at or after this timestamp when
-                 *     filling `recent_exited`. The count above bounds the answer but not the
-                 *     work: without a time bound the owner sorts every archive it has ever
-                 *     written and parses up to `recent_exited` of them, and `tm list` then
-                 *     showed the newest thirty minutes of that. Callers that want a window
-                 *     send it, and the owner scans only the archives inside it.
-                 */
+                /** @description only sessions that stopped at or after this timestamp fill `recent_exited`: the count bounds the answer but not the work, since the owner would otherwise sort and parse every archive it has ever written. */
                 recent_exited_since_ms?: number | null;
                 kind?: components["schemas"]["SessionKindFilter"];
-                /** @description Optional owner-side archive bounds for machine-targeted history. */
                 since_ms?: number | null;
                 limit?: number | null;
                 model?: string | null;
@@ -7571,7 +7036,6 @@ export interface operations {
                 page_size?: number | null;
                 max_results?: number | null;
                 keep_snapshot?: boolean;
-                /** @description Return only identity, parent and liveness fields for launch preflight. */
                 lineage?: boolean;
             };
             header?: never;
@@ -7902,6 +7366,8 @@ export interface operations {
             query?: {
                 turn_id?: string | null;
                 scope?: components["schemas"]["ChangeSetScope"];
+                patches?: boolean;
+                path?: string | null;
             };
             header?: never;
             path: {
@@ -8117,7 +7583,11 @@ export interface operations {
     };
     output_handler: {
         parameters: {
-            query?: never;
+            query?: {
+                call_id?: string | null;
+                /** @description version already shown (`none` for nothing yet). holds a running call's read until it prints more. */
+                seen?: string | null;
+            };
             header?: never;
             path: {
                 /** @description session id */
@@ -8236,6 +7706,37 @@ export interface operations {
             };
             /** @description request is running, unconfirmed, mismatched, or not local */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    shown_secret_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description session id */
+                id: string;
+                /** @description the inbox item that showed the secret */
+                secret_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShownSecretResponse"];
+                };
+            };
+            /** @description expired or never shown */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

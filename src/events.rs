@@ -1308,6 +1308,7 @@ impl Event {
                 | Activity::ModelUsage { .. }
                 | Activity::UserMessage { .. }
                 | Activity::FileChange { .. }
+                | Activity::Plan { .. }
                 | Activity::SessionDiff { .. } => true,
                 Activity::Question { .. } | Activity::AccountQuotaRefusal { .. } => false,
             },
@@ -1955,6 +1956,11 @@ fn redact_harness_text(event: &Event) -> Option<Event> {
                 prompt, options, ..
             } => redact_question(prompt, options),
             Activity::FileChange { diff, .. } => redact_opt(diff),
+            Activity::Plan { steps } => {
+                for step in steps {
+                    step.title = redact(&step.title);
+                }
+            }
             Activity::AccountQuotaRefusal { message } => *message = redact(message),
             Activity::UserMessage { .. }
             | Activity::ModelUsage { .. }

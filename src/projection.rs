@@ -406,6 +406,15 @@ pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> M
             status: None,
             options: None,
         },
+        TimelineKind::Plan => MessageFields {
+            title: role,
+            body: entry
+                .steps
+                .as_ref()
+                .and_then(|steps| serde_json::to_string(steps).ok()),
+            status: None,
+            options: None,
+        },
         TimelineKind::TurnMarker => MessageFields {
             title: entry.marker.clone().unwrap_or_default(),
             body: None,
@@ -615,6 +624,11 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
     let mut open_fleet_calls = Vec::<(&str, &str, usize)>::new();
     let mut latest_running_tool = std::collections::HashMap::<&str, u64>::new();
     let mut identified_calls = std::collections::HashMap::<_, usize>::new();
+    let latest_plans: std::collections::HashMap<&str, u64> = entries
+        .iter()
+        .filter(|entry| entry.kind == TimelineKind::Plan)
+        .map(|entry| (entry.id.as_str(), entry.seq))
+        .collect();
 
     for entry in entries {
         let tool = entry.tool.as_deref().unwrap_or_default();
@@ -646,7 +660,9 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
             latest_running_tool.insert(tool, entry.seq);
         }
         match entry.kind {
-            TimelineKind::ToolCall if fleet_command_verb(args).is_some() => {
+            TimelineKind::ToolCall
+                if fleet_command_verb(args).is_some() || tool == crate::activity::helpers::TOOL =>
+            {
                 groups.push(ActivityGroup {
                     boundary_seq: latest_chat_boundary,
                     entries: vec![entry],
@@ -688,7 +704,11 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
             }
             // turn markers and cumulative session diffs are operational metadata, not chat content, and never consume the initial conversation window.
             TimelineKind::TurnMarker | TimelineKind::SessionDiff => continue,
-            TimelineKind::Share | TimelineKind::Notice => {}
+            // the list sits where the agent last touched it, and never splits an activity burst.
+            TimelineKind::Plan if latest_plans.get(entry.id.as_str()) != Some(&entry.seq) => {
+                continue;
+            }
+            TimelineKind::Plan | TimelineKind::Share | TimelineKind::Notice => {}
             TimelineKind::Message | TimelineKind::Question | TimelineKind::ActivityGroup => {
                 active_group = None;
                 latest_chat_boundary = Some(entry.seq);
@@ -1015,6 +1035,10 @@ pub(crate) fn logical_activity_items(
         let fields = message_fields_for_entry(entry);
         let mut item = StoredActivityItem {
             id: entry.id.clone(),
+            call_id: entry
+                .tool_call_id
+                .clone()
+                .filter(|_| entry.kind == TimelineKind::ToolCall),
             kind: match entry.kind {
                 TimelineKind::ToolCall => "tool",
                 TimelineKind::FileChange => "file",
@@ -1214,6 +1238,53 @@ mod message_fields_tests {
             [1, 2, 3]
         );
         assert_eq!(history[2].status.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn a_turns_list_is_one_row_that_follows_its_latest_update() {
+        let call = |args: &str| Activity::ToolCall {
+            call_id: Some(args.into()),
+            tool: "Run update_steps".into(),
+            args_preview: args.into(),
+            status: ToolStatus::Done,
+            result: Some(ToolResult::Ok { exit_code: None }),
+        };
+        let list = |status| Activity::Plan {
+            steps: vec![crate::activity::PlanStep {
+                title: "one".into(),
+                status,
+            }],
+        };
+        let read = |id: usize| Activity::ToolCall {
+            call_id: Some(id.to_string()),
+            tool: "read".into(),
+            args_preview: String::new(),
+            status: ToolStatus::Done,
+            result: None,
+        };
+        let events: Vec<_> = [
+            // a session still running older wrapper code records the tool call.
+            call(r#"{"steps":[{"title":"one","status":"in_progress"}]}"#),
+            read(1),
+            list(crate::activity::PlanStepStatus::Done),
+            read(2),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, activity)| (index as u64 + 1, activity_event(100, activity)))
+        .collect();
+        let (rows, _) = message_insert_rows_for_entries("session", &build_timeline(&events, 0), 0);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.kind.as_str(), row.seq))
+                .collect::<Vec<_>>(),
+            [("plan", 3), ("activity_group", 4)]
+        );
+        assert_eq!(rows[0].id, "plan:turn-1");
+        assert_eq!(
+            rows[0].body.as_deref(),
+            Some(r#"[{"title":"one","status":"done"}]"#)
+        );
     }
 
     #[test]

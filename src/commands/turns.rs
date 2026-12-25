@@ -500,6 +500,13 @@ fn summarize_activity(activity: &Activity) -> String {
             let dels = deletions.map(|d| format!("-{d}")).unwrap_or_default();
             format!("• file_change {op} {path} {adds} {dels}")
         }
+        Activity::Plan { steps } => {
+            let done = steps
+                .iter()
+                .filter(|step| step.status == crate::activity::PlanStepStatus::Done)
+                .count();
+            format!("• plan ({done} of {} done)", steps.len())
+        }
         Activity::SessionDiff { files, .. } => {
             format!("• session_diff ({} file(s))", files.len())
         }

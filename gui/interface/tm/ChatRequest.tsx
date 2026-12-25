@@ -100,6 +100,7 @@ export function ChatRequestCard({ session, request }: { session: SessionRow; req
             ))}
           </div>
         ) : null}
+        {request.accepts_text ? <span {...detailText}>Or type what to change.</span> : null}
         {status ? <span {...statusText} role="status" style={{ color: submission?.failed ? 'var(--red10)' : undefined }}>{status}</span> : null}
       </div>
     </div>

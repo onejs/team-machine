@@ -1350,13 +1350,42 @@ pub(super) async fn turns_handler(
     redact_json_response(&body)
 }
 
+/// with a `call_id`, what that tool call printed; without one, the session's final reply.
+#[derive(Default, Deserialize, Serialize, utoipa::IntoParams)]
+pub(super) struct OutputQuery {
+    pub(super) call_id: Option<String>,
+    /// version already shown (`none` for nothing yet). holds a running call's read until it prints more.
+    pub(super) seen: Option<String>,
+}
+
+/// under the ten seconds a peer waits for a read.
+const TOOL_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+pub(super) fn read_tool_output(
+    session_id: &str,
+    call_id: &str,
+    seen: Option<&str>,
+) -> anyhow::Result<Option<crate::activity::tool_output::ToolOutputRead>> {
+    let record = session::load_record(session_id)?;
+    let mut read =
+        crate::activity::tool_output::read(&record.events_path, call_id, seen, TOOL_OUTPUT_WAIT)?;
+    // a session that died mid-call never marks it finished.
+    if record.state == crate::state::State::Exited
+        && let Some(read) = &mut read
+    {
+        read.output.running = false;
+    }
+    Ok(read)
+}
+
 #[utoipa::path(get, path = "/api/sessions/{id}/output", tag = "sessions",
-    params(("id" = String, Path, description = "session id")),
+    params(("id" = String, Path, description = "session id"), OutputQuery),
     responses((status = 200, body = Option<crate::turns::FinalOutput>)))]
 pub(super) async fn output_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
+    Query(query): Query<OutputQuery>,
 ) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
@@ -1365,13 +1394,28 @@ pub(super) async fn output_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
+        let params = serde_json::to_value(&query).map_err(ApiError::from_serde)?;
         let payload =
-            route_remote_data_request(&state, &actor, &id, DataRequestKind::Output, Json::Null)
+            route_remote_data_request(&state, &actor, &id, DataRequestKind::Output, params)
                 .await
                 .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "remote output read failed"))?;
+        if query.call_id.is_some() {
+            let read: Option<crate::activity::tool_output::ToolOutputRead> =
+                serde_json::from_value(payload).map_err(ApiError::from_serde)?;
+            return redact_json_response(&read);
+        }
         let output: Option<crate::turns::FinalOutput> =
             serde_json::from_value(payload).map_err(ApiError::from_serde)?;
         return redact_json_response(&output);
+    }
+    if let Some(call_id) = query.call_id {
+        let read = tokio::task::spawn_blocking(move || {
+            read_tool_output(&id, &call_id, query.seen.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        return redact_json_response(&read);
     }
     let body = tokio::task::spawn_blocking(
         move || -> Result<Option<crate::turns::FinalOutput>, anyhow::Error> {

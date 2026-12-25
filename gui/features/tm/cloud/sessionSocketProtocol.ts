@@ -5,5 +5,5 @@ export function isSessionSocketFrame(type: string, conversation: boolean): boole
   if (!conversation) return type.startsWith('term.')
   return type.startsWith('activity.') || type.startsWith('turn.') ||
     type === 'session.state' || type === 'session.identity' ||
-    type === 'summary_chunk' || type === 'event' || type === 'notice'
+    type === 'summary_chunk' || type === 'event' || type === 'notice' || type === 'thinking'
 }

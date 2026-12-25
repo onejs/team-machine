@@ -8,7 +8,7 @@ import {
   runnerOptionOverridesWithChange,
 } from '~/features/tm/runnerOptions'
 import { effortDisplayLabel, modelFullLabel } from '~/features/tm/spawnModel'
-import { runnerSpeedOptions, sessionServiceTier } from '~/features/tm/sessionSpeed'
+import { runnerApprovalOptions, runnerSpeedOptions, sessionServiceTier } from '~/features/tm/sessionSpeed'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { startVoiceMode, stopVoiceMode, useVoiceMode, VOICE_SERVICES } from '~/features/voice/voiceMode'
 import { HarnessLogo } from './modelLogos'
@@ -37,10 +37,12 @@ const plainValue = style(plainLabel, { color: 'var(--color12)', fontWeight: '500
 const logoFace = style(row, { alignItems: 'center', justifyContent: 'center', flexShrink: 0 })
 
 // the composer's model chip face: harness logo, model, effort and speed
-export function ModelChipLabel({ harness, model, effort, speed, hasChoice, dimmed = false, plain = false }: {
+export function ModelChipLabel({ harness, model, effort, mode, speed, hasChoice, dimmed = false, plain = false }: {
   harness?: string
   model: string
   effort?: string
+  // named only when it is not the usual one
+  mode?: string
   speed?: string
   hasChoice: boolean
   dimmed?: boolean
@@ -57,6 +59,7 @@ export function ModelChipLabel({ harness, model, effort, speed, hasChoice, dimme
       </span>
       <span {...(plain ? plainValue : toolbarValue)}>{model}</span>
       {effort ? <span {...(plain ? plainLabel : toolbarLabel)}>{effort}</span> : null}
+      {mode ? <span {...(plain ? plainLabel : toolbarLabel)}>{mode}</span> : null}
       {speed === 'fast' || speed === 'ultrafast' ? <SessionSpeedMark speed={speed} size={COMPOSER_GLYPH - 2} /> : null}
       {hasChoice ? <ChevronDown size={12} color="color10" /> : null}
     </div>
@@ -100,6 +103,9 @@ export const ComposerModelChip = memo(function ComposerModelChip({
   const speed = sessionServiceTier({ runner_options: optionValues, launch_account: session.launch_account })
     ?? String(runner?.defaults['service-tier'] ?? 'default')
 
+  const approvalOptions = runnerApprovalOptions(runner, selectedOptions)
+  const approval = typeof selectedOptions.approval === 'string' ? selectedOptions.approval : undefined
+
   const modelName = selectedModel ? modelFullLabel(selectedModel) : session.harness || 'agent'
   const effortName = effortDisplayLabel(selectedEffort)
 
@@ -116,6 +122,15 @@ export const ComposerModelChip = memo(function ComposerModelChip({
     if (!runner || updating || next === speed) return
     const options = runnerOptionOverridesForValues(runner, { ...optionValues, 'service-tier': next })
     if (options) confirmSessionSpeed(next, () => applySettings(runner.id, options))
+  }
+
+  // a running chat switches at once, so there is no turn to wait for
+  const changeApproval = (next: string) => {
+    if (!runner || updating || next === approval) return
+    setUpdating(true)
+    void commands.updateSessionSettings(session, { runner: runner.id, options: { ...optionValues, approval: next } })
+      .catch((error) => onError?.(error instanceof Error ? error.message : String(error)))
+      .finally(() => setUpdating(false))
   }
 
   const changeRecipe = useCallback(
@@ -181,7 +196,13 @@ export const ComposerModelChip = memo(function ComposerModelChip({
       else stopVoiceMode()
     },
   }] : []
-  const settings: RecipeMenuSetting[] = [...voiceSetting, ...(controls ? [{
+  const settings: RecipeMenuSetting[] = [...(approvalOptions.length > 1 ? [{
+    key: 'mode',
+    label: 'Mode',
+    options: approvalOptions,
+    value: approval,
+    onChange: changeApproval,
+  }] : []), ...voiceSetting, ...(controls ? [{
     key: 'throttle',
     label: 'Throttle',
     options: throttleMinutes.map((minutes) => ({ id: String(minutes), label: formatMinutes(minutes) })),
@@ -202,6 +223,7 @@ export const ComposerModelChip = memo(function ComposerModelChip({
       harness={session.harness}
       model={modelName}
       effort={effortName}
+      mode={approval === runner?.defaults.approval ? undefined : approvalOptions.find((option) => option.id === approval)?.label}
       speed={speed}
       hasChoice={hasChoice}
       dimmed={updating}

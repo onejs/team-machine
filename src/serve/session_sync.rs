@@ -212,7 +212,20 @@ async fn reconcile_fanouts(
             None => false,
         };
         if !mirror_current {
-            state.sync_writer.mirror_live_session_if_due(record).await;
+            let fold_now = state
+                .fanouts
+                .read()
+                .await
+                .get(&record.id)
+                .is_some_and(|fanout| {
+                    fanout
+                        .fold_now
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                });
+            state
+                .sync_writer
+                .mirror_live_session_if_due(record, fold_now)
+                .await;
         }
     }
     state
@@ -547,7 +560,10 @@ pub(super) async fn project_spawned_session_immediately(state: &AppState, sessio
     enrich_session_for_zero_mirror(&mut record, state);
     install_local_fanout(state, record.clone()).await;
     write_session_to_sync_if_changed(state, &record, None).await;
-    state.sync_writer.mirror_live_session_if_due(&record).await;
+    state
+        .sync_writer
+        .mirror_live_session_if_due(&record, false)
+        .await;
 }
 
 pub(super) async fn project_retired_predecessor_immediately(state: &AppState, session_id: &str) {

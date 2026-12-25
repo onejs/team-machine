@@ -389,6 +389,8 @@ function messageRowToTimelineEntry(row: MessageRow): ApiTimelineEntry {
         text: row.body ?? '',
         ...(row.options == null ? {} : { options: row.options }),
       }
+    case 'plan':
+      return { ...base, role: 'tool', kind: 'plan', steps: JSON.parse(row.body ?? '[]') }
     case 'file_change':
       return {
         ...base,
@@ -438,6 +440,7 @@ function timelineEntryToActivityItem(entry: ApiTimelineEntry, sessionId?: string
     case 'activity_group': {
       const groupItems = (entry.activity_items ?? []).map((item) => ({
         id: item.id,
+        callId: item.call_id,
         kind: item.kind,
         title: item.title,
         body: item.body,
@@ -478,6 +481,8 @@ function timelineEntryToActivityItem(entry: ApiTimelineEntry, sessionId?: string
           description: option.description,
         })),
       }
+    case 'plan':
+      return { ...base, kind: 'plan', title: 'plan', steps: entry.steps }
     case 'session_diff':
       return { ...base, kind: 'file', title: 'session diff' }
     case 'share': {
@@ -520,6 +525,7 @@ function parseStoredActivityGroup(body: string | null | undefined): {
           const kind: 'tool' | 'file' = item.kind
           return [{
             id: item.id,
+            call_id: typeof item.call_id === 'string' ? item.call_id : undefined,
             kind,
             title: item.title,
             body: typeof item.body === 'string' ? item.body : undefined,

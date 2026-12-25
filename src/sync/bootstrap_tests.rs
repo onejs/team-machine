@@ -775,7 +775,10 @@ async fn a_rebuild_never_writes_to_the_durable_sources() {
             .await,
         "the first reconcile still owes the final update"
     );
-    durable.writer.mirror_live_session_if_due(&live).await;
+    durable
+        .writer
+        .mirror_live_session_if_due(&live, false)
+        .await;
     assert!(
         durable
             .writer

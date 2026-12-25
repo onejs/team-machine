@@ -90,10 +90,6 @@ if (import.meta.main) {
     if (liveApp !== appSHA) console.log(`Prepared iPhone app remains current at Team Machine ${liveApp}`)
   }
 
-  mkdirSync(deployDir, { recursive: true, mode: 0o700 })
-  const last = attemptFile(device)
-  writeFileSync(last + '.new', `${Date.now()}\n`, { mode: 0o600 })
-  renameSync(last + '.new', last)
   if (mode === 'launch') {
     const { deployIOSApp } = await import(join(framework, 'packages/one-v3/src/build/ios/iosDevice.ts'))
     await deployIOSApp(app, bundle, device)
@@ -102,4 +98,9 @@ if (import.meta.main) {
       stdio: 'inherit',
     })
   }
+  // a failed install leaves the app half replaced, so only a finished one starts the cooldown.
+  mkdirSync(deployDir, { recursive: true, mode: 0o700 })
+  const last = attemptFile(device)
+  writeFileSync(last + '.new', `${Date.now()}\n`, { mode: 0o600 })
+  renameSync(last + '.new', last)
 }

@@ -373,6 +373,7 @@ pub(crate) fn compile_from_config_with_context(
             bail!("runner `{runner_id}` cannot map effort level `{level}`{model}");
         }
     }
+    crate::config_engine::drop_unavailable_options(&configured.value.options, &mut options);
     let compatibility =
         crate::config_engine::option_compatibility_errors(&configured.value.options, &options);
     if !compatibility.is_empty() {
@@ -2402,7 +2403,8 @@ fn apply_agy_runner_options(
         command.push("--effort".to_string());
         command.push(effort.to_string());
     }
-    if option_string(options, "approval")? == Some("bypass")
+    // planning first still launches with full access, for the plan that is approved.
+    if matches!(option_string(options, "approval")?, Some("bypass" | "plan"))
         && !has_any_arg(command, &["--dangerously-skip-permissions"])
     {
         command.push("--dangerously-skip-permissions".to_string());
@@ -2553,7 +2555,7 @@ fn apply_claude_runner_options(
         command.push("--effort".to_string());
         command.push(effort.to_string());
     }
-    if option_string(options, "approval")? == Some("bypass")
+    if let Some(approval) = option_string(options, "approval")?
         && !has_any_arg(
             command,
             &[
@@ -2565,7 +2567,14 @@ fn apply_claude_runner_options(
         )
         && !has_prefixed_arg(command, "--permission-mode=")
     {
-        command.push("--dangerously-skip-permissions".to_string());
+        if approval == "bypass" {
+            command.push("--dangerously-skip-permissions".to_string());
+        } else if let Some(mode) = crate::codex_modal::claude_mode_flag(approval) {
+            // full access stays one choice away, for a plan that is approved or a later change.
+            command.push("--allow-dangerously-skip-permissions".to_string());
+            command.push("--permission-mode".to_string());
+            command.push(mode.to_string());
+        }
     }
     Ok(())
 }
@@ -3263,6 +3272,20 @@ mod tests {
                 .to_string();
                 assert!(error.contains("incompatible"), "{error}");
             }
+            let snapshot =
+                self::snapshot(&[("runners/codex.yaml", &compatible.replace("[high]", "[]"))]);
+            let plan = compile_isolated(
+                &snapshot,
+                LaunchCompileRequest {
+                    overrides: LaunchOverrides {
+                        options: Some(&options),
+                        ..LaunchOverrides::default()
+                    },
+                    ..compile_request(Some("codex"), &LaunchAccountRequest::default())
+                },
+            )
+            .expect("a model without effort levels");
+            assert!(!plan.options.contains_key("effort"));
         }
 
         {

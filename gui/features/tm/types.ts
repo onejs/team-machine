@@ -258,6 +258,7 @@ export type ActivityItemKind =
   | 'assistant'
   | 'user'
   | 'question'
+  | 'plan'
   | 'file'
   | 'state'
   | 'summary'
@@ -272,8 +273,11 @@ export type ActivityItemKind =
 // string[] is kept for the older activity chip renderer.
 export type ActivityOption = { label: string; description?: string }
 
+export type PlanStep = { title: string; status: 'done' | 'active' | 'pending' }
+
 export type ActivityGroupItem = {
   id: string
+  callId?: string
   kind: 'tool' | 'file'
   title: string
   body?: string
@@ -314,6 +318,8 @@ export type ActivityItem = {
   // structured labeled options (label + optional description) preserved from the
   // daemon's question entry. `options` above is the label-only projection.
   optionDetails?: ActivityOption[]
+  // the agent's to-do list, one item per turn
+  steps?: PlanStep[]
   // server timeline seq — same stable, append-only ordering key as Msg.seq.
   seq?: number
   // true for in-progress streaming assistant messages (not yet in events.jsonl).

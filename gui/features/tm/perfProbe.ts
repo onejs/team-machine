@@ -31,7 +31,6 @@ type OpenMeasure = {
   startedAt: number
   marks: Partial<Record<Milestone, number>>
   tapSumUs: number
-  press: typeof pressKind
   mountedSumUs?: number
   lagMaxMs: number
   timer: ReturnType<typeof setTimeout>
@@ -68,32 +67,6 @@ function fixedSumUs() {
   return sum === 0 ? -elapsed : elapsed
 }
 
-// minutes after launch a phone runs its processor at half speed between touches. every other
-// press works while the finger is still down, and each open logs which kind it was, to show
-// whether that raises the speed before the tap lands.
-let presses = 0
-let pressKind: 'plain' | 'warmed' | undefined
-let warmUntil = 0
-
-export function markListPress() {
-  if (!continuousLag) return
-  pressKind = (presses += 1) % 2 ? 'plain' : 'warmed'
-  if (pressKind === 'plain') return
-  warmUntil = performance.now() + 140
-  const work = () => {
-    const sliceEnd = performance.now() + 4
-    if (sliceEnd > warmUntil) return
-    while (performance.now() < sliceEnd) fixedSumUs()
-    setTimeout(work, 0)
-  }
-  work()
-}
-
-// a release or a scroll ends the press's work at its next slice
-export function endListPress() {
-  warmUntil = 0
-}
-
 function emit(name: string, details: Record<string, unknown>) {
   recordToDeviceLog({ tsMs: Date.now(), name, details })
 }
@@ -126,7 +99,6 @@ function finishOpen(measure: OpenMeasure) {
       .filter((request) => request.start <= rowsAt && (request.read ?? request.headers ?? rowsAt) >= measure.startedAt)
       .map((request) => [request.kind, offset(request.start), offset(request.headers), offset(request.read), request.bytes ?? null]),
     lagMaxMs: Math.round(measure.lagMaxMs),
-    press: measure.press,
     tapSumUs: measure.tapSumUs,
     mountedSumUs: measure.mountedSumUs,
     fixedSumUs: fixedSumUs(),
@@ -145,14 +117,12 @@ export function markChatTap(sessionId: string) {
     sessionId,
     index: (openCount += 1),
     tapSumUs: fixedSumUs(),
-    press: pressKind,
     startedAt: performance.now(),
     marks: {},
     lagMaxMs: 0,
     timer: setTimeout(() => finishOpen(measure), OPEN_TIMEOUT_MS),
   }
   active = measure
-  pressKind = undefined
   if (installed) startLagSampling()
   // two frames of JS time: how long until the thread is free to render
   requestAnimationFrame(() => requestAnimationFrame(() => {

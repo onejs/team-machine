@@ -1,14 +1,30 @@
 import type { ApiRunner, ApiRunnerOptionValue } from './api'
 import { runnerOptionChoices } from './runnerOptions'
 
+function namedChoices(
+  runner: ApiRunner | undefined,
+  optionId: string,
+  selected: Readonly<Record<string, ApiRunnerOptionValue>>,
+) {
+  if (!runner) return []
+  return runnerOptionChoices(runner, optionId, selected).flatMap((choice) =>
+    typeof choice.value === 'string' ? [{ id: choice.value, label: choice.label }] : [],
+  )
+}
+
 export function runnerSpeedOptions(
   runner: ApiRunner | undefined,
   selected: Readonly<Record<string, ApiRunnerOptionValue>>,
 ) {
-  if (!runner) return []
-  return runnerOptionChoices(runner, 'service-tier', selected).flatMap((choice) =>
-    typeof choice.value === 'string' ? [{ id: choice.value, label: choice.label }] : [],
-  )
+  return namedChoices(runner, 'service-tier', selected)
+}
+
+// what the agent may do without asking, from full access to planning first
+export function runnerApprovalOptions(
+  runner: ApiRunner | undefined,
+  selected: Readonly<Record<string, ApiRunnerOptionValue>>,
+) {
+  return namedChoices(runner, 'approval', selected)
 }
 
 export function sessionServiceTier(session: {

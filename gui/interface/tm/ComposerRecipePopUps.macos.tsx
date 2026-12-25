@@ -57,18 +57,22 @@ export const ComposerRecipePopUps = memo(function ComposerRecipePopUps({
   model,
   effort,
   speed,
+  approvals,
+  approval,
   modelName,
   effortName,
   disabled,
   onModel,
   onEffort,
   onSpeed,
+  onApproval,
 }: ComposerRecipePopUpsProps) {
   return (
     <div {...popUps} data-testid="composer-model-chip">
       <RecipePopUp label="Model" options={models} selected={model} fallback={modelName} disabled={disabled} onSelect={onModel} />
       <RecipePopUp label="Effort" options={efforts} selected={effort} fallback={effortName} disabled={disabled} onSelect={onEffort} />
       <RecipePopUp label="Speed" options={speeds} selected={speed} disabled={disabled} onSelect={onSpeed} />
+      <RecipePopUp label="Mode" options={approvals} selected={approval} disabled={disabled} onSelect={onApproval} />
     </div>
   )
 })

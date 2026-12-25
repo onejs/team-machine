@@ -1,5 +1,5 @@
 import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
-import type { ActivityGroupSummaryCounts, ActivityItem, DiffLine } from '~/features/tm/types'
+import type { ActivityGroupSummaryCounts, ActivityItem, DiffLine, PlanStep } from '~/features/tm/types'
 import {
   activityGroupLabels,
   activityGroupSummaryCounts,
@@ -24,6 +24,7 @@ export type ChatEventKind = 'activity' | 'tool' | 'file' | 'state' | 'control' |
 
 export type ChatEventItem = {
   id: string
+  callId?: string
   kind: ChatEventKind
   title: string
   body?: string
@@ -90,14 +91,12 @@ type ChatRowBody =
   | { type: 'notice'; sharing?: boolean; id: string; tsMs: number; seq?: number; text: string; detail?: string }
   // a finished turn's calls and the sentences between them, folded to one line
   | { type: 'work'; id: string; tsMs: number; seq?: number; label: string; summary: string }
-  // the agent's checklist for this turn, kept current in place by its later updates
+  // the agent's to-do list for this turn, kept current by its later updates
   | { type: 'plan'; id: string; tsMs: number; seq?: number; steps: PlanStep[] }
   // a respawn's seam in the agent's one chat: the run above handed off to the run below
   | { type: 'handoff'; id: string; tsMs: number; seq?: number; from: HandoffParty; to: HandoffParty }
 
 export type HandoffParty = { label?: string; harness?: string }
-
-export type PlanStep = { title: string; status: 'done' | 'active' | 'pending' }
 
 export function rowAnimatesOwnHeight(row: ChatRow, hardwareSkin: boolean): boolean {
   return IS_MOBILE && !hardwareSkin && row.type === 'user'
@@ -740,6 +739,8 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
     case 'control':
     case 'notice':
       return [eventRow(item, live)]
+    case 'plan':
+      return item.steps ? [{ type: 'plan', id, tsMs, seq, steps: item.steps }] : []
     case 'summary':
     case 'question':
       return []
@@ -1513,13 +1514,6 @@ function buildChatTurns(rows: ChatRow[], fold?: { lastTurnRunning: boolean }): C
       prompt = row
       continue
     }
-    const plan = row.type === 'eventGroup' ? readPlanRow(row) : null
-    if (plan) {
-      const shown = turn.findIndex((earlier) => earlier.type === 'plan')
-      if (shown === -1) turn.push(plan)
-      else turn[shown] = { ...(turn[shown] as PlanRow), steps: plan.steps }
-      if (row.type === 'eventGroup' && row.totalCount === 1) continue
-    }
     const fleet = row.type === 'eventGroup' && row.totalCount === 1 ? readFleetRow(row) : null
     if (fleet?.shareTarget !== undefined) {
       // a share may arrive in a different turn than the tool result that made it.
@@ -1761,49 +1755,6 @@ const SHARE_CHIP_PAIRING_MS = 5 * 60_000
 
 type FleetCall = { row: FleetRow; shareTarget?: string }
 const fleetRows = new WeakMap<ChatRow, FleetCall | null>()
-const planRows = new WeakMap<ChatRow, PlanRow | null>()
-type PlanRow = Extract<ChatRow, { type: 'plan' }>
-
-function readPlanRow(row: Extract<ChatRow, { type: 'eventGroup' }>): PlanRow | null {
-  const cached = planRows.get(row)
-  if (cached !== undefined) return cached
-  // a group's newest checklist call is its current plan
-  let steps: PlanStep[] | null = null
-  for (let index = row.allItems.length - 1; index >= 0 && !steps; index--) {
-    steps = planSteps(row.allItems[index]!.title, row.allItems[index]!.body)
-  }
-  const result: PlanRow | null = steps ? { type: 'plan', id: `plan:${row.id}`, tsMs: row.tsMs, seq: row.seq, steps } : null
-  planRows.set(row, result)
-  return result
-}
-
-// agy's update_steps {steps:[{title,status}]}, codex's update_plan {plan:[{step,status}]}
-// and claude's TodoWrite {todos:[{content,status}]} as one checklist.
-export function planSteps(tool: string, body: string | undefined): PlanStep[] | null {
-  const name = tool.toLowerCase()
-  if (!/update_steps|update_plan|todowrite/.test(name) || !body) return null
-  let args: unknown
-  try {
-    args = JSON.parse(body)
-  } catch {
-    return null
-  }
-  if (!args || typeof args !== 'object') return null
-  const { steps, plan, todos } = args as Record<string, unknown>
-  const list = [steps, plan, todos].find(Array.isArray) as unknown[] | undefined
-  if (!list?.length) return null
-  const parsed = list.flatMap((entry): PlanStep[] => {
-    if (!entry || typeof entry !== 'object') return []
-    const { title, step, content, status } = entry as Record<string, unknown>
-    const text = [title, step, content].find((value) => typeof value === 'string' && value.trim()) as string | undefined
-    if (!text) return []
-    return [{
-      title: text.trim(),
-      status: status === 'done' || status === 'completed' ? 'done' : status === 'in_progress' ? 'active' : 'pending',
-    }]
-  })
-  return parsed.length ? parsed : null
-}
 
 function readFleetRow(row: Extract<ChatRow, { type: 'eventGroup' }>): FleetCall | null {
   const cached = fleetRows.get(row)

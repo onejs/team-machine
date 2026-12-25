@@ -33,11 +33,13 @@ pub const HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    "PermissionRequest",
     "Stop",
     "StopFailure",
     "UserPromptSubmit",
     "Notification",
     "MessageDisplay",
+    "SubagentStop",
 ];
 
 const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -223,6 +225,7 @@ struct TranscriptTailer {
     last_assistant: Option<(String, String)>,
     stop_assistant: Option<(String, String)>,
     prompt_at_ms: u64,
+    permission_mode: Option<&'static str>,
 }
 
 struct PromptObservation {
@@ -240,6 +243,7 @@ impl TranscriptTailer {
             last_assistant: None,
             stop_assistant: None,
             prompt_at_ms: 0,
+            permission_mode: None,
         }
     }
 
@@ -411,6 +415,9 @@ fn process_transcript_rows(
             turn_id.as_deref(),
             session_id,
         );
+        if let Some(thinking) = transcript_thinking(&record) {
+            sink.thinking(&format!("{thinking}\n"));
+        }
         for activity in transcript_tool_calls(&record) {
             sink.emit_with(
                 activity,
@@ -430,6 +437,21 @@ fn process_transcript_rows(
             sink.emit_turn_end(&turn_id, TurnStatus::Completed, "claude_transcript");
         }
     }
+}
+
+/// claude often records a thinking block with its text left out; that says nothing.
+fn transcript_thinking(record: &serde_json::Value) -> Option<&str> {
+    if record["type"] != "assistant"
+        || record["isSidechain"] == true
+        || record.get("agentId").is_some_and(|id| !id.is_null())
+    {
+        return None;
+    }
+    record["message"]["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|block| block["thinking"].as_str())
+        .rfind(|thinking| !thinking.trim().is_empty())
 }
 
 fn transcript_tool_calls(record: &serde_json::Value) -> Vec<Activity> {
@@ -981,6 +1003,8 @@ fn process_hook_event(
             .then(|| verdict.reason.clone().unwrap_or_default()),
     );
 
+    note_permission_mode(&payload, tailer, &ctx.session_id);
+
     // `process_hook_payload_with_gate` primes the shared tailer before exposing a resumed transcript to either poller, so a resumed conversation is not replayed as new activity.
     if let Some(transcript_path) = payload.transcript_path.as_deref() {
         let mut guard = transcript_for_polls
@@ -989,6 +1013,38 @@ fn process_hook_event(
         if guard.is_none() {
             *guard = Some(PathBuf::from(transcript_path));
         }
+    }
+}
+
+/// an approved plan or a key pressed in the terminal moves the mode without asking us, and the record is what the app shows and a resume uses.
+fn note_permission_mode(
+    payload: &ClaudeHookPayload,
+    tailer: &Mutex<TranscriptTailer>,
+    session_id: &str,
+) {
+    let Some(mode) = payload
+        .permission_mode
+        .as_deref()
+        .filter(|_| payload.agent_id.is_none())
+        .and_then(crate::codex_modal::claude_mode_from_hook)
+    else {
+        return;
+    };
+    let previous = tailer
+        .lock()
+        .expect("hook tailer poisoned")
+        .permission_mode
+        .replace(mode);
+    if previous.is_none_or(|previous| previous == mode) {
+        return;
+    }
+    if let Err(error) = crate::session::mutate_record(session_id, |record| {
+        record.runner_options.insert(
+            "approval".to_string(),
+            crate::config_engine::OptionValue::String(mode.to_string()),
+        );
+    }) {
+        tracing::warn!("record Claude's permission mode: {error:#}");
     }
 }
 
@@ -1386,6 +1442,58 @@ fn process_hook_payload_with_gate(
         );
     }
     hook_activities.extend(ClaudeNativeAdapter::decode_hook_activity(payload));
+    match payload.hook_event_name.as_str() {
+        "PermissionRequest" => sink.expect_permission(
+            !payload
+                .tool_name
+                .as_deref()
+                .is_some_and(super::is_question_tool),
+        ),
+        "PreToolUse" | "Notification" => {}
+        // a helper's hook can land before the main agent's prompt is read, and must not hide it.
+        _ if payload.agent_id.is_some() => {}
+        _ => sink.expect_permission(false),
+    }
+    let launched = payload.tool_response.as_ref().filter(|response| {
+        payload.agent_id.is_none()
+            && payload.tool_name.as_deref() == Some(super::helpers::TOOL)
+            && response["status"] == "async_launched"
+    });
+    if payload.agent_id.is_some() {
+        // a helper's calls are its own; what it changed is still this session's work.
+        hook_activities.retain(|activity| matches!(activity, Activity::FileChange { .. }));
+        if payload.hook_event_name == "SubagentStop" {
+            sink.helper_finished(
+                payload.agent_id.as_deref().unwrap_or_default(),
+                false,
+                payload.last_assistant_message.as_deref(),
+            );
+        }
+    } else if let Some(launched) = launched {
+        // the call returned but its helper runs on, so the call stays open until `SubagentStop`.
+        for activity in hook_activities.drain(..) {
+            if let Activity::ToolCall {
+                call_id: Some(call_id),
+                args_preview,
+                ..
+            } = activity
+            {
+                sink.helper_launched(
+                    launched["agentId"].as_str().unwrap_or_default(),
+                    &call_id,
+                    &args_preview,
+                    "claude_hook",
+                    turn_state
+                        .lock()
+                        .expect("turn state poisoned")
+                        .current_or_last()
+                        .as_deref(),
+                );
+            }
+        }
+    } else if let Some((call_id, text)) = ClaudeNativeAdapter::hook_output(payload) {
+        sink.tool_output(call_id, &text, false);
+    }
     // claude fires no PostToolUse for a call our policy denied, so the refused call ends at its open edge or later idle nudges read the session as busy.
     if payload.hook_event_name == "PreToolUse"
         && let Some(reason) = refusal.as_deref()
@@ -1935,6 +2043,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: name.into(),
                     transcript_path: None,
                     tool_name: (name == "PreToolUse").then(|| "Bash".into()),
@@ -1947,6 +2056,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -1992,6 +2102,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "UserPromptSubmit".into(),
                     transcript_path: None,
                     tool_name: None,
@@ -2003,6 +2114,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2014,6 +2126,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "PreToolUse".into(),
                     transcript_path: None,
                     tool_name: Some("Bash".into()),
@@ -2025,6 +2138,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2036,6 +2150,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "PostToolUse".into(),
                     transcript_path: None,
                     tool_name: Some("Bash".into()),
@@ -2047,6 +2162,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2058,6 +2174,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "Stop".into(),
                     transcript_path: None,
                     tool_name: None,
@@ -2069,6 +2186,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2175,6 +2293,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "UserPromptSubmit".into(),
                     transcript_path: Some(transcript.to_string_lossy().into()),
                     tool_name: None,
@@ -2186,6 +2305,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2207,6 +2327,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "Stop".into(),
                     transcript_path: Some(transcript.to_string_lossy().into()),
                     tool_name: None,
@@ -2218,6 +2339,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,

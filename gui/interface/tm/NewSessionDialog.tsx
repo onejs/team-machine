@@ -158,6 +158,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   harness,
   serviceTier = 'default',
   speedOptions,
+  approval,
+  approvalOptions,
   compactAt,
   compactWindow,
   creating,
@@ -209,6 +211,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   onEffortChange,
   onHarnessChange,
   onSpeedChange,
+  onApprovalChange,
   onCompactAtChange,
   onCreateTreeChange,
   onBranchChange,
@@ -223,6 +226,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   harness?: string;
   serviceTier?: string;
   speedOptions: { id: string; label: string }[];
+  approval?: string;
+  approvalOptions: { id: string; label: string }[];
   // tokens chosen by the user; undefined keeps the runner's configured limit
   compactAt?: number;
   compactWindow?: { max_compact_at: number; compact_at: number } | null;
@@ -283,6 +288,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   onEffortChange: (effort: string | undefined) => void;
   onHarnessChange?: (harness: string | undefined) => void;
   onSpeedChange: (speed: string) => void;
+  onApprovalChange: (approval: string) => void;
   onCompactAtChange?: (tokens: number | undefined) => void;
   onCreateTreeChange?: (createTree: boolean) => void;
   onBranchChange?: (branch: string) => void;
@@ -539,6 +545,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   const hasRoutingControls =
     showHarnessRow
     || (showLaunchControls && speedOptions.length > 1)
+    || (showLaunchControls && approvalOptions.length > 1)
     || (showLaunchControls && !!compactWindow && !!onCompactAtChange);
 
   function selectProviderById(providerId: string) {
@@ -851,6 +858,15 @@ const NewSessionDialogView = memo(function NewSessionDialog({
                     }}
                   />
                 ) : null}
+                {showLaunchControls && approvalOptions.length > 1 ? (
+                  <NativeChoice
+                    label="Mode"
+                    options={approvalOptions.map(({ id, label }) => ({ value: id, label }))}
+                    selection={approval}
+                    onSelect={onApprovalChange}
+                    menu
+                  />
+                ) : null}
                 {showLaunchControls && compactWindow && onCompactAtChange ? (
                   <NativeSlider
                     label="Compact at"
@@ -975,6 +991,9 @@ const NewSessionDialogView = memo(function NewSessionDialog({
             effort={effort}
             speeds={showLaunchControls ? speedOptions : []}
             speed={serviceTier}
+            approvals={showLaunchControls ? approvalOptions : []}
+            approval={approval}
+            onApproval={onApprovalChange}
             onModel={(provider, next) => {
               setSmartRouting(true);
               onModelChange(next, provider === agent ? undefined : provider);

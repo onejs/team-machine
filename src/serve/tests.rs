@@ -1767,6 +1767,7 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 tx: state.global_tx.clone(),
                 refresh_draft: Arc::new(tokio::sync::Notify::new()),
                 event_cursor: Arc::new(std::sync::Mutex::new(EventFileCursor::default())),
+                fold_now: Default::default(),
                 term: Arc::clone(&term),
                 _tasks: Vec::new(),
             }),

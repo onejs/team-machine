@@ -105,6 +105,8 @@ struct Inner {
     dialog_ring: Vec<u8>,
     /// chunks left to keep re-rendering after a dialog trigger fired with no dialog confirmed yet (draws straddle chunks).
     dialog_watch: u8,
+    /// Claude's hook said it is about to ask for permission: the screen is read until the prompt shows or the tool moves on.
+    permission_expected: bool,
     /// consecutive renders without a dialog while `screen_question` is held: codex repaints continuously, so a lone mid-repaint frame misses it; the hold clears only after `DIALOG_CLEAR_MISSES` misses so one frame cannot drop `awaiting_answer`.
     dialog_miss_streak: u8,
     trigger_tail: String,
@@ -169,6 +171,7 @@ impl StateMachine {
                 downgrade_witness: None,
                 dialog_ring: Vec::new(),
                 dialog_watch: 0,
+                permission_expected: false,
                 dialog_miss_streak: 0,
                 trigger_tail: String::new(),
                 native_turn: NativeTurn::Closed,
@@ -270,59 +273,11 @@ impl StateMachine {
                 trigger_text.len().saturating_sub(TRIGGER_TAIL_BYTES),
             );
             inner.trigger_tail = trigger_text[keep..].to_string();
-            if inner.dialog_watch > 0 || inner.screen_question.is_some() {
-                let rendered = crate::terminal_engine::render_inferred(&inner.dialog_ring);
-                let dialog = if inner.harness == Harness::Codex {
-                    crate::codex_modal::parse_dialog(&rendered.screen)
-                        .map(|dialog| (dialog.downgrade(), dialog.into_pending_question()))
-                } else {
-                    crate::codex_modal::claude_pause_dialog(&rendered.screen)
-                        .map(|question| (None, question))
-                };
-                match dialog {
-                    Some((downgrade, mut question)) => {
-                        // dialog visible: (re)assert the hold. a known downgrade prompt is flagged for the ticker to auto-decline, armed only on a genuine appearance so it injects once per dialog.
-                        if downgrade.is_some() && inner.screen_downgrade.is_none() {
-                            inner.downgrade_emitted = false;
-                            // a downgrade prompt just appeared, so a model tier drop in the next couple of minutes is involuntary (prevention bypassed), not a `/model` switch; the codex transport reads this to decide whether to alert.
-                            if let Some(witness) = &inner.downgrade_witness {
-                                witness.store(now, Ordering::Relaxed);
-                            }
-                        }
-                        inner.screen_downgrade = downgrade;
-                        question.request_id = inner
-                            .screen_question
-                            .as_ref()
-                            .filter(|previous| {
-                                previous.prompt == question.prompt
-                                    && previous.options == question.options
-                            })
-                            .and_then(|previous| previous.request_id.clone())
-                            .or_else(|| Some(crate::federation::random_hex(16)));
-                        inner.screen_question = Some(question);
-                        inner.dialog_miss_streak = 0;
-                        inner.dialog_watch = 0;
-                    }
-                    None if inner.screen_question.is_some() => {
-                        // the hold is active but this render missed: keep it until misses persist, since dropping on a transient frame would flicker awaiting_answer false and let a send accept the dialog default. See DIALOG_CLEAR_MISSES.
-                        inner.dialog_miss_streak = inner.dialog_miss_streak.saturating_add(1);
-                        if inner.dialog_miss_streak >= crate::codex_modal::DIALOG_CLEAR_MISSES {
-                            inner.screen_question = None;
-                            inner.screen_downgrade = None;
-                            inner.downgrade_emitted = false;
-                            inner.dialog_miss_streak = 0;
-                        }
-                    }
-                    None if inner.harness == Harness::Claude
-                        && crate::codex_modal::claude_pause_in_progress(&rendered.screen) =>
-                    {
-                        // the pause title is drawn but its flag row and options are still arriving; keep watching however many chunks the draw spans.
-                        inner.dialog_watch = crate::codex_modal::DIALOG_WATCH_CHUNKS;
-                    }
-                    None => {
-                        inner.dialog_watch = inner.dialog_watch.saturating_sub(1);
-                    }
-                }
+            if inner.dialog_watch > 0
+                || inner.permission_expected
+                || inner.screen_question.is_some()
+            {
+                read_dialog(&mut inner, now);
             }
 
             // footer-model downgrade detection is not done from the PTY: the safety net reads codex's `turn_context.model` in `activity/codex_transport.rs` and correlates a tier drop with `downgrade_witness`.
@@ -370,6 +325,7 @@ impl StateMachine {
             options,
             request_id: Some(crate::federation::random_hex(16)),
             approval,
+            accepts_text: false,
         });
         inner.state = State::Idle;
         recompute_question(&mut inner);
@@ -602,6 +558,27 @@ impl StateMachine {
         }
     }
 
+    /// Claude fires a hook as it opens a permission prompt, and the next hook means the tool moved on.
+    pub(crate) fn expect_permission(&self, expected: bool) {
+        self.inner
+            .lock()
+            .expect("state machine poisoned")
+            .permission_expected = expected;
+    }
+
+    /// true when the answer is typed into the prompt rather than picked from it.
+    pub(crate) fn answer_is_typed(&self, label: &str) -> bool {
+        let inner = self.inner.lock().expect("state machine poisoned");
+        inner.pending_question.as_ref().is_some_and(|question| {
+            question.accepts_text
+                && !question
+                    .options
+                    .iter()
+                    .flatten()
+                    .any(|option| option.label == label)
+        })
+    }
+
     pub(crate) fn answer_request_keys(
         &self,
         request_id: &str,
@@ -626,17 +603,13 @@ impl StateMachine {
         let screen = crate::terminal_engine::render_inferred(&inner.dialog_ring).screen;
         let dialog = match inner.harness {
             Harness::Codex => crate::codex_modal::parse_dialog(&screen),
-            Harness::Claude => crate::codex_modal::parse_claude_pause_dialog(&screen),
+            Harness::Claude => crate::codex_modal::parse_claude_dialog(&screen),
             _ => None,
         };
         let keys = dialog
             .filter(|dialog| {
                 dialog.prompt == question.prompt
-                    && dialog
-                        .options
-                        .iter()
-                        .map(|option| &option.option)
-                        .eq(question.options.iter().flatten())
+                    && dialog.choices().eq(question.options.iter().flatten())
             })
             .and_then(|dialog| dialog.selection_keys(label))
             .ok_or_else(|| {
@@ -676,6 +649,10 @@ impl StateMachine {
         }
         if inner.provider_limit_wedge.is_some() {
             return;
+        }
+        // the prompt may be fully drawn before its hook arrives, and nothing repaints it after.
+        if inner.permission_expected {
+            read_dialog(&mut inner, now);
         }
         let since_chunk = now.saturating_sub(inner.last_chunk_ms);
         // a native turn-start outranks the 1.5s quiet heuristic since a live turn pauses longer while the model thinks, but not forever: Claude Code fires Stop on finish but not on interrupt, so an interrupted session latched `running` and every durable message stranded behind the idle-only mail nudge.
@@ -778,6 +755,13 @@ impl StateMachine {
     pub(crate) fn claude_switch_awaits_enter(&self) -> bool {
         let inner = self.inner.lock().expect("state machine poisoned");
         crate::codex_modal::claude_switch_awaits_enter(
+            &crate::terminal_engine::render_inferred(&inner.dialog_ring).screen,
+        )
+    }
+
+    pub(crate) fn claude_mode(&self) -> Option<&'static str> {
+        let inner = self.inner.lock().expect("state machine poisoned");
+        crate::codex_modal::claude_mode_on_screen(
             &crate::terminal_engine::render_inferred(&inner.dialog_ring).screen,
         )
     }
@@ -1003,6 +987,61 @@ fn classify(recent: &str, markers: &Markers) -> State {
         return State::Thinking;
     }
     State::Running
+}
+
+/// a codex or Claude prompt read off the rendered screen into `screen_question`, or its hold released once it is gone.
+fn read_dialog(inner: &mut Inner, now: u64) {
+    let rendered = crate::terminal_engine::render_inferred(&inner.dialog_ring);
+    let dialog = if inner.harness == Harness::Codex {
+        crate::codex_modal::parse_dialog(&rendered.screen)
+            .map(|dialog| (dialog.downgrade(), dialog.into_pending_question()))
+    } else {
+        crate::codex_modal::claude_dialog(&rendered.screen).map(|question| (None, question))
+    };
+    match dialog {
+        Some((downgrade, mut question)) => {
+            // dialog visible: (re)assert the hold. a known downgrade prompt is flagged for the ticker to auto-decline, armed only on a genuine appearance so it injects once per dialog.
+            if downgrade.is_some() && inner.screen_downgrade.is_none() {
+                inner.downgrade_emitted = false;
+                // a downgrade prompt just appeared, so a model tier drop in the next couple of minutes is involuntary (prevention bypassed), not a `/model` switch; the codex transport reads this to decide whether to alert.
+                if let Some(witness) = &inner.downgrade_witness {
+                    witness.store(now, Ordering::Relaxed);
+                }
+            }
+            inner.screen_downgrade = downgrade;
+            question.request_id = inner
+                .screen_question
+                .as_ref()
+                .filter(|previous| {
+                    previous.prompt == question.prompt && previous.options == question.options
+                })
+                .and_then(|previous| previous.request_id.clone())
+                .or_else(|| Some(crate::federation::random_hex(16)));
+            inner.screen_question = Some(question);
+            inner.permission_expected = false;
+            inner.dialog_miss_streak = 0;
+            inner.dialog_watch = 0;
+        }
+        None if inner.screen_question.is_some() => {
+            // the hold is active but this render missed: keep it until misses persist, since dropping on a transient frame would flicker awaiting_answer false and let a send accept the dialog default. See DIALOG_CLEAR_MISSES.
+            inner.dialog_miss_streak = inner.dialog_miss_streak.saturating_add(1);
+            if inner.dialog_miss_streak >= crate::codex_modal::DIALOG_CLEAR_MISSES {
+                inner.screen_question = None;
+                inner.screen_downgrade = None;
+                inner.downgrade_emitted = false;
+                inner.dialog_miss_streak = 0;
+            }
+        }
+        None if inner.harness == Harness::Claude
+            && crate::codex_modal::claude_pause_in_progress(&rendered.screen) =>
+        {
+            // the pause title is drawn but its flag row and options are still arriving; keep watching however many chunks the draw spans.
+            inner.dialog_watch = crate::codex_modal::DIALOG_WATCH_CHUNKS;
+        }
+        None => {
+            inner.dialog_watch = inner.dialog_watch.saturating_sub(1);
+        }
+    }
 }
 
 fn recompute_question(inner: &mut Inner) {

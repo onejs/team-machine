@@ -88,6 +88,7 @@ impl Turn {
             Activity::ToolCall { .. }
             | Activity::FileChange { .. }
             | Activity::SessionDiff { .. }
+            | Activity::Plan { .. }
             | Activity::Question { .. } => true,
             Activity::AssistantMessage { text, .. } => !text.trim().is_empty(),
             Activity::ModelUsage { usage, .. } => usage.output_tokens > 0,
@@ -473,6 +474,7 @@ pub enum TimelineKind {
     Notice,
     FileChange,
     Question,
+    Plan,
     SessionDiff,
     TurnMarker,
 }
@@ -480,6 +482,8 @@ pub enum TimelineKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TimelineActivityItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub kind: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -528,6 +532,8 @@ pub struct TimelineEntry {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<crate::activity::QuestionOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<crate::activity::PlanStep>>,
     /// Turn trigger or end status for `TurnMarker` entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
@@ -843,6 +849,7 @@ pub(crate) fn empty_entry(seq: u64, ts_ms: u64) -> TimelineEntry {
         deletions: None,
         tool_call_id: None,
         options: None,
+        steps: None,
         marker: None,
         activity_count: None,
         activity_summary: None,
@@ -899,6 +906,9 @@ fn timeline_entry_for_activity(
                 }
                 return None;
             }
+            if let Some(steps) = crate::activity::plan_tool_steps(tool, args_preview) {
+                return Some(plan_entry(base, steps));
+            }
             Some(TimelineEntry {
                 role: TimelineRole::Tool,
                 kind: TimelineKind::ToolCall,
@@ -938,6 +948,7 @@ fn timeline_entry_for_activity(
             tool_call_id: tool_call_id.clone(),
             ..base
         }),
+        Activity::Plan { steps } => Some(plan_entry(base, steps.clone())),
         Activity::SessionDiff { .. } => Some(TimelineEntry {
             role: TimelineRole::File,
             kind: TimelineKind::SessionDiff,
@@ -945,6 +956,20 @@ fn timeline_entry_for_activity(
         }),
         // harness already shows its own error banner
         Activity::AccountQuotaRefusal { .. } => None,
+    }
+}
+
+// a turn has one list, so each restatement carries the id of the row it updates.
+fn plan_entry(base: TimelineEntry, steps: Vec<crate::activity::PlanStep>) -> TimelineEntry {
+    TimelineEntry {
+        id: match &base.turn_id {
+            Some(turn_id) => format!("plan:{turn_id}"),
+            None => base.id,
+        },
+        role: TimelineRole::Tool,
+        kind: TimelineKind::Plan,
+        steps: Some(steps),
+        ..base
     }
 }
 

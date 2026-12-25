@@ -1426,6 +1426,7 @@ const SESSION_LOG_HELPER_SUFFIXES: &[&str] = &[
     ".artifact-sync.log",
     ".codex-app-server.log",
     ".stream.jsonl",
+    ".thought",
     ".sidecar.log",
     // remove the history lock last while the exclusive lock fd is still held.
     ".events.history.lock",
@@ -1435,6 +1436,12 @@ fn remove_session_log_helpers(events_path: &Path, session_id: &str) {
     let Some(dir) = events_path.parent() else {
         return;
     };
+    let outputs = crate::activity::tool_output::directory(events_path);
+    if let Err(error) = fs::remove_dir_all(&outputs)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %outputs.display(), %error, "remove tool outputs");
+    }
     for suffix in SESSION_LOG_HELPER_SUFFIXES {
         let helper = dir.join(format!("{session_id}{suffix}"));
         match fs::remove_file(&helper) {

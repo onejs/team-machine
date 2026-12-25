@@ -266,6 +266,7 @@ async fn sync_writer_replays_ordered_local_mutations_and_refuses_invalid_claims(
             prompt: "which target?".into(),
             options: Some(vec![crate::activity::QuestionOption::new("prod", None)]),
             approval: true,
+            accepts_text: false,
         });
 
         assert!(store.writer.write_session_upsert(&record).await);

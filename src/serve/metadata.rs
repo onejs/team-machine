@@ -114,6 +114,7 @@ pub(super) struct ContextProposeResponse {
         crate::local_servers::LocalServerRecord, crate::local_servers::Framework,
         crate::sites::SiteRecord,
         crate::turns::Turn, crate::turns::TurnActivity, crate::turns::FinalOutput, crate::turns::Change,
+        crate::activity::tool_output::ToolOutput, crate::activity::tool_output::ToolOutputRead,
         crate::turns::ChangeSet, crate::turns::ChangeSetFile,
         crate::turns::ChangeSetScope, crate::turns::ChangeStatus,
         crate::turns::CommitDiffResponse,

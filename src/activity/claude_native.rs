@@ -41,6 +41,8 @@ pub struct ClaudeHookPayload {
     /// the tool call's working directory, feeding policy rules with a `cwd` filter.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     /// present on `Stop` when it was already continued by a previous Stop-hook decision; the bridge must never block while this is set, or it loops forever.
     #[serde(default)]
     pub stop_hook_active: bool,
@@ -52,6 +54,8 @@ pub struct ClaudeHookPayload {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub error: Option<Json>,
+    #[serde(default)]
+    pub tool_response: Option<Json>,
     #[serde(default)]
     pub error_details: Option<Json>,
 }
@@ -107,6 +111,21 @@ impl ClaudeNativeAdapter {
             return out;
         }
 
+        // the plan is what the person reads and approves, so it is a message, not a tool row.
+        if tool == "ExitPlanMode" {
+            return input
+                .get("plan")
+                .and_then(Json::as_str)
+                .filter(|plan| payload.hook_event_name == "PreToolUse" && !plan.trim().is_empty())
+                .map(|plan| Activity::AssistantMessage {
+                    text: plan.trim().to_string(),
+                    model: None,
+                    effort: None,
+                })
+                .into_iter()
+                .collect();
+        }
+
         let mut out = vec![Activity::ToolCall {
             call_id: payload.tool_use_id.clone(),
             tool: tool.to_string(),
@@ -131,6 +150,28 @@ impl ClaudeNativeAdapter {
             });
         }
         out
+    }
+
+    /// what the finished call printed. a failed call reports its output as the error.
+    pub(super) fn hook_output(payload: &ClaudeHookPayload) -> Option<(&str, String)> {
+        let tool = payload.tool_name.as_deref()?;
+        // the app opens files and edits itself.
+        if tool == "Read" || FILE_EDIT_TOOLS.contains(&tool) || super::is_question_tool(tool) {
+            return None;
+        }
+        let printed = match payload.hook_event_name.as_str() {
+            "PostToolUse" => payload.tool_response.as_ref()?,
+            "PostToolUseFailure" => payload.error.as_ref()?,
+            _ => return None,
+        };
+        let text = match (printed["stdout"].as_str(), printed["stderr"].as_str()) {
+            (Some(out), Some(err)) if !out.is_empty() && !err.is_empty() => {
+                format!("{}\n{err}", out.trim_end())
+            }
+            (Some(out), Some(err)) => format!("{out}{err}"),
+            _ => super::tool_output::plain_text(printed)?,
+        };
+        Some((payload.tool_use_id.as_deref()?, text))
     }
 
     pub fn decode_transcript_rows<'a, I>(lines: I) -> Vec<Activity>
@@ -481,6 +522,7 @@ mod tests {
             let payload = ClaudeHookPayload {
                 tool_use_id: None,
                 hook_event_name: "PreToolUse".into(),
+                permission_mode: None,
                 transcript_path: None,
                 tool_name: Some("AskUserQuestion".into()),
                 tool_input: Some(serde_json::json!({
@@ -500,6 +542,7 @@ mod tests {
                 last_assistant_message: None,
                 agent_id: None,
                 error: None,
+                tool_response: None,
                 error_details: None,
             };
 

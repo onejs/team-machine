@@ -290,6 +290,9 @@ export function NewChatPane() {
                 effort={form.effort}
                 speeds={form.speedOptions}
                 speed={form.serviceTier}
+                approvals={form.approvalOptions}
+                approval={form.approval}
+                onApproval={form.onApprovalChange}
                 onModel={(provider, model) => form.onModelChange(model, provider === form.agent ? undefined : provider)}
                 onEffort={(effort) => form.onEffortChange(effort)}
                 onSpeed={(speed) => {

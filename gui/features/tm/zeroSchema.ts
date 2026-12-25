@@ -95,6 +95,7 @@ const session = table('session')
       prompt: string
       options?: { label: string; description?: string }[]
       approval?: boolean
+      accepts_text?: boolean
     }>().optional(),
     summarize_available: boolean(),
     summarizer_status: string().optional(),

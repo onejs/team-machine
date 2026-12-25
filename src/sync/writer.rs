@@ -1849,9 +1849,14 @@ impl SyncWriter {
 
     /// fold a live session when its persistence window is due. Live delivery
     /// does not wait for this path; subscribers consume event deltas directly.
-    pub async fn mirror_live_session_if_due(&self, record: &crate::session::SessionRecord) {
+    /// `now_due` skips the window for a change no live frame carries.
+    pub async fn mirror_live_session_if_due(
+        &self,
+        record: &crate::session::SessionRecord,
+        now_due: bool,
+    ) {
         let now = Instant::now();
-        let due = {
+        let due = now_due || {
             let states = self.mirror.lock().await;
             states
                 .get(&record.id)

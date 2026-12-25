@@ -340,6 +340,22 @@ fn append_terminal_semantic_entry(out: &mut String, entry: &crate::turns::Timeli
             };
             append_terminal_block(out, &label, entry.args_preview.as_deref().unwrap_or(""));
         }
+        crate::turns::TimelineKind::Plan => {
+            let steps: Vec<String> = entry
+                .steps
+                .iter()
+                .flatten()
+                .map(|step| {
+                    let mark = match step.status {
+                        crate::activity::PlanStepStatus::Done => 'x',
+                        crate::activity::PlanStepStatus::Active => '>',
+                        crate::activity::PlanStepStatus::Pending => ' ',
+                    };
+                    format!("[{mark}] {}", step.title)
+                })
+                .collect();
+            append_terminal_block(out, "plan", &steps.join("\n"));
+        }
         crate::turns::TimelineKind::ActivityGroup => {}
         crate::turns::TimelineKind::FileChange => {
             let change = match entry.change {
@@ -809,6 +825,8 @@ pub(super) struct SessionFanout {
     pub(super) record: Arc<StdMutex<SessionRecord>>,
     pub(super) tx: broadcast::Sender<Arc<WsEvent>>,
     pub(super) event_cursor: Arc<StdMutex<EventFileCursor>>,
+    /// a to-do list or helper changed since the last fold. an open chat gets neither as a live frame, so the fold must not wait out its interval.
+    pub(super) fold_now: Arc<std::sync::atomic::AtomicBool>,
     pub(super) refresh_draft: Arc<tokio::sync::Notify>,
     pub(super) term: Arc<TermState>,
     pub(super) _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -956,6 +974,12 @@ pub(super) enum WsEvent {
         /// true while the message is still being generated; an empty streaming snapshot clears the draft for its turn. streaming frames are transient and never enter events.jsonl.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_streaming: bool,
+    },
+    /// the one line a working agent is thinking about; empty when it stops. never in events.jsonl.
+    Thinking {
+        seq: u64,
+        session_id: String,
+        text: String,
     },
     #[serde(rename = "activity.question")]
     ActivityQuestion {
@@ -1424,6 +1448,7 @@ impl SessionFanout {
             });
         let event_cursor = Arc::new(StdMutex::new(initial_event_cursor));
         let shared_record = Arc::new(StdMutex::new(record.clone()));
+        let fold_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let term = Arc::new(TermState::new(tx.clone()));
         if let Ok(engine) = crate::config_engine::runtime_global_engine() {
             term.set_history_page_bytes(engine.terminal.history_page_kb().saturating_mul(1024));
@@ -1440,12 +1465,17 @@ impl SessionFanout {
             Some(global_tx.clone()),
             seq_counter.clone(),
             TailKind::Events,
-            Some((Arc::clone(&shared_record), Arc::clone(&event_cursor))),
+            Some((
+                Arc::clone(&shared_record),
+                Arc::clone(&event_cursor),
+                Arc::clone(&fold_now),
+            )),
         ));
         let refresh_draft = Arc::new(tokio::sync::Notify::new());
         if let Ok(streaming_path) = crate::paths::streaming_text_path(&record.scope, &record.id) {
             tasks.push(spawn_draft_tailer(
                 streaming_path,
+                crate::activity::thought::file(&record.events_path),
                 record.id.clone(),
                 tx.clone(),
                 seq_counter.clone(),
@@ -1476,6 +1506,7 @@ impl SessionFanout {
             record: shared_record,
             tx,
             event_cursor,
+            fold_now,
             refresh_draft,
             term,
             _tasks: tasks,
@@ -1501,7 +1532,11 @@ pub(super) enum TailKind {
     Summaries,
 }
 
-pub(super) type EventTailContext = (Arc<StdMutex<SessionRecord>>, Arc<StdMutex<EventFileCursor>>);
+pub(super) type EventTailContext = (
+    Arc<StdMutex<SessionRecord>>,
+    Arc<StdMutex<EventFileCursor>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 const LINE_TAIL_ACTIVE_POLL: Duration = Duration::from_millis(300);
 const LINE_TAIL_IDLE_POLL: Duration = Duration::from_secs(2);
@@ -1953,6 +1988,7 @@ fn json_optional_string(value: &Json, key: &str) -> Option<String> {
 
 pub(super) fn spawn_draft_tailer(
     path: PathBuf,
+    thought_path: PathBuf,
     session_id: String,
     tx: broadcast::Sender<Arc<WsEvent>>,
     seq: Arc<std::sync::atomic::AtomicU64>,
@@ -1961,11 +1997,13 @@ pub(super) fn spawn_draft_tailer(
     tokio::spawn(async move {
         let mut tail = crate::activity::streaming_text::DraftTail::default();
         let mut published_turn = None;
+        let mut published_thought = String::new();
         let mut refresh_requested = false;
         loop {
             if fanout_real_subscribers(&tx) == 0 {
                 tail = Default::default();
                 published_turn = None;
+                published_thought.clear();
                 refresh_requested = tokio::select! {
                     () = refresh.notified() => true,
                     () = time::sleep(LINE_TAIL_IDLE_POLL) => false,
@@ -2002,6 +2040,15 @@ pub(super) fn spawn_draft_tailer(
                     is_streaming: true,
                 }));
             }
+            let thought = std::fs::read_to_string(&thought_path).unwrap_or_default();
+            if refresh_requested || thought != published_thought {
+                let _ = tx.send(Arc::new(WsEvent::Thinking {
+                    seq: next_seq(&seq),
+                    session_id: session_id.clone(),
+                    text: thought.clone(),
+                }));
+                published_thought = thought;
+            }
             refresh_requested = tokio::select! {
                 () = refresh.notified() => true,
                 () = time::sleep(LINE_TAIL_ACTIVE_POLL) => false,
@@ -2024,7 +2071,7 @@ pub(super) fn spawn_line_tailer(
         // event history is replayed explicitly per subscriber; the live tail starts at the durable cursor so a restart does not rebroadcast every historical row.
         let initial_cursor = event_context
             .as_ref()
-            .map(|(_, cursor)| *cursor.lock().expect("event cursor lock poisoned"))
+            .map(|(_, cursor, _)| *cursor.lock().expect("event cursor lock poisoned"))
             .unwrap_or_default();
         let mut offset = initial_cursor.offset;
         let mut line = Vec::new();
@@ -2038,7 +2085,7 @@ pub(super) fn spawn_line_tailer(
             if size < offset {
                 offset = 0;
                 line_seq = 0;
-                if let Some((_, cursor)) = &event_context {
+                if let Some((_, cursor, _)) = &event_context {
                     *cursor.lock().expect("event cursor lock poisoned") =
                         EventFileCursor::default();
                 }
@@ -2052,7 +2099,13 @@ pub(super) fn spawn_line_tailer(
                     match kind {
                         TailKind::Events => {
                             if let Ok(value) = serde_json::from_str::<Json>(line) {
-                                let record = event_context.as_ref().map(|(record, _)| {
+                                if let Some((_, _, fold_now)) = &event_context
+                                    && (value["type"] == "plan"
+                                        || value["tool"] == crate::activity::helpers::TOOL)
+                                {
+                                    fold_now.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                let record = event_context.as_ref().map(|(record, _, _)| {
                                     record.lock().expect("fanout record lock poisoned")
                                 });
                                 let context = record.as_ref().map(|record| SessionFrameContext {
@@ -2087,7 +2140,7 @@ pub(super) fn spawn_line_tailer(
                 if line.capacity() > 64 * 1024 {
                     line = Vec::new();
                 }
-                if let Some((_, cursor)) = &event_context {
+                if let Some((_, cursor, _)) = &event_context {
                     *cursor.lock().expect("event cursor lock poisoned") =
                         EventFileCursor { offset, line_seq };
                 }

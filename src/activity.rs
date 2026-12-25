@@ -13,6 +13,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value as Json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -97,6 +98,8 @@ pub enum Activity {
     /// was refused; it is an observation of one request, not a health
     /// measurement, so it must never be stored as one.
     AccountQuotaRefusal { message: String },
+    /// the agent's own to-do list, restated in full each time it changes.
+    Plan { steps: Vec<PlanStep> },
     /// A harness-level cumulative session diff. This is useful evidence
     /// for commit attribution, but consumers should treat per-tool
     /// [`Activity::FileChange`] rows as more precise when both exist.
@@ -104,6 +107,63 @@ pub enum Activity {
         session_id: String,
         files: Vec<FileDiffSummary>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    Active,
+    Done,
+}
+
+/// reads a harness's full to-do list: agy `steps`, codex `plan`, claude and opencode `todos`, acp `entries`.
+pub(crate) fn plan_steps(value: &Json) -> Option<Vec<PlanStep>> {
+    // a merge names only the steps it changes, so it is not a list on its own.
+    if value["merge"] == true {
+        return None;
+    }
+    let steps: Vec<PlanStep> = ["steps", "plan", "todos", "entries"]
+        .iter()
+        .find_map(|key| value[*key].as_array())?
+        .iter()
+        .filter_map(|step| {
+            let title = ["title", "step", "content"]
+                .iter()
+                .find_map(|key| step[*key].as_str())
+                .map(str::trim)
+                .filter(|title| !title.is_empty())?;
+            let status = match step["status"].as_str().unwrap_or_default() {
+                "done" | "completed" => PlanStepStatus::Done,
+                "in_progress" | "inProgress" => PlanStepStatus::Active,
+                "cancelled" => return None,
+                _ => PlanStepStatus::Pending,
+            };
+            Some(PlanStep {
+                title: title.to_string(),
+                status,
+            })
+        })
+        .collect();
+    (!steps.is_empty()).then_some(steps)
+}
+
+/// the list carried by a to-do tool's own arguments.
+pub(crate) fn plan_tool_steps(tool: &str, args: &str) -> Option<Vec<PlanStep>> {
+    let name = tool.to_ascii_lowercase().replace(['_', ' '], "");
+    if !["updatesteps", "updateplan", "todowrite"]
+        .iter()
+        .any(|plan| name.ends_with(plan))
+    {
+        return None;
+    }
+    plan_steps(&serde_json::from_str(args).ok()?)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -326,6 +386,7 @@ impl Activity {
             Activity::UserMessage { .. } => "user_message",
             Activity::FileChange { .. } => "file_change",
             Activity::AccountQuotaRefusal { .. } => "account_quota_refusal",
+            Activity::Plan { .. } => "plan",
             Activity::SessionDiff { .. } => "session_diff",
         }
     }
@@ -391,6 +452,10 @@ pub struct ActivitySink {
     state_machine: Option<Arc<StateMachine>>,
     question_sync: Arc<Mutex<QuestionSync>>,
     last_usage_message_id: Arc<Mutex<Option<String>>>,
+    /// the line on show and when it went up.
+    thought: Arc<Mutex<Option<(String, std::time::Instant)>>>,
+    /// every helper this session started; `None` once it reported back.
+    helpers: Arc<Mutex<HashMap<String, Option<helpers::Helper>>>>,
 }
 
 #[derive(Default)]
@@ -410,6 +475,8 @@ impl ActivitySink {
             state_machine: None,
             question_sync: Arc::new(Mutex::new(QuestionSync::default())),
             last_usage_message_id: Arc::new(Mutex::new(None)),
+            thought: Arc::default(),
+            helpers: Arc::default(),
         }
     }
 
@@ -417,6 +484,12 @@ impl ActivitySink {
         ActivitySink {
             state_machine: Some(state_machine),
             ..Self::new(events)
+        }
+    }
+
+    pub(crate) fn expect_permission(&self, expected: bool) {
+        if let Some(state_machine) = &self.state_machine {
+            state_machine.expect_permission(expected);
         }
     }
 
@@ -453,6 +526,39 @@ impl ActivitySink {
         self.emit_with(activity, "native", crate::events::Confidence::Exact, None);
     }
 
+    /// shows the newest finished thought in the turn's thinking so far.
+    pub(crate) fn thinking(&self, thinking: &str) {
+        if let Some(line) = thought::line(thinking) {
+            self.set_thought(Some(line));
+        }
+    }
+
+    // prose and the turn's edges end a thought; tool calls leave it up, so the line holds steady through them.
+    fn set_thought(&self, line: Option<String>) {
+        // grok can finish several sentences a second, too fast to read and a redraw each on a phone.
+        const HELD: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut shown = self.thought.lock().expect("thought poisoned");
+        let path = thought::file(self.events.path());
+        match (&line, &*shown) {
+            (None, None) => return,
+            (Some(line), Some((text, since))) if line == text || since.elapsed() < HELD => return,
+            (Some(line), _) => {
+                let _ = crate::paths::atomic_write_private(&path, line.as_bytes());
+            }
+            (None, Some(_)) => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        *shown = line.map(|line| (line, std::time::Instant::now()));
+    }
+
+    /// keeps what a call has printed so far for the chat to read on demand. best-effort, like the log.
+    pub(crate) fn tool_output(&self, call_id: &str, text: &str, running: bool) {
+        if let Err(error) = tool_output::write(self.events.path(), call_id, text, running) {
+            crate::tm_eprintln!("could not keep tool output: {error:#}");
+        }
+    }
+
     /// persists one activity event with explicit row-level provenance (`source`, `confidence`, optional `turn_id`). best-effort: a write failure is logged by the underlying [`EventLog`] and dropped, since the raw transcript is always ground truth.
     pub fn emit_with(
         &self,
@@ -474,6 +580,9 @@ impl ActivitySink {
                 return;
             }
             *last = Some(message_id.clone());
+        }
+        if matches!(activity, Activity::AssistantMessage { .. }) {
+            self.set_thought(None);
         }
         let state_activity = activity.clone();
         let _ = self.events.write(&Event::Activity {
@@ -602,6 +711,10 @@ impl ActivitySink {
                     state_machine.mark_provider_limit_recovered_for_turn(turn_id);
                 }
             }
+            Activity::Plan { .. } => {
+                state_machine.mark_native_progress(None);
+                state_machine.mark_provider_limit_recovered_for_turn(turn_id);
+            }
             Activity::ModelUsage { usage, .. } if usage.total_tokens() > 0 => {
                 state_machine.mark_native_progress(None);
                 state_machine.mark_provider_limit_recovered_for_turn(turn_id);
@@ -645,6 +758,8 @@ impl ActivitySink {
         trigger: crate::events::TurnTrigger,
         source: &str,
     ) {
+        // a wrapper that died mid-thought leaves its file behind.
+        let _ = std::fs::remove_file(thought::file(self.events.path()));
         if let Some(state_machine) = &self.state_machine {
             state_machine.mark_native_turn_started();
         }
@@ -680,6 +795,7 @@ impl ActivitySink {
         source: &str,
         error: Option<String>,
     ) {
+        self.set_thought(None);
         if let Some(state_machine) = &self.state_machine {
             state_machine.mark_native_turn_ended(status);
         }
@@ -781,12 +897,15 @@ mod grok_transport;
 mod mail_ride;
 mod muse_native;
 pub(crate) use muse_native::MUSE_SESSION_LOG_SOURCE;
+pub(crate) mod helpers;
 mod muse_transport;
 mod native_log_claim;
 mod opencode_native;
 mod opencode_transport;
 mod session_log_tail;
 pub(crate) mod streaming_text;
+pub(crate) mod thought;
+pub(crate) mod tool_output;
 pub(crate) mod usage;
 pub(crate) use usage::totals as usage_totals;
 mod pi_transport;
@@ -799,6 +918,7 @@ pub(crate) use agy_hook::{SHELL_HOOK_ENV as AGY_SHELL_HOOK_ENV, shell_env as agy
 pub use agy_transport::AgySessionLogTransport;
 pub(crate) use agy_transport::agy_home;
 pub(crate) use agy_transport::command_supports_agy_session_log;
+pub(crate) use agy_transport::helper_reports as agy_helper_reports;
 pub use claude_native::ClaudeNativeAdapter;
 pub use claude_transport::{
     ClaudeTranscriptTransport, HookBridge, cleanup_hook_settings, forward_hook_payload,

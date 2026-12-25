@@ -227,6 +227,16 @@ pub(crate) fn process_row(state: &mut GrokNativeState, value: &Json) -> Vec<Grok
             state.flush_pending_into(&mut out);
             emit_tool_update(state, update, &mut out);
         }
+        "plan" => {
+            if let Some(steps) = super::plan_steps(update) {
+                state.flush_pending_into(&mut out);
+                let turn_id = state.ensure_turn(&mut out);
+                out.push(GrokEmit::Activity {
+                    activity: Activity::Plan { steps },
+                    turn_id: Some(turn_id),
+                });
+            }
+        }
         "turn_completed" => {
             state.flush_pending_into(&mut out);
             let turn_id = state.tracker.current_or_last();
@@ -266,6 +276,14 @@ pub(crate) fn process_row(state: &mut GrokNativeState, value: &Json) -> Vec<Grok
 }
 
 fn emit_tool_update(state: &mut GrokNativeState, update: &Json, out: &mut Vec<GrokEmit>) {
+    // the `plan` row that follows restates the whole list.
+    if update
+        .pointer("/_meta/x.ai~1tool/kind")
+        .and_then(Json::as_str)
+        == Some("plan")
+    {
+        return;
+    }
     let id = update
         .get("toolCallId")
         .and_then(Json::as_str)

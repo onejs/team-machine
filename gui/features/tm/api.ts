@@ -542,11 +542,13 @@ export type ApiTimelineEntry = {
   deletions?: number
   tool_call_id?: string
   options?: { label: string; description?: string }[]
+  steps?: import('./types').PlanStep[]
   marker?: string
   activity_count?: number
   activity_summary?: import('./types').ActivityGroupSummaryCounts
   activity_items?: {
     id: string
+    call_id?: string
     kind: 'tool' | 'file'
     title: string
     body?: string
@@ -1344,6 +1346,17 @@ export class TeamMachineClient {
     return cloudConnectionMode() === 'edge'
       ? fetchActiveCloudSessionJSON<ApiChangeSet>({ sessionID: id, path: endpoint, query, signal })
       : this.get<ApiChangeSet>(`${endpoint}${query}`, { signal })
+  }
+
+  // what one tool call printed. pass the version already on screen to hold the
+  // read until a running call prints more.
+  async toolOutput(sessionId: string, callId: string, seen?: string, signal?: AbortSignal) {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/output`
+    const query = `?${new URLSearchParams({ call_id: callId, ...(seen && { seen }) })}`
+    type Read = components['schemas']['ToolOutputRead'] | null
+    return cloudConnectionMode() === 'edge'
+      ? fetchActiveCloudSessionJSON<Read>({ sessionID: sessionId, path, query, signal })
+      : this.get<Read>(`${path}${query}`, { signal })
   }
 
   // a `tm app secret --show` value, fetched only when the owner reveals, copies or opens it.
