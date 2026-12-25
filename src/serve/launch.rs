@@ -2117,10 +2117,18 @@ pub(super) async fn worktree_spawn_handler(
         .fingerprint(&id)
         .map_err(|error| ApiError::internal(format!("encode spawn request: {error}")))?;
     let projects = combined_projects(&state).await;
-    let worktree = match crate::worktrees::find_worktree(&id, &projects, &[]) {
-        Some(worktree) => worktree,
-        None => find_peer_inventory_worktree(&state, &id)
+    let mut worktree = crate::worktrees::find_worktree(&id, &projects, &[]);
+    if worktree.is_none() {
+        worktree = find_peer_inventory_worktree(&state, &id).await;
+    }
+    let (path, worktree_machine_id) = match worktree {
+        Some(worktree) => (worktree.path, worktree.machine_id),
+        // an agent can work in a folder no saved project covers, as standing agents do.
+        None => gather_live_sessions(&state, SessionKindFilter::All)
             .await
+            .into_iter()
+            .find(|session| session.worktree_id.as_deref() == Some(id.as_str()))
+            .map(|session| (session.cwd, session.machine_id))
             .ok_or_else(|| ApiError::not_found(format!("no worktree {id}")))?,
     };
     laps.lap("worktree_lookup");
@@ -2146,7 +2154,7 @@ pub(super) async fn worktree_spawn_handler(
         carried_files: Vec::new(),
         carried_paths: Vec::new(),
         actor,
-        cwd: Some(worktree.path),
+        cwd: Some(path),
         parent_id,
         spawner_id,
         privilege_origin: None,
@@ -2171,9 +2179,7 @@ pub(super) async fn worktree_spawn_handler(
         task_record: None,
         launch_token: None,
     };
-    let machine_id = worktree
-        .machine_id
-        .unwrap_or_else(|| state.machine_id.to_string());
+    let machine_id = worktree_machine_id.unwrap_or_else(|| state.machine_id.to_string());
     // replay is still an authenticated action: check current grants before custody.
     crate::commands::spawn::authorize_spawn_target(
         &spawn_request_from_spec(&spec),

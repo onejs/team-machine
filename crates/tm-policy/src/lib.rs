@@ -6694,20 +6694,48 @@ fn search_reads_env(program: &str, args: &[String]) -> bool {
 // an inline script that serializes a whole environment object prints every value in it.
 fn script_dumps_env(script: &str) -> bool {
     let script: String = script.chars().filter(|c| !c.is_whitespace()).collect();
-    [
-        "Object.entries(",
-        "Object.values(",
-        "JSON.stringify(",
-        "console.log(",
-        "inspect(",
-    ]
-    .iter()
-    .any(|call| {
-        script.match_indices(call).any(|(at, _)| {
-            script[at + call.len()..]
-                .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '$' | '?')))
-                .next()
-                .is_some_and(|arg| arg.trim_end_matches('?').ends_with(".env"))
+    let part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '$' | '?');
+    [".env", "os.environ"].iter().any(|object| {
+        script.match_indices(object).any(|(at, _)| {
+            let after = &script[at + object.len()..];
+            // one named variable is no dump.
+            if after.starts_with("?.")
+                || after.starts_with(|c: char| {
+                    c.is_alphanumeric() || matches!(c, '.' | '_' | '$' | '[')
+                })
+            {
+                return false;
+            }
+            let mut before = script[..at].trim_end_matches(part_of_name);
+            // a spread's dots were trimmed with the name.
+            if script[before.len()..].starts_with("...") {
+                before = before.strip_suffix('{').unwrap_or(before);
+            }
+            before = before.strip_suffix("dict(").unwrap_or(before);
+            let mut depth = 0;
+            let call = before.char_indices().rev().find(|(_, c)| {
+                match c {
+                    ')' | '}' | ']' => depth += 1,
+                    '(' | '{' | '[' => depth -= 1,
+                    _ => {}
+                }
+                depth < 0
+            });
+            call.is_some_and(|(open, _)| {
+                [
+                    "Object.entries(",
+                    "Object.values(",
+                    "JSON.stringify(",
+                    "console.log(",
+                    "console.error(",
+                    "console.table(",
+                    "inspect(",
+                    "print(",
+                    "json.dumps(",
+                ]
+                .iter()
+                .any(|name| before[..=open].ends_with(name))
+            })
         })
     })
 }
@@ -6781,11 +6809,20 @@ fn segment_reads_env(segment: &ShellSegment) -> bool {
             };
             is_env_file(path) || is_proc_environ(path)
         }),
-        "bun" | "node" | "deno" => args.windows(2).any(|pair| {
-            matches!(
-                pair[0].as_str(),
-                "-e" | "--eval" | "-p" | "--print" | "eval"
-            ) && script_dumps_env(&pair[1])
+        "bun" | "node" | "deno" => {
+            args.windows(2).any(|pair| {
+                matches!(
+                    pair[0].as_str(),
+                    "-e" | "--eval" | "-p" | "--print" | "eval"
+                ) && script_dumps_env(&pair[1])
+            }) || args.iter().any(|arg| {
+                arg.strip_prefix("--eval=")
+                    .or_else(|| arg.strip_prefix("--print="))
+                    .is_some_and(script_dumps_env)
+            })
+        }
+        name if name.starts_with("python") => args.windows(2).any(|pair| {
+            pair[0].ends_with('c') && pair[0].starts_with('-') && script_dumps_env(&pair[1])
         }),
         name @ ("zsh" | "bash" | "sh") if shell_traces_startup(name, args) => true,
         "echo" | "printf" | "ls" | "stat" | "test" | "[" | "[[" => false,
@@ -9375,6 +9412,8 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "bun -e 'console.log(JSON.stringify(process.env))'",
             "bun -e 'const a = tool(); console.log(Object.entries(a.env ?? {}).filter(([k]) => /DIR/.test(k)))' | tee out.txt",
             "node -p 'Object.values( process.env )'",
+            "bun --eval='console.log(\"all\", { ...process.env })'",
+            "python3 -I -c 'import os; print(dict(os.environ))'",
         ] {
             let result = check(command).unwrap_or_else(|| panic!("allowed: {command}"));
             assert_eq!(result["hookSpecificOutput"]["permissionDecision"], "deny");
@@ -9405,6 +9444,8 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "tm send s1 --stdin <<'EOF'\nrun `local` or `set`\nEOF",
             "bun -e 'console.log(process.env.PATH, Object.keys(process.env))'",
             "node -e 'spawn(tool, { env: { ...process.env } })'",
+            "node -e 'console.log(process.env[\"PATH\"], process.env?.HOME)'",
+            "python3 -c 'import os; run(tool, env=dict(os.environ)); print(os.environ[\"PATH\"])'",
             "test -f .env",
             "ls -l /proc/412/environ",
             "ps -ef",

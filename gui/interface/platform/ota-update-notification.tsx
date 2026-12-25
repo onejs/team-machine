@@ -9,6 +9,8 @@ export function useOtaUpdateNotification(): ReactNode {
   return null
 }
 
+export const useWhatsNewOpen = () => false
+
 // there is no One.Updates OTA on web — the page reload IS the update. Match the
 // native signature so the Settings button compiles everywhere.
 export async function triggerOtaCheck(_opts?: { manual?: boolean }): Promise<RunOtaCheckOutcome> {

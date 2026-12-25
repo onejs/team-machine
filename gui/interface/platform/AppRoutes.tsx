@@ -10,6 +10,7 @@ import { FeedProvider } from '~/features/tm/feed/useFeed'
 import { isAppInUse } from '~/features/tm/appInUse'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { TeamMachineProvider, useTeamMachineSpeechConfig } from '~/features/tm/store'
+import { VoiceModeHost } from '~/features/voice/VoiceModeHost'
 import { loadModel } from '~/features/voice/fluidSpeech'
 import { isOnDeviceSttEngine, normalizeSttEngine } from '~/interface/tm/sttTypes'
 import { oneV3Diagnostics } from '~/features/tm/oneV3Diagnostics'
@@ -150,6 +151,7 @@ const AppRouteStack = memo(function AppRouteStack({ chatsStartup }: { chatsStart
         </NativeConnectionLinkGate>
       </FeedProvider>
       </AccessProvider>
+      <VoiceModeHost />
       {One.platform === 'ios' && chatsStartup !== 'deferred' && <SpeechModelWarmup />}
     </TeamMachineProvider>
   )
@@ -162,6 +164,7 @@ const AppRouteStack = memo(function AppRouteStack({ chatsStartup }: { chatsStart
 
 function RootRouteStack() {
   const sides = useSideInsets()
+  const coverDisplay = useCoverDisplay()
   const scheme = useSystemScheme() === 'dark' ? 'dark' : 'light'
   const material = useMaterialSurfaces()
   const skinGround = useAppSkinGround(scheme)
@@ -173,6 +176,8 @@ function RootRouteStack() {
     hidesBottomBarWhenPushed: true,
     contentStyle: { paddingLeft: sides.left, paddingRight: sides.right, backgroundColor: chatGround },
   }
+  // on the cover display the chat keeps its text out of the side column itself and runs its composer under it
+  const focusedChatOptions = { ...chatOptions, contentStyle: { ...chatOptions.contentStyle, paddingRight: coverDisplay ? 0 : sides.right } }
   const settingsStackGround =
     One.platform === 'ios'
       ? retro
@@ -203,13 +208,13 @@ function RootRouteStack() {
       <Stack.Screen name="help" options={IS_MOBILE ? settingsOptions : { title: 'Team Machine Help' }} />
       {IS_MOBILE && [
         <Stack.Screen key="session" name="session/[id]" options={retro && One.platform === 'ios' ? {
-          ...chatOptions,
+          ...focusedChatOptions,
           headerShown: true,
           headerTitle: 'Conversation',
           headerTitleAlign: 'center',
           headerTransparent: true,
           ...RETRO_HEADER_OPTIONS,
-        } : One.platform === 'ios' ? { ...chatOptions, ...CHAT_BAR } : chatOptions} />,
+        } : One.platform === 'ios' ? { ...focusedChatOptions, ...CHAT_BAR } : focusedChatOptions} />,
         <Stack.Screen key="diff" name="session/[id]/diff" options={One.platform === 'ios' ? { ...chatOptions, ...PUSHED_DETAIL } : chatOptions} />,
         <Stack.Screen key="terminal" name="session/[id]/terminal" options={chatOptions} />,
         ...(One.platform === 'ios' ? [

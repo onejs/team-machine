@@ -1,5 +1,5 @@
 {
-  "runtimeVersion": "124",
+  "runtimeVersion": "125",
   "entries": [
     "dep:limesync@0.17.0-canary.1797517408868",
     "dep:react-native-nitro-modules@0.37.1",
@@ -21,6 +21,8 @@
     "source:native/FluidSpeechHost/FluidSpeech.d.swift.ts@ecc50f274c2c4790",
     "source:native/FluidSpeechHost/FluidSpeech.swift@9a06ab18b5c4cf0c",
     "source:native/FluidSpeechHost/Package.swift@bb7e97431da9a3ef",
+    "source:native/FluidSpeechHost/VoiceCall.d.swift.ts@a763d8ed290c9bc5",
+    "source:native/FluidSpeechHost/VoiceCall.swift@27550c3260d3f296",
     "source:native/LocalTokenHost/LocalToken.d.swift.ts@a2c5f6098d1d729f",
     "source:native/LocalTokenHost/LocalToken.swift@a6da62d3bf7b9da8",
     "source:native/LocalTokenHost/Package.swift@bf40f1b289b6a67b",
@@ -40,5 +42,5 @@
     "source:scripts/ios-v3-packages/Package.resolved@6a1155fe790668ab",
     "source:scripts/ios-v3-packages/Package.swift@3fc71dfbe9aeb7f1"
   ],
-  "fingerprint": "fa6cdb4e99e2fd6c"
+  "fingerprint": "2863f2aad42ad545"
 }

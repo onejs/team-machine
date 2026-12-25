@@ -203,8 +203,11 @@ export async function presentOtaChangelog(): Promise<void> {
   }
 }
 
+const readWhatsNew = () => whatsNewView
+export const useWhatsNewOpen = () => useSyncExternalStore(subscribeWhatsNew, readWhatsNew) !== null
+
 export function useOtaUpdateNotification(): ReactNode {
-  const shown = useSyncExternalStore(subscribeWhatsNew, () => whatsNewView)
+  const shown = useSyncExternalStore(subscribeWhatsNew, readWhatsNew)
 
   useEffect(() => {
     if (FIXTURE_ONLY) return

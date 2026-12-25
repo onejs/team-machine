@@ -1,3 +1,5 @@
+import { useVoiceMode } from '~/features/voice/voiceMode'
+import { VoiceModeControl } from '../../VoiceModeControl'
 import { deliverReply } from '../../replyDelivery'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
 import { chatHistoryBack, chatHistoryForward, recordChatVisit } from '../mobileChatHistory'
@@ -291,7 +293,7 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
   const regularWidth = useSizeClass().horizontal === 'regular'
   const folded = useCoverDisplay()
   const sides = useSideInsets()
-  const sideColumn = cover ? sides.right : 0
+  const sideColumn = cover || folded ? sides.right : 0
   usePipRailAvoidance(1, cover && isFocused)
   const unfolded = useFoldable() && regularWidth && !folded
   useLayoutEffect(() => {
@@ -1175,11 +1177,14 @@ const NextChat = memo(function NextChat({
     selfMachineId,
     session: menusReady ? session : undefined,
   })
+  const voiceMode = useVoiceMode()
+  const voice = voiceMode?.sessionId === sessionId ? voiceMode : undefined
   // the split composer's corner controls and more menu.
   const cornerControls = useMemo(
-    () => canOpenTerminal ? (
+    () => canOpenTerminal || voice ? (
       <div {...cornerControlsRow}>
-        <div
+        {voice ? <VoiceModeControl voice={voice} /> : null}
+        {canOpenTerminal ? <div
           {...(terminalShown ? composerCornerButtonOn : composerCornerButton)}
           data-testid="next-chat-terminal"
           onClick={openTerminal}
@@ -1193,10 +1198,10 @@ const NextChat = memo(function NextChat({
           } : undefined}
         >
           <Terminal size={18} color={retro ? RETRO_BAR_TEXT : terminalShown ? 'color1' : 'color12'} />
-        </div>
+        </div> : null}
       </div>
     ) : null,
-    [canOpenTerminal, openTerminal, retro, terminalShown],
+    [canOpenTerminal, openTerminal, retro, terminalShown, voice],
   )
   const moreMenu = useMemo(
     () => (

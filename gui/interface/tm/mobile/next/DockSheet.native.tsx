@@ -2,6 +2,7 @@ import { style, useSafeAreaInsets } from 'one'
 import { iOS } from 'one/ios'
 import { useCallback, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { column, fill } from '~/interface/layout'
+import { useWhatsNewOpen } from '~/interface/platform/ota-update-notification'
 import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
 import { useFloatingPip, usePipSheetAvoidance } from '~/interface/tm/FloatingPip'
 import { usePipOverlayModal } from '~/interface/tm/SharedMobileComposer'
@@ -94,8 +95,11 @@ export function DockSheet() {
   if (owned && shown !== front) setShown(front)
   // a screen hands the sheet to the next across a commit or two; stay presented
   // through the handover so the sheet itself never moves.
-  const [presented, setPresented] = useState(owned)
-  if (owned && !presented) setPresented(true)
+  // a launch can open What's New first. presented over it, this sheet would shrink it to
+  // its own resting height, so it waits for that one to close.
+  const whatsNewOpen = useWhatsNewOpen()
+  const [presented, setPresented] = useState(owned && !whatsNewOpen)
+  if (owned && !presented && !whatsNewOpen) setPresented(true)
   useLayoutEffect(() => {
     if (owned || !presented) return
     let frame = requestAnimationFrame(() => {

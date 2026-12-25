@@ -16,6 +16,7 @@ import type { MenuAction } from './menuActions'
 import { ComposerReactionsMenu } from '~/one-ui/ComposerReactionsMenu'
 import { ComposerModelChip } from './ComposerModelChip'
 import { useSession } from '~/features/session/useSession'
+import { useVoiceMode } from '~/features/voice/voiceMode'
 import { showFeedback } from '~/interface/platform/toastFeedback'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { SkinnedGlass } from '~/interface/SkinnedGlass'
@@ -282,6 +283,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   sideInset?: number
 }) {
   const scheme = useSystemScheme()
+  const talking = !!useVoiceMode()
   const glass = appearance === 'glass'
   const skinId = useAppSkinId()
   const hardwareSkin = skinId === 'hardware' || skinId === 'chrome'
@@ -479,7 +481,8 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
         color={raised}
       />
       {glass ? null : undoClearButton}
-      <VoiceButton
+      {/* a spoken conversation has the microphone */}
+      {talking ? null : <VoiceButton
         label={voicePhase === 'loading' ? 'Loading speech model. Stop voice input' : voiceRecording ? 'Stop voice input' : voiceBusy ? 'Cancel voice input' : 'Start voice input'}
         active={voiceVisuallyActive || voiceRecording}
         disabled={voiceButtonDisabled}
@@ -497,7 +500,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
           )}
           {voiceVisuallyActive ? <span className="tm-composer-mic-dot" /> : null}
         </span>
-      </VoiceButton>
+      </VoiceButton>}
       {voiceRecording && !hideVoiceCancel ? (
         <button
           type="button"

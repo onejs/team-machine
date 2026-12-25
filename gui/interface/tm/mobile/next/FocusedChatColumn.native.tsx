@@ -1,4 +1,6 @@
 import { deliverReply } from '../../replyDelivery'
+import { stopVoiceMode, type VoiceMode } from '~/features/voice/voiceMode'
+import { toggleVoiceMute } from '../../VoiceModeControl'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
 import { type Href, One, style, systemColor, useRouter } from 'one'
 import { column, fill } from '~/interface/layout'
@@ -246,7 +248,7 @@ export const FOCUSED_CHAT_BAR_STYLE = {
 // flip trails. the chat's session actions live in the composer's menu, as on the phone.
 // every item carries a title and a symbol so the system can show it as a label
 // in a side column or fold it into the overflow menu.
-export function focusedChatToolbar(chat: FocusedChatController | undefined, onFeed?: () => void) {
+export function focusedChatToolbar(chat: FocusedChatController | undefined, voice: VoiceMode | undefined, onFeed?: () => void) {
   return (
     <Swift.Toolbar>
       <Swift.Toolbar.Content>
@@ -254,6 +256,12 @@ export function focusedChatToolbar(chat: FocusedChatController | undefined, onFe
           <Swift.ToolbarItem key="last-chat" placement="cancellationAction">
             <Swift.Button label="Last Chat" systemImage="chevron.left" onPress={chat.goBack} />
           </Swift.ToolbarItem>
+        ) : null}
+        {voice ? (
+          <Swift.ToolbarItemGroup key="voice" placement="topBarTrailing">
+            <Swift.Button label={voice.muted ? 'Unmute' : 'Mute'} systemImage={voice.muted ? 'mic.slash.fill' : voice.speaking ? 'waveform' : 'mic.fill'} onPress={() => toggleVoiceMute(voice)} />
+            <Swift.Button label="Stop Voice Mode" systemImage="xmark" onPress={stopVoiceMode} />
+          </Swift.ToolbarItemGroup>
         ) : null}
         {onFeed ? (
           <Swift.ToolbarItem key="feed" placement="topBarTrailing">

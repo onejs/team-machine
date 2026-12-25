@@ -1,3 +1,4 @@
+import { useVoiceMode } from '~/features/voice/voiceMode'
 import {
   handleMobileVoiceAgentTap,
   revertMobileVoiceAgentDoubleTap,
@@ -1712,6 +1713,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     cards,
     selectedSession,
   )
+  const voiceMode = useVoiceMode()
+  const chatVoice = voiceMode && voiceMode.sessionId === wideChatController?.session.id ? voiceMode : undefined
   // the board, the list's menu and the list's bar read only parts of the
   // controller, which moves on every tick of the focused chat's own session
   const wideChatSessionId = wideChatController?.session.id
@@ -2385,12 +2388,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           </UI.SafeArea.Provider>
         </Swift.NavigationSplitView.Sidebar>
         <Swift.NavigationSplitView.Detail swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
-          {focusedChatToolbar(wideChatController, foldable ? showFeedPanel : undefined)}
+          {focusedChatToolbar(wideChatController, chatVoice, foldable ? showFeedPanel : undefined)}
           <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
         </Swift.NavigationSplitView.Detail>
       </Swift.NavigationSplitView>
     ) : null,
-    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listShown, listToolbar, searchText, setSearchText, showList, splitHeld, wide, wideChatController]
+    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listShown, listToolbar, searchText, setSearchText, showList, splitHeld, wide, wideChatController, chatVoice]
   )
 
   return (
