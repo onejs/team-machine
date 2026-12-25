@@ -773,6 +773,7 @@ impl SessionGuard {
         record.state = State::Exited;
         record.awaiting_answer = false;
         record.pending_question = None;
+        record.agent_commands.clear();
         record.last_state_change_ms = exited_at_ms;
         // a coalescing window only protects a live session's turn budget, so drop the deadlines rather than leave mail scheduled against a gone session: `tm show mail` then reports the backlog as stranded and a resumed session gets it at once. the messages stay in the mailbox as evidence, and the interval stays on the record so a resume keeps the throttle the session chose.
         if let Err(error) = crate::mailbox::release_pending(&record.scope, &record.id) {

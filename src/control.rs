@@ -2472,6 +2472,22 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         None
     };
 
+    if ctx.harness == Harness::Codex
+        && let ControlMessage::Command { text, enter, actor } = &message
+        && let Some(text) = crate::activity::codex_skill_prompt(&ctx.record.id, text)?
+    {
+        message = ControlMessage::Send {
+            text,
+            enter: *enter,
+            source_session: None,
+            source_slug: None,
+            client_message_id: None,
+            bypass_human_input: true,
+            urgent: false,
+            actor: actor.clone(),
+        };
+    }
+
     // cover internal sends and callers using the control socket directly as
     // well as daemon/CLI delivery. supplied identities remain unchanged.
     ensure_send_message_id(&mut message);

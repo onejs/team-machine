@@ -407,6 +407,7 @@ test('daemon client maps every semantic result command to one fixed loopback rou
       payload: {
         runner: 'codex-sol-high',
         options: { model: 'gpt-5.6-sol', effort: 'high', 'service-tier': 'fast' },
+        interrupt: true,
       },
       path: '/api/sessions/session-live/settings',
       method: 'POST',

@@ -982,8 +982,12 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         if (typeof body.final_updates !== 'boolean') throw new Error('invalid final updates setting')
         return body
       }
-      exactKeys(body, ['runner', 'options'])
-      if (!validRunnerId(body.runner) || !validRunnerOptions(body.options)) {
+      exactKeys(body, ['runner', 'options', 'interrupt'])
+      if (
+        !validRunnerId(body.runner) ||
+        !validRunnerOptions(body.options) ||
+        (body.interrupt !== undefined && typeof body.interrupt !== 'boolean')
+      ) {
         throw new Error('invalid session-settings payload')
       }
       return body

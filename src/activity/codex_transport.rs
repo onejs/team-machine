@@ -1071,6 +1071,7 @@ fn is_codex_injected_context_item(text: &str) -> bool {
         || trimmed.starts_with("<codex_internal_context")
         || trimmed.starts_with("<permissions instructions>")
         || trimmed.starts_with("<collaboration_mode>")
+        || trimmed.starts_with("<skill>")
         || trimmed.starts_with("<turn_aborted>")
 }
 
@@ -3549,6 +3550,7 @@ async fn run_relay(
 
     let mut streaming = CodexStreamingText::new(streaming_path);
     let model_api_names = model_api_tool_names(&dynamic_tools);
+    let mut skills_request = None;
     let mut delivery = CodexDeliveryState::with_ready(delivery_ready, activity_sink.clone());
     delivery.model_api = Arc::clone(&dynamic_tool_calls);
     let mut flush = tokio::time::interval(Duration::from_millis(200));
@@ -3572,6 +3574,9 @@ async fn run_relay(
                         let text = tui_mail.attach(text, delivery.thread_id.as_deref(), false);
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                             delivery.observe_client_frame(&value);
+                            if value["method"] == "skills/list" {
+                                skills_request = Some(value["id"].clone());
+                            }
                         }
                         let text = history_seed.client_frame(&text, delivery.thread_id.as_deref())?;
                         child_stdin.write_all(text.as_bytes()).await?;
@@ -3590,6 +3595,9 @@ async fn run_relay(
                             let text = tui_mail.attach(text, delivery.thread_id.as_deref(), false);
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                                 delivery.observe_client_frame(&value);
+                                if value["method"] == "skills/list" {
+                                    skills_request = Some(value["id"].clone());
+                                }
                             }
                             let text = history_seed.client_frame(&text, delivery.thread_id.as_deref())?;
                             child_stdin.write_all(text.as_bytes()).await?;
@@ -3612,6 +3620,10 @@ async fn run_relay(
                     Ok(Some(line)) => {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
                             tui_mail.settle(&value);
+                            if skills_request.is_some() && value.get("id") == skills_request.as_ref() {
+                                skills_request = None;
+                                super::agent_commands::record_codex_commands(tui_mail.session_id.clone(), &value["result"]);
+                            }
                             if let Some(turn) = history_seed.server_frame(&value)? {
                                 child_stdin.write_all(turn.as_bytes()).await?;
                                 child_stdin.write_all(b"\n").await?;

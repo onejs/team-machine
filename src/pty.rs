@@ -484,6 +484,10 @@ pub fn run(
     // the runner's cpu ceiling: taskpolicy sets the QoS clamp and execs the harness in place, so the pid stays the harness's and its children inherit the clamp.
     let mut argv = launch.argv;
     argv = resolve_agent_argv0(harness, argv, raw_base_path.as_deref(), &child_cwd);
+    let claude = match &native_transport {
+        NativeTransport::Claude { .. } => argv.first().cloned(),
+        _ => None,
+    };
     if cfg!(target_os = "macos")
         && let Ok(clamp) = std::env::var(crate::commands::spawn::CPU_CLAMP_ENV)
     {
@@ -538,6 +542,14 @@ pub fn run(
         );
         command.env("TM_EXEC_SPLIT_ACTIVE", "1");
     }
+
+    let claude_commands = claude.map(|claude| {
+        let env = command
+            .iter_full_env_as_str()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        (claude, env)
+    });
 
     crate::note!("phase pty_spawn");
     laps.lap("launch_setup");
@@ -615,6 +627,9 @@ pub fn run(
     };
     // record creation, the name claim and the per-record mutation can each wait on storage or another writer: report between them so the total is not read as one silent stall.
     crate::note!("phase record_published");
+    if let Some((claude, env)) = claude_commands {
+        crate::activity::record_claude_commands(session_id.clone(), claude, env, child_cwd.clone());
+    }
     // the spawning parent waits for the record, so its writes and the reads under them stay bounded and visible until it is published.
     drop(startup_progress);
     // teardown writes the stop marker before sweeping live records, so a wrapper that published after the sweep must see it here (the earlier boot check can predate it); ending the child now closes the race.
