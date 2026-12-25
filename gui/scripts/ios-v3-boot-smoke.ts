@@ -155,25 +155,29 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       }
     }
 
-    const opened = Date.now()
-    let deadline = opened + 35_000
-    let tab: Frame | undefined
-    let answered = false
-    while (Date.now() < deadline) {
-      await Bun.sleep(600)
-      const started = Date.now()
-      const result = describe()
-      // a read a loaded Mac never answered says nothing about the app; a frozen app still fails at two minutes
-      if (result.status === 0) answered = true
-      else deadline = Math.min(opened + 120_000, deadline + Date.now() - started)
-      await assertHealthy(result.stdout)
-      if (result.status !== 0 || !result.stdout.includes('overview-admin-list')) continue
-      tab = dashboardDockFrame(JSON.parse(result.stdout))
-      if (tab) break
+    // reads the screen until `find` answers. a read a loaded Mac never answered says nothing
+    // about the app, so it does not use up the time; a frozen app still fails at two minutes
+    const waitFor = async <T>(name: string, ms: number, find: (screen: string) => T | undefined): Promise<T> => {
+      const opened = Date.now()
+      let deadline = opened + ms
+      let answered = false
+      looks = []
+      while (Date.now() < deadline) {
+        await Bun.sleep(500)
+        const started = Date.now()
+        const result = describe()
+        if (result.status === 0) answered = true
+        else deadline = Math.min(opened + 120_000, deadline + Date.now() - started)
+        await assertHealthy(result.stdout)
+        const found = result.status === 0 ? find(result.stdout) : undefined
+        if (found) return found
+      }
+      const load = Math.round(loadavg()[0]!)
+      if (!answered && load > 2 * availableParallelism()) throw new SimulatorBusy(`This Mac never answered a screen read at load ${load}`)
+      throw new Error(`Phone boot smoke did not reach ${name}\n${looks.join('\n')}`)
     }
-    const load = Math.round(loadavg()[0]!)
-    if (!answered && load > 2 * availableParallelism()) throw new SimulatorBusy(`This Mac never answered a screen read at load ${load}`)
-    if (!tab) throw new Error(`Phone boot smoke did not reach Home with Dashboard dock button\n${looks.join('\n')}`)
+    const tab = await waitFor('Home with Dashboard dock button', 35_000, (screen) =>
+      screen.includes('overview-admin-list') ? dashboardDockFrame(JSON.parse(screen)) : undefined)
     if (candidate && JSON.parse(readFileSync(state, 'utf8')).records[candidate.id]?.proven !== true) {
       throw new Error(`Phone boot smoke did not run OTA ${candidate.id}`)
     }
@@ -200,18 +204,8 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     if (tap.status !== 0) {
       throw new Error(`Phone boot smoke failed to tap Dashboard tab: status ${tap.status} signal ${tap.signal} ${tap.error?.message ?? ''} ${tap.stderr}`)
     }
-    const tabDeadline = Date.now() + 12_000
-    looks = []
-    while (Date.now() < tabDeadline) {
-      await Bun.sleep(500)
-      const result = describe()
-      await assertHealthy(result.stdout)
-      if (result.status === 0 && result.stdout.includes('widget-dashboard')) {
-        console.log(`Phone boot smoke opened Home and Dashboard${candidate ? ` from OTA ${candidate.id}` : ''}`)
-        return
-      }
-    }
-    throw new Error(`Phone boot smoke did not reach Dashboard after tab switch\n${looks.join('\n')}`)
+    await waitFor('Dashboard after tab switch', 12_000, (screen) => screen.includes('widget-dashboard') || undefined)
+    console.log(`Phone boot smoke opened Home and Dashboard${candidate ? ` from OTA ${candidate.id}` : ''}`)
   } finally {
     if (sim && bundle && installed) {
       spawnSync('xcrun', ['simctl', 'terminate', sim, bundle], { stdio: 'ignore', timeout: 10_000 })

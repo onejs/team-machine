@@ -105,10 +105,22 @@ function repackArguments(packDir: string, budget: number, names: string[]): stri
   return [...kept].map(name => `--keep-pack=${name}`)
 }
 
+// each hold line names one lost drive and only what lives on it waits. a line naming none holds everything.
+function onHold(stateDir: string, path: string): boolean {
+  const file = join(stateDir, 'maintenance-volume.hold')
+  if (!existsSync(file)) return false
+  const lines = readFileSync(file, 'utf8').split('\n').filter(line => line.trim())
+  const at = (existsSync(path) ? realpathSync(path) : path).toLowerCase()
+  return !lines.length || lines.some(line => {
+    const mount = / (\/Volumes\/[^/].*?) (?:disappeared from the mount table\.|device=\d)/.exec(line)?.[1]?.toLowerCase()
+    // macos remounts a volume as `CI 1` while its old folder is still there.
+    return !mount || (at.startsWith(mount) && /^(?: \d+)?(?:\/|$)/.test(at.slice(mount.length)))
+  })
+}
+
 function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor: number, waitForVolume: boolean): Result {
   const result: Result = { operations: [] }
-  const hold = join(stateDir, 'maintenance-volume.hold')
-  if (existsSync(hold)) return { ...result, issue: 'volume maintenance on hold' }
+  if (onHold(stateDir, repo)) return { ...result, issue: 'volume maintenance on hold' }
   const recordIssue = (issue: string) => {
     result.issue = result.issue ? `${result.issue}; ${issue}` : issue
   }
@@ -126,6 +138,7 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
   try {
     const run = (args: string[], input?: string) => git(repo, args, held, false, input)
     const objects = realpathSync(run(['rev-parse', '--path-format=absolute', '--git-path', 'objects']).replace(/\n$/, ''))
+    if (onHold(stateDir, objects)) return { ...result, issue: 'volume maintenance on hold' }
     const storeFd = lock(join(lockDir, `store-${hash(objects)}.lock`))
     if (storeFd === undefined) return { ...result, issue: 'object store busy' }
     held.push(storeFd)
@@ -207,7 +220,7 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
       }
       held.push(fd)
       try {
-        if (existsSync(hold)) result.issue ??= 'volume maintenance on hold'
+        if (onHold(stateDir, objects)) result.issue ??= 'volume maintenance on hold'
         else operation()
       } finally {
         held.pop()
