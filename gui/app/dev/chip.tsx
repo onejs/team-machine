@@ -31,7 +31,7 @@ export default function ChipDesignRoute() {
     <div {...board}>
       {CASES.map((entry) => {
         const row = rows.sessions[entry.session] as SessionRow
-        const session = { ...row, runner_options: entry.speed ? { 'service-tier': entry.speed } : {} }
+        const session: SessionRow = { ...row, runner_options: entry.speed ? { 'service-tier': entry.speed } : {} }
         const card = sessionMetaCard(session, entry.id, machines, labels)
         return (
           <div key={entry.id} {...frame} data-testid={entry.id}>

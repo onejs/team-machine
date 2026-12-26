@@ -10,7 +10,7 @@
         "@noble/hashes": "1.8.0",
         "@xterm/addon-fit": "0.11.0",
         "@xterm/xterm": "6.0.0",
-        "limesync": "0.17.0-canary.1798251550703",
+        "limesync": "0.17.0-canary.1798255672553",
         "react": "19.3.0",
         "react-dom": "19.3.0",
         "react-native-nitro-modules": "0.37.1",
@@ -264,7 +264,7 @@
 
     "baseline-browser-mapping": ["baseline-browser-mapping@2.11.39", "", { "bin": { "baseline-browser-mapping": "dist/cli.cjs" } }, "sha512-Q9buOYhr2ggrEZpImICecZTJHCCd8yXkRUokFlUEQ8uiD6oP82F4W4jWnhOHZYV+wlvrC51V7Wy0ULyWjil5Wg=="],
 
-    "bedrock-sqlite": ["bedrock-sqlite@0.17.0-canary.1798251550703", "", {}, "sha512-Dkj9baitwYtdyGyQ5lTxB5nhFBoGSXfIIP0Xr85icqIPIT1fML33HEgTHxAJOlvEf6olE49etHxwK5UItPTvAg=="],
+    "bedrock-sqlite": ["bedrock-sqlite@0.17.0-canary.1798255672553", "", {}, "sha512-GLWxnwC1GZXOFGonk/qjHPY8G9fqdNgG8AP0nXYez7p3CtutlRdvKAqdspuRYmEKZ1Y1rksHvhAanYE0mexwtw=="],
 
     "browserslist": ["browserslist@4.29.6", "", { "dependencies": { "baseline-browser-mapping": "^2.11.37", "caniuse-lite": "^1.0.30001826", "electron-to-chromium": "^1.5.486", "node-releases": "^2.0.64", "update-browserslist-db": "^1.4.0" }, "bin": { "browserslist": "cli.js" } }, "sha512-CmVVIQ3RVc5HxYEc9X84GvxK/C8C1wH8TlKAiO7uTxF8PDwt7r8t9Qk3J9NkMOVzX5O/HbLv3yzxZg9HPrnI9w=="],
 
@@ -402,7 +402,7 @@
 
     "leven": ["leven@3.1.0", "", {}, "sha512-qsda+H8jTaUaN/x5vzW2rzc+8Rw4TAQ/4KjB46IwK5VH+IlVeeeje/EoZRpiXvIqjFgK84QffqPztGI3VBLG1A=="],
 
-    "limesync": ["limesync@0.17.0-canary.1798251550703", "", { "dependencies": { "@babel/parser": "7.29.7", "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.7", "@noble/hashes": "1.8.0", "@rocicorp/logger": "6.2.0", "bedrock-sqlite": "0.17.0-canary.1798251550703", "chokidar": "^4.0.3", "citty": "^0.1.6", "dequal": "^2.0.3", "es-module-lexer": "1.7.0", "esbuild": "^0.25.0", "orez-sync-cf-host": "0.17.0-canary.1798251550703", "orez-sync-executor": "0.17.0-canary.1798251550703", "typescript": "7.0.2", "ws": "^8.19.0" }, "optionalDependencies": { "orez-sync-native": "0.1.47" }, "peerDependencies": { "better-auth": ">=1.6.0 <2", "one": "*", "react": "*", "vite": ">=5" }, "optionalPeers": ["better-auth", "one", "react", "vite"], "bin": { "limesync": "dist/cli.js" } }, "sha512-gITEqE6Uv0rIN3AC2rdnRcYnZdrpxvv1wqWmJwE4AfXqxDUGMxU8D8PuVGB3ldx6FucnFWLxTPDHgj3ngmmMQQ=="],
+    "limesync": ["limesync@0.17.0-canary.1798255672553", "", { "dependencies": { "@babel/parser": "7.29.7", "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.7", "@noble/hashes": "1.8.0", "@rocicorp/logger": "6.2.0", "bedrock-sqlite": "0.17.0-canary.1798255672553", "chokidar": "^4.0.3", "citty": "^0.1.6", "dequal": "^2.0.3", "es-module-lexer": "1.7.0", "esbuild": "^0.25.0", "orez-sync-cf-host": "0.17.0-canary.1798255672553", "orez-sync-executor": "0.17.0-canary.1798255672553", "typescript": "7.0.2", "ws": "^8.19.0" }, "optionalDependencies": { "orez-sync-native": "0.1.47" }, "peerDependencies": { "better-auth": ">=1.6.0 <2", "one": "*", "react": "*", "vite": ">=5" }, "optionalPeers": ["better-auth", "one", "react", "vite"], "bin": { "limesync": "dist/cli.js" } }, "sha512-799Q8ACqHIVUA8PRaBfu/u61bcHBJjOssYbgn0UexR7L74FvNKrUGNU4bI7T5JtHWLLJK1IwwFqLBjnd3LkPGg=="],
 
     "lodash.throttle": ["lodash.throttle@4.1.1", "", {}, "sha512-wIkUCfVKpVsWo3JSZlc+8MB5it+2AN5W8J7YVMST30UrvcQNZ1Okbj+rbVniijTWE6FGYy4XJq/rHkas8qJMLQ=="],
 
@@ -464,9 +464,9 @@
 
     "open": ["open@8.4.2", "", { "dependencies": { "define-lazy-prop": "^2.0.0", "is-docker": "^2.1.1", "is-wsl": "^2.2.0" } }, "sha512-7x81NCL719oNbsq/3mh+hVrAWmFuEYUqrq/Iw3kUzH8ReypT9QQ0BLoJS7/G9k6N81XjW4qHWtjWwe/9eLy1EQ=="],
 
-    "orez-sync-cf-host": ["orez-sync-cf-host@0.17.0-canary.1798251550703", "", { "dependencies": { "@opentelemetry/api": "^1.9.0", "orez-sync-executor": "0.17.0-canary.1798251550703" }, "peerDependencies": { "vite": ">=5" }, "optionalPeers": ["vite"] }, "sha512-EN7wdJx6YIOcjjSVmPFEvg3l9UL6efWzkSZClhMFZxjqx4TZFKpf99lU0ee/Gw0TadCNBiUS9OwrDAZo24FBJw=="],
+    "orez-sync-cf-host": ["orez-sync-cf-host@0.17.0-canary.1798255672553", "", { "dependencies": { "@opentelemetry/api": "^1.9.0", "orez-sync-executor": "0.17.0-canary.1798255672553" }, "peerDependencies": { "vite": ">=5" }, "optionalPeers": ["vite"] }, "sha512-A9Gi7r/BzkMBhc/c5vvCEup7t0aeXRL+Q8U1Hm9gtkLvvHHM2oqIPhrPhSge4FR9qooaENckginyvGTmtaQ0tQ=="],
 
-    "orez-sync-executor": ["orez-sync-executor@0.17.0-canary.1798251550703", "", { "dependencies": { "@badrap/valita": "0.3.11", "@rocicorp/lock": "^1.0.4", "@rocicorp/logger": "^6.1.0", "@rocicorp/resolver": "^1.0.2", "@standard-schema/spec": "^1.0.0", "compare-utf8": "^0.2.0", "js-xxhash": "^4.0.0" }, "peerDependencies": { "@op-engineering/op-sqlite": ">=15", "react": "*" }, "optionalPeers": ["@op-engineering/op-sqlite", "react"] }, "sha512-5uQT+D+dO6GXdPu7s2lntTCrZx1ePYN6d6EgZPclsvqkzPxXIWCRgByQQ3zo4NxJs0FZcbR8mBMDdjcZpR1bmQ=="],
+    "orez-sync-executor": ["orez-sync-executor@0.17.0-canary.1798255672553", "", { "dependencies": { "@badrap/valita": "0.3.11", "@rocicorp/lock": "^1.0.4", "@rocicorp/logger": "^6.1.0", "@rocicorp/resolver": "^1.0.2", "@standard-schema/spec": "^1.0.0", "compare-utf8": "^0.2.0", "js-xxhash": "^4.0.0" }, "peerDependencies": { "@op-engineering/op-sqlite": ">=15", "react": "*" }, "optionalPeers": ["@op-engineering/op-sqlite", "react"] }, "sha512-lb5wKbx9bYaPZfvrLuQIPVb05VlShmelUz8BnouH4slkeawT3c5a44As0pjuRtSVhHlCE94CpM6MRLFGQ6SbZA=="],
 
     "orez-sync-native": ["orez-sync-native@0.1.47", "", { "optionalDependencies": { "orez-sync-native-darwin-arm64": "0.1.47", "orez-sync-native-darwin-x64": "0.1.47", "orez-sync-native-linux-arm64-gnu": "0.1.47", "orez-sync-native-linux-arm64-musl": "0.1.47", "orez-sync-native-linux-x64-gnu": "0.1.47", "orez-sync-native-linux-x64-musl": "0.1.47", "orez-sync-native-win32-arm64": "0.1.47", "orez-sync-native-win32-x64": "0.1.47" }, "bin": { "sync-native": "bin/sync-native.cjs" } }, "sha512-YAay4Sf7VtJVhLv4lV9QTY7bJTeFc5OqDS+EnmYcSRdBwa/HSK+80vrgu1BYnS7GoY9GFtZ6UrHVQ0PXwGdrrA=="],
 
