@@ -129,7 +129,7 @@ fn mounted_capacity(path: &Path, expected: &str) -> Option<(u64, u64)> {
 #[cfg(target_os = "macos")]
 fn mounted_capacity(path: &Path, expected: &str) -> Option<(u64, u64)> {
     let stat = statfs_at(path)?;
-    if macos_identity(&stat)? != expected {
+    if macos_identity(macos_device(&stat)?) != expected {
         return None;
     }
     macos_capacity(&stat)
@@ -211,25 +211,22 @@ fn volume_mount(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn mount_text(value: &[libc::c_char]) -> Option<String> {
-    let bytes: Vec<_> = value
-        .iter()
-        .take_while(|&&byte| byte != 0)
-        .map(|&byte| byte as u8)
-        .collect();
-    String::from_utf8(bytes).ok()
+fn mount_text(value: &[libc::c_char]) -> Option<&str> {
+    // c_char and u8 have identical size and alignment. keep the read bounded by the field.
+    let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len()) };
+    std::str::from_utf8(bytes.split(|&b| b == 0).next()?).ok()
 }
 
 #[cfg(target_os = "macos")]
-fn macos_identity(stat: &libc::statfs) -> Option<String> {
+fn macos_device(stat: &libc::statfs) -> Option<([i32; 2], &str)> {
     // darwin fsid_t is exactly two int32 values; libc deliberately hides them.
     let words: [i32; 2] = unsafe { std::mem::transmute(stat.f_fsid) };
-    Some(format!(
-        "macos:{:08x}:{:08x}:{}",
-        words[0],
-        words[1],
-        mount_text(&stat.f_mntfromname)?
-    ))
+    Some((words, mount_text(&stat.f_mntfromname)?))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_identity((words, source): ([i32; 2], &str)) -> String {
+    format!("macos:{:08x}:{:08x}:{source}", words[0], words[1])
 }
 
 #[cfg(target_os = "macos")]
@@ -241,7 +238,8 @@ fn statfs_at(path: &Path) -> Option<libc::statfs> {
 
 #[cfg(target_os = "macos")]
 fn filesystem_identity(path: &Path) -> Option<String> {
-    macos_identity(&statfs_at(path)?)
+    let stat = statfs_at(path)?;
+    Some(macos_identity(macos_device(&stat)?))
 }
 
 #[cfg(target_os = "macos")]
@@ -261,26 +259,28 @@ fn mounted_filesystems() -> Option<Vec<(String, String)>> {
         return None;
     }
     let home = std::env::var_os("HOME")?;
-    let home_identity = filesystem_identity(Path::new(&home))?;
+    let home_stat = statfs_at(Path::new(&home))?;
+    let home_device = macos_device(&home_stat)?;
     let mut result = Vec::new();
     for stat in &mounts[..sampled as usize] {
         if stat.f_flags & libc::MNT_LOCAL as u32 == 0 {
             continue;
         }
-        let source = mount_text(&stat.f_mntfromname)?;
-        if !source.starts_with("/dev/") {
+        let device = macos_device(stat)?;
+        if !device.1.starts_with("/dev/") {
             continue;
         }
-        let path = mount_text(&stat.f_mntonname)?;
-        let identity = macos_identity(stat)?;
         // hidden support volumes and read-only system/image mounts are not user
         // storage. home remains visible even when marked with special flags.
         if stat.f_flags & (libc::MNT_DONTBROWSE | libc::MNT_RDONLY) as u32 != 0
-            && identity != home_identity
+            && device != home_device
         {
             continue;
         }
-        result.push((path, identity));
+        result.push((
+            mount_text(&stat.f_mntonname)?.to_owned(),
+            macos_identity(device),
+        ));
     }
     Some(result)
 }

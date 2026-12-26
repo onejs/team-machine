@@ -355,18 +355,18 @@ impl ListRead {
     }
 
     fn records(&self, filter: &tasks::TaskFilter) -> Result<(PathBuf, Vec<TaskRecord>)> {
-        match self {
+        let (dir, mut records) = match self {
             ListRead::Current(cwd, project_id) => {
-                tasks::project_records_for_read(cwd, Some(project_id), filter)
+                tasks::project_records_for_read(cwd, Some(project_id), filter)?
             }
-            ListRead::Other(dir, project) => {
-                Ok((dir.clone(), project_lane_records(project, filter)?))
-            }
-            ListRead::Global(dir) => Ok((
+            ListRead::Other(dir, project) => (dir.clone(), project_lane_records(project, filter)?),
+            ListRead::Global(dir) => (
                 dir.clone(),
                 tasks::scan_complete_matching(dir, None, filter)?,
-            )),
-        }
+            ),
+        };
+        records.retain(|task| filter.finds(&task.id, &task.title, &task.body));
+        Ok((dir, records))
     }
 }
 
@@ -386,15 +386,7 @@ fn list(
     output: crate::cli::TaskListOutput,
     field_marks: bool,
 ) -> Result<i32> {
-    let words: Vec<String> = search
-        .iter()
-        .flat_map(|text| text.split_whitespace())
-        .map(str::to_lowercase)
-        .collect();
-    let found = |id: &str, title: &str, body: &str| {
-        let text = format!("{id} {title} {body}").to_lowercase();
-        words.iter().all(|word| text.contains(word.as_str()))
-    };
+    let words = tasks::TaskFilter::search_words(search.as_deref().unwrap_or_default());
     let wants_bodies = output == crate::cli::TaskListOutput::JsonWithBodies;
     let filter = tasks::TaskFilter {
         status: status.as_deref().map(TaskStatus::parse).transpose()?,
@@ -403,6 +395,7 @@ fn list(
         labels,
         parent_ids: parent.into_iter().collect(),
         bodies: wants_bodies || !words.is_empty(),
+        words,
         ..tasks::TaskFilter::everything()
     };
     let cwd = if global {
@@ -439,6 +432,9 @@ fn list(
             &(output == crate::cli::TaskListOutput::Text && (global || !all_projects)).to_string(),
         );
         query.append_pair("labels", &serde_json::to_string(&filter.labels)?);
+        if !filter.words.is_empty() {
+            query.append_pair("search", &filter.words.join(" "));
+        }
         if let Some(status) = filter.status {
             query.append_pair("status", status.as_str());
         }
@@ -464,7 +460,7 @@ fn list(
                         .as_array()
                         .is_some_and(|edges| edges.iter().any(|edge| edge.as_str() == Some(id)))
                 })
-                && found(text("id"), text("title"), text("body"))
+                && filter.finds(text("id"), text("title"), text("body"))
         });
         if !wants_bodies {
             for task in &mut listing.tasks {
@@ -487,7 +483,7 @@ fn list(
             && blocker
                 .as_ref()
                 .is_none_or(|id| task.blocked_by.contains(id))
-            && found(
+            && filter.finds(
                 &task.id,
                 &task.title,
                 task.body.as_deref().unwrap_or_default(),
@@ -684,7 +680,10 @@ pub(crate) fn read_task_list(
     };
     let (mut tasks, dirs, mut errors) = read_listing_lanes(&reads, candidates.clone());
     // a stale copy in one lane can survive while a newer closed copy in another was filtered out: re-read those candidate ids unfiltered so `merge_copies` folds every copy before `filter.keep`.
-    if reads.len() >= 2 && !tasks.is_empty() && !candidates.keeps_everything() {
+    if reads.len() >= 2
+        && !tasks.is_empty()
+        && !(candidates.keeps_everything() && candidates.words.is_empty())
+    {
         let ids: std::collections::BTreeSet<String> =
             tasks.iter().map(|task| task.id.clone()).collect();
         let lookup = tasks::TaskFilter {
@@ -728,7 +727,7 @@ pub(crate) fn read_task_list(
         }
     }
     tasks::dependency_statuses_with(&mut tasks, &terminal);
-    tasks.retain(|task| filter.keep(task));
+    tasks.retain(|task| filter.keep(task) && filter.finds(&task.id, &task.title, &task.body));
     tasks.sort_by(|a, b| {
         a.queue_cmp(b)
             .then(b.updated_at.cmp(&a.updated_at))

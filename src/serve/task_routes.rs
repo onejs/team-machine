@@ -1479,6 +1479,8 @@ pub(super) struct TasksListQuery {
     pub(super) assignee: Option<String>,
     /// JSON array of labels; every label must match.
     pub(super) labels: Option<String>,
+    /// Words the id, title and body must all hold between them; set `bodies` too.
+    pub(super) search: Option<String>,
     #[serde(default)]
     pub(super) all_projects: bool,
     #[serde(default)]
@@ -1558,6 +1560,9 @@ pub(super) async fn tasks_list_handler(
                 .id
                 .clone()
                 .map(|id| std::sync::Arc::new(std::collections::BTreeSet::from([id]))),
+            words: crate::tasks::TaskFilter::search_words(
+                query.search.as_deref().unwrap_or_default(),
+            ),
             ..crate::tasks::TaskFilter::everything()
         };
         let response = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
@@ -1576,6 +1581,7 @@ pub(super) async fn tasks_list_handler(
                     && !(query.open && task.status.is_terminal())
             });
             let other_project_count = if query.other_project_count
+                && filter.words.is_empty()
                 && listing.tasks.is_empty()
                 && (query.global || !query.all_projects)
             {

@@ -48,6 +48,20 @@ function subscribeNativeBackground(listener: () => void): () => void {
   })
 }
 
+// asks once per request. the app coming back resumes the same one, and Settings keeps its details meanwhile.
+function deviceApprovalPrompt(title: string, scopeHint: string) {
+  let open = false
+  let asked: string | undefined
+  return (pending: TrustedDevicePending) => {
+    if (open || asked === pending.request_id) return
+    open = true
+    asked = pending.request_id
+    showTrustedDeviceApprovalAlert(pending, title, scopeHint, () => {
+      open = false
+    })
+  }
+}
+
 function showTrustedDeviceApprovalAlert(
   pending: TrustedDevicePending,
   title: string,
@@ -57,7 +71,7 @@ function showTrustedDeviceApprovalAlert(
   const command = `tm app relay device approve ${pending.request_id}`
   Alert.alert(
     title,
-    `On the computer you scanned, open Settings → Connection → Pair a phone. If the fingerprints match, choose Approve. ${scopeHint}\n\n${displayTrustedDeviceFingerprint(pending.key_fingerprint)}\n\nOr run this command on that computer:\n${command}`,
+    `On the computer you scanned, open Settings → Connection → Pair a phone. If the fingerprints match, choose Approve. ${scopeHint} This phone keeps these details in Settings → Connection → Cloud sync while pairing waits.\n\n${displayTrustedDeviceFingerprint(pending.key_fingerprint)}\n\nOr run this command on that computer:\n${command}`,
     [
       {
         text: 'Copy command',
@@ -113,7 +127,10 @@ export async function pairNativeDirectDevice(
   }
 
   let pendingRequestID: string | undefined
-  let approvalAlertOpen = false
+  const askApproval = deviceApprovalPrompt(
+    'Approve this device',
+    'Approval lets you resume or hand off finished chats.',
+  )
   const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
   try {
     let resume: PairingResumeState | undefined
@@ -134,16 +151,7 @@ export async function pairNativeDirectDevice(
         onPending: (pending) => {
           pendingRequestID = pending.request_id
           setPendingTrustedDevicePairing(pending)
-          if (approvalAlertOpen) return
-          approvalAlertOpen = true
-          showTrustedDeviceApprovalAlert(
-            pending,
-            'Approve this device',
-            'Approval lets you resume or hand off finished chats.',
-            () => {
-              approvalAlertOpen = false
-            },
-          )
+          askApproval(pending)
         },
         resume,
       })
@@ -185,7 +193,10 @@ export async function pairNativeCloudProfile(
     throw new Error('cloud pairing requires the complete physical QR trust anchor')
   }
   let pendingRequestID: string | undefined
-  let approvalAlertOpen = false
+  const askApproval = deviceApprovalPrompt(
+    'Approve cloud pairing',
+    'This approves the phone for your whole Team Machine network.',
+  )
   try {
     const activated = await pairAndActivateCloudConnection({
       cloud,
@@ -199,16 +210,7 @@ export async function pairNativeCloudProfile(
       onTrustedDevicePending: (pending) => {
         pendingRequestID = pending.request_id
         setPendingTrustedDevicePairing(pending)
-        if (approvalAlertOpen) return
-        approvalAlertOpen = true
-        showTrustedDeviceApprovalAlert(
-          pending,
-          'Approve cloud pairing',
-          'This approves the phone for your whole Team Machine network. These details stay in Settings > Cloud sync while pairing waits.',
-          () => {
-            approvalAlertOpen = false
-          },
-        )
+        askApproval(pending)
       },
       isCancelled,
     })

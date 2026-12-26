@@ -278,10 +278,15 @@ pub(crate) fn scan_complete_shared(
     dir: &Path,
     filter: &TaskFilter,
 ) -> Result<Vec<Arc<TaskRecord>>> {
+    let found = if filter.words.is_empty() {
+        None
+    } else {
+        Some(ids_with_words(dir, filter.ids.as_deref(), &filter.words)?)
+    };
     scan_files_listed_matching(
         dir,
         true,
-        filter.ids.as_deref(),
+        found.as_ref().or(filter.ids.as_deref()),
         &Cell::new(false),
         &|cached| cached.keep_filter(filter),
         &|task| filter.keep(task),
@@ -673,6 +678,8 @@ pub(crate) struct TaskFilter {
     /// whether each kept task must carry its body; without bodies, unchanged tasks answer from the read index.
     pub bodies: bool,
     pub ids: Option<Arc<BTreeSet<String>>>,
+    /// lowercase words a task's id, title and body must all hold between them; needs `bodies`.
+    pub words: Vec<String>,
 }
 
 impl TaskFilter {
@@ -686,7 +693,20 @@ impl TaskFilter {
             parent_ids: Vec::new(),
             bodies: true,
             ids: None,
+            words: Vec::new(),
         }
+    }
+
+    pub(crate) fn search_words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_lowercase).collect()
+    }
+
+    pub(crate) fn finds(&self, id: &str, title: &str, body: &str) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let text = format!("{id} {title} {body}").to_lowercase();
+        self.words.iter().all(|word| text.contains(word.as_str()))
     }
 
     pub(crate) fn keeps_everything(&self) -> bool {
@@ -1535,6 +1555,41 @@ pub(super) fn indexed_read(
 #[cfg(test)]
 mod read_index_tests {
     use super::*;
+
+    #[test]
+    fn search_finds_closed_tasks_by_escaped_title_and_body() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, title, body) in [
+            (
+                "t-one",
+                "\"Caf\\u00e9 \\\"menu\\\" Reads\"",
+                "Slim the SIMULATOR first.",
+            ),
+            ("t-two", "Menu", "Nothing here."),
+        ] {
+            fs::write(
+                dir.path().join(format!("{id}.md")),
+                format!("---\nid: {id}\ntitle: {title}\nstatus: done\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let search = |text: &str| -> Vec<String> {
+            let filter = TaskFilter {
+                words: TaskFilter::search_words(text),
+                ..TaskFilter::everything()
+            };
+            scan_complete_matching(dir.path(), None, &filter)
+                .unwrap()
+                .into_iter()
+                .filter(|task| filter.finds(&task.id, &task.title, &task.body))
+                .map(|task| task.id)
+                .collect()
+        };
+        assert_eq!(search("simulator reads"), ["t-one"]);
+        assert_eq!(search("café \"menu\""), ["t-one"]);
+        assert_eq!(search("menu").len(), 2);
+        assert!(search("menu simulators").is_empty());
+    }
 
     #[test]
     fn corrupt_lane_read_index_is_replaced_on_next_read() {

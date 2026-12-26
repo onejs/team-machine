@@ -1846,18 +1846,20 @@ fn run_captured_fallback(
     })
 }
 
-#[cfg(target_os = "macos")]
-fn try_run_captured_posix_spawn(
+/// starts `cmd` leading its own session or process group without `fork`, which costs more the more
+/// memory the daemon holds; std forks for any command that needs `setsid`. `env` is the whole
+/// environment, since a `Command` does not say whether its own was cleared.
+pub(crate) fn posix_spawn_isolated(
     cmd: &Command,
-    stdin_bytes: &[u8],
-    timeout: Duration,
-) -> Option<std::io::Result<CapturedCommandOutput>> {
-    use std::collections::BTreeMap;
-    use std::ffi::{CString, OsStr, OsString};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    stdio: [std::os::fd::BorrowedFd<'_>; 3],
+    own_session: bool,
+) -> std::io::Result<libc::pid_t> {
+    use std::ffi::{CString, OsStr};
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
 
     unsafe extern "C" {
         fn posix_spawn_file_actions_addchdir_np(
@@ -1866,19 +1868,137 @@ fn try_run_captured_posix_spawn(
         ) -> libc::c_int;
     }
 
-    struct AttrGuard(libc::posix_spawnattr_t);
-    impl Drop for AttrGuard {
+    struct Attr(libc::posix_spawnattr_t);
+    impl Drop for Attr {
         fn drop(&mut self) {
             unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
         }
     }
 
-    struct ActionsGuard(libc::posix_spawn_file_actions_t);
-    impl Drop for ActionsGuard {
+    struct Actions(libc::posix_spawn_file_actions_t);
+    impl Drop for Actions {
         fn drop(&mut self) {
             unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0) };
         }
     }
+
+    fn check(code: libc::c_int) -> std::io::Result<()> {
+        match code {
+            0 => Ok(()),
+            code => Err(std::io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    // posix_spawnp would search the daemon's PATH, not the command's.
+    let program = cmd.get_program();
+    let found = if program.as_bytes().contains(&b'/') {
+        None
+    } else {
+        env.get(OsStr::new("PATH")).and_then(|path| {
+            std::env::split_paths(path)
+                .map(|dir| dir.join(program))
+                .find(|candidate| {
+                    fs::metadata(candidate)
+                        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                })
+        })
+    };
+    let executable = CString::new(found.as_deref().map_or(program, Path::as_os_str).as_bytes())?;
+    let args = std::iter::once(program)
+        .chain(cmd.get_args())
+        .map(|arg| CString::new(arg.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let vars = env
+        .iter()
+        .map(|(key, value)| CString::new([key.as_bytes(), b"=", value.as_bytes()].concat()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointers = |list: &[CString]| -> Vec<*mut libc::c_char> {
+        list.iter()
+            .map(|item| item.as_ptr().cast_mut())
+            .chain([std::ptr::null_mut()])
+            .collect()
+    };
+    let cwd = cmd
+        .get_current_dir()
+        .map(|dir| CString::new(dir.as_os_str().as_bytes()))
+        .transpose()?;
+
+    // safety: each object is initialized before use and destroyed once, and every pointer handed to
+    // the spawn outlives it.
+    unsafe {
+        let mut raw = MaybeUninit::uninit();
+        check(libc::posix_spawnattr_init(raw.as_mut_ptr()))?;
+        let mut attr = Attr(raw.assume_init());
+        let mut raw = MaybeUninit::uninit();
+        check(libc::posix_spawn_file_actions_init(raw.as_mut_ptr()))?;
+        let mut actions = Actions(raw.assume_init());
+
+        let mut signals = MaybeUninit::uninit();
+        libc::sigemptyset(signals.as_mut_ptr());
+        check(libc::posix_spawnattr_setsigmask(
+            &mut attr.0,
+            signals.as_ptr(),
+        ))?;
+        libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
+        check(libc::posix_spawnattr_setsigdefault(
+            &mut attr.0,
+            signals.as_ptr(),
+        ))?;
+        let mut flags = libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
+        #[cfg(target_os = "macos")]
+        {
+            flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
+        }
+        // spawn.h has this on macOS, the libc crate does not.
+        #[cfg(target_os = "macos")]
+        const SETSID: libc::c_int = 0x0400;
+        #[cfg(target_os = "linux")]
+        const SETSID: libc::c_int = libc::POSIX_SPAWN_SETSID;
+        if own_session {
+            flags |= SETSID;
+        } else {
+            flags |= libc::POSIX_SPAWN_SETPGROUP;
+            check(libc::posix_spawnattr_setpgroup(&mut attr.0, 0))?;
+        }
+        check(libc::posix_spawnattr_setflags(&mut attr.0, flags as _))?;
+
+        for (target, source) in stdio.iter().enumerate() {
+            check(libc::posix_spawn_file_actions_adddup2(
+                &mut actions.0,
+                source.as_raw_fd(),
+                target as libc::c_int,
+            ))?;
+        }
+        if let Some(cwd) = &cwd {
+            check(posix_spawn_file_actions_addchdir_np(
+                &mut actions.0,
+                cwd.as_ptr(),
+            ))?;
+        }
+
+        let mut pid = 0;
+        check(libc::posix_spawnp(
+            &mut pid,
+            executable.as_ptr(),
+            &actions.0,
+            &attr.0,
+            pointers(&args).as_ptr(),
+            pointers(&vars).as_ptr(),
+        ))?;
+        Ok(pid)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_run_captured_posix_spawn(
+    cmd: &Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Option<std::io::Result<CapturedCommandOutput>> {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::ExitStatusExt;
 
     fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
         let mut fds = [0 as libc::c_int; 2];
@@ -1904,27 +2024,6 @@ fn try_run_captured_posix_spawn(
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
-    }
-
-    fn resolve_in_path(program: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
-        if program.as_bytes().contains(&b'/') {
-            return None;
-        }
-        let path_env = path_env?;
-        for dir in std::env::split_paths(path_env) {
-            let candidate = if dir.as_os_str().is_empty() {
-                PathBuf::from(program)
-            } else {
-                dir.join(program)
-            };
-            if let Ok(meta) = fs::metadata(&candidate)
-                && meta.is_file()
-                && (meta.permissions().mode() & 0o111) != 0
-            {
-                return Some(candidate);
-            }
-        }
-        None
     }
 
     let (stdin_read, stdin_write) = match pipe_cloexec() {
@@ -1962,140 +2061,19 @@ fn try_run_captured_posix_spawn(
         }
     }
 
-    let resolved = resolve_in_path(
-        cmd.get_program(),
-        env_map.get(OsStr::new("PATH")).map(OsString::as_os_str),
-    );
-    let exec_program = resolved
-        .as_deref()
-        .map(Path::as_os_str)
-        .unwrap_or_else(|| cmd.get_program());
-    let exec_cstr = match CString::new(exec_program.as_bytes()) {
-        Ok(s) => s,
-        Err(_) => return None,
+    let pid = match posix_spawn_isolated(
+        cmd,
+        &env_map,
+        [
+            stdin_read.as_fd(),
+            stdout_write.as_fd(),
+            stderr_write.as_fd(),
+        ],
+        false,
+    ) {
+        Ok(pid) => pid,
+        Err(err) => return Some(Err(err)),
     };
-    let mut arg_cstrs = Vec::with_capacity(cmd.get_args().len() + 1);
-    arg_cstrs.push(match CString::new(cmd.get_program().as_bytes()) {
-        Ok(s) => s,
-        Err(_) => return None,
-    });
-    for arg in cmd.get_args() {
-        arg_cstrs.push(match CString::new(arg.as_bytes()) {
-            Ok(s) => s,
-            Err(_) => return None,
-        });
-    }
-    let mut argv: Vec<*mut libc::c_char> = arg_cstrs
-        .iter()
-        .map(|s| s.as_ptr() as *mut libc::c_char)
-        .collect();
-    argv.push(std::ptr::null_mut());
-
-    let mut env_cstrs = Vec::with_capacity(env_map.len());
-    for (key, value) in &env_map {
-        let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
-        entry.extend_from_slice(key.as_bytes());
-        entry.push(b'=');
-        entry.extend_from_slice(value.as_bytes());
-        env_cstrs.push(match CString::new(entry) {
-            Ok(s) => s,
-            Err(_) => return None,
-        });
-    }
-    let mut envp: Vec<*mut libc::c_char> = env_cstrs
-        .iter()
-        .map(|s| s.as_ptr() as *mut libc::c_char)
-        .collect();
-    envp.push(std::ptr::null_mut());
-
-    let cwd_cstr = match cmd.get_current_dir() {
-        Some(dir) => match CString::new(dir.as_os_str().as_bytes()) {
-            Ok(s) => Some(s),
-            Err(_) => return None,
-        },
-        None => None,
-    };
-
-    let mut attr_raw: libc::posix_spawnattr_t = std::ptr::null_mut();
-    let rc = unsafe { libc::posix_spawnattr_init(&mut attr_raw) };
-    if rc != 0 {
-        return Some(Err(std::io::Error::from_raw_os_error(rc)));
-    }
-    let mut attr = AttrGuard(attr_raw);
-
-    let flags = (libc::POSIX_SPAWN_SETPGROUP
-        | libc::POSIX_SPAWN_CLOEXEC_DEFAULT
-        | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short;
-    let rc = unsafe { libc::posix_spawnattr_setflags(&mut attr.0, flags) };
-    if rc != 0 {
-        return Some(Err(std::io::Error::from_raw_os_error(rc)));
-    }
-    let rc = unsafe { libc::posix_spawnattr_setpgroup(&mut attr.0, 0) };
-    if rc != 0 {
-        return Some(Err(std::io::Error::from_raw_os_error(rc)));
-    }
-    let mut sigdef = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-    unsafe {
-        libc::sigemptyset(sigdef.as_mut_ptr());
-        libc::sigaddset(sigdef.as_mut_ptr(), libc::SIGPIPE);
-    }
-    let sigdef = unsafe { sigdef.assume_init() };
-    let rc = unsafe { libc::posix_spawnattr_setsigdefault(&mut attr.0, &sigdef) };
-    if rc != 0 {
-        return Some(Err(std::io::Error::from_raw_os_error(rc)));
-    }
-
-    let mut actions_raw: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
-    let rc = unsafe { libc::posix_spawn_file_actions_init(&mut actions_raw) };
-    if rc != 0 {
-        return Some(Err(std::io::Error::from_raw_os_error(rc)));
-    }
-    let mut actions = ActionsGuard(actions_raw);
-
-    for (src, dst) in [
-        (stdin_read.as_raw_fd(), libc::STDIN_FILENO),
-        (stdout_write.as_raw_fd(), libc::STDOUT_FILENO),
-        (stderr_write.as_raw_fd(), libc::STDERR_FILENO),
-    ] {
-        let rc = unsafe { libc::posix_spawn_file_actions_adddup2(&mut actions.0, src, dst) };
-        if rc != 0 {
-            return Some(Err(std::io::Error::from_raw_os_error(rc)));
-        }
-    }
-    if let Some(dir) = &cwd_cstr {
-        let rc = unsafe { posix_spawn_file_actions_addchdir_np(&mut actions.0, dir.as_ptr()) };
-        if rc != 0 {
-            return Some(Err(std::io::Error::from_raw_os_error(rc)));
-        }
-    }
-
-    let mut pid: libc::pid_t = 0;
-    let spawn_rc = unsafe {
-        if exec_program.as_bytes().contains(&b'/') {
-            libc::posix_spawn(
-                &mut pid,
-                exec_cstr.as_ptr(),
-                &actions.0,
-                &attr.0,
-                argv.as_ptr(),
-                envp.as_ptr(),
-            )
-        } else {
-            libc::posix_spawnp(
-                &mut pid,
-                exec_cstr.as_ptr(),
-                &actions.0,
-                &attr.0,
-                argv.as_ptr(),
-                envp.as_ptr(),
-            )
-        }
-    };
-    drop(actions);
-    drop(attr);
-    if spawn_rc != 0 {
-        return Some(Err(std::io::Error::from_raw_os_error(spawn_rc)));
-    }
 
     drop(stdin_read);
     drop(stdout_write);

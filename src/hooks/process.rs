@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::fd::AsFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -22,7 +25,7 @@ pub(super) fn run(
     timeout: Duration,
     background: bool,
     window: Option<crate::windows::BackgroundWindow>,
-    env: &std::collections::BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
 ) -> Result<Output> {
     let home = crate::paths::login_home_dir()?;
     let argv: Vec<_> = argv.iter().map(|arg| expand_home(&home, arg)).collect();
@@ -49,41 +52,46 @@ pub(super) fn run(
         Command::new(&program)
     };
     command.args(&argv[1..]).current_dir(cwd);
-    if event.event == tm_policy::hooks::HookEvent::Schedule {
-        command.env_clear().env("HOME", &home);
-        for name in [
+    let scheduled_event = event.event == tm_policy::hooks::HookEvent::Schedule;
+    let mut vars: BTreeMap<OsString, OsString> = if scheduled_event {
+        [
             "USER",
             "LOGNAME",
             "SHELL",
             "TMPDIR",
             "GIT_EXEC_PATH",
             "GIT_TEMPLATE_DIR",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-    }
-    command.envs(env);
-    command
-        .env("TM_HOOK_ID", &event.hook)
-        .env("TM_EVENT", event.event.as_str());
+        ]
+        .into_iter()
+        .filter_map(|name| Some((name.into(), std::env::var_os(name)?)))
+        .chain([("HOME".into(), home.into_os_string())])
+        .collect()
+    } else {
+        std::env::vars_os().collect()
+    };
+    vars.extend(env.iter().map(|(name, value)| (name.into(), value.into())));
+    vars.insert("TM_HOOK_ID".into(), event.hook.clone().into());
+    vars.insert("TM_EVENT".into(), event.event.as_str().into());
     if let Some(session) = &event.session {
         if std::env::var("TM_SESSION").as_deref() != Ok(session.id.as_str()) {
-            command.env_remove("TM_TOKEN");
+            vars.remove(OsStr::new("TM_TOKEN"));
         }
-        command.env("TM_SESSION", &session.id);
+        vars.insert("TM_SESSION".into(), session.id.clone().into());
     } else {
-        command.env_remove("TM_SESSION").env_remove("TM_TOKEN");
+        vars.remove(OsStr::new("TM_SESSION"));
+        vars.remove(OsStr::new("TM_TOKEN"));
     }
-    if event.event == tm_policy::hooks::HookEvent::Schedule {
-        command.env(crate::scheduled_commands::COMMAND_ID_ENV, &event.hook);
+    if scheduled_event {
+        vars.insert(
+            crate::scheduled_commands::COMMAND_ID_ENV.into(),
+            event.hook.clone().into(),
+        );
     }
     if let Some(path) = path {
-        command.env("PATH", path);
+        vars.insert("PATH".into(), path);
     }
-    command.env(
-        crate::process_env::MISE_TRUSTED_CONFIG_PATHS_ENV,
+    vars.insert(
+        crate::process_env::MISE_TRUSTED_CONFIG_PATHS_ENV.into(),
         crate::process_env::mise_trusted_config_paths(cwd),
     );
 
@@ -94,38 +102,36 @@ pub(super) fn run(
     stdin.rewind()?;
     let mut stdout = tempfile::tempfile().context("capture hook stdout")?;
     let mut stderr = tempfile::tempfile().context("capture hook stderr")?;
-    // safety: setsid is async-signal-safe and isolates the process tree before exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command
-        .stdin(stdin)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()
-        .with_context(|| format!("start hook command {}", program.display()))?;
+    // clones never land on descriptors 0 to 2, which the spawn overwrites.
+    let pid = crate::session_resources::posix_spawn_isolated(
+        &command,
+        &vars,
+        [
+            stdin.try_clone()?.as_fd(),
+            stdout.try_clone()?.as_fd(),
+            stderr.try_clone()?.as_fd(),
+        ],
+        true,
+    )
+    .with_context(|| format!("start hook command {}", program.display()))?;
     // admission only covers launch. a running schedule may need its own window.
     let scheduled = window.is_some();
     drop(window);
     let start = Instant::now();
     let (status, timed_out) = loop {
-        if let Some(status) = child.try_wait().context("wait for hook")? {
+        if let Some(status) = wait(pid, libc::WNOHANG).context("wait for hook")? {
             break (status, false);
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             if scheduled {
-                crate::pty::end_wait_process_group(child.id());
+                crate::pty::end_wait_process_group(pid as u32);
             } else {
                 // the unreaped child pins the group until wait below.
-                unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
             }
-            break (child.wait().context("reap timed-out hook")?, true);
+            let status = wait(pid, 0).context("reap timed-out hook")?;
+            break (status.context("timed-out hook has no status")?, true);
         }
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     };
@@ -135,6 +141,23 @@ pub(super) fn run(
         stdout: capture(&mut stdout, false)?,
         stderr: capture(&mut stderr, true)?,
     })
+}
+
+fn wait(pid: libc::pid_t, options: libc::c_int) -> std::io::Result<Option<ExitStatus>> {
+    let mut status = 0;
+    loop {
+        // safety: `pid` is this process's own child, not yet reaped.
+        match unsafe { libc::waitpid(pid, &mut status, options) } {
+            0 => return Ok(None),
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            _ => return Ok(Some(ExitStatus::from_raw(status))),
+        }
+    }
 }
 
 fn capture(file: &mut std::fs::File, tail: bool) -> Result<String> {

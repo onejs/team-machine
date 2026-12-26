@@ -623,9 +623,11 @@ pub(super) fn cloud_records_for_read(
 ) -> Result<Vec<TaskRecord>> {
     refresh_cloud_lane(dir, key, false);
     // a daemon already holds the directory listing and parsed task summaries in memory; non-terminal reads skip both the sqlite index and every unchanged terminal file on disk.
-    if !filter.include_terminal
-        && filter.status.is_none_or(|status| !status.is_terminal())
-        && has_warm_task_cache(dir)
+    // a search reads the files' text, which the index does not hold.
+    if !filter.words.is_empty()
+        || (!filter.include_terminal
+            && filter.status.is_none_or(|status| !status.is_terminal())
+            && has_warm_task_cache(dir))
     {
         return scan_complete_matching(dir, project, filter);
     }
@@ -1898,6 +1900,76 @@ pub(super) fn scan_files_listed_shared(
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<Arc<TaskRecord>>> {
     scan_files_listed_matching(dir, complete, only, gaps, &|_| true, keep)
+}
+
+/// the task files whose text holds every word. parsing is most of what a lane read costs, so a
+/// search over closed tasks parses only these; the caller still checks the parsed record.
+pub(super) fn ids_with_words(
+    dir: &Path,
+    only: Option<&BTreeSet<String>>,
+    words: &[String],
+) -> Result<BTreeSet<String>> {
+    // yaml can escape any other character inside a title
+    let plain: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| {
+            word.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+        })
+        .collect();
+    let ids: Vec<String> = match only {
+        Some(only) => only.iter().cloned().collect(),
+        None => match md_listing_stamped(dir) {
+            Ok(listing) => listing
+                .files
+                .keys()
+                .filter_map(|name| name.to_str()?.strip_suffix(".md"))
+                .filter(|id| !matches!(*id, "INDEX" | "TASKS"))
+                .map(str::to_owned)
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read task directory {}", dir.display()));
+            }
+        },
+    };
+    let holds_words = |id: &String| -> Result<bool> {
+        let path = paths::task_record_path(dir, id)?;
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                let content = content.to_lowercase();
+                Ok(plain.iter().all(|word| content.contains(word)))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("read task file {}", path.display())),
+        }
+    };
+    // opening the files is what is left to pay for, and it overlaps well.
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = ids
+            .chunks(ids.len().div_ceil(4).max(1))
+            .map(|part| {
+                scope.spawn(|| {
+                    part.iter()
+                        .filter_map(|id| match holds_words(id) {
+                            Ok(true) => Some(Ok(id.clone())),
+                            Ok(false) => None,
+                            Err(error) => Some(Err(error)),
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut found = BTreeSet::new();
+        for part in parts {
+            found.extend(part.join().expect("task text search panicked")?);
+        }
+        Ok(found)
+    })
 }
 
 pub(super) fn scan_files_listed_matching(

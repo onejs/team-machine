@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "macos")]
+use std::ffi::OsStr;
+#[cfg(target_os = "macos")]
 use std::fs;
 #[cfg(target_os = "macos")]
 use std::io::Write;
@@ -349,42 +351,59 @@ fn live_slim_canaries(rows: &[ProcRow], now_ms: u64, cooldown: &mut HashMap<Stri
         }
         if let Some(canary) = hit {
             cooldown.insert(udid.clone(), now_ms);
-            let applied = apply_live_slim(&udid, custom_profile);
-            tracing::info!(
-                udid = %udid,
-                canary,
-                commands = applied,
-                "process hygiene live-slimmed booted iOS simulator"
-            );
+            match device_set(row.pid).and_then(|set| apply_live_slim(&set, &udid, custom_profile)) {
+                Some(commands) => tracing::info!(
+                    udid = %udid,
+                    canary,
+                    commands,
+                    "process hygiene live-slimmed booted iOS simulator"
+                ),
+                None => tracing::warn!(
+                    udid = %udid,
+                    canary,
+                    "process hygiene could not reach a booted iOS simulator to slim it"
+                ),
+            }
         }
     }
     cooldown.retain(|udid, _| booted.contains(udid));
 }
 
+// launchd_sim runs from `<set>/<udid>/data/var/run/launchd_bootstrap.plist`.
+// without `--set`, simctl knows only the default set.
 #[cfg(target_os = "macos")]
-fn apply_live_slim(udid: &str, only_media: bool) -> usize {
-    let domain = "user/foreground";
-    let disabled_out = Command::new("xcrun")
-        .args([
-            "simctl",
-            "spawn",
-            udid,
-            "launchctl",
-            "print-disabled",
-            domain,
-        ])
-        .output();
-    let list_out = Command::new("xcrun")
-        .args(["simctl", "spawn", udid, "launchctl", "list"])
-        .output();
-    let (Ok(disabled_out), Ok(list_out)) = (disabled_out, list_out) else {
-        return 0;
-    };
-    if !disabled_out.status.success() || !list_out.status.success() {
-        return 0;
-    }
+fn device_set(pid: u32) -> Option<PathBuf> {
+    let args = crate::process_env::process_arguments(pid).ok()?;
+    args.iter().find_map(|arg| {
+        let path = PathBuf::from(String::from_utf8_lossy(arg).into_owned());
+        path.ends_with("data/var/run/launchd_bootstrap.plist")
+            .then(|| path.ancestors().nth(5).map(Path::to_path_buf))?
+    })
+}
 
-    let disabled_text = String::from_utf8_lossy(&disabled_out.stdout);
+#[cfg(target_os = "macos")]
+fn apply_live_slim(set: &Path, udid: &str, only_media: bool) -> Option<usize> {
+    let domain = "user/foreground";
+    let launchctl: [&OsStr; 6] = [
+        "simctl".as_ref(),
+        "--set".as_ref(),
+        set.as_ref(),
+        "spawn".as_ref(),
+        udid.as_ref(),
+        "launchctl".as_ref(),
+    ];
+    let read = |args: &[&str]| {
+        let out = Command::new("xcrun")
+            .args(launchctl)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let disabled_out = read(&["print-disabled", domain])?;
+    let list_out = read(&["list"])?;
+
+    let disabled_text = String::from_utf8_lossy(&disabled_out);
     let mut disabled = HashSet::new();
     for line in disabled_text.lines() {
         let trimmed = line.trim();
@@ -396,7 +415,7 @@ fn apply_live_slim(udid: &str, only_media: bool) -> usize {
         }
     }
 
-    let list_text = String::from_utf8_lossy(&list_out.stdout);
+    let list_text = String::from_utf8_lossy(&list_out);
     let mut loaded = HashSet::new();
     for line in list_text.lines() {
         if let Some(label) = line.split_whitespace().nth(2) {
@@ -423,22 +442,13 @@ fn apply_live_slim(udid: &str, only_media: bool) -> usize {
         }
     }
     if calls.is_empty() {
-        return 0;
+        return Some(0);
     }
 
     let count = calls.len();
     if let Ok(mut child) = Command::new("xargs")
-        .args([
-            "-P",
-            "8",
-            "-L",
-            "1",
-            "xcrun",
-            "simctl",
-            "spawn",
-            udid,
-            "launchctl",
-        ])
+        .args(["-P", "8", "-L", "1", "xcrun"])
+        .args(launchctl)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -449,7 +459,7 @@ fn apply_live_slim(udid: &str, only_media: bool) -> usize {
         }
         let _ = child.wait();
     }
-    count
+    Some(count)
 }
 
 #[cfg(test)]

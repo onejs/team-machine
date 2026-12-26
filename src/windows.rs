@@ -1549,9 +1549,15 @@ pub fn decide(
                 beside
             };
             if !light
-                && let Some(who) = heavy_ahead(state, me, policy, measured, fits_beside_blocked)
+                && let Some((higher_priority, who)) =
+                    heavy_ahead(state, me, policy, measured, fits_beside_blocked)
             {
-                return Decision::Wait(format!("an earlier heavy request goes first ({who})"));
+                let kind = if higher_priority {
+                    "a higher-priority heavy request"
+                } else {
+                    "an earlier heavy request"
+                };
+                return Decision::Wait(format!("{kind} goes first ({who})"));
             }
         }
         WindowKind::Quiet => {
@@ -1833,7 +1839,7 @@ fn heavy_ahead(
     policy: &MachinePolicy,
     measured: &Measured,
     mut passes: impl FnMut(&WindowEntry) -> bool,
-) -> Option<String> {
+) -> Option<(bool, String)> {
     let now_ms = measured.now_ms;
     let held = |entry: &WindowEntry| {
         let admission = &measured.host.admission;
@@ -1862,12 +1868,17 @@ fn heavy_ahead(
         .filter(|(_, p)| scope_wait(state, p, &[]).is_none())
         // the policy's hold can end only after work it lets through, so a held request never blocks that work.
         .filter(|(_, p)| !(may_start && held(p)))
-        .find(|(place, p)| {
+        .find_map(|(place, p)| {
             let theirs = effective_priority(p, policy, now_ms);
-            (theirs > mine || (theirs == mine && my_place.is_none_or(|mine| *place < mine)))
-                && !passes(p)
+            ((theirs > mine || (theirs == mine && my_place.is_none_or(|mine| place < mine)))
+                && !passes(p))
+            .then(|| {
+                (
+                    theirs > mine,
+                    format!("{}, waiting {}", holder_label(p), age(now_ms, p.since_ms)),
+                )
+            })
         })
-        .map(|(_, p)| format!("{}, waiting {}", holder_label(p), age(now_ms, p.since_ms)))
 }
 
 fn scope_parts(scope: &str) -> (&str, Option<&str>) {
