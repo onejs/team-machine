@@ -1,5 +1,8 @@
 import Foundation
 import Network
+#if os(iOS)
+import SafariServices
+#endif
 
 struct CloudProxyRequest: Codable {
   let requestId: String
@@ -11,6 +14,27 @@ struct CloudProxyRequest: Codable {
 
 @MainActor final class CloudProxy: PeachModule {
   private var server: CloudLoopbackServer?
+  #if os(iOS)
+  private var signIn: SignInBrowser?
+  #endif
+
+  func openSignIn(_ link: String) async throws -> String {
+    #if os(iOS)
+    guard signIn == nil else { throw CloudProxyError.invalidRequest }
+    let browser = SignInBrowser()
+    signIn = browser
+    defer { signIn = nil }
+    return try await browser.open(link)
+    #else
+    throw CloudProxyError.invalidRequest
+    #endif
+  }
+
+  func cancelSignIn() {
+    #if os(iOS)
+    signIn?.finish("")
+    #endif
+  }
   private var requestHandler: ((CloudProxyRequest) -> Void)?
 
   init() {}
@@ -88,7 +112,7 @@ private final class CloudLoopbackServer: @unchecked Sendable {
     self.onRequest = onRequest
   }
 
-  func start() async throws -> UInt16 {
+  func start(port: NWEndpoint.Port = .any) async throws -> UInt16 {
     try await withCheckedThrowingContinuation { continuation in
       queue.async {
         if let port = self.readyPort {
@@ -99,8 +123,8 @@ private final class CloudLoopbackServer: @unchecked Sendable {
         guard self.listener == nil else { return }
         do {
           let parameters = NWParameters.tcp
-          parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-          let listener = try NWListener(using: parameters, on: .any)
+          parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+          let listener = try NWListener(using: parameters)
           self.listener = listener
           listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
@@ -156,7 +180,7 @@ private final class CloudLoopbackServer: @unchecked Sendable {
       }
       guard
         ["accept-ranges", "cache-control", "content-disposition", "content-language",
-         "content-range", "content-type", "etag", "last-modified", "location",
+         "content-range", "content-type", "etag", "last-modified", "location", "referrer-policy",
          "set-cookie", "vary"].contains(name),
         !value.contains("\r"),
         !value.contains("\n")
@@ -508,3 +532,65 @@ private struct ParsedRequest {
   let headers: [String: String]
   let body: Data
 }
+
+#if os(iOS)
+@MainActor private final class SignInBrowser: NSObject, SFSafariViewControllerDelegate {
+  private var listener: CloudLoopbackServer?
+  private var browser: SFSafariViewController?
+  private var result: CheckedContinuation<String, Never>?
+  private var cancelled = false
+
+  func open(_ link: String) async throws -> String {
+    guard let url = URL(string: link), url.scheme == "https",
+          let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+          let state = items.first(where: { $0.name == "state" })?.value, !state.isEmpty,
+          let redirect = items.first(where: { $0.name == "redirect_uri" })?.value,
+          let local = URL(string: redirect), local.scheme == "http",
+          local.host == "127.0.0.1" || local.host == "localhost",
+          let number = local.port, number > 1023, let raw = UInt16(exactly: number),
+          let port = NWEndpoint.Port(rawValue: raw) else { throw CloudProxyError.invalidRequest }
+    let server = CloudLoopbackServer { [weak self] request in
+      Task { @MainActor in
+        guard let self, let server = self.listener else { return }
+        guard request.method == "GET", request.headers["host"] == "\(local.host!):\(number)",
+              let target = URLComponents(string: request.target), target.host == nil,
+              target.path == local.path, let query = target.percentEncodedQuery,
+              target.queryItems?.filter({ $0.name == "state" }).compactMap({ $0.value }) == [state]
+        else {
+          server.abortResponse(requestID: request.requestId)
+          return
+        }
+        try? await server.beginResponse(requestID: request.requestId, status: 200,
+          headers: ["Cache-Control": "no-store", "Referrer-Policy": "no-referrer"], bodyAllowed: false)
+        try? await server.endResponse(requestID: request.requestId)
+        self.finish(query)
+      }
+    }
+    listener = server
+    defer { server.stop() }
+    _ = try await server.start(port: port)
+    if cancelled { return "" }
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    guard var presenter = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController
+    else { throw CloudProxyError.notRunning }
+    while let presented = presenter.presentedViewController { presenter = presented }
+    let view = SFSafariViewController(url: url)
+    view.delegate = self
+    browser = view
+    return await withCheckedContinuation { continuation in
+      result = continuation
+      presenter.present(view, animated: true)
+    }
+  }
+
+  func safariViewControllerDidFinish(_ controller: SFSafariViewController) { finish("") }
+
+  func finish(_ query: String) {
+    cancelled = true
+    browser?.dismiss(animated: true)
+    browser = nil
+    result?.resume(returning: query)
+    result = nil
+  }
+}
+#endif

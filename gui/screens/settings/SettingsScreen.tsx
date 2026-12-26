@@ -74,6 +74,7 @@ import { SEND_LATER_CHOICES, setSendLaterMinutes, useSendLaterMinutes } from '~/
 import { FEED_HISTORY_OPTIONS, setFeedHistoryLoad, useFeedHistoryLoad } from '~/interface/tm/mobile/feedHistoryPref'
 import { MAIN_SURFACE_OPTIONS, setDefaultMainSurface, useDefaultMainSurface } from '~/features/session/mainSurfacePref'
 import { ATTENTION_PLACEMENT_OPTIONS, setAttentionPlacement, useAttentionPlacement } from '~/interface/tm/attentionPref'
+import { ModelsPane } from './ModelsSettings'
 import { SettingsPane, SettingsScreenChrome, isMacSettings, settingsGround } from './SettingsScreenChrome'
 import { MachineHealthSection } from './SettingsMachine'
 import { MacChatsPreviewCard, MacShortcutsSettingsPane, MacWindowSettingsPane } from './MacSettingsPreviews'
@@ -889,7 +890,6 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
           else router.navigate(ios ? '/' : '/new')
         }}
       />
-      <NavRow leading={paneIcon('cpu.fill', '#5856D6')} title="Models" onPress={() => openPage('models')} />
       <NavRow leading={paneIcon('clock.fill', '#FF9F0A')} title="Automations" onPress={() => openPage('automations')} />
       <NavRow leading={paneIcon('internaldrive.fill', '#8E8E93')} title="Storage" onPress={() => openPage('storage')} />
     </>
@@ -1047,6 +1047,10 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
               />
             </Section>
 
+            <Section>
+              <NavRow testID="settings-nav-models" leading={paneIcon('cpu.fill', '#5856D6')} title="Models" onPress={() => openPage('models')} />
+            </Section>
+
             <Section>{tools}</Section>
 
             <Section>
@@ -1066,6 +1070,10 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
             <SettingsPane id="connection">
               {connectionSections}
               <Section>{tools}</Section>
+            </SettingsPane>
+
+            <SettingsPane id="models">
+              <ModelsPane />
             </SettingsPane>
 
             <SettingsPane id="voice">

@@ -1,3 +1,4 @@
+import { MachineInvitationListener } from './useMachineChanges'
 import {
   type Dispatch,
   type ReactNode,
@@ -760,7 +761,6 @@ function useTeamMachineStoreRuntime({
     refreshAccountUsage,
     setAccountPaused,
     setAccountDisabledAgents,
-    startAccountAdd,
     organizeSession,
     moveSessionToMachine,
     renameSession,
@@ -908,7 +908,6 @@ function useTeamMachineStoreRuntime({
       refreshAccountUsage,
       setAccountPaused,
       setAccountDisabledAgents,
-      startAccountAdd,
       organizeSession,
       moveSessionToMachine,
       renameSession,
@@ -952,7 +951,6 @@ function useTeamMachineStoreRuntime({
       refreshAccountUsage,
       setAccountPaused,
       setAccountDisabledAgents,
-      startAccountAdd,
       organizeSession,
       moveSessionToMachine,
       renameSession,
@@ -1415,6 +1413,7 @@ export const TeamMachineProvider = memo(function TeamMachineProvider({
   return (
     <TeamMachineRosterProvider key={scope ?? null}>
       <TeamMachineRuntimeProvider selectedSessionId={selectedSessionId} deferInitialLoad={deferInitialLoad}>
+        <MachineInvitationListener />
         {children}
       </TeamMachineRuntimeProvider>
     </TeamMachineRosterProvider>

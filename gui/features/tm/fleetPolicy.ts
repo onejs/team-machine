@@ -25,10 +25,15 @@ export type Automation = {
   always: boolean
 }
 
+export type TreeSetting = { enabled: boolean } | { effort: string; offered: boolean } | { starts_at: string } | { new_chat: true }
+
 export type ModelListing = {
   provider: string
   label: string
   enabled: boolean
+  efforts?: { id: string; label: string; offered: boolean }[]
+  starts_at?: string
+  new_chat?: boolean
 }
 
 type Retirement = { path: string; entry: string; retired_at_ms: number }
@@ -39,11 +44,11 @@ export type ProviderSetupRow = {
   installed: boolean
   version?: string | null
   signed_in?: boolean | null
-  sign_in_command: string
-  install_command?: string | null
+  can_install?: boolean
 }
 
 export type MachineLocalStatus = {
+  latest_release?: string
   checks: { name: string; status: 'ok' | 'warn' | 'unavailable'; detail: string }[]
   storage: {
     retired_count: number
@@ -184,6 +189,7 @@ export function withPendingFleetPolicies(
 }
 
 export type FleetConfiguration = {
+  release?: string | null
   access?: import('./access/levels').AccessState
   machine_pool?: string
   machine_pools?: string[]

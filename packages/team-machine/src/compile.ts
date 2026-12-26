@@ -61,11 +61,11 @@ const isObject = (value: unknown): value is Obj => typeof value === 'object' && 
 
 /** objects merge key by key, null removes a key, anything else (arrays too) replaces */
 export function merge(base: unknown, over: unknown): any {
-  if (!isObject(base) || !isObject(over)) return over === undefined ? base : over
-  const out: Obj = { ...base }
+  if (!isObject(over)) return over === undefined ? base : over
+  const out: Obj = isObject(base) ? { ...base } : {}
   for (const [key, value] of Object.entries(over)) {
     if (value === null) delete out[key]
-    else out[key] = merge(base[key], value)
+    else out[key] = merge(out[key], value)
   }
   return out
 }
@@ -284,8 +284,25 @@ export async function compile(roots: string[], machine: { id: string; label: str
 
   const byFolder = (folder: string) => [...files].filter(([id]) => id.startsWith(`${folder}/`)).map(([id, file]) => ({ id, name: id.slice(folder.length + 1), file }))
 
+  const registries: Obj[] = []
+  let preferences: Obj = {}
+  for (const root of roots) {
+    const path = join(root, 'fleet.json')
+    if (!existsSync(path)) continue
+    sources.add(path)
+    const { access, model_settings, ...registry } = JSON.parse(readFileSync(path, 'utf8')) ?? {}
+    if (model_settings) preferences = merge(preferences, model_settings)
+    registries.push(registry)
+  }
+
   // every model, and the enabled ones everything else is built from
-  const listed: Record<string, ModelSpec & { enabled: boolean }> = {}
+  type Listing = ModelSpec & {
+    enabled: boolean
+    efforts: { id: string; label: string; offered: boolean }[]
+    starts_at?: string
+    new_chat?: boolean
+  }
+  const listed: Record<string, Listing> = {}
   for (const [name, layers] of modelLayers) {
     let spec: ModelSpec | undefined
     let enabled = true
@@ -302,9 +319,26 @@ export async function compile(roots: string[], machine: { id: string; label: str
       }
       if (override !== undefined) enabled = override
     }
-    listed[name] = { ...spec!, enabled }
+    const model = spec!
+    const settings = preferences.models?.[name]
+    const provider = plainFleet.providers?.[model.provider]
+    const choices = (provider?.options?.effort?.values ?? []) as Obj[]
+    const levels = model.compatibleWith?.effort ?? choices.map(choice => choice.value)
+    const efforts = levels.map(id => ({
+      id, label: choices.find(choice => choice.value === id)?.label ?? id,
+      offered: !settings?.hidden?.includes(id),
+    }))
+    const available = efforts.filter(item => item.offered)
+    if (efforts.length && !available.length) fail(layers.at(-1)!, 'a model needs at least one effort')
+    const starts_at = [settings?.starts_at, model.effort?.standard, provider?.defaults?.effort]
+      .find(value => available.some(item => item.id === value)) ?? available[0]?.id
+    listed[name] = {
+      ...model, enabled: settings?.enabled ?? enabled, efforts, starts_at,
+      ...(efforts.length ? { compatibleWith: { ...model.compatibleWith, effort: available.map(item => item.id) } } : {}),
+    }
   }
-  const models: Record<string, ModelSpec> = Object.fromEntries(Object.entries(listed).filter(([, model]) => model.enabled))
+  if (listed[preferences.start_model]?.enabled) listed[preferences.start_model]!.new_chat = true
+  const models: Record<string, Listing> = Object.fromEntries(Object.entries(listed).filter(([, model]) => model.enabled))
   // a size ladder drops members naming a disabled model (opus, claude-opus, claude-opus-high)
   const disabled = Object.entries(listed).filter(([, model]) => !model.enabled)
   const namesDisabled = (member: string) => disabled.some(([name, model]) => {
@@ -353,20 +387,12 @@ export async function compile(roots: string[], machine: { id: string; label: str
   }
   applySettings(layer => layer.settings)
   // what tm commands write fleet-wide (accounts, the cloud writer default), over fleet.ts
-  for (const root of roots) {
-    const written = join(root, 'fleet.json')
-    if (existsSync(written)) {
-      sources.add(written)
-      const recorded = JSON.parse(readFileSync(written, 'utf8')) ?? {}
-      // only the owner writer reads access policy, outside the override merge
-      delete recorded.access
-      engine = merge(engine, recorded)
-      // removing an account also removes it as its provider's default
-      for (const [provider, settings] of Object.entries((recorded.accounts?.providers ?? {}) as Record<string, Obj>)) {
-        const current = engine.accounts?.providers?.[provider]
-        const removed = Object.entries((settings?.accounts ?? {}) as Obj).filter(([, value]) => value === null).map(([name]) => name)
-        if (current && removed.includes(current.default_account)) delete current.default_account
-      }
+  for (const recorded of registries) {
+    engine = merge(engine, recorded)
+    for (const [provider, settings] of Object.entries((recorded.accounts?.providers ?? {}) as Record<string, Obj>)) {
+      const current = engine.accounts?.providers?.[provider]
+      if (current && settings?.default_account) delete current.active_account_file
+      if (current && settings?.accounts?.[current.default_account] === null) delete current.default_account
     }
   }
   if (machineKey) applySettings(layer => layer.machines?.[machineKey]?.settings)
@@ -380,7 +406,19 @@ export async function compile(roots: string[], machine: { id: string; label: str
     if (command) runner.command = command
     if (environment) runner.environment = environment
     runner.options = { ...(options ?? {}) }
+    const definesModels = Object.values(listed).some(model => model.provider === name)
+    if (definesModels && !own.length) continue
     if (own.length) {
+      const effort = runner.options.effort
+      if (effort?.type === 'enum') {
+        const values = new Map(effort.values.map((item: Obj) => [item.value, item]))
+        for (const [, model] of own) {
+          for (const { id, label } of model.efforts) {
+            if (!values.has(id)) values.set(id, { value: id, label })
+          }
+        }
+        runner.options.effort = { ...effort, values: [...values.values()] }
+      }
       runner.options.model = {
         type: 'enum',
         label: 'Model',
@@ -388,6 +426,8 @@ export async function compile(roots: string[], machine: { id: string; label: str
           value: model.id,
           label: model.label ?? short,
           name: short,
+          starts_at: model.starts_at,
+          new_chat: model.new_chat,
           ...(model.compactAt ? { compact_at: model.compactAt } : {}),
           ...(model.tags?.length ? { tags: model.tags } : {}),
           ...(model.prefer === undefined ? {} : { prefer: model.prefer }),
@@ -409,7 +449,13 @@ export async function compile(roots: string[], machine: { id: string; label: str
       else delete value.compatible_with
     }
     if (!Object.keys(runner.options).length) delete runner.options
-    if (defaults) runner.defaults = defaults
+    const start = own.find(([, model]) => model.new_chat)?.[1]
+      ?? own.find(([, model]) => model.id === defaults?.model)?.[1] ?? own[0]?.[1]
+    if (defaults || start) runner.defaults = {
+      ...defaults,
+      ...(start && { model: start.id }),
+      ...(start?.starts_at && { effort: start.starts_at }),
+    }
     runners[name] = runner
   }
   for (const [name, model] of Object.entries(models)) {

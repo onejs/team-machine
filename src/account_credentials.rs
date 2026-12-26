@@ -40,6 +40,8 @@ pub(crate) const REGISTRY_SOURCE: &str = "fleet.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountRegistration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_email: Option<String>,
     pub home: String,
     pub make_default: bool,
 }
@@ -52,6 +54,10 @@ pub(crate) enum CredentialChange {
         envelope: CredentialFile,
     },
     Save(CredentialFile),
+    Select {
+        provider: String,
+        default_account: String,
+    },
     Remove {
         provider: String,
         account: String,
@@ -75,6 +81,8 @@ struct RegistryProvider {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_email: Option<String>,
     home: String,
 }
 
@@ -293,12 +301,13 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                     envelope.account.clone(),
                     Some(RegistryProfile {
                         home: registration.home,
+                        display_email: registration.display_email,
                     }),
                 );
                 if registration.make_default {
                     settings.default_account = Some(envelope.account.clone());
                 }
-                crate::global_context::publish_account_change_locked(&[
+                crate::global_context::publish_registry_change_locked(&[
                     (registry, Some(write_registry(document, &config)?)),
                     (
                         repository_credential(&repo, &envelope.provider, &envelope.account),
@@ -306,6 +315,26 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                     ),
                 ])
             })
+        }
+        CredentialChange::Select {
+            provider,
+            default_account,
+        } => {
+            let provider = AccountProvider::parse(&provider)?;
+            let _git = crate::global_context::ContextLock::acquire("git")?;
+            let cfg = crate::config_engine::refresh_runtime_global_snapshot()?;
+            let selected =
+                crate::accounts::configured_account(cfg.as_ref(), &provider, &default_account)?;
+            let (document, mut config) = read_registry(&registry)?;
+            config
+                .providers
+                .entry(provider.as_str().into())
+                .or_default()
+                .default_account = Some(selected);
+            crate::global_context::publish_registry_change_locked(&[(
+                registry,
+                Some(write_registry(document, &config)?),
+            )])
         }
         CredentialChange::Remove { provider, account } => {
             let provider = crate::accounts::AccountProvider::parse(&provider)?;
@@ -316,11 +345,29 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                 .providers
                 .entry(provider.as_str().to_string())
                 .or_default();
-            if settings.default_account.as_deref() == Some(account.as_str()) {
-                settings.default_account = None;
+            let cfg = crate::config_engine::refresh_runtime_global_snapshot()?;
+            crate::accounts::configured_account(cfg.as_ref(), &provider, &account)?;
+            let configured = &cfg
+                .engine
+                .as_ref()
+                .context("missing configuration")?
+                .value
+                .accounts
+                .providers[provider.as_str()];
+            if settings
+                .default_account
+                .as_ref()
+                .or(configured.default_account.as_ref())
+                .is_none_or(|active| active == &account)
+            {
+                settings.default_account = configured
+                    .accounts
+                    .keys()
+                    .find(|name| *name != &account)
+                    .cloned();
             }
             settings.accounts.insert(account.clone(), None);
-            crate::global_context::publish_account_change_locked(&[
+            crate::global_context::publish_registry_change_locked(&[
                 (registry, Some(write_registry(document, &config)?)),
                 (
                     repository_credential(&repo, provider.as_str(), &account),
@@ -657,12 +704,45 @@ fn restore_snapshot(
     quiet: bool,
 ) -> Result<Option<bool>> {
     validate_credential_file(envelope, provider.as_str(), account)?;
+    let files = std::iter::once(envelope)
+        .chain(&envelope.companions)
+        .map(|file| {
+            Ok((
+                file.credential_file.clone(),
+                open_credential(file, provider, account, vault_key)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    install_files(provider, account, home, files, force, quiet)
+}
+
+pub(crate) fn install_login(
+    provider: &AccountProvider,
+    account: &str,
+    source: &Path,
+    home: &Path,
+) -> Result<()> {
+    let (name, primary, mut files) = read_provider_credentials(provider, source)?;
+    files.insert(0, (name, primary));
+    install_files(provider, account, home, files, true, true)?
+        .context("sign-in was not installed")?;
+    Ok(())
+}
+
+fn install_files(
+    provider: &AccountProvider,
+    account: &str,
+    home: &Path,
+    credentials: Vec<(String, Zeroizing<Vec<u8>>)>,
+    force: bool,
+    quiet: bool,
+) -> Result<Option<bool>> {
+    let primary = credentials[0].0.clone();
     let mut files = Vec::new();
-    for file in std::iter::once(envelope).chain(&envelope.companions) {
-        let plaintext = open_credential(file, provider, account, vault_key)?;
-        validate_credential_plaintext(&plaintext, provider, account, &file.credential_file)?;
-        let destination = home.join(&file.credential_file);
-        let existing = read_home_credential(home, &file.credential_file)?;
+    for (name, plaintext) in credentials {
+        validate_credential_plaintext(&plaintext, provider, account, &name)?;
+        let destination = home.join(&name);
+        let existing = read_home_credential(home, &name)?;
         if existing
             .as_deref()
             .is_some_and(|bytes| bytes != plaintext.as_slice())
@@ -683,7 +763,7 @@ fn restore_snapshot(
             action: Some(crate::scripts::HarnessCredentialsAction::CheckRestore),
             account: Some(account),
             home: Some(home),
-            primary_file: Some(&envelope.credential_file),
+            primary_file: Some(&primary),
             content_base64: Some(&primary_b64),
             force,
             ..Default::default()
@@ -720,7 +800,7 @@ fn restore_snapshot(
                 action: Some(crate::scripts::HarnessCredentialsAction::AfterRestore),
                 account: Some(account),
                 home: Some(home),
-                primary_file: Some(&envelope.credential_file),
+                primary_file: Some(&primary),
                 ..Default::default()
             },
         )

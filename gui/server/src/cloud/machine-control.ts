@@ -360,6 +360,17 @@ export function createDaemonMachineClient(options: {
               worktreeResult: true,
             })
           }
+          case 'machine-update':
+            if (payload.machine_id !== command.machine_id) throw new Error('wrong machine for update')
+            return call({ path: '/api/network/update', requestingDeviceID, payload, result: true })
+          case 'model-setting-save':
+            return call({
+              method: 'PUT',
+              path: '/api/config/models/' + encodeURIComponent(String(payload.name)),
+              requestingDeviceID,
+              payload: payload.change,
+              result: true,
+            })
           case 'speech-config-save':
             return call({
               method: 'PUT',
@@ -818,6 +829,20 @@ function assertCommandLedgerTime(label: string, value: unknown): asserts value i
   }
 }
 
+function validateCredential(body: Record<string, CloudCommandJSON>, companion = false) {
+  exactKeys(body, ['version', 'provider', 'account', 'credential_file', 'source_machine_id', 'updated_at_ms', 'cipher', 'nonce', 'ciphertext', 'plaintext_sha256', 'companions'])
+  if (body.version !== 1 || body.cipher !== 'xchacha20poly1305' ||
+      ['provider', 'account', 'credential_file', 'source_machine_id', 'nonce', 'ciphertext', 'plaintext_sha256'].some(
+        (key) => typeof body[key] !== 'string' || !body[key]) ||
+      !Number.isSafeInteger(body.updated_at_ms) ||
+      (body.companions !== undefined && (!Array.isArray(body.companions) || companion))) {
+    throw new Error('invalid encrypted account credential payload')
+  }
+  if (Array.isArray(body.companions)) {
+    for (const item of body.companions) validateCredential(record(item, 'account companion'), true)
+  }
+}
+
 function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSON) {
   const body = record(value, `${kind} command payload`)
   switch (kind) {
@@ -1116,6 +1141,16 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         throw new Error('invalid account-status payload')
       }
       return body
+    case 'machine-update':
+      exactKeys(body, ['machine_id'])
+      if (typeof body.machine_id !== 'string') throw new Error('invalid machine update')
+      return body
+    case 'model-setting-save':
+      exactKeys(body, ['name', 'change'])
+      if (typeof body.name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(body.name) || !isRecord(body.change)) {
+        throw new Error('invalid model setting')
+      }
+      return body
     case 'speech-config-save':
       exactKeys(body, ['config'])
       if (!isRecord(body.config)) throw new Error('invalid speech-config payload')
@@ -1141,13 +1176,23 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       ) throw new Error('invalid fleet policy update')
       return body
     case 'account-credential-save':
-      exactKeys(body, ['version', 'provider', 'account', 'credential_file', 'source_machine_id', 'updated_at_ms', 'cipher', 'nonce', 'ciphertext', 'plaintext_sha256', 'companions'])
-      if (body.version !== 1 || body.cipher !== 'xchacha20poly1305' ||
-          ['provider', 'account', 'credential_file', 'source_machine_id', 'nonce', 'ciphertext', 'plaintext_sha256'].some(
-            (key) => typeof body[key] !== 'string' || !body[key]) ||
-          !Number.isSafeInteger(body.updated_at_ms) ||
-          (body.companions !== undefined && !Array.isArray(body.companions))) {
-        throw new Error('invalid encrypted account credential payload')
+      if ('registration' in body) {
+        exactKeys(body, ['registration', 'envelope'])
+        const profile = record(body.registration, 'account profile')
+        exactKeys(profile, ['home', 'make_default', 'display_email'])
+        if (typeof profile.home !== 'string' || typeof profile.make_default !== 'boolean' ||
+            (profile.display_email !== undefined && typeof profile.display_email !== 'string')) {
+          throw new Error('invalid account registration')
+        }
+        validateCredential(record(body.envelope, 'account credential'))
+      } else if ('default_account' in body) {
+        exactKeys(body, ['provider', 'default_account'])
+        if (typeof body.provider !== 'string' || typeof body.default_account !== 'string') throw new Error('invalid account selection')
+      } else if (!('version' in body)) {
+        exactKeys(body, ['provider', 'account'])
+        if (typeof body.provider !== 'string' || typeof body.account !== 'string') throw new Error('invalid account removal')
+      } else {
+        validateCredential(body)
       }
       return body
     case 'local-servers-scan':

@@ -115,9 +115,8 @@ pub(crate) struct ProviderSetupRow {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_in: Option<bool>,
-    pub sign_in_command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_command: Option<String>,
+    #[serde(default)]
+    pub can_install: bool,
 }
 
 fn provider_setup_rows(providers: &[ProviderStatus]) -> Vec<ProviderSetupRow> {
@@ -131,8 +130,7 @@ fn provider_setup_rows(providers: &[ProviderStatus]) -> Vec<ProviderSetupRow> {
                 installed: provider.version.is_some(),
                 version: provider.version.clone(),
                 signed_in: provider.sign_in,
-                sign_in_command: setup::sign_in_command(adapter).to_string(),
-                install_command: setup::install_command(adapter).map(str::to_string),
+                can_install: crate::scripts::has_account_harness(provider.provider.as_str()),
             }
         })
         .collect()
@@ -216,6 +214,8 @@ fn discover_recent_folders() -> Vec<String> {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct AppStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_release: Option<String>,
     pub checks: Vec<Check>,
     pub storage: Option<crate::worktree_lifecycle::RetirementInventory>,
     #[serde(default)]
@@ -237,6 +237,7 @@ static STATUS: Mutex<StatusCache> = Mutex::new(StatusCache {
 fn build_status() -> AppStatus {
     let providers = crate::commands::setup::providers();
     AppStatus {
+        latest_release: crate::commands::release_update::available(),
         checks: checks(&providers),
         storage: crate::worktree_lifecycle::retirement_inventory().ok(),
         providers: provider_setup_rows(&providers),

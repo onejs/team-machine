@@ -132,23 +132,7 @@ fn invite(label: &str, coordinator_url: Option<&str>, no_qr: bool) -> Result<i32
         .parse()
         .with_context(|| format!("serve.info has an unexpected addr `{}`", daemon.addr))?;
     let base = format!("http://{}", crate::serve::loopback_reachable_addr(bound));
-    let candidates = if coordinator_url.is_none() && bound.ip().is_unspecified() {
-        let machine = Machine::load_or_init().context("load machine identity")?;
-        let request = crate::cli::ConnectRequest {
-            simulator: None,
-            setup: false,
-            bind: String::new(),
-            token: None,
-            url: None,
-            tailnet_only: false,
-            lan_only: false,
-            no_qr: true,
-        };
-        crate::commands::connect::candidate_urls(&request, bound.port(), &machine)
-    } else {
-        Vec::new()
-    };
-    let coord = invite_coordinator_url(coordinator_url, bound, &candidates)?;
+    let coord = invite_address(coordinator_url, bound)?;
 
     let client = http_client();
     let mut req = client
@@ -194,6 +178,29 @@ fn invite(label: &str, coordinator_url: Option<&str>, no_qr: bool) -> Result<i32
     Ok(0)
 }
 
+pub(crate) fn invite_address(
+    coordinator_url: Option<&str>,
+    bound: std::net::SocketAddr,
+) -> Result<String> {
+    let candidates = if coordinator_url.is_none() && bound.ip().is_unspecified() {
+        let machine = Machine::load_or_init().context("load machine identity")?;
+        let request = crate::cli::ConnectRequest {
+            simulator: None,
+            setup: false,
+            bind: String::new(),
+            token: None,
+            url: None,
+            tailnet_only: false,
+            lan_only: false,
+            no_qr: true,
+        };
+        crate::commands::connect::candidate_urls(&request, bound.port(), &machine)
+    } else {
+        Vec::new()
+    };
+    invite_coordinator_url(coordinator_url, bound, &candidates)
+}
+
 fn invite_coordinator_url(
     explicit: Option<&str>,
     bound: std::net::SocketAddr,
@@ -211,6 +218,18 @@ fn invite_coordinator_url(
 }
 
 fn join(url: &str, new_key: bool) -> Result<i32> {
+    let network = join_network(url, new_key)?;
+    println!("joined network {}", network.network_id);
+    println!("  coordinator   {}", network.coordinator_url);
+    let machine = Machine::load_or_init()?;
+    println!("  this machine  {} ({})", machine.id(), machine.label());
+    println!();
+    println!("the federation client starts on the next `tm daemon serve`.");
+    println!("if a daemon is already running, restart it to dial the coordinator.");
+    Ok(0)
+}
+
+pub(crate) fn join_network(url: &str, new_key: bool) -> Result<Network> {
     if Network::load()?.is_some() {
         bail!("this machine is already in a network. `tm machine network leave` first.");
     }
@@ -325,13 +344,7 @@ fn join(url: &str, new_key: bool) -> Result<i32> {
     };
     network.persist().context("write network.json")?;
 
-    println!("joined network {network_id}");
-    println!("  coordinator   {coordinator_url}");
-    println!("  this machine  {} ({})", machine.id(), machine.label());
-    println!();
-    println!("the federation client starts on the next `tm daemon serve`.");
-    println!("if a daemon is already running, restart it to dial the coordinator.");
-    Ok(0)
+    Ok(network)
 }
 
 fn status(json: bool) -> Result<i32> {

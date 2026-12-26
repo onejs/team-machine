@@ -1,1 +1,1 @@
-export { ModelsSettings as default } from '~/screens/settings/SettingsMachine'
+export { ModelsSettings as default } from '~/screens/settings/ModelsSettings'

@@ -1,6 +1,7 @@
 //! `tm serve` is the local HTTP and WebSocket daemon: optional, and it does not replace the per-session control socket; it fans out events.jsonl, pty.log and summaries.jsonl over WS and exposes REST for status and list.
 
 mod access;
+mod account_login;
 mod auth;
 mod client_api;
 mod context_sync;
@@ -251,6 +252,9 @@ fn bound_glibc_heap() {
 
 pub(crate) fn run(request: ServeRequest, inherited: Option<InheritedListeners>) -> Result<i32> {
     if request.isolated {
+        let root = crate::paths::home_dir()?.join("isolated-home");
+        std::fs::create_dir_all(&root)?;
+        let _ = crate::accounts::ISOLATED_HOME.set(root);
         unsafe {
             std::env::remove_var("TM_MANAGED_WORKTREE_PATH");
             std::env::remove_var("TM_MANAGED_WORKTREE_ID");
@@ -1108,6 +1112,12 @@ fn routed_app(state: &AppState) -> RoutedApp {
         )
         .route("/api/accounts", get(accounts_handler))
         .route(
+            "/api/accounts/login",
+            post(account_login::handle)
+                .layer::<_, std::convert::Infallible>(Extension(account_login::Attempts::default()))
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/api/plugins",
             get(plugin_rows_handler).post(plugin_publish_handler),
         )
@@ -1415,6 +1425,12 @@ fn routed_app(state: &AppState) -> RoutedApp {
         .route("/federation/terminal", get(federation_terminal_ws_handler))
         .route("/pair/{token}", post(pair_handler))
         .route("/api/network/invite", post(network_invite_handler))
+        .route(
+            "/api/network/invite/status",
+            post(invitation_status_handler),
+        )
+        .route("/api/network/join", post(network_join_handler))
+        .route("/api/network/update", post(network_update_handler))
         .route("/api/network/kick", post(network_kick_handler))
         .route("/api/network/rename", post(network_rename_handler))
         .route(

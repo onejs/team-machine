@@ -24,10 +24,9 @@ import { column, row, singleLine, textSize } from '~/interface/layout'
 import type { DialogAction } from '~/interface/tm/dialogTypes'
 import { displayFolderPath } from '~/interface/tm/folderBrowserState'
 import '~/interface/tm/dialog.css'
-import { TerminalPane } from '~/interface/tm/workspace/chats/TerminalPane'
 import { DialogActions } from '~/ui/DialogActions'
 import { NEW_CHAT_INSET } from '~/interface/tm/style'
-import { useProviderTerminal } from './useProviderTerminal'
+import { useProviderSetup } from './useProviderSetup'
 
 export function OnboardingStep({ step, title, lead, children, skip, primary }: {
   step: OnboardingStepId
@@ -76,7 +75,7 @@ export function AgentsStep({ machine, providers, onContinue }: {
   providers: readonly ProviderSetupRow[]
   onContinue: () => void
 }) {
-  const setup = useProviderTerminal(machine)
+  const setup = useProviderSetup(machine)
   const rows = setupProviders(providers)
   const ready = anyProviderReady(rows)
   return (
@@ -102,10 +101,10 @@ export function AgentsStep({ machine, providers, onContinue }: {
               ) : (
                 <UI.Button
                   {...rowButton}
-                  disabled={busy || !!setup.terminal}
-                  onClick={() => void (state === 'install' ? setup.install(provider) : setup.signIn(provider))}
+                  disabled={!!setup.busyId && !(busy && setup.cancellable)}
+                  onClick={() => void setup.activate(provider, state)}
                 >
-                  <span {...rowButtonText}>{busy ? 'Opening…' : state === 'install' ? 'Install' : 'Sign In'}</span>
+                  <span {...rowButtonText}>{busy ? setup.busyLabel : state === 'install' ? 'Install' : 'Sign In'}</span>
                 </UI.Button>
               )}
             </div>
@@ -113,19 +112,6 @@ export function AgentsStep({ machine, providers, onContinue }: {
         })}
         {rows.length === 0 ? <span {...emptyText}>{setup.checking ? 'Checking…' : 'Looking for agents on this machine…'}</span> : null}
       </div>
-      {setup.terminal ? (
-        <div {...terminalBox}>
-          <div {...terminalFrame}>
-            <TerminalPane sessionId={setup.terminal.sessionId} />
-          </div>
-          <div {...terminalFooter}>
-            <span {...hintText}>Finish in the terminal, then press Done.</span>
-            <UI.Button {...rowButton} onClick={() => void setup.close()}>
-              <span {...rowButtonText}>Done</span>
-            </UI.Button>
-          </div>
-        </div>
-      ) : null}
       {setup.error ? <span {...errorText}>{setup.error}</span> : null}
     </OnboardingStep>
   )
@@ -228,10 +214,6 @@ const choice = style(row, {
 const choiceSelected = style(choice, { backgroundColor: { default: 'var(--color4)', hover: 'var(--color4)', active: 'var(--color5)' } })
 const trailing = style(row, { marginLeft: 'auto', flexShrink: 0 })
 const chooseText = style(textSize[3], { color: 'var(--color11)' })
-const terminalBox = style(column, { gap: 8 })
-const terminalFrame = style(column, { height: 260, borderRadius: 10, overflow: 'hidden', backgroundColor: 'var(--color2)' })
-const terminalFooter = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 12 })
-const hintText = style(textSize[2], { color: 'var(--color10)' })
 const emptyText = style(textSize[2], { color: 'var(--color10)', minHeight: 44, alignContent: 'center' })
 const errorText = style(textSize[2], { color: 'var(--red10)' })
 const footer = style(row, { alignItems: 'center', gap: 8 })

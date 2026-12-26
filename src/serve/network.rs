@@ -122,6 +122,7 @@ pub(super) async fn pair_handler(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     drop(peer_record_guard);
+    pair_token.joined.send_replace(Some(label.clone()));
 
     // the participant pins the sha256 of the coordinator's ed25519 pubkey as its trust fingerprint.
     let trust_fingerprint = federation::sha256_hex(state.machine.keypair.public.as_bytes());
@@ -157,6 +158,7 @@ fn default_invite_ttl_secs() -> u64 {
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct NetworkInviteResp {
+    pub(super) link: Option<String>,
     pub(super) token: String,
     pub(super) expires_at_ms: u64,
     pub(super) network_id: String,
@@ -179,19 +181,68 @@ pub(super) async fn network_invite_handler(
         &crate::authorization::Resource::Network,
     )?;
     let label = body.label.trim().to_string();
-    if label.is_empty() {
-        return Err(ApiError::bad_request("label must not be empty"));
-    }
     let token = state
         .pair_tokens
         .mint(label, Duration::from_secs(body.ttl_secs))
         .await;
     let network_id = coordinator_network_id(&state).await?;
+    let link = tokio::task::spawn_blocking(move || {
+        let bound: std::net::SocketAddr = ServeInfo::load().ok()?.addr.parse().ok()?;
+        if bound.ip().is_loopback() && !state.isolated {
+            return None;
+        }
+        crate::commands::network::invite_address(None, bound).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(|base| format!("{base}/pair/{}?network_id={network_id}", token.token));
     Ok(axum::Json(NetworkInviteResp {
+        link,
         token: token.token,
         expires_at_ms: token.expires_at_ms,
         network_id,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InvitationStatus {
+    token: String,
+    cancel: bool,
+}
+
+pub(super) async fn invitation_status_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<crate::authorization::Actor>,
+    axum::Json(request): axum::Json<InvitationStatus>,
+) -> Result<axum::Json<Json>, ApiError> {
+    require_actor(
+        &actor,
+        crate::authorization::Action::NetworkAdmin,
+        &crate::authorization::Resource::Network,
+    )?;
+    let expired = axum::Json(serde_json::json!({ "label": null }));
+    let Some(token) = state
+        .pair_tokens
+        .invitation(&request.token, request.cancel)
+        .await
+    else {
+        return Ok(expired);
+    };
+    if request.cancel {
+        return Ok(expired);
+    }
+    let mut joined = token.joined.subscribe();
+    let lifetime = Duration::from_millis(token.expires_at_ms.saturating_sub(session::now_ms()));
+    drop(token);
+    let label = time::timeout(lifetime, joined.wait_for(Option::is_some))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|label| label.clone());
+    state.pair_tokens.invitation(&request.token, true).await;
+    Ok(axum::Json(serde_json::json!({"label":label})))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -293,6 +344,19 @@ pub(super) async fn network_rename_handler(
     }
     paths::validate_machine_id(&machine_id)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    if machine_id == state.machine_id.as_ref() {
+        tokio::task::spawn_blocking(move || {
+            crate::machine::Machine::load_or_init()?.set_label(&label)
+        })
+        .await
+        .map_err(|_| ApiError::internal("Could not rename this machine."))?
+        .map_err(ApiError::from)?;
+        *state.reference_projection_next_reconcile.lock().await = Instant::now();
+        return Ok(axum::Json(NetworkRenameResp {
+            renamed: true,
+            was_connected: true,
+        }));
+    }
     let _peer_record_guard = lock_peer_record(&state, &machine_id).await;
     // Config first: peer records are transport snapshots, while operator naming
     // survives replacement records and re-pairing in config.
@@ -332,4 +396,104 @@ pub(super) async fn network_rename_handler(
         renamed,
         was_connected,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NetworkJoin {
+    link: String,
+}
+
+pub(super) async fn network_join_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<crate::authorization::Actor>,
+    axum::Json(body): axum::Json<NetworkJoin>,
+) -> Result<axum::Json<Json>, ApiError> {
+    super::auth::require_remote_access(&state, &actor, crate::authorization::Action::MachineAdmin)?;
+    let link = reqwest::Url::parse(body.link.trim())
+        .map_err(|_| ApiError::bad_request("Invalid invitation."))?;
+    if !matches!(link.scheme(), "http" | "https")
+        || link.host_str().is_none()
+        || !link.username().is_empty()
+        || link.password().is_some()
+        || !link.path().starts_with("/pair/")
+        || link.fragment().is_some()
+    {
+        return Err(ApiError::bad_request("Invalid invitation."));
+    }
+    let net = tokio::task::spawn_blocking(move || {
+        let _lock =
+            crate::session_id::FileLock::acquire(&crate::paths::home_dir()?.join("join.lock"))?;
+        crate::commands::network::join_network(link.as_str(), false)
+    })
+    .await
+    .map_err(|_| ApiError::internal("Could not join the network."))?
+    .map_err(|_| {
+        ApiError::bad_request("Check the invitation and connection to the other machine.")
+    })?;
+    if state.isolated {
+        tokio::spawn(participant_client_loop(
+            state.clone(),
+            net,
+            state.machine.clone(),
+        ));
+    } else {
+        spawn_delayed_daemon_restart(None)
+            .map_err(|_| ApiError::internal("Joined. Restart Team Machine to connect."))?;
+    }
+    Ok(axum::Json(serde_json::json!({"joined":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NetworkUpdate {
+    machine_id: String,
+}
+
+pub(super) async fn network_update_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<crate::authorization::Actor>,
+    axum::Json(body): axum::Json<NetworkUpdate>,
+) -> Result<axum::Json<Json>, ApiError> {
+    let id = body.machine_id;
+    paths::validate_machine_id(&id).map_err(|_| ApiError::bad_request("Unknown machine."))?;
+    require_actor(
+        &actor,
+        crate::authorization::Action::MachineAdmin,
+        &crate::authorization::Resource::machine(&id),
+    )?;
+    if id != state.machine_id.as_ref() {
+        let result = cloud_command(
+            &state,
+            id.clone(),
+            None,
+            crate::fleet::CommandKind::MachineUpdate,
+            serde_json::json!({"machine_id":id}),
+            None,
+        )
+        .await
+        .map_err(fleet_error_to_api)?;
+        return Ok(axum::Json(result));
+    }
+    if option_env!("TM_RELEASE_TAG").is_none() {
+        return Err(ApiError::bad_request(
+            "This machine needs an installed release to update.",
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        if state.isolated {
+            // an isolated daemon can only replace its own disposable copy inside TM_HOME.
+            let root = paths::home_dir()?.canonicalize()?;
+            anyhow::ensure!(std::env::current_exe()?.canonicalize()?.parent() == Some(root.as_path()));
+        } else {
+            crate::commands::daemon::validate_restartable()?;
+        }
+        crate::commands::release_update::run(crate::commands::release_update::Channel::installed())?;
+        if !state.isolated {
+            spawn_delayed_daemon_restart(None)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await.map_err(|_| ApiError::internal("Could not update this machine."))?
+        .map_err(|_| ApiError::bad_request("Could not install the latest release. Try again."))?;
+    Ok(axum::Json(serde_json::json!({"updating":true})))
 }

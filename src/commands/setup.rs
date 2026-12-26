@@ -43,10 +43,18 @@ fn inspect_provider(name: &str) -> ProviderStatus {
                 .then(|| v.version.unwrap_or_else(|| "version unavailable".into()))
         });
     let sign_in = version.as_ref().and_then(|_| {
-        crate::scripts::harness_signed_in(name, None, None, true, None)
-            .ok()
-            .flatten()
-            .and_then(|s| s.signed_in)
+        let cfg = super::account::load_account_config(None).ok()?;
+        let home = crate::accounts::active_account_home(cfg.as_ref(), &provider).ok()?;
+        crate::scripts::harness_signed_in(
+            name,
+            home.as_deref().map(std::path::Path::new),
+            None,
+            true,
+            None,
+        )
+        .ok()
+        .flatten()
+        .and_then(|s| s.signed_in)
     });
     ProviderStatus {
         provider,
@@ -75,18 +83,6 @@ pub(crate) fn display_label(provider: AccountAdapter) -> &'static str {
         AccountAdapter::Grok => "Grok",
         AccountAdapter::Agy => "Gemini",
         AccountAdapter::Muse => "Muse",
-        AccountAdapter::Unsupported => unreachable!("built-in providers only"),
-    }
-}
-
-pub(crate) fn install_command(provider: AccountAdapter) -> Option<&'static str> {
-    match provider {
-        AccountAdapter::Claude => Some("curl -fsSL https://claude.ai/install.sh | bash"),
-        AccountAdapter::Codex => {
-            Some("curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh")
-        }
-        AccountAdapter::Opencode => Some("curl -fsSL https://opencode.ai/install | bash"),
-        AccountAdapter::Grok | AccountAdapter::Agy | AccountAdapter::Muse => None,
         AccountAdapter::Unsupported => unreachable!("built-in providers only"),
     }
 }

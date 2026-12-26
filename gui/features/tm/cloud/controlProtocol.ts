@@ -40,6 +40,8 @@ export type CloudCommandKind =
   | "worktree-authority"
   | "workflow-start"
   | "workflow-status"
+  | "machine-update"
+  | "model-setting-save"
   | "speech-config-save"
   | "fleet-policy-append"
   | "account-credential-save"
@@ -542,6 +544,8 @@ function cloudCommandKind(value: unknown): value is CloudCommandKind {
     "worktree-authority",
     "workflow-start",
     "workflow-status",
+    "machine-update",
+    "model-setting-save",
     "speech-config-save",
     "fleet-policy-append",
     "account-credential-save",
@@ -639,6 +643,8 @@ export function cloudCommandReturnsResult(kind: CloudCommandKind): boolean {
     "worktree-review",
     "workflow-start",
     "workflow-status",
+    "machine-update",
+    "model-setting-save",
     "speech-config-save",
     "fleet-policy-append",
     "account-credential-save",

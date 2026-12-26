@@ -182,9 +182,12 @@ export function resolveSpawnDraft(
   const sourceProvider = catalog.runners.runners.find((runner) => runner.id === seed?.runnerId)
     ?.presentation.provider ?? seed?.provider
   const seedProvider = sourceProvider && providerIds.has(sourceProvider) ? sourceProvider : undefined
+  const preferred = catalog.runners.runners.find(runner => runner.options?.model?.values.some(choice => choice.new_chat))
+  const preferredProvider = preferred?.presentation.provider
   const selectedLaunchTarget =
     launchTargets.find((target) => target.id === draft.launchTargetId)
     ?? (seedProvider ? launchTargets.find((target) => target.id === `agent:${seedProvider}`) : undefined)
+    ?? (preferredProvider && !draft.agent ? launchTargets.find(target => target.id === `agent:${preferredProvider}`) : undefined)
     ?? recentTargetIds.map((id) => launchTargets.find((target) => target.id === smartRoutingTargetId(id))).find(Boolean)
     ?? launchTargets.find((target) => target.id === `agent:${draft.agent ?? defaultProvider}`)
     ?? launchTargets[0]
@@ -208,7 +211,8 @@ export function resolveSpawnDraft(
   const explicitSelection = draft.selectionsByAgent[agent] ?? {}
   const seededSelection = seedProvider === agent ? seed : undefined
   const storedSelection = {
-    model: explicitSelection.model ?? seededSelection?.model,
+    model: explicitSelection.model ?? seededSelection?.model
+      ?? (preferredProvider === agent ? preferred?.options.model?.values.find(choice => choice.new_chat)?.value as string | undefined : undefined),
     effort: explicitSelection.effort ?? seededSelection?.effort,
     serviceTier: explicitSelection.serviceTier ?? seededSelection?.serviceTier,
     harness: explicitSelection.harness ?? seededSelection?.harness,
@@ -237,10 +241,13 @@ export function resolveSpawnDraft(
         ? recommended?.selection?.modelId
         : modelOptions[0]?.id
   const effortOptions = agent ? launchEfforts(catalog, agent, model) : []
+  const start = catalog.runners.runners.find(runner => runner.presentation.provider === agent
+    && runner.options?.model?.values.some(choice => choice.value === model))?.options.model.values.find(choice => choice.value === model)?.starts_at
   const effort = selectedRecipe
     ? selectedRecipe.effort
     : effortOptions.some((option) => option.id === storedSelection.effort)
       ? storedSelection.effort
+      : start && effortOptions.some(option => option.id === start) ? start
       : effortOptions.some((option) => option.id === recommended?.selection?.reasoning)
         ? recommended?.selection?.reasoning
         : effortOptions[0]?.id

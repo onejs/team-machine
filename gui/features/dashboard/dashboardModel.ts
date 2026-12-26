@@ -80,7 +80,7 @@ export type ProviderAccounts = { provider: string; accounts: Account[] }
 
 export const ADDABLE_PROVIDERS = ['claude', 'codex', 'agy', 'muse', 'grok'] as const
 
-const PROVIDER_TITLES: Record<string, string> = { claude: 'Claude', codex: 'Codex', agy: 'Agy', muse: 'Muse', grok: 'Grok' }
+const PROVIDER_TITLES: Record<string, string> = { claude: 'Claude', codex: 'Codex', agy: 'Gemini', muse: 'Muse', grok: 'Grok' }
 export const providerTitle = (provider: string) => PROVIDER_TITLES[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1)
 
 export function accountKey(provider: string, account: string) {
@@ -145,6 +145,9 @@ export function disabledAgentNames(
   const labelById = new Map(agents.map((agent) => [agent.id, agent.label]))
   return disabledAgents.map((id) => labelById.get(normalizeAgentId(id)) ?? id).join(', ')
 }
+
+export const accountNeedsSignIn = (account: Account, machines: readonly AccountMachineStatus[]) =>
+  account.status === 'signed_out' || machines.some((machine) => machine.state === 'signed_out')
 
 export type AccountMachineState = 'works' | 'signed_out' | 'missing' | 'unknown'
 export type AccountMachineStatus = {

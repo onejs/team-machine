@@ -520,11 +520,6 @@ pub(super) async fn speech_config_save_handler(
     Ok(axum::Json(speech))
 }
 
-#[derive(Deserialize)]
-pub(super) struct EnabledWrite {
-    enabled: bool,
-}
-
 fn require_automation_operator(
     state: &AppState,
     actor: &crate::authorization::Actor,
@@ -551,13 +546,32 @@ pub(super) async fn tree_enabled_save_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path((folder, name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<EnabledWrite>,
+    axum::Json(body): axum::Json<crate::tree::Setting>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     require_automation_operator(&state, &actor)?;
-    let toggle = crate::tree::Toggle::parse(&folder)
-        .ok_or_else(|| ApiError::not_found(format!("no {folder} setting")))?;
+    if folder == "models"
+        && let Ok(writer) = crate::global_context::credential_writer()
+        && writer != state.machine_id.as_ref()
+    {
+        require_actor(
+            &actor,
+            crate::authorization::Action::PolicyWrite,
+            &crate::authorization::Resource::machine(&writer),
+        )?;
+        let payload = cloud_command(
+            &state,
+            writer,
+            None,
+            crate::fleet::CommandKind::ModelSettingSave,
+            serde_json::json!({ "name":name, "change":body }),
+            None,
+        )
+        .await
+        .map_err(fleet_error_to_api)?;
+        return Ok(axum::Json(payload));
+    }
     let publish_required =
-        tokio::task::spawn_blocking(move || crate::tree::set_enabled(toggle, &name, body.enabled))
+        tokio::task::spawn_blocking(move || crate::tree::save_setting(&folder, &name, body))
             .await
             .map_err(|error| ApiError::internal(format!("automation save join: {error}")))?
             .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;

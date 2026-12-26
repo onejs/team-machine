@@ -734,6 +734,8 @@ pub enum CommandKind {
     WorktreeRemove,
     WorktreeAuthority,
     AccountCredentialSave,
+    ModelSettingSave,
+    MachineUpdate,
     MessengerPost,
     AgentStop,
     AgentStart,
@@ -743,6 +745,7 @@ pub enum CommandKind {
 impl CommandKind {
     pub fn default_expiry_ms(self) -> u64 {
         match self {
+            Self::MachineUpdate => 180_000,
             Self::CompactAt
             | Self::Throttle
             | Self::SessionSettings
@@ -758,6 +761,7 @@ impl CommandKind {
             Self::Spawn
             | Self::WorktreeAuthority
             | Self::MessengerPost
+            | Self::ModelSettingSave
             | Self::AccountCredentialSave
             | Self::LandingCheck => 30_000,
             Self::WorktreeAdopt | Self::WorktreeRelease | Self::WorktreeRemove => 120_000,

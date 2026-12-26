@@ -53,6 +53,8 @@ export type ApiRunnerOptionChoice = {
   label: string
   description?: string | null
   compact_at?: number | null
+  starts_at?: string
+  new_chat?: boolean
   compatible_with: Record<string, ApiRunnerOptionValue[]>
 }
 export type ApiRunnerOptionSchema = {
@@ -1255,8 +1257,8 @@ export class TeamMachineClient {
   }
 
   // turns a shipped schedule or a model on or off in the config tree
-  async saveTreeEnabled(folder: 'schedules' | 'models', name: string, enabled: boolean) {
-    return this.put<{ publish_required: boolean }>(`/api/config/${folder}/${encodeURIComponent(name)}`, { enabled })
+  async saveTreeSetting(folder: 'schedules' | 'models', name: string, change: import('./fleetPolicy').TreeSetting) {
+    return this.put<{ publish_required: boolean }>(`/api/config/${folder}/${encodeURIComponent(name)}`, change)
   }
 
   async refreshLocalHealth() {
@@ -1289,6 +1291,14 @@ export class TeamMachineClient {
 
   async scanLocalServers() {
     return this.post<ApiLocalServerRecord[]>('/api/local-servers/scan', undefined)
+  }
+
+  async changeMachine<T>(action: 'invite' | 'invite/status' | 'join' | 'rename' | 'update', body: unknown) {
+    return this.post<T>('/api/network/' + action, body, { timeoutMs: 180_000, redirect: 'error', cache: 'no-store' })
+  }
+
+  async accountLogin<T>(body: unknown, signal?: AbortSignal) {
+    return this.post<T>('/api/accounts/login', body, { signal, timeoutMs: 310_000, redirect: 'error', cache: 'no-store' })
   }
 
   async refreshAccountUsage({ provider, account }: { provider: string; account: string }) {

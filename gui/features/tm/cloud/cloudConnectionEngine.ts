@@ -678,6 +678,18 @@ export async function openActiveCloudConversationSocket(sessionID: string) {
   return client.openSessionSocket(`/api/sessions/${encodeURIComponent(sessionID)}/timeline`)
 }
 
+export async function machineRequest(machineID: string, body: unknown, action: 'login' | 'invite' | 'invite/status' | 'join' | 'rename' | 'update') {
+  const purpose = action === 'login' ? 'account-login' : action === 'invite/status' ? 'machine-invite' : `machine-${action}` as const
+  const path = action === 'login' ? '/api/accounts/login' : '/api/network/' + action
+  const client = await activeCapabilityClient(null, { purpose }, undefined, machineID)
+  const response = await client.request('POST', path, '', new TextEncoder().encode(JSON.stringify(body)), 'application/json')
+  const value = JSON.parse(new TextDecoder().decode(response.body))
+  if (response.prelude.status !== 200) {
+    throw new TeamMachineHttpError(response.prelude.status, apiErrorDetail(value), value)
+  }
+  return value
+}
+
 export async function transcribeActiveCloudVoice(options: {
   readonly body: Uint8Array
   readonly contentType: string

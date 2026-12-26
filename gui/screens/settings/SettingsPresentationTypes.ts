@@ -3,11 +3,13 @@ import type { ReactNode } from 'react'
 export type SettingsChromeProps = {
   children: ReactNode
   detailTitle?: string
+  // the page a detail page was opened from
+  parent?: SettingsPaneId
   refresh?: () => void
   refreshing?: boolean
 }
 
-export type SettingsPaneId = 'window' | 'connection' | 'chats' | 'voice' | 'shortcuts' | 'appearance' | 'about'
+export type SettingsPaneId = 'window' | 'connection' | 'models' | 'chats' | 'voice' | 'shortcuts' | 'appearance' | 'about'
 
 export type SettingsPaneProps = { id: SettingsPaneId; children: ReactNode }
 
@@ -19,6 +21,17 @@ export type SettingsSectionProps = {
 }
 
 export type SettingsRowProps = { testID?: string; children: ReactNode }
+
+export type SwitchRowProps = {
+  testID?: string
+  label: string
+  checked: boolean
+  disabled?: boolean
+  error?: string
+  onChange: (checked: boolean) => void
+  // what the row says beside its switch, in place of the label alone
+  children?: ReactNode
+}
 
 export type ChoiceRowProps = {
   testID?: string

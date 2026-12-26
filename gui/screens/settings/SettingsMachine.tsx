@@ -1,21 +1,18 @@
-import { One, style } from 'one'
-import * as UI from 'one/ui'
+import { style } from 'one'
 import { useState, type ReactNode } from 'react'
 import { TeamMachineClient } from '~/features/tm/api'
-import type { Automation, ModelListing } from '~/features/tm/fleetPolicy'
+import type { Automation } from '~/features/tm/fleetPolicy'
 import { useTeamMachineConnectionValue, useTeamMachineMachineRowsSelector } from '~/features/tm/store'
 import type { MachineRow, MachineWithStorage } from '~/features/tm/zeroSchema'
 import { useMachineConfigCatalogRow, useMachines } from '~/features/workspace/useWorkspace'
 import { column, fill } from '~/interface/layout'
 import { IS_MACOS } from '~/features/tm/platform'
 import { formatByteCount } from '~/interface/tm/overviewModel'
-import { Switch } from '~/interface/tm/shellParts'
 import { SettingsScreenChrome } from './SettingsScreenChrome'
-import { InfoRow, Row, Section, settingsError, settingsNote, settingsRowDetail, settingsRowTitle } from './SettingsScreenRows'
+import { InfoRow, Row, Section, settingsNote, settingsRowDetail, settingsRowTitle, SwitchRow } from './SettingsScreenRows'
 
 const metadata = style(settingsRowDetail, { overflowWrap: 'anywhere' })
 const details = style(column, fill, { gap: IS_MACOS ? 2 : 4, minWidth: 0, paddingBlock: IS_MACOS ? 2 : 6 })
-const switchWrap = style({ flexShrink: 0, marginLeft: 12 })
 const selectMachine = (rows: readonly MachineRow[]) => rows.find((row) => row.role === 'self')?.machine_id
 const UNITS: [number, string][] = [[86400, 'day'], [3600, 'hour'], [60, 'minute'], [1, 'second']]
 const UNIT_SECONDS: Record<string, number> = { d: 86400, h: 3600, m: 60, s: 1 }
@@ -84,7 +81,7 @@ function TreeToggleRow({ folder, name, title, enabled, children }: {
     setNotice('')
     try {
       const client = new TeamMachineClient({ baseUrl: connection.url, token: connection.token, pin: connection.pin })
-      const result = await client.saveTreeEnabled(folder, name, next)
+      const result = await client.saveTreeSetting(folder, name, { enabled: next })
       if (result.publish_required) {
         setPendingEnabled(null)
         setNotice('Saved in context. Publish and deploy to apply.')
@@ -101,26 +98,18 @@ function TreeToggleRow({ folder, name, title, enabled, children }: {
     setPendingEnabled(null)
   }
 
-  const toggle = {
-    checked: pendingEnabled ?? enabled,
-    disabled: saving || connection.status !== 'live',
-    onCheckedChange: (next: boolean) => void setEnabled(next),
-  }
   return (
-    <Row testID={`settings-${folder}-${name}`}>
-      <div {...details}>
-        {children}
-        {error ? <span {...settingsError} role="alert">{error}</span> : null}
-        {notice ? <span {...metadata} role="status">{notice}</span> : null}
-      </div>
-      <div {...switchWrap}>
-        {One.platform === 'ios' ? (
-          <UI.Switch.Root aria-label={title} {...toggle}>
-            <UI.Switch.Thumb />
-          </UI.Switch.Root>
-        ) : <Switch label={title} {...toggle} />}
-      </div>
-    </Row>
+    <SwitchRow
+      testID={`settings-${folder}-${name}`}
+      label={title}
+      checked={pendingEnabled ?? enabled}
+      disabled={saving || connection.status !== 'live'}
+      error={error}
+      onChange={(next) => void setEnabled(next)}
+    >
+      {children}
+      {notice ? <span {...metadata} role="status">{notice}</span> : null}
+    </SwitchRow>
   )
 }
 
@@ -148,33 +137,6 @@ export function AutomationsSettings() {
           ? automations.map(([name, automation]) => <AutomationRow key={name} name={name} automation={automation} machineLabels={machineLabels} />)
           : <Row><span {...settingsNote}>{loading ? 'Loading automations…' : 'Automations unavailable on this machine.'}</span></Row>}
       </Section>
-    </SettingsScreenChrome>
-  )
-}
-
-// every model the tree defines, by provider; a model switched off leaves pickers and sizes
-export function ModelsSettings() {
-  const { row, configuration, loading } = useMachineConfiguration()
-  const providers = new Map<string, [string, ModelListing][]>()
-  for (const entry of Object.entries(configuration?.models ?? {})) {
-    providers.set(entry[1].provider, [...(providers.get(entry[1].provider) ?? []), entry])
-  }
-  const providerLabel = (id: string) => row?.agent_catalog.runners.runners.find((runner) => runner.id === id)?.presentation.label ?? id
-  return (
-    <SettingsScreenChrome detailTitle="Models">
-      {providers.size ? [...providers].map(([provider, models]) => (
-        <Section key={provider} title={providerLabel(provider)}>
-          {models.sort(([, a], [, b]) => a.label.localeCompare(b.label)).map(([name, model]) => (
-            <TreeToggleRow key={name} folder="models" name={name} title={model.label} enabled={model.enabled}>
-              <span {...settingsRowTitle}>{model.label}</span>
-            </TreeToggleRow>
-          ))}
-        </Section>
-      )) : (
-        <Section>
-          <Row><span {...settingsNote}>{loading ? 'Loading models…' : 'Models unavailable on this machine.'}</span></Row>
-        </Section>
-      )}
     </SettingsScreenChrome>
   )
 }

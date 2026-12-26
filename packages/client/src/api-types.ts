@@ -3341,6 +3341,7 @@ export interface components {
             ttl_secs?: number;
         };
         NetworkInviteResp: {
+            link?: string | null;
             token: string;
             /** Format: int64 */
             expires_at_ms: number;

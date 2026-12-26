@@ -74,135 +74,37 @@ pub fn run(request: AccountRequest) -> Result<i32> {
             config_dir,
             make_default,
         } => {
-            validate_account_name(&account)?;
-            let provider = AccountProvider::parse(&provider)?;
-            let vault = crate::account_credentials::guided_login_saves_to_vault()?;
-            let configured_path =
-                account_path_for_provider(&provider, &account, home.or(config_dir))?;
-            let cfg = load_account_config(None)?;
-            if let Some(settings) = provider_settings(cfg.as_ref(), provider.as_str()) {
-                if settings.accounts.contains_key(&account) {
-                    bail!(
-                        "{} {account} is already configured; use `tm account login {} {account}`",
-                        provider.as_str(),
-                        provider.as_str()
-                    );
-                }
-                let resolved = crate::accounts::expand_configured_account_home(&configured_path)?;
-                for existing in settings.accounts.values() {
-                    if crate::accounts::expand_configured_account_home(
-                        &existing.home.to_string_lossy(),
-                    )? == resolved
-                    {
-                        bail!(
-                            "{} already has an account at {configured_path}",
-                            provider.as_str()
-                        );
-                    }
-                }
-            }
-            if vault {
-                crate::account_credentials::validate_portable_home(&configured_path)?;
-            }
-            let home = ensure_account_dir(&configured_path)?;
-            run_login(&provider, &account, &home)?;
-            if vault {
-                crate::account_credentials::save(
-                    &provider,
-                    &account,
-                    Path::new(&home),
-                    Some(crate::account_credentials::AccountRegistration {
-                        home: configured_path,
-                        make_default,
-                    }),
-                )?;
-            } else {
-                crate::global_context::project_account_contract(&provider, &home, || {
-                    crate::config_engine::update_accounts(|accounts| {
-                        let settings = accounts
-                            .providers
-                            .entry(provider.as_str().into())
-                            .or_default();
-                        settings.accounts.insert(
-                            account.clone(),
-                            crate::config_engine::AccountSettings {
-                                home: PathBuf::from(configured_path),
-                                display_email: None,
-                                sign_in: None,
-                                unsupported_models: Vec::new(),
-                            },
-                        );
-                        if make_default {
-                            settings.default_account = Some(account.clone());
-                        }
-                        Ok(())
-                    })
-                })?;
-            }
-            println!("Added {} {account}", provider.as_str());
+            let target = LoginTarget::add(&provider, account, home.or(config_dir), make_default)?;
+            let home = ensure_account_dir(&target.path)?;
+            run_login(&target.provider, &target.account, &home)?;
+            target.finish(Path::new(&home), None)?;
+            println!("Added {} {}", target.provider.as_str(), target.account);
         }
         AccountRequest::Login {
             provider,
             account,
             oauth_token_stdin,
         } => {
-            let cfg = load_account_config(None)?;
-            let provider = crate::accounts::configured_provider(cfg.as_ref(), &provider)?;
-            let account = resolve_named_account(cfg.as_ref(), &provider, &account)?;
-            let vault = crate::account_credentials::guided_login_saves_to_vault()?;
-            let settings = provider_settings(cfg.as_ref(), provider.as_str())
-                .and_then(|settings| settings.accounts.get(&account))
-                .context("configured account has no home")?;
-            let home = ensure_account_dir(&settings.home.to_string_lossy())?;
+            let target = LoginTarget::existing(&provider, &account)?;
+            let home = ensure_account_dir(&target.path)?;
             if oauth_token_stdin {
                 crate::account_credentials::read_setup_token(
-                    &provider,
-                    &account,
+                    &target.provider,
+                    &target.account,
                     Path::new(&home),
                 )?;
             } else {
-                run_login(&provider, &account, &home)?;
+                run_login(&target.provider, &target.account, &home)?;
             }
-            crate::accounts::invalidate_restored_account_status(&provider, &account)?;
-            if vault {
-                crate::account_credentials::save(&provider, &account, Path::new(&home), None)?;
-            }
+            target.finish(Path::new(&home), None)?;
         }
         AccountRequest::Remove { provider, account } => {
-            let cfg = load_account_config(None)?;
-            let provider = crate::accounts::configured_provider(cfg.as_ref(), &provider)?;
-            let account = resolve_named_account(cfg.as_ref(), &provider, &account)?;
-            if crate::global_context::load_applied()?.is_some()
-                || crate::global_context::manifest_path()?.is_file()
-            {
-                crate::account_credentials::send_change(
-                    crate::account_credentials::CredentialChange::Remove {
-                        provider: provider.as_str().to_string(),
-                        account,
-                    },
-                )?;
-            } else {
-                crate::config_engine::update_accounts(|accounts| {
-                    let settings = accounts
-                        .providers
-                        .get_mut(provider.as_str())
-                        .context("account is defined in an engine.d overlay")?;
-                    if settings.accounts.remove(&account).is_none() {
-                        bail!("account is defined in an engine.d overlay");
-                    }
-                    if settings.default_account.as_deref() == Some(account.as_str()) {
-                        settings.default_account = None;
-                    }
-                    Ok(())
-                })?;
-                println!("Removed {} {account}", provider.as_str());
-            }
+            change_account(&provider, &account, true)?;
+            println!("Removed {provider} {account}");
         }
         AccountRequest::Use { provider, account } => {
+            let (provider, selected) = change_account(&provider, &account, false)?;
             let cfg = load_account_config(None)?;
-            let provider = crate::accounts::configured_provider(cfg.as_ref(), &provider)?;
-            let selected = resolve_named_account(cfg.as_ref(), &provider, &account)?;
-            write_active_account(cfg.as_ref(), &provider, &selected)?;
             let env = provider_env(cfg.as_ref(), &provider, &selected)?;
             println!("{} account: {}", provider.as_str(), selected);
             println!("{}", identity_note(cfg.as_ref(), &provider, &selected));
@@ -612,24 +514,258 @@ fn print_statuses(
     Ok(())
 }
 
+pub(crate) struct LoginTarget {
+    pub provider: AccountProvider,
+    pub account: String,
+    pub path: String,
+    vault: bool,
+    register: Option<bool>,
+}
+
+impl LoginTarget {
+    pub(crate) fn add(
+        raw: &str,
+        account: String,
+        home: Option<String>,
+        make_default: bool,
+    ) -> Result<Self> {
+        validate_account_name(&account)?;
+        let provider = AccountProvider::parse(raw)?;
+        let vault = crate::account_credentials::guided_login_saves_to_vault()?;
+        let configured_path = account_path_for_provider(&provider, &account, home)?;
+        let cfg = load_account_config(None)?;
+        if let Some(settings) = provider_settings(cfg.as_ref(), provider.as_str()) {
+            if settings.accounts.contains_key(&account) {
+                bail!(
+                    "{} {account} is already configured; use `tm account login {} {account}`",
+                    provider.as_str(),
+                    provider.as_str()
+                );
+            }
+            let resolved = crate::accounts::expand_configured_account_home(&configured_path)?;
+            for existing in settings.accounts.values() {
+                if crate::accounts::expand_configured_account_home(
+                    &existing.home.to_string_lossy(),
+                )? == resolved
+                {
+                    bail!(
+                        "{} already has an account at {configured_path}",
+                        provider.as_str()
+                    );
+                }
+            }
+        }
+        if vault {
+            crate::account_credentials::validate_portable_home(&configured_path)?;
+        }
+
+        Ok(Self {
+            provider,
+            account,
+            path: configured_path,
+            vault,
+            register: Some(make_default),
+        })
+    }
+
+    pub(crate) fn existing(raw: &str, name: &str) -> Result<Self> {
+        let cfg = load_account_config(None)?;
+        let provider = crate::accounts::configured_provider(cfg.as_ref(), raw)?;
+        let account = resolve_named_account(cfg.as_ref(), &provider, name)?;
+        let vault = crate::account_credentials::guided_login_saves_to_vault()?;
+        let settings = provider_settings(cfg.as_ref(), provider.as_str())
+            .and_then(|settings| settings.accounts.get(&account))
+            .context("configured account has no home")?;
+        Ok(Self {
+            provider,
+            account,
+            path: settings.home.to_string_lossy().into_owned(),
+            vault,
+            register: None,
+        })
+    }
+
+    pub(crate) fn from_browser(
+        provider: &AccountProvider,
+        selected: Option<&str>,
+        source: &Path,
+    ) -> Result<serde_json::Value> {
+        static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = SAVE.lock().unwrap();
+        let email =
+            crate::accounts::account_identity_from_home(provider, &source.to_string_lossy())
+                .and_then(|id| id.email)
+                .filter(|mail| mail.contains('@'))
+                .context("missing sign-in email")?;
+        let cfg = load_account_config(None)?;
+        let names = account_names(&cfg, provider);
+        let mut matched = None;
+        for name in &names {
+            let known = crate::accounts::account_identity(cfg.as_ref(), provider, name)?
+                .and_then(|id| id.email)
+                .or_else(|| {
+                    provider_settings(&cfg, provider.as_str())?
+                        .accounts
+                        .get(name)?
+                        .display_email
+                        .clone()
+                });
+            if known
+                .as_ref()
+                .is_some_and(|mail| mail.eq_ignore_ascii_case(&email))
+            {
+                matched = Some(name.as_str());
+                break;
+            }
+            if selected == Some(name.as_str()) && known.is_some() {
+                bail!("different account");
+            }
+        }
+        let target = if let Some(name) = matched.or(selected) {
+            anyhow::ensure!(
+                selected.is_none_or(|expected| expected == name),
+                "different account"
+            );
+            Self::existing(provider.as_str(), name)?
+        } else {
+            let stem = email
+                .split('@')
+                .next()
+                .unwrap()
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let stem = if stem.is_empty() {
+                provider.as_str()
+            } else {
+                &stem
+            };
+            let mut account = stem.to_owned();
+            for n in 2.. {
+                if !names.iter().any(|name| name.eq_ignore_ascii_case(&account)) {
+                    break;
+                }
+                account = format!("{stem}-{n}");
+            }
+            Self::add(provider.as_str(), account, None, names.is_empty())?
+        };
+        target.finish(source, Some(email.clone()))?;
+        Ok(
+            serde_json::json!({"account": target.account, "email": email, "refreshed": target.register.is_none()}),
+        )
+    }
+
+    fn finish(&self, source: &Path, display_email: Option<String>) -> Result<()> {
+        let Self {
+            provider,
+            account,
+            path,
+            register,
+            vault,
+        } = self;
+        if *vault {
+            crate::account_credentials::save(
+                provider,
+                account,
+                source,
+                register.map(
+                    |make_default| crate::account_credentials::AccountRegistration {
+                        home: path.clone(),
+                        make_default,
+                        display_email,
+                    },
+                ),
+            )?;
+        } else {
+            let home = ensure_account_dir(path)?;
+            if source != Path::new(&home) {
+                crate::account_credentials::install_login(
+                    provider,
+                    account,
+                    source,
+                    Path::new(&home),
+                )?;
+            }
+            if let Some(make_default) = *register {
+                let configured_path = path.clone();
+                crate::global_context::project_account_contract(provider, &home, || {
+                    crate::config_engine::update_accounts(|accounts| {
+                        let settings = accounts
+                            .providers
+                            .entry(provider.as_str().into())
+                            .or_default();
+                        settings.accounts.insert(
+                            account.clone(),
+                            crate::config_engine::AccountSettings {
+                                home: PathBuf::from(configured_path),
+                                display_email,
+                                sign_in: None,
+                                unsupported_models: Vec::new(),
+                            },
+                        );
+                        if make_default {
+                            settings.default_account = Some(account.clone());
+                        }
+                        Ok(())
+                    })
+                })?;
+            }
+        }
+        if register.is_none() {
+            crate::accounts::invalidate_restored_account_status(provider, account)?;
+        }
+        Ok(())
+    }
+}
+
 fn run_login(provider: &AccountProvider, account: &str, home: &str) -> Result<()> {
+    let Some((mut command, _)) = login_command(provider, account, home, false)? else {
+        return Ok(());
+    };
+    let program = provider.as_str();
+    println!("Signing in to {program} {account}");
+    let status = command
+        .status()
+        .with_context(|| format!("start {program} sign-in"))?;
+    if !status.success() {
+        bail!("{program} sign-in exited with {status}");
+    }
+    Ok(())
+}
+
+pub(crate) fn login_command(
+    provider: &AccountProvider,
+    account: &str,
+    home: &str,
+    browser: bool,
+) -> Result<Option<(std::process::Command, Option<String>)>> {
     if provider.adapter() == AccountAdapter::Muse {
         ensure_muse_profile_dirs(home)?;
     }
     let env = crate::accounts::account_env_for_home(provider, account, home);
     let program = provider.as_str();
-    let plan = crate::scripts::harness_login(program, account, home, &env)?;
-    let mut command = match plan {
-        Some(crate::scripts::HarnessLoginResult::Done { .. }) => return Ok(()),
+    let plan = crate::scripts::harness_login(program, account, home, &env, browser)?;
+    let command = match plan {
+        Some(crate::scripts::HarnessLoginResult::Done { .. }) => return Ok(None),
         Some(crate::scripts::HarnessLoginResult::Command {
             command,
             args,
             env: extra_env,
             env_remove,
             cwd,
+            browser_origin,
+            browser_args,
         }) => {
             let mut cmd = crate::accounts::real_cli_command(&command);
-            cmd.args(args).envs(&env).envs(extra_env);
+            cmd.args(if browser {
+                browser_args.unwrap_or(args)
+            } else {
+                args
+            })
+            .envs(&env)
+            .envs(extra_env);
             for key in env_remove {
                 cmd.env_remove(key);
             }
@@ -639,18 +775,11 @@ fn run_login(provider: &AccountProvider, account: &str, home: &str) -> Result<()
             if let Some(dir) = cwd {
                 cmd.current_dir(dir);
             }
-            cmd
+            (cmd, browser_origin)
         }
         None => bail!("guided sign-in is unavailable for {program}"),
     };
-    println!("Signing in to {program} {account}");
-    let status = command
-        .status()
-        .with_context(|| format!("start {program} sign-in"))?;
-    if !status.success() {
-        bail!("{program} sign-in exited with {status}");
-    }
-    Ok(())
+    Ok(Some(command))
 }
 
 pub(crate) fn validate_account_name(account: &str) -> Result<()> {
@@ -666,7 +795,7 @@ pub(crate) fn validate_account_name(account: &str) -> Result<()> {
     bail!("account name `{account}` must contain only letters, numbers, `_`, or `-`")
 }
 
-fn account_path_for_provider(
+pub(crate) fn account_path_for_provider(
     provider: &AccountProvider,
     account: &str,
     home: Option<String>,
@@ -676,7 +805,7 @@ fn account_path_for_provider(
         if home.is_empty() {
             bail!("account home must not be empty");
         }
-        let login_home = paths::login_home_dir()?;
+        let login_home = crate::accounts::login_home()?;
         if let Ok(relative) = Path::new(home).strip_prefix(login_home) {
             return Ok(format!("~/{}", relative.display()));
         }
@@ -1385,25 +1514,72 @@ fn identity_note(cfg: &AccountConfig, provider: &AccountProvider, account: &str)
     }
 }
 
-fn write_active_account(
-    cfg: &AccountConfig,
-    provider: &AccountProvider,
-    account: &str,
-) -> Result<()> {
-    let configured = active_account_file(cfg, provider.as_str()).with_context(|| {
-        format!(
-            "{} accounts require accounts.providers.{}.active_account_file before activation",
-            provider.as_str(),
-            provider.as_str()
-        )
-    })?;
-    let path = PathBuf::from(paths::expand_home(&configured.to_string_lossy()));
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+pub(crate) fn change_account(
+    raw: &str,
+    name: &str,
+    remove: bool,
+) -> Result<(AccountProvider, String)> {
+    use crate::account_credentials::CredentialChange;
+    let cfg = load_account_config(None)?;
+    let provider = crate::accounts::configured_provider(cfg.as_ref(), raw)?;
+    let account = resolve_named_account(cfg.as_ref(), &provider, name)?;
+    if crate::global_context::load_applied()?.is_some()
+        || crate::global_context::manifest_path()?.is_file()
+    {
+        let provider = provider.as_str().to_string();
+        crate::account_credentials::send_change(if remove {
+            CredentialChange::Remove {
+                provider,
+                account: account.clone(),
+            }
+        } else {
+            CredentialChange::Select {
+                provider,
+                default_account: account.clone(),
+            }
+        })?;
+    } else {
+        crate::config_engine::update_accounts(|accounts| {
+            let settings = accounts
+                .providers
+                .get_mut(provider.as_str())
+                .context("unknown provider")?;
+            if remove {
+                settings
+                    .accounts
+                    .remove(&account)
+                    .context("unknown account")?;
+                if settings
+                    .default_account
+                    .as_ref()
+                    .is_none_or(|active| active == &account)
+                {
+                    settings.default_account = settings.accounts.keys().next().cloned();
+                }
+            } else {
+                settings.default_account = Some(account.clone());
+            }
+            Ok(())
+        })?;
+        if let Some(file) = active_account_file(cfg.as_ref(), provider.as_str())
+            && (!remove
+                || crate::accounts::active_account_name(cfg.as_ref(), &provider)?.as_ref()
+                    == Some(&account))
+        {
+            let path = PathBuf::from(paths::expand_home(&file.to_string_lossy()));
+            let next = if remove {
+                crate::accounts::active_account_name(
+                    load_account_config(None)?.as_ref(),
+                    &provider,
+                )?
+                .unwrap_or_default()
+            } else {
+                account.clone()
+            };
+            crate::paths::atomic_write_private(&path, format!("{next}\n").as_bytes())?;
+        }
     }
-    fs::write(&path, format!("{account}\n"))
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    Ok((provider, account))
 }
 
 fn shell_quote(value: &str) -> String {

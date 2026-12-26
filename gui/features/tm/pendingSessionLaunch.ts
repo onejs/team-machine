@@ -297,3 +297,7 @@ export function dismissHandoffError(sourceId: string) {
   handoffs.delete(sourceId)
   publishHandoffs()
 }
+
+export function signInRequired(message?: string) {
+  return !!message && /signed[ _-]out|not (?:logged|signed) in|sign in (?:again|to)|login required|authentication (?:failed|required|expired)|refresh_token_invalidated/i.test(message)
+}

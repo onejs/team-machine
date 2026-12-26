@@ -2983,10 +2983,20 @@ pub(crate) fn account_env_for_home(
     env
 }
 
+// an isolated daemon must never expand a fresh profile into the operator's login home.
+pub(crate) static ISOLATED_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn login_home() -> Result<PathBuf> {
+    ISOLATED_HOME
+        .get()
+        .cloned()
+        .map_or_else(crate::paths::login_home_dir, Ok)
+}
+
 pub(crate) fn expand_configured_account_home(raw: &str) -> Result<String> {
     let raw = raw.trim();
     if raw == "~" || raw.starts_with("~/") || raw.contains("$HOME") {
-        let login = crate::paths::login_home_dir()?;
+        let login = login_home()?;
         let rest = raw.strip_prefix('~').unwrap_or(raw);
         let home = login.to_string_lossy();
         return if rest == raw {
@@ -3251,7 +3261,10 @@ fn attach_snapshot_identity<C: AccountConfiguration + ?Sized>(
     snapshot
 }
 
-fn account_identity_from_home(provider: &AccountProvider, home: &str) -> Option<AccountIdentity> {
+pub(crate) fn account_identity_from_home(
+    provider: &AccountProvider,
+    home: &str,
+) -> Option<AccountIdentity> {
     if !crate::scripts::has_account_harness(provider.as_str()) {
         return None;
     }

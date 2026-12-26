@@ -1477,46 +1477,6 @@ export function useTeamMachineActions({
     [fanOutAccountStatus],
   );
 
-  // runs the same `tm account add <provider> <account>` flow on the Mac you pick,
-  // opening sign-in there and returning the live terminal session id.
-  const startAccountAdd = useCallback(
-    async (machineId: string, provider: string, account: string): Promise<string | undefined> => {
-      const cleanProvider = provider.trim().toLowerCase();
-      const cleanAccount = account.trim();
-      if (!cleanProvider || !cleanAccount) throw new Error("Choose a provider and account name.");
-      const safeSlug = `add-${cleanProvider}-${cleanAccount}`
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 48);
-      const payload = {
-        slug: safeSlug || "add-account",
-        command: ["tm", "account", "add", cleanProvider, cleanAccount],
-        inline_mode: "terminal",
-        inline_capture_provider_raw: false,
-        cwd_implicit: true,
-        explicit_machine: true,
-      };
-      if (activeConnectionMode() === "edge") {
-        const result = await sendActiveCloudMachineCommand({
-          machineID: machineId,
-          kind: "spawn",
-          payload,
-          commandID: nextCloudCommandID(machineId, "spawn"),
-        });
-        if (result && typeof result === "object") {
-          const rec = result as Record<string, unknown>;
-          if (typeof rec.session_id === "string") return rec.session_id;
-          if (typeof rec.id === "string") return rec.id;
-        }
-        return undefined;
-      }
-      const response = await client.spawnMachineCommand(machineId, payload);
-      return response.payload?.session_id ?? response.payload?.id;
-    },
-    [client],
-  );
-
   // a widget action runs where its values come from: the publisher's checkout
   // has the script, and the cloud reaches it by machine
   const runWidgetAction = useCallback(async (machineID: string, body: ApiWidgetActionBody) => {
@@ -1585,6 +1545,5 @@ export function useTeamMachineActions({
     refreshAccountUsage,
     setAccountPaused,
     setAccountDisabledAgents,
-    startAccountAdd,
   };
 }

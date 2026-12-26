@@ -149,7 +149,7 @@ import { useOverviewAgentPresentations } from './overview/useOverviewAgentPresen
 import { useOverviewTerminalSurface } from './overview/useOverviewTerminalSurface'
 import { hideMiniToast, showMiniToast } from './MiniToast'
 import { AgentPauseProvider } from '../agentPause'
-import { closeFailedPendingSessionLaunch, startPendingSessionLaunch, usePendingHandoff, usePendingSessionLaunch, usePendingSessionLaunches, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
+import { signInRequired, closeFailedPendingSessionLaunch, startPendingSessionLaunch, usePendingHandoff, usePendingSessionLaunch, usePendingSessionLaunches, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
 import {
   OVERVIEW_PANE_GROUND,
   CONNECT_MODES,
@@ -1175,6 +1175,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       const retry = launchRetries.current.get(launch.placeholderId)
       if (!launch.error || !retry) continue
       launchRetries.current.delete(launch.placeholderId)
+      if (launch.session.launch_account && signInRequired(launch.error)) continue
       const text = getComposerDraft(launch.placeholderId).draft
       stashComposerDraft(launch.placeholderId, { draft: '', attachments: [] })
       void closeFailedPendingSessionLaunch(launch.placeholderId)
@@ -2421,7 +2422,6 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         {nextOnboardingStage ? (
           <OnboardingFlow
             stage={nextOnboardingStage}
-            focused={isFocused}
             onScanQr={() => openConnect('scan')}
             onManualConnect={() => openConnect('manual')}
             onExploreDemo={enterDemoMode}

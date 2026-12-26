@@ -448,9 +448,15 @@ export default defineHarness({
     return { updated: before !== after, before, after }
   },
 
-  async login({ ctx, home, env }: HarnessLoginInput): Promise<HarnessLoginResult> {
-    syncProfileHome(home, ctx.loginHome)
-    return { command: 'agy', args: [], env: { ...env, AGY_HOME: home, ...profileEnvironment(home, ctx) } }
+  async login({ ctx, home, env, browser }: HarnessLoginInput): Promise<HarnessLoginResult> {
+    if (!browser) syncProfileHome(home, ctx.loginHome)
+    return {
+      command: 'agy',
+      args: [],
+      browserOrigin: 'https://accounts.google.com',
+      browserArgs: ['login'],
+      env: { ...env, AGY_HOME: home, ...profileEnvironment(home, ctx) },
+    }
   },
 
   async credentials({

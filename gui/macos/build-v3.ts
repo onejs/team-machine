@@ -120,8 +120,7 @@ const buildArgs = [
   '--out', output,
   '--bundle-id', bundleId,
   '--app-name', name,
-  // the sandboxed app pairs through the team-machine://connect link tm setup prints.
-  ...(mas ? iosUrlSchemes.prod.flatMap((scheme) => ['--url-scheme', scheme]) : []),
+  ...(devServer ? iosUrlSchemes.dev : iosUrlSchemes.prod).flatMap((scheme) => ['--url-scheme', scheme]),
   ...(devServer ? ['--dev-server', devServer] : []),
   ...(mas ? ['--category', 'public.app-category.developer-tools'] : []),
   ...signing,

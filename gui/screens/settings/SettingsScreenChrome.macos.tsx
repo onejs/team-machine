@@ -33,6 +33,7 @@ type PaneDescriptor = {
 
 const PANES: readonly PaneDescriptor[] = [
   { id: 'connection', label: 'Connection', systemName: 'network', color: '#30D158', group: 'Setup' },
+  { id: 'models', label: 'Models', systemName: 'cpu.fill', color: '#5856D6', group: 'Setup' },
   { id: 'window', label: 'Window', systemName: 'macwindow', color: '#0A84FF', group: 'Workspace' },
   { id: 'chats', label: 'Chats', systemName: 'bubble.left.and.bubble.right.fill', color: '#5E5CE6', group: 'Workspace' },
   { id: 'shortcuts', label: 'Shortcuts', systemName: 'command', color: '#8E8E93', group: 'Workspace' },
@@ -101,7 +102,7 @@ const detailTitleText = style(singleLine, {
   fontWeight: '700',
   color: systemColor.label,
 })
-export function SettingsScreenChrome({ children, detailTitle, refresh, refreshing }: SettingsChromeProps) {
+export function SettingsScreenChrome({ children, detailTitle, parent, refresh, refreshing }: SettingsChromeProps) {
   const router = useRouter()
   const topInset = useSafeAreaInsets().top
   const selected = useActiveSettingsPane()
@@ -139,7 +140,7 @@ export function SettingsScreenChrome({ children, detailTitle, refresh, refreshin
               <div key={group} {...column} style={{ gap: 2 }}>
                 {groupIndex > 0 ? <span {...sidebarGroupTitle} style={chromeUiFont}>{group}</span> : null}
                 {entries.map((entry) => {
-                  const isSelected = !detailTitle && selected === entry.id
+                  const isSelected = detailTitle ? parent === entry.id : selected === entry.id
                   return (
                     <UI.Button
                       key={entry.id}

@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react'
+import { useEffect } from 'react'
 import { uiState } from '~/interface/tm/uiState'
 import type { ProviderSetupRow } from '~/features/tm/fleetPolicy'
 
@@ -15,57 +15,21 @@ const isBoolean = (stored: unknown): stored is boolean => typeof stored === 'boo
 // legacy `true` from earlier builds normalizes to `'auto'` so populated machines self-heal
 const isOnboardingStart = (stored: unknown): stored is boolean | OnboardingStart =>
   typeof stored === 'boolean' || stored === 'auto' || stored === 'manual'
-const isStringArray = (stored: unknown): stored is string[] =>
-  Array.isArray(stored) && stored.every((entry) => typeof entry === 'string')
-
 const completed = uiState<boolean>('onboardingCompleted', false, isBoolean)
-// the flow stays up once it starts, though its own sign-in terminals add chats
 const started = uiState<boolean | OnboardingStart>('onboardingStarted', false, isOnboardingStart)
-const ownSessionIdsState = uiState<string[]>('onboardingSessionIds', [], isStringArray)
 const useCompleted = completed.use
 const useStarted = started.use
-const useOwnSessionIds = ownSessionIdsState.use
 
 const normalizeStart = (value: boolean | OnboardingStart): OnboardingStart =>
   value === true ? 'auto' : value
 
-let inFlightSignInSpawns = 0
-const signInSpawnListeners = new Set<() => void>()
-const subscribeSignInSpawns = (listener: () => void) => {
-  signInSpawnListeners.add(listener)
-  return () => { signInSpawnListeners.delete(listener) }
-}
-const getSpawningSignIn = () => inFlightSignInSpawns > 0
-const notifySignInSpawns = () => {
-  for (const listener of [...signInSpawnListeners]) listener()
-}
-
-export const beginOnboardingSession = () => {
-  inFlightSignInSpawns += 1
-  if (!completed.get() && normalizeStart(started.get()) === false) {
-    started.set('auto')
-  }
-  notifySignInSpawns()
-}
-
-export const endOnboardingSession = (sessionId?: string) => {
-  if (sessionId) {
-    const current = ownSessionIdsState.get()
-    if (!current.includes(sessionId)) ownSessionIdsState.set([...current, sessionId])
-  }
-  inFlightSignInSpawns = Math.max(0, inFlightSignInSpawns - 1)
-  notifySignInSpawns()
-}
-
 export const completeOnboarding = () => {
   started.set(false)
-  ownSessionIdsState.set([])
   completed.set(true)
 }
 
 export const reopenOnboarding = () => {
   completed.set(false)
-  ownSessionIdsState.set([])
   started.set('manual')
 }
 
@@ -96,8 +60,6 @@ export function resolveOnboardingAction(input: {
   loaded: boolean
   sessionIds: readonly string[]
   workspaces: number
-  ownSessionIds: readonly string[]
-  spawningSignIn: boolean
 }): { show: boolean; shouldLatch: boolean; shouldClear: boolean } {
   const mode = normalizeStart(input.started)
   if (mode === 'manual') return { show: true, shouldLatch: false, shouldClear: false }
@@ -105,14 +67,7 @@ export function resolveOnboardingAction(input: {
   if (!input.live || !input.loaded) {
     return { show: mode === 'auto', shouldLatch: false, shouldClear: false }
   }
-  const ownSet = input.ownSessionIds.length ? new Set(input.ownSessionIds) : undefined
-  const hasHistory =
-    input.workspaces > 0 ||
-    input.sessionIds.some((id) => !ownSet?.has(id))
-  if (hasHistory) {
-    if (input.spawningSignIn) {
-      return { show: mode === 'auto', shouldLatch: false, shouldClear: false }
-    }
+  if (input.workspaces > 0 || input.sessionIds.length > 0) {
     return { show: false, shouldLatch: false, shouldClear: mode === 'auto' }
   }
   return { show: true, shouldLatch: mode === false, shouldClear: false }
@@ -129,8 +84,6 @@ export function useOnboarding(machine: {
 }) {
   const isStarted = useStarted()
   const isCompleted = useCompleted()
-  const ownSessionIds = useOwnSessionIds()
-  const spawningSignIn = useSyncExternalStore(subscribeSignInSpawns, getSpawningSignIn, getSpawningSignIn)
   const action = resolveOnboardingAction({
     started: isStarted,
     completed: isCompleted,
@@ -138,13 +91,10 @@ export function useOnboarding(machine: {
     loaded: machine.loaded,
     sessionIds: machine.sessions.map((session) => session.id),
     workspaces: machine.workspaces,
-    ownSessionIds,
-    spawningSignIn,
   })
   useEffect(() => {
     if (action.shouldClear) {
       started.set(false)
-      if (ownSessionIdsState.get().length) ownSessionIdsState.set([])
       return
     }
     if (!action.shouldLatch) return
@@ -184,7 +134,7 @@ export const folderOptions = (recentFolders: readonly string[]) =>
 export function providerSetupState(provider: ProviderSetupRow): ProviderSetupState {
   if (provider.installed && provider.signed_in === true) return 'ready'
   if (provider.installed) return 'signIn'
-  return provider.install_command ? 'install' : 'unavailable'
+  return provider.can_install ? 'install' : 'unavailable'
 }
 
 // providers worth showing: installed ones and ones this machine can install

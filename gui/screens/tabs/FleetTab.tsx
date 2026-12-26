@@ -17,15 +17,20 @@ import {
   SidebarRow,
   SidebarSectionLabel,
 } from '~/interface/tm/sidebarParts'
+import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, useAccountChanges } from '~/features/dashboard/accountActions'
+import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
+import { useSignInFlow } from '~/features/dashboard/accountSignIn'
+import { AccountSignIn } from '~/interface/tm/AccountSignIn'
+import { FlowSheet } from '~/interface/tm/FlowSheet'
 import { HarnessLogo } from '~/interface/tm/modelLogos'
 import {
   accountAgentOptions,
   accountKey,
   accountLabel,
   accountMachineStatuses,
+  accountNeedsSignIn,
   accountPolicyFailure,
   accountViews,
-  ADDABLE_PROVIDERS,
   bytes,
   dashboardAgentOptions,
   disabledAgentsSummary,
@@ -54,7 +59,7 @@ import {
 import { overviewMachines, type OverviewMachine } from '~/interface/tm/overviewModel'
 import { useNowTick } from '~/interface/tm/useNowTick'
 import { OverviewCard, OverviewStat, OverviewStats } from '~/interface/tm/OverviewCard'
-import { ActionButton, Section, Select as ShellSelect, Switch as ShellSwitch } from '~/interface/tm/shellParts'
+import { ActionButton, Section, Switch as ShellSwitch } from '~/interface/tm/shellParts'
 
 import { useShellOverviewCards, useShellOverviewCardsSource } from '~/interface/tm/useShellOverviewCards'
 import { style } from 'one'
@@ -165,30 +170,9 @@ const closeIconButton = style(row, {
   backgroundColor: { default: 'transparent', hover: 'var(--color3)' },
 })
 
-const addAccountBar = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 'var(--c-space-2)' })
+const accountRemoveRow = style(row, { paddingTop: 'var(--c-space-3)' })
+const sectionBar = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 'var(--c-space-2)' })
 
-const addAccountForm = style(column, {
-  borderRadius: 'var(--c-radius-4)',
-  backgroundColor: panelBackground,
-  padding: 'var(--c-space-3) var(--c-space-4)',
-  gap: 'var(--c-space-2-5)',
-})
-
-const addAccountFields = style(row, { flexWrap: 'wrap', gap: 'var(--c-space-2)', alignItems: 'center' })
-
-const formControl = style(textSize[2], {
-  height: 30,
-  minWidth: 210,
-  flex: '1 1 210px',
-  maxWidth: 280,
-  paddingLeft: 10,
-  paddingRight: 10,
-  borderRadius: 'var(--c-radius-2)',
-  borderWidth: 0,
-  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.07))',
-  color: 'var(--color12)',
-})
-const addAccountSelectWrap = style(row, { minWidth: 120, flexShrink: 0, alignItems: 'center' })
 
 const accountDetails = style(column, fill, { gap: 'var(--c-space-1)', minWidth: 0 })
 
@@ -404,8 +388,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
   const openWorkspaceRoute = useWorkspaceRoute()
   const { cards, machineRows } = useShellOverviewCards()
   const machines = overviewMachines(cards, machineRows)
-  const { startAccountAdd, setSelectedSessionId } = useTeamMachineCommands()
-  const accounts = useAccounts(tabActive)
+    const accounts = useAccounts(tabActive)
   const catalogRows = useMachineConfigCatalogGlobals(tabActive).rows
   const catalogAgents = dashboardAgentOptions(catalogRows)
   const [missed, setMissed] = useState<string>()
@@ -429,12 +412,9 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
     if (routedDetail) selectScope(key ? `account:${key}` : 'overview')
     else setLocalAccountKey(key)
   }
-  const [addOpen, setAddOpen] = useState(false)
-  const [addProvider, setAddProvider] = useState<string>('claude')
-  const [addName, setAddName] = useState('')
-  const [addMachineId, setAddMachineId] = useState('')
-  const [adding, setAdding] = useState(false)
-  const [addFeedback, setAddFeedback] = useState<string>()
+  const signIn = useSignInFlow()
+  const changes = useAccountChanges()
+  const addMachine = useAddMachine()
   const now = useNowTick(60_000, tabActive)
 
   const online = machines.filter((machine) => machine.online)
@@ -512,28 +492,35 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
     )
   }
 
-  const submitAddAccount = () => {
-    const targetMachine = addMachineId || online[0]?.machineId || ''
-    const cleanName = addName.trim()
-    if (!targetMachine || !cleanName || adding) return
-    setAdding(true)
-    setAddFeedback(undefined)
-    void startAccountAdd(targetMachine, addProvider, cleanName)
-      .then((sessionId) => {
-        const label = machines.find((machine) => machine.machineId === targetMachine)?.label ?? targetMachine
-        setAddName('')
-        setAddOpen(false)
-        setAddFeedback(`Started ${providerTitle(addProvider)} ${cleanName} sign-in on ${label}.`)
-        if (sessionId) setSelectedSessionId(sessionId)
-      })
-      .catch((error: unknown) => {
-        setAddFeedback(error instanceof Error ? error.message : String(error))
-      })
-      .finally(() => setAdding(false))
+  const accountDetail = (account: Account, onClose: () => void) => {
+    const key = accountKey(account.provider, account.account)
+    const disabledAgents = disabledFor(account)
+    return (
+      <AccountDetail
+        account={account}
+        paused={requested.get(key) ?? account.status === 'paused'}
+        disabledAgents={disabledAgents}
+        agents={accountAgentOptions(catalogAgents, disabledAgents)}
+        machineStatuses={accountMachineStatuses(accounts.rows, machines, account.provider, account.account)}
+        onlineCount={online.length}
+        onToggleAgent={(agentId, disabled) => toggleAgentDisabled(account, agentId, disabled)}
+        onTogglePaused={(next) => togglePaused(account, next)}
+        refreshing={accounts.refreshing.has(key)}
+        now={now}
+        onRefresh={() => void accounts.refreshAccount(account.provider, account.account)}
+        onSignIn={() => signIn.begin(account.provider, account.account)}
+        isDefault={changes.isDefault(account)}
+        onMakeDefault={() => changes.makeDefault(account)}
+        onRemove={() => changes.remove(account, onClose)}
+        onClose={onClose}
+      />
+    )
   }
 
   return (
     <div {...scrollY}>
+      <AccountSignIn flow={signIn} />
+      <FlowSheet open={addMachine.open} step={addMachine.step} onClose={addMachine.close} />
       <div {...dashboardScrollContent} style={topInset > 0 ? { paddingTop: topInset } : undefined}>
         <div {...dashboard} style={{ maxWidth: MAX_WIDTH }}>
           {focusedMachine ? (
@@ -558,20 +545,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
                 <ArrowLeft size={14} color="color10" />
                 <span {...scopeBackText}>Overview</span>
               </UI.Button>
-              <AccountDetail
-                account={focusedAccount}
-                paused={requested.get(accountKey(focusedAccount.provider, focusedAccount.account)) ?? focusedAccount.status === 'paused'}
-                disabledAgents={disabledFor(focusedAccount)}
-                agents={accountAgentOptions(catalogAgents, disabledFor(focusedAccount))}
-                machineStatuses={accountMachineStatuses(accounts.rows, machines, focusedAccount.provider, focusedAccount.account)}
-                onlineCount={online.length}
-                onToggleAgent={(agentId, disabled) => toggleAgentDisabled(focusedAccount, agentId, disabled)}
-              onTogglePaused={(next) => togglePaused(focusedAccount, next)}
-              refreshing={accounts.refreshing.has(accountKey(focusedAccount.provider, focusedAccount.account))}
-              now={now}
-              onRefresh={() => void accounts.refreshAccount(focusedAccount.provider, focusedAccount.account)}
-                onClose={() => selectScope('overview')}
-              />
+              {accountDetail(focusedAccount, () => selectScope('overview'))}
             </>
           ) : (
             <>
@@ -593,7 +567,14 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
             </OverviewCard>
           ) : null}
 
-          <Section title="Machines">
+          <div {...providerGroup}>
+            <div {...sectionBar}>
+              <span {...accountDetailSubhead}>Machines</span>
+              <ActionButton label="Join with link" onPress={addMachine.join} />
+              <ActionButton label={ADD_MACHINE} systemImage="plus" onPress={addMachine.begin}>
+                <Plus size={13} color="color11" />
+              </ActionButton>
+            </div>
             {machines.length === 0 ? (
               <span {...emptyMachines}>
                 No machines connected
@@ -638,7 +619,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
               </Tiles>
             )}
             {openMachine ? <MachineDetail machine={openMachine} harnesses={machineHarnessVersions(accounts.rows, openMachine.machineId)} /> : null}
-          </Section>
+          </div>
 
           {accounts.error ? (
             <span {...accountError}>
@@ -650,68 +631,17 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
               {missed}
             </span>
           ) : null}
-          {addFeedback ? (
-            <span {...accountStatus}>
-              {addFeedback}
-            </span>
-          ) : null}
-
-          <div {...addAccountBar}>
+          <div {...sectionBar}>
             <span {...accountDetailSubhead}>Accounts</span>
             <ActionButton
               label="Add account"
               systemImage="plus"
               disabled={online.length === 0}
-              onPress={() => {
-                if (!addMachineId && online[0]) setAddMachineId(online[0].machineId)
-                setAddOpen((open) => !open)
-              }}
+              onPress={() => signIn.begin()}
             >
               <Plus size={13} color="color11" />
             </ActionButton>
           </div>
-
-          {addOpen ? (
-            <div {...addAccountForm} data-testid="add-account-form">
-              <div {...addAccountFields}>
-                <div {...addAccountSelectWrap}>
-                  <ShellSelect
-                    label="Provider"
-                    options={ADDABLE_PROVIDERS.map((provider) => ({ value: provider, label: providerTitle(provider) }))}
-                    value={addProvider}
-                    onChange={setAddProvider}
-                  />
-                </div>
-                <input
-                  {...formControl}
-                  aria-label="Account name"
-                  placeholder="Account name (e.g. work)"
-                  value={addName}
-                  onChange={(event) => setAddName(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') submitAddAccount()
-                  }}
-                />
-                <div {...addAccountSelectWrap}>
-                  <ShellSelect
-                    label="Machine for sign-in"
-                    options={online.map((machine) => ({ value: machine.machineId, label: machine.label }))}
-                    value={addMachineId || online[0]?.machineId || ''}
-                    onChange={setAddMachineId}
-                  />
-                </div>
-                <ActionButton
-                  label={adding ? 'Starting…' : 'Sign in'}
-                  primary
-                  disabled={adding || !addName.trim() || online.length === 0}
-                  onPress={submitAddAccount}
-                />
-              </div>
-              <span {...accountDetailHint}>
-                Runs tm account add on the Mac you pick so you can sign in and sync it across the fleet.
-              </span>
-            </div>
-          ) : null}
 
           {accountGroups.map((group) => (
             <div key={group.provider} {...providerGroup}>
@@ -720,26 +650,11 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
             </div>
           ))}
 
-          {openAccount ? (
-            <AccountDetail
-              account={openAccount}
-              paused={requested.get(accountKey(openAccount.provider, openAccount.account)) ?? openAccount.status === 'paused'}
-              disabledAgents={disabledFor(openAccount)}
-              agents={accountAgentOptions(catalogAgents, disabledFor(openAccount))}
-              machineStatuses={accountMachineStatuses(accounts.rows, machines, openAccount.provider, openAccount.account)}
-              onlineCount={online.length}
-              onToggleAgent={(agentId, disabled) => toggleAgentDisabled(openAccount, agentId, disabled)}
-              onTogglePaused={(next) => togglePaused(openAccount, next)}
-              refreshing={accounts.refreshing.has(accountKey(openAccount.provider, openAccount.account))}
-              now={now}
-              onRefresh={() => void accounts.refreshAccount(openAccount.provider, openAccount.account)}
-              onClose={() => setOpenAccountKey(undefined)}
-            />
-          ) : null}
+          {openAccount ? accountDetail(openAccount, () => setOpenAccountKey(undefined)) : null}
 
           {all.length ? (
             <span {...pausedAccountHint}>
-              Open an account to pause it, refresh its usage or limit it to specific agents. A paused account is skipped by automatic routing on every online machine.
+              {ACCOUNTS_HINT}
             </span>
           ) : null}
             </>
@@ -783,6 +698,10 @@ function AccountDetail({
   refreshing,
   now,
   onRefresh,
+  onSignIn,
+  isDefault,
+  onMakeDefault,
+  onRemove,
   onClose,
 }: {
   account: Account
@@ -796,9 +715,14 @@ function AccountDetail({
   refreshing: boolean
   now: number
   onRefresh: () => void
+  onSignIn: () => void
+  isDefault: boolean
+  onMakeDefault: () => void
+  onRemove: () => void
   onClose: () => void
 }) {
   const status = STATUS[paused ? 'paused' : account.status] ?? STATUS.unknown
+  const reason = accountReason(account, paused, now)
   const quota = usage(account)
   const disabledSet = new Set(disabledAgents.map(normalizeAgentId))
   return (
@@ -819,10 +743,19 @@ function AccountDetail({
         </UI.Button>
       </div>
 
+      {accountNeedsSignIn(account, machineStatuses) ? (
+        <div {...machineDetailItem}>
+          <div {...accountDetails}>
+            <span {...textSize[3]}>Signed out</span>
+            <span {...accountDetailHint}>Sign in again to use it on all your Macs.</span>
+          </div>
+          <ActionButton label="Sign in" primary onPress={onSignIn} />
+        </div>
+      ) : null}
       <div {...machineDetailItem}>
         <div {...accountDetails}>
-          <span {...textSize[3]}>Enable for automatic routing</span>
-          <span {...accountDetailHint}>{status.label}</span>
+          <span {...textSize[3]}>Let agents pick it</span>
+          {reason ? <span {...accountDetailHint}>{reason}</span> : null}
         </div>
         <Switch
           label={paused ? `Resume ${accountLabel(account)}` : `Pause ${accountLabel(account)}`}
@@ -830,6 +763,13 @@ function AccountDetail({
           disabled={onlineCount === 0}
           onChange={(on) => onTogglePaused(!on)}
         />
+      </div>
+      <div {...machineDetailItem}>
+        <div {...accountDetails}>
+          <span {...textSize[3]}>{defaultTitle(account)}</span>
+          <span {...accountDetailHint}>Used when nothing else is chosen.</span>
+        </div>
+        {isDefault ? <Check size={15} color="green10" /> : <ActionButton label="Make default" onPress={onMakeDefault} />}
       </div>
       <div {...machineDetailItem}>
         <div {...accountDetails}>
@@ -842,7 +782,7 @@ function AccountDetail({
 
       <span {...accountDetailSubhead}>Agents</span>
       <span {...accountDetailHint}>
-        Disable automatic routing for specific agents without pausing this account globally. Your own launches still work.
+        {AGENT_ACCESS}
       </span>
       {agents.length === 0 ? (
         <span {...accountDetailHint}>No agents configured yet.</span>
@@ -853,7 +793,7 @@ function AccountDetail({
             <div {...machineDetailItem} key={agent.id}>
               <div {...accountDetails}>
                 <span {...textSize[3]}>{agent.label}</span>
-                {disabled ? <span {...accountDisabledHint}>Disabled for automatic routing</span> : null}
+                {disabled ? <span {...accountDisabledHint}>Won’t pick this account</span> : null}
               </div>
               <Switch
                 label={disabled ? `Enable ${account.account} for ${agent.label}` : `Disable ${account.account} for ${agent.label}`}
@@ -882,12 +822,17 @@ function AccountDetail({
           })}
         </>
       ) : null}
+      <div {...accountRemoveRow}>
+        <ActionButton label="Remove account" onPress={onRemove} />
+      </div>
     </div>
   )
 }
 
 function MachineDetail({ machine, harnesses }: { machine: OverviewMachine; harnesses: readonly HarnessVersionRow[] }) {
   const row = useTeamMachineMachineRows().find((candidate) => candidate.machine_id === machine.machineId)
+  const changes = useMachineChanges(machine.machineId)
+  const { version } = changes
   const load = machine.cpuIdlePercent == null ? null : 100 - machine.cpuIdlePercent
   const rows: [string, string][] = [
     ['Status', machine.online ? 'Online' : 'Offline'],
@@ -901,14 +846,24 @@ function MachineDetail({ machine, harnesses }: { machine: OverviewMachine; harne
   ]
   return (
     <div {...machineDetail}>
-      <span {...machineDetailTitle}>
-        {machine.label}
-      </span>
+      <div {...sectionBar}>
+        <span {...machineDetailTitle}>
+          {machine.label}
+        </span>
+        <ActionButton label="Rename" onPress={() => changes.rename(machine.label)} />
+      </div>
       {IS_MACOS && machine.online && row?.label ? (
         <Link href={`/machine/${encodeURIComponent(row.label)}/screen` as Href} asChild>
           <UI.Button {...shareScreenButton}>Share screen</UI.Button>
         </Link>
       ) : null}
+      <div {...machineDetailItem}>
+        <div {...accountDetails}>
+          <span {...textSize[3]}>Team Machine</span>
+          <span {...accountDetailHint}>{versionText(version)}</span>
+        </div>
+        {version.state === 'behind' ? <ActionButton label="Update" primary disabled={!machine.online} onPress={() => changes.update()} /> : null}
+      </div>
       {rows.map(([label, value]) => (
         <div {...machineDetailItem} key={label}>
           <span {...machineDetailLabel}>

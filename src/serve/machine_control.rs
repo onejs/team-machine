@@ -812,15 +812,35 @@ pub(super) async fn machine_account_credential_handler(
         crate::authorization::Action::AccountWrite,
         &crate::authorization::Resource::machine(&machine_id),
     )?;
-    let payload = apply_local_or_route_machine_action(
-        &state,
-        &actor,
-        &machine_id,
-        federation::MachineAction::AccountCredentialSave {
-            change: Box::new(change),
-        },
-    )
-    .await?;
+    let payload = if machine_id == state.machine_id.as_ref() {
+        let commit =
+            tokio::task::spawn_blocking(move || crate::account_credentials::apply_change(change))
+                .await
+                .map_err(|_| ApiError::internal("Could not save the account."))?
+                .map_err(ApiError::from)?;
+        serde_json::json!({"saved":true,"commit":commit})
+    } else {
+        if crate::global_context::credential_writer().map_err(ApiError::from)? != machine_id {
+            return Err(ApiError::bad_request(
+                "This machine is not the fleet writer.",
+            ));
+        }
+        let receipt = cloud_command(
+            &state,
+            machine_id.clone(),
+            None,
+            crate::fleet::CommandKind::AccountCredentialSave,
+            serde_json::to_value(change)
+                .map_err(|_| ApiError::bad_request("Invalid account change."))?,
+            None,
+        )
+        .await
+        .map_err(fleet_error_to_api)?;
+        receipt
+            .get("payload")
+            .cloned()
+            .ok_or_else(|| ApiError::internal("Missing account receipt."))?
+    };
     Ok(axum::Json(MachineActionResp {
         machine_id,
         payload,

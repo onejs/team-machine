@@ -8,8 +8,6 @@ const fresh = {
   loaded: true,
   sessionIds: [] as string[],
   workspaces: 0,
-  ownSessionIds: [] as string[],
-  spawningSignIn: false,
 }
 
 // genuinely fresh machine shows onboarding and requests an auto latch
@@ -82,37 +80,6 @@ assert.deepEqual(
 )
 assert.deepEqual(
   resolveOnboardingAction({ ...fresh, started: 'auto', workspaces: 1 }),
-  { show: false, shouldLatch: false, shouldClear: true },
-)
-
-// sign-in terminals created by onboarding keep the flow up, including during spawn race
-assert.deepEqual(
-  resolveOnboardingAction({
-    ...fresh,
-    started: 'auto',
-    sessionIds: ['sign-in-1'],
-    ownSessionIds: ['sign-in-1'],
-  }),
-  { show: true, shouldLatch: false, shouldClear: false },
-)
-assert.deepEqual(
-  resolveOnboardingAction({
-    ...fresh,
-    started: 'auto',
-    sessionIds: ['sign-in-arrived-early'],
-    spawningSignIn: true,
-  }),
-  { show: true, shouldLatch: false, shouldClear: false },
-)
-
-// a foreign session arriving while not spawning releases auto onboarding even if a sign-in session exists
-assert.deepEqual(
-  resolveOnboardingAction({
-    ...fresh,
-    started: 'auto',
-    sessionIds: ['sign-in-1', 'real-chat'],
-    ownSessionIds: ['sign-in-1'],
-  }),
   { show: false, shouldLatch: false, shouldClear: true },
 )
 

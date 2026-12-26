@@ -276,7 +276,7 @@ export function axisOptions(
   const options: LaunchAxisOption[] = []
   const seen = new Set<string>()
   for (const route of routes) {
-    for (const value of axisValues(route, axis)) {
+    for (const value of axisValues(route, axis, query)) {
       if (seen.has(value.id)) {
         const existing = options.find((option) => option.id === value.id)
         if (existing) existing.count += 1
@@ -299,7 +299,7 @@ export function groupedRoutes(
   const groups: GroupedLaunchRoutes[] = []
   const indexById = new Map<string, number>()
   for (const route of compatibleRoutes(catalog, query, preference)) {
-    for (const value of axisValues(route, axis)) {
+    for (const value of axisValues(route, axis, query)) {
       const existing = indexById.get(value.id)
       if (existing === undefined) {
         indexById.set(value.id, groups.length)
@@ -569,7 +569,7 @@ function selectionWithoutAxis(selection: LaunchSelection, axis: LaunchAxis): Lau
   return { ...selection, permissionSet: undefined }
 }
 
-function axisValues(route: LaunchRouteOption, axis: LaunchAxis): LaunchAxisOption[] {
+function axisValues(route: LaunchRouteOption, axis: LaunchAxis, selection: LaunchSelection): LaunchAxisOption[] {
   const status = route.status === 'unsupported' ? 'unsupported' : route.status
   if (axis === 'provider') {
     return [{
@@ -609,7 +609,7 @@ function axisValues(route: LaunchRouteOption, axis: LaunchAxis): LaunchAxisOptio
     }))
   }
   if (axis === 'reasoning') {
-    const configured = reasoningValues(route)
+    const configured = reasoningValues(route).filter(value => !selection.modelId || selectedAxesCompatible(route.runner, selection.modelId, value.id))
     return configured.map((value) => ({
       id: value.id,
       label: value.label,

@@ -18,7 +18,7 @@ export default defineFleet({
       capture_provider_raw: true,
       account_provider: 'claude',
       options: {
-        effort: { type: 'enum', label: 'Effort', values: ['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value })) },
+        effort: { type: 'enum', label: 'Effort', values: ['low', 'medium', 'high', 'xhigh', 'max'].map((value) => ({ value, label: value })) },
       },
       defaults: { model: 'claude-sonnet-5-5', effort: 'high' },
       presentation: { provider: 'claude', label: 'Claude Code', description: 'Anthropic Claude Code runner', icon: 'claude', create_session: true },
@@ -30,7 +30,7 @@ export default defineFleet({
       capture_provider_raw: true,
       account_provider: 'codex',
       options: {
-        effort: { type: 'enum', label: 'Effort', values: ['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value })) },
+        effort: { type: 'enum', label: 'Effort', values: ['low', 'medium', 'high', 'xhigh', 'max'].map((value) => ({ value, label: value })) },
       },
       defaults: { model: 'gpt-6.1-terra', effort: 'high' },
       presentation: { provider: 'codex', label: 'Codex', description: 'OpenAI Codex runner', icon: 'codex', create_session: true },
@@ -43,7 +43,7 @@ export default defineFleet({
       capture_provider_raw: false,
       account_provider: 'agy',
       options: {
-        effort: { type: 'enum', label: 'Reasoning', values: ['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value })) },
+        effort: { type: 'enum', label: 'Reasoning', values: ['low', 'medium', 'high', 'xhigh', 'max'].map((value) => ({ value, label: value })) },
       },
       defaults: { model: 'gemini-helium', effort: 'medium' },
       presentation: { provider: 'agy', label: 'Gemini', description: 'Google Gemini runner', icon: 'agy', create_session: true },
@@ -67,7 +67,7 @@ export default defineFleet({
   },
 
   permissions: {
-    admin: { description: 'Operate sessions and the apps on this computer', grants: [...grants('network', ['fleet.observe', 'inbox.read', 'workspace.read', 'task.read', 'session.content.read']), ...grants('machine', ['account.read', 'automation.write', 'machine.remote_access', 'inbox.write', 'task.write', 'session.summary.read', 'session.send', 'session.control', 'session.interrupt', 'session.spawn', 'session.stop'])] },
+    admin: { description: 'Operate sessions and the apps on this computer', grants: [...grants('network', ['fleet.observe', 'inbox.read', 'workspace.read', 'task.read', 'session.content.read']), ...grants('machine', ['account.read', 'account.write', 'automation.write', 'machine.remote_access', 'inbox.write', 'task.write', 'session.summary.read', 'session.send', 'session.control', 'session.interrupt', 'session.spawn', 'session.stop'])] },
     manager: { description: 'Lead a lane, staff worker sessions, and manage tasks', delegable_to_repository: true, grants: grants('network', [...operator, 'workspace.write']) },
     worker: { description: 'Run an agent without operator permissions', grants: [] },
   },

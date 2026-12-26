@@ -11,6 +11,7 @@ import { column, fill, row, textSize } from '~/interface/layout'
 import { ComposerFrame, composerColumn } from '../../Composer'
 import { ComposerSurface } from '../../ComposerChrome'
 import { toolbarPill, toolbarStaticPill, toolbarValue } from '../../composerToolbar'
+import { LaunchSignIn } from '../../LaunchSignIn'
 import { LaunchWhoPicker } from '../../LaunchWhoPicker'
 import { useNewChatProjectPref } from '../../mobile/launchRecipePref'
 import { checkoutChoices, checkoutSelection, chooseCheckout, shortRef } from '~/features/launch/launchCheckout'
@@ -303,7 +304,10 @@ export function NewChatPane() {
             below={form.machineNotice ? (
               <div {...admission}><MachineAdmissionNotice notice={form.machineNotice} /></div>
             ) : providerRefusal ? (
-              <div {...admission}><span {...providerHint}>{providerRefusal}</span></div>
+              <div {...admission}>
+                <span {...providerHint}>{providerRefusal}</span>
+                <LaunchSignIn error={providerRefusal} provider={form.agent} />
+              </div>
             ) : null}
           />
         </ComposerSurface>

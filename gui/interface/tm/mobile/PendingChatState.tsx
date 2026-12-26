@@ -2,6 +2,7 @@ import { PlaceholderLines } from '~/interface/Loader'
 import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
 import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { closeFailedPendingSessionLaunch, retryPendingSessionLaunch, type PendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
+import { LaunchSignIn } from '../LaunchSignIn'
 import { useTeamMachineCommands } from '~/features/tm/store'
 import { createPendingWorktreeLaunch } from '~/features/tm/useTeamMachineActions'
 import { style, systemColor, useRouter, type Value } from 'one'
@@ -127,6 +128,7 @@ export function PendingChatState({ launch, topInset = 0, bottomInset = 0, bottom
           <span {...pendingChatStateText}>Chat could not start</span>
           <span {...pendingChatDetail}>{launch.error}</span>
           <div {...pendingActions}>
+            <LaunchSignIn error={launch.error} account={launch.session.launch_account} />
             <UI.Button {...pendingRetry} onClick={() => retryPendingSessionLaunch(launch.placeholderId)}>
               <span {...pendingRetryLabel}>Retry</span>
             </UI.Button>
@@ -200,6 +202,7 @@ function CheckoutLaunchState({ launch, checkout }: { launch: PendingSessionLaunc
       {launch.error ? <>
         <span {...checkoutDetail}>{detail}</span>
         <div {...pendingActions}>
+          <LaunchSignIn error={launch.error} account={launch.session.launch_account} />
           <UI.Button {...pendingRetry} onClick={retry}>
             <span {...pendingRetryLabel}>{missing ? 'Check again' : 'Retry'}</span>
           </UI.Button>

@@ -154,6 +154,10 @@ export async function openActiveCloudConversationSocket(sessionID: string) {
   return (await loadEngine()).openActiveCloudConversationSocket(sessionID)
 }
 
+export async function machineRequest(...args: Parameters<typeof Engine.machineRequest>) {
+  return (await loadEngine()).machineRequest(...args)
+}
+
 export async function transcribeActiveCloudVoice(
   ...args: Parameters<typeof Engine.transcribeActiveCloudVoice>
 ) {

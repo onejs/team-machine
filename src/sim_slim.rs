@@ -56,7 +56,8 @@ impl SimSlim {
         if std::env::var("IOS_SIM_SLIM").ok().as_deref() == Some("0") {
             return;
         }
-        let seeded = preseed_all_devices(&mut self.plist_cache, now_ms);
+        let booted = booted_udids(rows);
+        let seeded = preseed_all_devices(&booted, &mut self.plist_cache, now_ms);
         if seeded > 0 {
             tracing::info!(
                 seeded,
@@ -96,7 +97,21 @@ fn launchd_dir(udid: &str) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn preseed_all_devices(cache: &mut HashMap<String, (SystemTime, u64)>, now_ms: u64) -> usize {
+fn booted_udids(rows: &[ProcRow]) -> HashSet<String> {
+    rows.iter()
+        .filter(|row| row.exe.rsplit('/').next() == Some("launchd_sim"))
+        .filter_map(crate::process_hygiene::sim_udid_from_proc)
+        .collect()
+}
+
+// a booted device's launchd already read its list. writing one now would make
+// a stock device look like a chosen profile, and live slimming would skip it.
+#[cfg(target_os = "macos")]
+fn preseed_all_devices(
+    booted: &HashSet<String>,
+    cache: &mut HashMap<String, (SystemTime, u64)>,
+    now_ms: u64,
+) -> usize {
     let Ok(home) = std::env::var("HOME") else {
         return 0;
     };
@@ -114,6 +129,9 @@ fn preseed_all_devices(cache: &mut HashMap<String, (SystemTime, u64)>, now_ms: u
         }
         let udid = name.to_ascii_uppercase();
         present.insert(udid.clone());
+        if booted.contains(&udid) {
+            continue;
+        }
         let dir = launchd_dir(&udid);
         if dir.join(".unslim").exists() {
             continue;

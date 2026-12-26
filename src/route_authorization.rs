@@ -449,6 +449,13 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         [CloudAdmin]
     ),
     rule!(
+        "POST",
+        "/api/accounts/login",
+        Principal,
+        LocalMachine,
+        [AccountWrite]
+    ),
+    rule!(
         "GET",
         "/api/accounts",
         Principal,
@@ -1488,6 +1495,27 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         Principal,
         HandlerResolved,
         WS_OPERATION_ACTIONS
+    ),
+    rule!(
+        "POST",
+        "/api/network/join",
+        Principal,
+        LocalMachine,
+        [MachineAdmin, MachineRemoteAccess]
+    ),
+    rule!(
+        "POST",
+        "/api/network/update",
+        Principal,
+        LocalMachine,
+        [MachineAdmin]
+    ),
+    rule!(
+        "POST",
+        "/api/network/invite/status",
+        Principal,
+        Network,
+        [NetworkAdmin]
     ),
     rule!(
         "POST",

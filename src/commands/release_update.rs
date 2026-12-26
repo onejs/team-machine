@@ -24,20 +24,7 @@ impl Channel {
     }
 }
 
-pub fn run(channel: Channel) -> Result<i32> {
-    option_env!("TM_RELEASE_TAG")
-        .context("tm setup update is available for prebuilt releases. Rebuild this source installation to update it")?;
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "macos-arm64",
-        ("linux", "x86_64") => "linux-x86_64",
-        ("linux", "aarch64") => "linux-arm64",
-        (os, arch) => anyhow::bail!("no Team Machine release for {os} {arch}"),
-    };
-    let client = Client::builder()
-        .user_agent("team-machine-update")
-        .https_only(true)
-        .timeout(Duration::from_secs(120))
-        .build()?;
+fn latest(client: &Client, channel: Channel) -> Result<String> {
     let (channel_name, prefix) = match channel {
         Channel::Stable => ("stable", "v"),
         Channel::Nightly => ("nightly", "nightly-"),
@@ -59,7 +46,47 @@ pub fn run(channel: Channel) -> Result<i32> {
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
         "unexpected release tag"
     );
+    Ok(tag.to_owned())
+}
 
+pub(crate) fn available() -> Option<String> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    option_env!("TM_RELEASE_TAG")?;
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().ok()?;
+    if let Some((when, value)) = cache.as_ref()
+        && when.elapsed() < Duration::from_secs(3600)
+    {
+        return value.clone();
+    }
+    let client = Client::builder()
+        .user_agent("team-machine-update")
+        .https_only(true)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let tag = latest(&client, Channel::installed()).ok();
+    *cache = Some((Instant::now(), tag.clone()));
+    tag
+}
+
+pub fn run(channel: Channel) -> Result<i32> {
+    option_env!("TM_RELEASE_TAG")
+        .context("tm setup update is available for prebuilt releases. Rebuild this source installation to update it")?;
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macos-arm64",
+        ("linux", "x86_64") => "linux-x86_64",
+        ("linux", "aarch64") => "linux-arm64",
+        (os, arch) => anyhow::bail!("no Team Machine release for {os} {arch}"),
+    };
+    let client = Client::builder()
+        .user_agent("team-machine-update")
+        .https_only(true)
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let tag = latest(&client, channel)?;
     let name = format!("tm-{platform}");
     let url = format!("{RELEASES}/{tag}/{name}");
     let mut checksum = String::new();
@@ -74,7 +101,7 @@ pub fn run(channel: Channel) -> Result<i32> {
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid checksum for {name}"
     );
-    if option_env!("TM_RELEASE_TAG") == Some(tag) {
+    if option_env!("TM_RELEASE_TAG") == Some(tag.as_str()) {
         println!("Team Machine {tag} is already installed");
         return Ok(0);
     }

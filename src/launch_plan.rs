@@ -315,6 +315,18 @@ pub(crate) fn compile_from_config_with_context(
         options.insert("model".to_string(), OptionValue::String(model));
     }
     let engine = snapshot.engine.as_ref().map(|engine| &engine.value);
+    let model_start = selected_model_choice(&configured.value.options, &options)
+        .and_then(|choice| choice.starts_at.as_deref());
+    if implicit_standard
+        && inherited_effort.is_none()
+        && overrides.effort_level.is_none()
+        && overrides
+            .options
+            .is_none_or(|opts| !opts.contains_key("effort"))
+        && let Some(start) = model_start
+    {
+        options.insert("effort".into(), OptionValue::String(start.to_owned()));
+    }
     let effort_level = overrides.effort_level.or_else(|| {
         if inherited_effort.is_some() {
             return None;
@@ -323,6 +335,7 @@ pub(crate) fn compile_from_config_with_context(
             .and_then(|definition| definition.effort_level.as_deref())
             .or_else(|| {
                 (implicit_standard
+                    && model_start.is_none()
                     && engine
                         .is_some_and(|engine| engine.validate_effort_level("standard").is_ok()))
                 .then_some("standard")

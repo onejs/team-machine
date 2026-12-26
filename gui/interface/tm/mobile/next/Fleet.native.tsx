@@ -19,9 +19,9 @@ import {
   accountKey,
   accountLabel,
   accountMachineStatuses,
+  accountNeedsSignIn,
   accountPolicyFailure,
   accountViews,
-  ADDABLE_PROVIDERS,
   dashboardAgentOptions,
   hourLine,
   loadTint,
@@ -51,6 +51,11 @@ import { useSession } from '~/features/session/useSession'
 import type { MachineResourceSample, SessionRow } from '~/features/tm/zeroSchema'
 import { useFloatingPip } from '../../FloatingPip'
 import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.ios'
+import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, useAccountChanges } from '~/features/dashboard/accountActions'
+import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
+import { useSignInFlow } from '~/features/dashboard/accountSignIn'
+import { AccountSignIn } from '../../AccountSignIn'
+import { FlowSheet } from '../../FlowSheet'
 import { NativeFormSheet } from '../../NativeFormSheet.ios'
 import { TabStack } from './TabStack.native'
 import { OverviewStat, OverviewStats } from './OverviewStats.native'
@@ -215,10 +220,19 @@ const DashboardContent = memo(function DashboardContent({
     (previous) => (active || !sessionId ? liveChat : previous),
     [active, liveChat, sessionId],
   )
-  const { startAccountAdd } = useTeamMachineCommands()
   const catalogAgents = useMemo(() => dashboardAgentOptions(catalogRows), [catalogRows])
   const [sheetAccountKey, setSheetAccountKey] = useState<string | null>(null)
-  const [addOpen, setAddOpen] = useState(false)
+  const signIn = useSignInFlow()
+  const changes = useAccountChanges()
+  const addMachine = useAddMachine()
+  const addMac = useStableCallback(() => {
+    void One.Haptics.selection()
+    addMachine.begin()
+  })
+  const addAccount = useStableCallback(() => {
+    void One.Haptics.selection()
+    signIn.begin()
+  })
   // reset countdowns read against a ticking clock, not the render that
   // happened to last change: a quiet tab otherwise froze "resets in 3h".
   const now = useNowTick(60_000, active)
@@ -400,23 +414,27 @@ const DashboardContent = memo(function DashboardContent({
         </InsetListRow>
       ) : null}
       {all.length > 0 ? (
-        <div {...dashboardFooter} style={FOOTNOTE}>Tap an account to pause it, refresh its usage or limit it to specific agents.</div>
+        <div {...dashboardFooter} style={FOOTNOTE}>{ACCOUNTS_HINT}</div>
       ) : null}
       {!accounts.syncing || accounts.error ? (
-        <InsetListRow first last flat={!inTab}>
+        <>
+        <InsetListRow first last={false} flat={!inTab}>
           <div {...addAccountRow}>
             <Swift.Button
               testID="dashboard-add-account"
               label="Add account"
               systemImage="plus.circle"
               swiftStyle={online.length === 0 ? { disabled: true } : undefined}
-              onPress={() => {
-                void One.Haptics.selection()
-                setAddOpen(true)
-              }}
+              onPress={addAccount}
             />
           </div>
         </InsetListRow>
+        <InsetListRow first={false} last flat={!inTab}>
+          <div {...addAccountRow}>
+            <Swift.Button testID="dashboard-add-machine" label={ADD_MACHINE} systemImage="plus.circle" onPress={addMac} />
+          </div>
+        </InsetListRow>
+        </>
       ) : null}
     </>
   ), [accounts.error, accounts.syncing, all.length, inTab, initialRead, online.length])
@@ -439,16 +457,10 @@ const DashboardContent = memo(function DashboardContent({
     />
   )
   const addAccountSheet = (
-    <AddAccountSheet
-      open={addOpen}
-      machines={online}
-      onClose={() => setAddOpen(false)}
-      onSubmit={async (machineId, provider, name) => {
-        const sessionId = await startAccountAdd(machineId, provider, name)
-        setAddOpen(false)
-        if (sessionId) openFocusedChat(sessionId)
-      }}
-    />
+    <>
+      <AccountSignIn flow={signIn} />
+      <FlowSheet open={addMachine.open} step={addMachine.step} onClose={addMachine.close} />
+    </>
   )
   const sheetAccount = sheetAccountKey ? all.find((candidate) => accountKey(candidate.provider, candidate.account) === sheetAccountKey) : undefined
   if (title === undefined) {
@@ -472,6 +484,13 @@ const DashboardContent = memo(function DashboardContent({
               refreshing={accounts.refreshing.has(accountKey(sheetAccount.provider, sheetAccount.account))}
               now={now}
               onRefresh={() => accounts.refreshAccount(sheetAccount.provider, sheetAccount.account)}
+              isDefault={changes.isDefault(sheetAccount)}
+              onMakeDefault={() => changes.makeDefault(sheetAccount)}
+              onRemove={() => changes.remove(sheetAccount, () => setSheetAccountKey(null))}
+              onSignIn={() => {
+                setSheetAccountKey(null)
+                signIn.begin(sheetAccount.provider, sheetAccount.account)
+              }}
               onTogglePaused={(paused) => togglePaused(sheetAccount, paused)}
               onToggleAgent={(agentId, disabled) => toggleAgentDisabled(sheetAccount, agentId, disabled)}
             />
@@ -961,6 +980,7 @@ export function MachineScreen({ machineId }: { machineId: string }) {
 }
 
 export function AccountScreen({ accountId }: { accountId: string }) {
+  const router = useRouter()
   const sessions = useFleetMachineSessions()
   const machineRows = useTeamMachineMachineRows()
   const machines = useMemo(() => overviewMachines(sessions, machineRows), [machineRows, sessions])
@@ -973,10 +993,13 @@ export function AccountScreen({ accountId }: { accountId: string }) {
   const selected = all.find((candidate) => accountKey(candidate.provider, candidate.account) === accountId)
   const { online, requested, requestedAgents, disabledFor, togglePaused, toggleAgentDisabled } =
     useAccountActions(all, accounts.machineId, machines)
+  const signIn = useSignInFlow()
+  const changes = useAccountChanges()
   const title = selected ? accountLabel(selected) : ''
   return (
     <div {...transitionHost}>
       <Stack.Screen options={{ title }} />
+      <AccountSignIn flow={signIn} />
       {selected ? (
         <AccountDetail
           account={selected}
@@ -988,6 +1011,10 @@ export function AccountScreen({ accountId }: { accountId: string }) {
           refreshing={accounts.refreshing.has(accountId)}
           now={now}
           onRefresh={() => accounts.refreshAccount(selected.provider, selected.account)}
+          isDefault={changes.isDefault(selected)}
+          onMakeDefault={() => changes.makeDefault(selected)}
+          onRemove={() => changes.remove(selected, () => router.back())}
+          onSignIn={() => signIn.begin(selected.provider, selected.account)}
           onTogglePaused={(paused) => togglePaused(selected, paused)}
           onToggleAgent={(agentId, disabled) => toggleAgentDisabled(selected, agentId, disabled)}
         />
@@ -1017,6 +1044,10 @@ function AccountDetail({
   refreshing,
   now,
   onRefresh,
+  onSignIn,
+  isDefault,
+  onMakeDefault,
+  onRemove,
   onTogglePaused,
   onToggleAgent,
   swiftStyle,
@@ -1030,26 +1061,39 @@ function AccountDetail({
   refreshing: boolean
   now: number
   onRefresh: () => void
+  onSignIn: () => void
+  isDefault: boolean
+  onMakeDefault: () => void
+  onRemove: () => void
   onTogglePaused: (paused: boolean) => void
   onToggleAgent: (agentId: string, disabled: boolean) => void
   swiftStyle?: ComponentProps<typeof Swift.List>['swiftStyle']
 }) {
   const status = STATUS[paused ? 'paused' : account.status] ?? STATUS.unknown
+  const reason = accountReason(account, paused, now)
   const quota = usage(account)
   const disabledSet = new Set(disabledAgents.map(normalizeAgentId))
   return (
     <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={swiftStyle} testID="next-account-detail">
+      {accountNeedsSignIn(account, machineStatuses) ? (
+        <Swift.Section footer="Signed out. Sign in again to use it on all your Macs.">
+          <Swift.Button label="Sign in" onPress={onSignIn} />
+        </Swift.Section>
+      ) : null}
       <Swift.Section>
-        <Swift.LabeledContent label="Status" value={status.label} />
+        <Swift.LabeledContent label="Status" value={reason ?? status.label} />
         {account.identity?.email ? <Swift.LabeledContent label="Email" value={account.identity.email} /> : null}
         {quota ? <Swift.LabeledContent label="Quota" value={usageLine(quota.label, quota, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
         {quota?.hour ? <Swift.LabeledContent label="5h window" value={hourLine(quota.hour, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
         <Swift.Toggle
-          label="Enable for automatic routing"
+          label="Let agents pick it"
           isOn={!paused}
           swiftStyle={{ disabled: onlineCount === 0 }}
           onIsOnChange={(on) => onTogglePaused(!on)}
         />
+        {isDefault
+          ? <Swift.LabeledContent label={defaultTitle(account)} value="Yes" />
+          : <Swift.Button label="Make default" onPress={onMakeDefault} />}
         <Swift.Button
           label={refreshing ? 'Refreshing usage…' : 'Refresh usage'}
           swiftStyle={refreshing ? { disabled: true } : undefined}
@@ -1059,7 +1103,7 @@ function AccountDetail({
 
       <Swift.Section
         title="Agents"
-        footer="Disable automatic routing for specific agents without pausing this account globally. Your own launches still work."
+        footer={AGENT_ACCESS}
       >
         {agents.length === 0 ? (
           <Swift.Text text="No agents configured yet" swiftStyle={{ foregroundColor: 'secondary' }} />
@@ -1095,72 +1139,10 @@ function AccountDetail({
           })}
         </Swift.Section>
       ) : null}
+      <Swift.Section>
+        <Swift.Button label="Remove account" buttonRole="destructive" onPress={onRemove} />
+      </Swift.Section>
     </Swift.List>
-  )
-}
-
-function AddAccountSheet({
-  open,
-  machines,
-  onClose,
-  onSubmit,
-}: {
-  open: boolean
-  machines: readonly OverviewMachine[]
-  onClose: () => void
-  onSubmit: (machineId: string, provider: string, account: string) => Promise<void>
-}) {
-  const [provider, setProvider] = useState<string>('claude')
-  const [name, setName] = useState('')
-  const [machineId, setMachineId] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const selectedMachine = machineId && machines.some((m) => m.machineId === machineId)
-    ? machineId
-    : machines[0]?.machineId ?? ''
-  const providerOptions = useMemo(
-    () => ADDABLE_PROVIDERS.map((id) => ({ value: id, label: providerTitle(id) })),
-    [],
-  )
-  const machineOptions = useMemo(
-    () => machines.map((machine) => ({ value: machine.machineId, label: machine.label })),
-    [machines],
-  )
-  const canSubmit = !submitting && Boolean(name.trim()) && Boolean(selectedMachine)
-  const run = () => {
-    if (!canSubmit) return
-    setSubmitting(true)
-    void onSubmit(selectedMachine, provider, name.trim())
-      .then(() => setName(''))
-      .catch((error: unknown) => {
-        Alert.alert('Could not start sign-in', error instanceof Error ? error.message : String(error))
-      })
-      .finally(() => setSubmitting(false))
-  }
-  return (
-    <NativeFormSheet
-      open={open}
-      title="Add account"
-      onOpenChange={(next) => { if (!next) onClose() }}
-      confirm={{ label: submitting ? 'Starting…' : 'Sign in', disabled: !canSubmit, onPress: run }}
-    >
-      <NativeForm>
-        <NativeSection
-          title="Account"
-          footer="Runs tm account add on the Mac you pick so sign-in opens there and syncs across the fleet."
-        >
-          <NativeChoice label="Provider" options={providerOptions} selection={provider} onSelect={setProvider} />
-          <Swift.TextField
-            testID="add-account-name"
-            text={name}
-            onTextChange={setName}
-            prompt="Account name (e.g. work)"
-          />
-          {machineOptions.length > 0 ? (
-            <NativeChoice label="Mac" options={machineOptions} selection={selectedMachine} onSelect={setMachineId} />
-          ) : null}
-        </NativeSection>
-      </NativeForm>
-    </NativeFormSheet>
   )
 }
 
@@ -1204,6 +1186,8 @@ function MachineDetail({ machine, points, reading, harnesses, swiftStyle, onSess
   const focused = useIsFocused()
   const clock = useNowTick(30_000, focused)
   const { now, diskIdentity, values } = machineResources(machine, points, clock)
+  const changes = useMachineChanges(machine.machineId)
+  const { version } = changes
   const workload = machineWorkload(row, now, diskIdentity == null)
   return (
     <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={swiftStyle} testID="next-machine-detail">
@@ -1232,6 +1216,14 @@ function MachineDetail({ machine, points, reading, harnesses, swiftStyle, onSess
             <Swift.Image systemName="chevron.right" swiftStyle={{ foregroundColor: 'secondary', font: 'footnote' }} />
           </Swift.HStack>
         </Swift.Button>
+      </Swift.Section>
+      <Swift.Section>
+        <Swift.LabeledContent label="Name" value={machine.label} />
+        <Swift.Button label="Rename" onPress={() => changes.rename(machine.label)} />
+        <Swift.LabeledContent label="Team Machine" value={versionText(version)} />
+        {version.state === 'behind' ? (
+          <Swift.Button label="Update" swiftStyle={machine.online ? undefined : { disabled: true }} onPress={() => changes.update()} />
+        ) : null}
       </Swift.Section>
       {/* apple screen sharing reached across the tailnet by the machine's name. */}
       <Swift.Section>

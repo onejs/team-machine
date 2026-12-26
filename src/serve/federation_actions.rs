@@ -2524,12 +2524,6 @@ pub(super) fn apply_local_machine_action(
                 payload: serde_json::to_value(crate::accounts::quota_state_table()?)?,
             })
         }
-        federation::MachineAction::AccountCredentialSave { change } => {
-            let commit = crate::account_credentials::apply_change(*change)?;
-            Ok(MachineActionOutcome {
-                payload: serde_json::json!({ "saved": true, "commit": commit }),
-            })
-        }
         federation::MachineAction::CodexRefresh { request } => {
             let writer = crate::global_context::credential_writer()?;
             if writer != crate::machine::Machine::load_or_init()?.id() {
@@ -2664,9 +2658,6 @@ pub(super) fn authorize_local_machine_action(
         | federation::MachineAction::Agents { .. }
         | federation::MachineAction::ContextState => crate::authorization::Action::FleetObserve,
         federation::MachineAction::ContextProposal { .. } => crate::authorization::Action::PolicyWrite,
-        federation::MachineAction::AccountCredentialSave { .. } => {
-            crate::authorization::Action::AccountWrite
-        }
         federation::MachineAction::AttachmentRead { .. } => {
             bail!("attachment reads require their persisted owner session")
         }

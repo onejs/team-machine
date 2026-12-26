@@ -1515,9 +1515,6 @@ pub enum MachineAction {
     ContextProposal {
         target: String,
     },
-    AccountCredentialSave {
-        change: Box<crate::account_credentials::CredentialChange>,
-    },
     SessionMove {
         action: crate::session_move::SessionMoveAction,
     },
@@ -1532,6 +1529,8 @@ pub enum PeerUpdateArtifact {
 
 #[derive(Debug, Clone)]
 pub struct PairToken {
+    pub joined: tokio::sync::watch::Sender<Option<String>>,
+    used: bool,
     pub token: String,
     pub label: String,
     pub expires_at_ms: u64,
@@ -1541,9 +1540,11 @@ impl PairToken {
     pub fn mint(label: String, ttl: Duration) -> PairToken {
         let now = crate::session::now_ms();
         PairToken {
+            joined: tokio::sync::watch::channel(None).0,
+            used: false,
             token: random_hex(24),
             label,
-            expires_at_ms: now + ttl.as_millis() as u64,
+            expires_at_ms: now.saturating_add(ttl.as_millis().try_into().unwrap_or(u64::MAX)),
         }
     }
 
@@ -2380,21 +2381,29 @@ impl PairTokenStore {
 
     pub async fn mint(&self, label: String, ttl: Duration) -> PairToken {
         let token = PairToken::mint(label, ttl);
-        self.inner
-            .lock()
-            .await
-            .insert(token.token.clone(), token.clone());
+        let mut entries = self.inner.lock().await;
+        let now = crate::session::now_ms();
+        entries.retain(|_, value| !value.is_expired(now));
+        entries.insert(token.token.clone(), token.clone());
         token
+    }
+
+    pub async fn invitation(&self, token: &str, cancel: bool) -> Option<PairToken> {
+        let mut entries = self.inner.lock().await;
+        if cancel {
+            entries.remove(token)
+        } else {
+            entries.get(token).cloned()
+        }
     }
 
     pub async fn consume(&self, token: &str) -> Option<PairToken> {
         let now = crate::session::now_ms();
         let mut guard = self.inner.lock().await;
         guard.retain(|_, t| !t.is_expired(now));
-        match guard.remove(token) {
-            Some(t) if !t.is_expired(now) => Some(t),
-            _ => None,
-        }
+        let entry = guard.get_mut(token).filter(|entry| !entry.used)?;
+        entry.used = true;
+        Some(entry.clone())
     }
 }
 

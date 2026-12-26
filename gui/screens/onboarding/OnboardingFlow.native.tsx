@@ -23,8 +23,7 @@ import { displayFolderPath, useMachineHome } from '~/interface/tm/folderBrowserS
 import { HostedSymbol } from '~/interface/tm/HostedSymbol.native'
 import { INSTALL_AND_CONNECT_COMMAND } from '~/interface/tm/installCommand'
 import { showMiniToast } from '~/interface/tm/mobile/MiniToast'
-import { openSessionTerminal } from '~/interface/tm/mobile/next/openSessionTerminal'
-import { useProviderTerminal } from './useProviderTerminal'
+import { useProviderSetup } from './useProviderSetup'
 import logo from '../../assets/ios.xcassets/TeamMachineLogo.imageset/logo-tm.png?url'
 import stack from '../../assets/support/stack.webp?url'
 import mug from '../../assets/support/mug.webp?url'
@@ -42,7 +41,6 @@ const STAGE_STEPS: Record<OnboardingStage, readonly Step[]> = {
 
 export const OnboardingFlow = memo(function OnboardingFlow({
   stage,
-  focused,
   onScanQr,
   onManualConnect,
   onExploreDemo,
@@ -50,8 +48,6 @@ export const OnboardingFlow = memo(function OnboardingFlow({
   onReady,
 }: {
   stage: OnboardingStage
-  // the screen is on top; a sign-in terminal pushed over it has closed when this returns
-  focused: boolean
   onScanQr: () => void
   onManualConnect: () => void
   onExploreDemo: () => void
@@ -73,27 +69,13 @@ export const OnboardingFlow = memo(function OnboardingFlow({
   const ready = anyProviderReady(providers)
   const agent = readyProviderIds(providers)[0]
   const agentLabel = providers.find((provider) => provider.id === agent)?.label
-  const setup = useProviderTerminal(stage === 'setup' ? machine : undefined)
+  const setup = useProviderSetup(stage === 'setup' ? machine : undefined)
   const [folder, setFolder] = useState(HOME_FOLDER)
   const [browsing, setBrowsing] = useState(false)
   const home = useMachineHome(machine?.machine_id)
   const recent = folderOptions(localStatus?.recent_folders ?? [])
   // a folder chosen in the browser joins the list, selected
   const folders = recent.includes(folder) ? recent : [...recent, folder]
-
-  // sign-in runs full screen in the phone's terminal; coming back ends it and rechecks
-  const terminalId = setup.terminal?.sessionId
-  const pushedRef = useRef<string | undefined>(undefined)
-  useEffect(() => {
-    if (!terminalId) return
-    if (pushedRef.current !== terminalId) {
-      pushedRef.current = terminalId
-      openSessionTerminal(terminalId, setup.terminal?.title)
-    } else if (focused) {
-      void setup.close()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terminalId, focused])
 
   // hide the native launch splash once the first onboarding frame commits.
   useEffect(() => {
@@ -237,10 +219,10 @@ export const OnboardingFlow = memo(function OnboardingFlow({
                       ) : (
                         <Swift.Button
                           testID={`onboarding-provider-${provider.id}-${state}`}
-                          label={busy ? 'Opening…' : state === 'install' ? 'Install' : 'Sign In'}
+                          label={busy ? setup.busyLabel : state === 'install' ? 'Install' : 'Sign In'}
                           style={TRAILING}
-                          swiftStyle={{ ...ROW_BUTTON, disabled: busy || !!setup.terminal }}
-                          onPress={() => void (state === 'install' ? setup.install(provider) : setup.signIn(provider))}
+                          swiftStyle={{ ...ROW_BUTTON, disabled: !!setup.busyId && !(busy && setup.cancellable) }}
+                          onPress={() => void setup.activate(provider, state)}
                         />
                       )}
                     </div>

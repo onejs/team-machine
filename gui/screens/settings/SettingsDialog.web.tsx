@@ -4,7 +4,8 @@ import { DialogSurface } from '~/ui/Dialog'
 import { CloudSyncScreen } from './CloudSyncScreen'
 import { CustomDictionaryScreen } from './CustomDictionaryScreen'
 import { SettingsDiagnosticsScreen } from './SettingsDiagnosticsScreen'
-import { AutomationsSettings, ModelsSettings, StorageSettings } from './SettingsMachine'
+import { ModelSettings, ModelsSettings } from './ModelsSettings'
+import { AutomationsSettings, StorageSettings } from './SettingsMachine'
 import { SettingsScreen } from './SettingsScreen'
 import { SupportScreen } from './SupportScreen'
 import { TelegramSettingsScreen } from './TelegramSettingsScreen'
@@ -35,6 +36,7 @@ export function SettingsDialog() {
   const [open, setOpen] = useState(true)
   const [page, setPage] = useState<string>()
   const afterClose = useRef<() => void>(undefined)
+  const modelName = page?.startsWith('model/') ? page.slice('model/'.length) : undefined
   const Page = page ? PAGES[page] : undefined
   const control = {
     page,
@@ -62,7 +64,7 @@ export function SettingsDialog() {
       label="Settings"
     >
       <SettingsInDialog.Provider value={control}>
-        {Page ? <Page key={page} /> : <SettingsScreen />}
+        {modelName ? <ModelSettings key={page} name={modelName} /> : Page ? <Page key={page} /> : <SettingsScreen />}
       </SettingsInDialog.Provider>
     </DialogSurface>
   )

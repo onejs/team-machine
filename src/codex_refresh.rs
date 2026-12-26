@@ -252,7 +252,7 @@ pub(crate) fn writer_refresh(
         return Ok(refusal(
             "refresh_token_invalidated",
             &format!(
-                "this machine's codex login differs from the fleet login; run `tm account login codex {account}` to sign in and sync"
+                "Sign in to Codex account {account} again to sync this machine with the fleet."
             ),
         ));
     }

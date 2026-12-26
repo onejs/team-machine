@@ -11,6 +11,10 @@ export function resolvedRunnerOptionValues(
 ): Record<string, ApiRunnerOptionValue> {
   if (!runner) return {}
   const selected = { ...runner.defaults, ...agentDefaults, ...overrides }
+  const model = runner.options?.model?.values.find(choice => choice.value === selected.model)
+  if (model?.starts_at && overrides.effort === undefined && agentDefaults.effort === undefined) {
+    selected.effort = model.starts_at
+  }
   for (const [optionId, schema] of Object.entries(runner.options ?? {})) {
     const choice = schema.values.find((candidate) => candidate.value === selected[optionId])
     // a choice that allows none of another option's values has no such setting.
@@ -73,6 +77,7 @@ export function runnerOptionOverridesWithChange(
 
   const next = { ...overrides, [optionId]: value }
   const changedChoice = schema.values.find((choice) => choice.value === value)
+  if (optionId === 'model' && changedChoice?.starts_at) next.effort = changedChoice.starts_at
   if (changedChoice) {
     const selected = resolvedRunnerOptionValues(runner, next, agentDefaults)
     for (const [otherId, allowed] of Object.entries(changedChoice.compatible_with)) {
@@ -107,6 +112,7 @@ export function runnerOptionOverridesForValues(
     Object.entries(requested).flatMap(([optionId, value]) => value === undefined ? [] : [[optionId, value]]),
   ))
 
+  const defaults = resolvedRunnerOptionValues(runner, requested.model === undefined ? {} : { model: requested.model })
   const overrides: Record<string, ApiRunnerOptionValue> = {}
   for (const [optionId, value] of Object.entries(requested)) {
     if (value === undefined) continue
@@ -121,7 +127,7 @@ export function runnerOptionOverridesForValues(
       schema.type === 'enum'
       && !runnerOptionChoices(runner, optionId, selected).some((choice) => choice.value === value)
     ) return undefined
-    if (runner.defaults[optionId] !== value) overrides[optionId] = value
+    if ((optionId === 'effort' ? defaults : runner.defaults)[optionId] !== value) overrides[optionId] = value
   }
   return overrides
 }

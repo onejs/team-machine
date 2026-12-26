@@ -20,7 +20,7 @@ function desktopSessionIdFromPath(pathname: string): string | undefined {
   }
 }
 
-export const SETTINGS_PAGES = ['about', 'appearance', 'automations', 'chats', 'cloud', 'connection', 'custom-dictionary', 'diagnostics', 'models', 'passwords', 'storage', 'support', 'telegram', 'voice']
+export const SETTINGS_PAGES = ['about', 'appearance', 'automations', 'chats', 'cloud', 'connection', 'custom-dictionary', 'diagnostics', 'model/[name]', 'models', 'passwords', 'storage', 'support', 'telegram', 'voice']
 
 function DesktopRootStack() {
   return (

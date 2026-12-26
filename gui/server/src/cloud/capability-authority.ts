@@ -121,6 +121,11 @@ export async function createMachineCapabilityAuthority(options: {
         payload.purpose === 'voice' ||
         payload.purpose === 'machine-probe' ||
         payload.purpose === 'fleet-read' ||
+        payload.purpose === 'machine-invite' ||
+        payload.purpose === 'machine-join' ||
+        payload.purpose === 'machine-rename' ||
+        payload.purpose === 'machine-update' ||
+        payload.purpose === 'account-login' ||
         payload.purpose === 'spawn-preview' ||
         payload.purpose === 'fleet-search' ||
         payload.purpose === 'launch-settle' ||
@@ -132,7 +137,12 @@ export async function createMachineCapabilityAuthority(options: {
           throw new Error('machine capability request must target the machine')
         }
         const scope =
-          payload.purpose === 'voice'
+          payload.purpose === 'machine-invite' || payload.purpose === 'machine-join' ||
+          payload.purpose === 'machine-rename' || payload.purpose === 'machine-update'
+            ? { methods: ['POST'] as const, path_prefix: '/api/network/' + payload.purpose.slice(8) }
+          : payload.purpose === 'account-login'
+            ? { methods: ['POST'] as const, path_prefix: '/api/accounts/login' }
+          : payload.purpose === 'voice'
             ? { methods: ['POST'] as const, path_prefix: '/api/voice/transcribe' }
             : payload.purpose === 'machine-probe'
               ? { methods: ['GET'] as const, path_prefix: '/api/cloud/identity' }

@@ -296,7 +296,7 @@ export default defineHarness({
   },
   login({ home }: HarnessLoginInput): HarnessLoginResult {
     mkdirSync(home, { recursive: true })
-    return { command: 'codex', args: ['login'] }
+    return { browserOrigin: 'https://auth.openai.com', command: 'codex', args: ['login'] }
   },
   credentials({
     action,

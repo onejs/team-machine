@@ -142,7 +142,7 @@ export default nativeHarness('grok', '.grok/bin/grok', {
   loginHint: 'grok login',
   login({ home }: HarnessLoginInput): HarnessLoginResult {
     mkdirSync(home, { recursive: true })
-    return { command: 'grok', args: ['login'] }
+    return { browserOrigin: 'https://auth.x.ai', browserArgs: ['login', '--oauth'], command: 'grok', args: ['login'] }
   },
   credentials({
     action,

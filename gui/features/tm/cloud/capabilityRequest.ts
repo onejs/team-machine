@@ -16,6 +16,11 @@ type SimpleCapabilityPurpose =
   | 'voice'
   | 'machine-probe'
   | 'fleet-read'
+  | 'account-login'
+  | 'machine-invite'
+  | 'machine-join'
+  | 'machine-rename'
+  | 'machine-update'
   | 'spawn-preview'
   | 'fleet-search'
   | 'launch-settle'
@@ -76,6 +81,11 @@ export function parseCapabilityRequest(value: CloudCommandJSON): CapabilityReque
     case 'voice':
     case 'machine-probe':
     case 'fleet-read':
+    case 'machine-invite':
+    case 'machine-join':
+    case 'machine-rename':
+    case 'machine-update':
+    case 'account-login':
     case 'spawn-preview':
     case 'fleet-search':
     case 'launch-settle':

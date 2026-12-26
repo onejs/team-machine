@@ -2,6 +2,8 @@
 export interface CloudProxyRequest { requestId: string; method: string; target: string; headers: Record<string, string>; bodyBase64: string; }
 
 export declare const CloudProxy: {
+  openSignIn(link: string): Promise<string>
+  cancelSignIn(): Promise<void>
   onRequest(listener: (value0: CloudProxyRequest) => void): () => void
   start(): Promise<number>
   beginResponse(requestID: string, status: number, headers: Record<string, string>, bodyAllowed: boolean): Promise<void>

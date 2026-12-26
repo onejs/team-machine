@@ -3,7 +3,7 @@ import { style, useRouter, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { IS_LINUX, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { Skinned } from 'one/skin'
-import { ChevronLeft, Globe, Info, MessageCircle, Mic, RefreshCw, Sparkles } from '~/interface/icons/lucide'
+import { ChevronLeft, Cpu, Globe, Info, MessageCircle, Mic, RefreshCw, Sparkles } from '~/interface/icons/lucide'
 import { column, fill, quietScroll, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { CHROME_FONT_UI } from '~/interface/skins/skinTokens'
@@ -37,6 +37,7 @@ type WebPaneDescriptor = {
 
 const WEB_PANES: readonly WebPaneDescriptor[] = [
   { id: 'connection', label: 'Connection', color: '#30D158', Icon: Globe },
+  { id: 'models', label: 'Models', color: '#5856D6', Icon: Cpu },
   { id: 'chats', label: 'Chats', color: '#5E5CE6', Icon: MessageCircle },
   { id: 'voice', label: 'Voice', color: '#FF375F', Icon: Mic },
   { id: 'appearance', label: 'Appearance', color: '#0A84FF', Icon: Sparkles },
@@ -155,6 +156,7 @@ const desktopDetailTitle = style({
 export function SettingsScreenChrome({
   children,
   detailTitle,
+  parent,
   refresh,
   refreshing,
 }: SettingsChromeProps) {
@@ -166,10 +168,14 @@ export function SettingsScreenChrome({
   const dialog = useContext(SettingsInDialog)
   const inDialog = dialog !== null
   // a dialog's page goes back to its first page; its first page closes by the dialog's own close
-  const back = dialog ? (detailTitle ? () => dialog.open() : undefined) : () => navigateBack(router)
+  const back = dialog ? (detailTitle ? () => dialog.open(parent) : undefined) : () => navigateBack(router)
   const openFirstPage = () => {
     if (dialog) dialog.open()
     else router.replace('/settings')
+  }
+  const openParent = () => {
+    if (parent) setActiveSettingsPane(parent)
+    openFirstPage()
   }
   const isDesktopWeb = IS_NON_MAC_DESKTOP && wide
   useEffect(() => {
@@ -277,7 +283,7 @@ export function SettingsScreenChrome({
               aria-orientation="vertical"
             >
               {WEB_PANES.map((pane, index) => {
-                const selected = !detailTitle && activePane === pane.id
+                const selected = detailTitle ? parent === pane.id : activePane === pane.id
                 const Icon = pane.Icon
                 return (
                   <UI.Button
@@ -334,6 +340,11 @@ export function SettingsScreenChrome({
           >
             <div {...desktopDetailContent}>
               <div {...desktopDetailHeader}>
+                {parent ? (
+                  <UI.Button {...desktopBackButton} aria-label="Back" onClick={openParent}>
+                    <ChevronLeft size={18} color="color11" />
+                  </UI.Button>
+                ) : null}
                 {!detailTitle ? (
                   <div {...desktopIconBadge} style={{ backgroundColor: current.color, width: 26, height: 26, borderRadius: 7 }}>
                     <CurrentIcon size={15} color="white" />

@@ -58,6 +58,7 @@ export interface HarnessVersionResult {
 }
 
 export interface HarnessLoginInput {
+  browser?: boolean
   ctx: ScriptContext
   account: string
   home: string
@@ -72,6 +73,8 @@ export type HarnessLoginResult =
       env?: Record<string, string>
       envRemove?: string[]
       cwd?: string
+      browserOrigin?: string
+      browserArgs?: string[]
     }
   | {
       /** Sign-in completed directly inside the script. */

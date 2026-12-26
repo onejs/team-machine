@@ -139,6 +139,102 @@ pub(crate) struct ModelListing {
     provider: String,
     label: String,
     enabled: bool,
+    #[serde(default)]
+    efforts: Vec<ModelEffort>,
+    #[serde(default)]
+    starts_at: Option<String>,
+    #[serde(default)]
+    new_chat: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ModelEffort {
+    id: String,
+    label: String,
+    offered: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Setting {
+    Enabled { enabled: bool },
+    Effort { effort: String, offered: bool },
+    Start { starts_at: String },
+    NewChat { new_chat: bool },
+}
+
+fn set_model(name: &str, change: Setting) -> Result<bool> {
+    let _lock = crate::global_context::ContextLock::acquire("git")?;
+    let listings = models()?;
+    let model = listings.get(name).context("Unknown model.")?;
+    let (path, _) = crate::global_context::edit_tree_path(Path::new(
+        crate::account_credentials::REGISTRY_SOURCE,
+    ))?;
+    let mut registry: Value =
+        crate::paths::read_json_opt(&path)?.unwrap_or_else(|| serde_json::json!({}));
+    let settings = &mut registry["model_settings"];
+    let item = &mut settings["models"][name];
+    match change {
+        Setting::Enabled { enabled } => {
+            item["enabled"] = enabled.into();
+            if !enabled && model.new_chat {
+                settings["start_model"] = listings
+                    .iter()
+                    .find(|(key, model)| key.as_str() != name && model.enabled)
+                    .map(|(key, _)| Value::String(key.clone()))
+                    .unwrap_or_default();
+            }
+        }
+        Setting::NewChat { new_chat } => {
+            anyhow::ensure!(new_chat && model.enabled, "Choose an offered model.");
+            settings["start_model"] = name.into();
+        }
+        Setting::Start { starts_at } => {
+            anyhow::ensure!(
+                model.efforts.iter().any(|e| e.id == starts_at && e.offered),
+                "Choose an offered effort."
+            );
+            item["starts_at"] = starts_at.into();
+        }
+        Setting::Effort { effort, offered } => {
+            let index = model
+                .efforts
+                .iter()
+                .position(|e| e.id == effort)
+                .context("Unknown effort.")?;
+            let visible = |level: &ModelEffort| {
+                if level.id == effort {
+                    offered
+                } else {
+                    level.offered
+                }
+            };
+            let (_, nearest) = model
+                .efforts
+                .iter()
+                .enumerate()
+                .filter(|(_, level)| visible(level))
+                .min_by_key(|(i, _)| i.abs_diff(index))
+                .context("Keep at least one effort on.")?;
+            if !offered && model.starts_at.as_ref() == Some(&effort) {
+                item["starts_at"] = nearest.id.clone().into();
+            }
+            item["hidden"] = model
+                .efforts
+                .iter()
+                .filter(|e| !visible(e))
+                .map(|e| Value::String(e.id.clone()))
+                .collect();
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&registry)?;
+    if crate::global_context::manifest_path()?.try_exists()? {
+        crate::global_context::publish_registry_change_locked(&[(path, Some(bytes))])?;
+    } else {
+        crate::paths::atomic_write_private(&path, &bytes)?;
+    }
+    forget();
+    Ok(false)
 }
 
 pub(crate) fn models() -> Result<BTreeMap<String, ModelListing>> {
@@ -151,42 +247,19 @@ pub(crate) fn models() -> Result<BTreeMap<String, ModelListing>> {
         .collect())
 }
 
-/// A tree entry Settings turns on and off: a shipped schedule or any model.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Toggle {
-    Schedule,
-    Model,
-}
-
-impl Toggle {
-    pub(crate) fn parse(folder: &str) -> Option<Self> {
-        match folder {
-            "schedules" => Some(Self::Schedule),
-            "models" => Some(Self::Model),
-            _ => None,
-        }
+pub(crate) fn save_setting(folder: &str, name: &str, change: Setting) -> Result<bool> {
+    if folder == "models" {
+        return set_model(name, change);
     }
-}
-
-/// Writes `// tm <kind> enabled: <bool>` as the last line of the entry's tree file,
-/// creating an override file when the entry is shipped. Returns whether the
-/// change still needs a context publish.
-pub(crate) fn set_enabled(toggle: Toggle, name: &str, enabled: bool) -> Result<bool> {
-    let _lock = crate::global_context::ContextLock::acquire("git")?;
-    let tree = global()?;
-    let (folder, marker, known) = match toggle {
-        Toggle::Schedule => (
-            "schedules",
-            "// tm schedule enabled: ",
-            tree.automations.contains_key(name),
-        ),
-        Toggle::Model => (
-            "models",
-            "// tm model enabled: ",
-            tree.models.contains_key(name),
-        ),
+    let Setting::Enabled { enabled } = change else {
+        bail!("expected an on/off setting")
     };
-    anyhow::ensure!(known, "unknown {} {name}", folder.trim_end_matches('s'));
+    let _lock = crate::global_context::ContextLock::acquire("git")?;
+    anyhow::ensure!(
+        folder == "schedules" && global()?.automations.contains_key(name),
+        "unknown schedule {name}"
+    );
+    let marker = "// tm schedule enabled: ";
     let relative = PathBuf::from(folder).join(format!("{name}.ts"));
     let (path, publish_required) = crate::global_context::edit_tree_path(&relative)?;
     let previous = match fs::read_to_string(&path) {
@@ -269,6 +342,9 @@ pub(crate) fn compose(patch: &mut Value, change: Value) {
 /// a JSON merge patch (RFC 7386): objects merge key by key, `null` removes a
 /// key, and anything else, arrays included, replaces.
 pub(crate) fn merge(base: &mut Value, over: Value) {
+    if over.is_object() && !base.is_object() {
+        *base = Value::Object(Default::default());
+    }
     match (base, over) {
         (Value::Object(base), Value::Object(over)) => {
             for (key, value) in over {

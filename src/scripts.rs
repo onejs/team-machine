@@ -47,7 +47,7 @@ pub(crate) struct MachineRef {
 }
 
 pub(crate) fn script_context(cwd: &Path) -> ScriptContext {
-    let login_home = crate::paths::login_home_dir()
+    let login_home = crate::accounts::login_home()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
     let home = std::env::var("HOME").unwrap_or_else(|_| login_home.clone());
@@ -156,6 +156,10 @@ pub(crate) enum HarnessLoginResult {
         #[serde(default, rename = "envRemove")]
         env_remove: Vec<String>,
         cwd: Option<String>,
+        #[serde(rename = "browserOrigin")]
+        browser_origin: Option<String>,
+        #[serde(rename = "browserArgs")]
+        browser_args: Option<Vec<String>>,
     },
     Done {
         #[allow(dead_code)]
@@ -459,11 +463,29 @@ pub(crate) fn harness_version(name: &str) -> Result<Option<HarnessVersionResult>
     decode_harness_output(name, "version", value).map(Some)
 }
 
+pub(crate) fn install_harness(name: &str) -> Result<()> {
+    let script = resolve_account_harness(name)?.context("provider unavailable")?;
+    let cwd = default_cwd();
+    run_harness_raw(
+        &script,
+        "install",
+        serde_json::json!({"ctx": script_context(&cwd)}),
+        &cwd,
+        Duration::from_secs(240),
+    )?;
+    anyhow::ensure!(
+        harness_version(name)?.is_some_and(|v| v.installed),
+        "installation failed"
+    );
+    Ok(())
+}
+
 pub(crate) fn harness_login(
     name: &str,
     account: &str,
     home: &str,
     env: &BTreeMap<String, String>,
+    browser: bool,
 ) -> Result<Option<HarnessLoginResult>> {
     let Some(resolved) = resolve_account_harness(name)? else {
         return Ok(None);
@@ -474,6 +496,7 @@ pub(crate) fn harness_login(
         &resolved,
         "login",
         serde_json::json!({
+            "browser": browser,
             "ctx": ctx,
             "account": account,
             "home": home,
@@ -1286,6 +1309,7 @@ mod tests {
             "work",
             &claude_home.to_string_lossy(),
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
         assert!(login_err.to_string().contains("setup token"));

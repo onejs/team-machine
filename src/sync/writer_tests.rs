@@ -138,6 +138,8 @@ fn session_record(id: &str, events_path: PathBuf) -> SessionRecord {
                         value: crate::config_engine::OptionValue::String("opus".to_string()),
                         label: "Opus".to_string(),
                         description: None,
+                        starts_at: None,
+                        new_chat: false,
                         compatible_with: std::collections::BTreeMap::new(),
                     }],
                 },

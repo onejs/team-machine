@@ -11974,6 +11974,8 @@ mod tests {
                             value: OptionValue::String("high".to_string()),
                             label: "High".to_string(),
                             description: None,
+                            starts_at: None,
+                            new_chat: false,
                             compatible_with: BTreeMap::new(),
                         }],
                     },

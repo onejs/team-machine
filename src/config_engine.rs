@@ -2506,6 +2506,10 @@ pub enum RunnerOptionKind {
     Debug, Clone, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema, schemars::JsonSchema,
 )]
 pub struct RunnerOptionChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_chat: bool,
     pub value: OptionValue,
     pub label: String,
     pub description: Option<String>,
@@ -6067,7 +6071,7 @@ fn update_engine<T>(update: impl FnOnce(&mut EngineFile) -> Result<T>) -> Result
         }
         Ok(result)
     })?;
-    refresh_runtime_global_snapshot()?;
+    current_runtime_global_snapshot()?;
     Ok(result)
 }
 
@@ -10002,6 +10006,8 @@ grants:
                         value: OptionValue::String("claude-sonnet-5-5".to_string()),
                         label: "Sonnet 5.5".to_string(),
                         description: None,
+                        starts_at: None,
+                        new_chat: false,
                         compatible_with: BTreeMap::new(),
                     },
                     RunnerOptionChoice {
@@ -10013,6 +10019,8 @@ grants:
                         value: OptionValue::String("opus".to_string()),
                         label: "Opus".to_string(),
                         description: None,
+                        starts_at: None,
+                        new_chat: false,
                         compatible_with: BTreeMap::new(),
                     },
                 ],
@@ -10043,6 +10051,8 @@ grants:
                 value: OptionValue::String(value.to_string()),
                 label: value.to_string(),
                 description: None,
+                starts_at: None,
+                new_chat: false,
                 compatible_with: BTreeMap::new(),
             };
             let schema = RunnerOptionSchema {
@@ -10065,6 +10075,8 @@ grants:
                 value: OptionValue::String(value.to_string()),
                 label: label.to_string(),
                 description: None,
+                starts_at: None,
+                new_chat: false,
                 compatible_with: BTreeMap::new(),
             };
             let sols = RunnerOptionSchema {
@@ -10305,6 +10317,8 @@ mod provider_capability_tests {
                             value: OptionValue::String("high".to_string()),
                             label: "High".to_string(),
                             description: None,
+                            starts_at: None,
+                            new_chat: false,
                             compatible_with: BTreeMap::new(),
                         }],
                     },

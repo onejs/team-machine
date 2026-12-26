@@ -120,7 +120,7 @@ impl Registry {
         );
         fleet["access"] = policy;
         if managed {
-            crate::global_context::publish_account_change_locked(&[(
+            crate::global_context::publish_registry_change_locked(&[(
                 file,
                 Some(serde_json::to_vec_pretty(&fleet)?),
             )])?;

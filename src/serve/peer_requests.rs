@@ -694,7 +694,6 @@ pub(super) async fn peer_machine_request(
         | federation::MachineAction::SyncRunnerBalance { .. }
         | federation::MachineAction::SyncAccountPauses { .. }
         | federation::MachineAction::RecordAccountMeasurement { .. }
-        | federation::MachineAction::AccountCredentialSave { .. }
         | federation::MachineAction::CodexRefresh { .. } => Duration::from_secs(30),
         federation::MachineAction::Inventory { .. } => Duration::from_secs(15),
         federation::MachineAction::TaskSlotPreview { .. } => Duration::from_secs(30),

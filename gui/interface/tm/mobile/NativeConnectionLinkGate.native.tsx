@@ -1,4 +1,4 @@
-import { InviteSheet } from '../access/InviteSheet.native'
+import { InviteSheet } from '../access/InviteSheet'
 import { joinLink } from '~/features/tm/access/member'
 import { openInvite, startSharedLinks } from '~/features/tm/access/links.native'
 import { useEffect, useState, type ReactNode } from "react";

@@ -155,6 +155,8 @@ pub struct PolicySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetConfiguration {
+    #[serde(default)]
+    pub release: Option<String>,
     pub policies: Option<PolicySummary>,
     pub scheduled_commands: Option<Vec<crate::scheduled_commands::ScheduleDefinition>>,
     pub context: Option<ContextIndex>,
@@ -193,6 +195,7 @@ pub fn configuration(
         .as_ref()
         .and_then(|snapshot| snapshot.engine.as_ref());
     FleetConfiguration {
+        release: option_env!("TM_RELEASE_TAG").map(str::to_owned),
         machine_pool: engine
             .and_then(|engine| engine.value.machine_policy(machine_id, machine_label).pool),
         machine_pools: engine

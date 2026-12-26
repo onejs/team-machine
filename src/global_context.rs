@@ -5183,10 +5183,10 @@ pub(crate) fn plan_selected(machine: Option<&str>, sets: Option<&[String]>) -> R
 
 pub(crate) fn publish_account_change(files: &[(PathBuf, Option<Vec<u8>>)]) -> Result<String> {
     let _git = ContextLock::acquire("git")?;
-    publish_account_change_locked(files)
+    publish_registry_change_locked(files)
 }
 
-pub(crate) fn publish_account_change_locked(
+pub(crate) fn publish_registry_change_locked(
     files: &[(PathBuf, Option<Vec<u8>>)],
 ) -> Result<String> {
     let repo = context_repo()?;
@@ -5209,13 +5209,15 @@ pub(crate) fn publish_account_change_locked(
     .trim()
     .is_empty()
     {
-        bail!("context has other unpublished edits; publish them before changing fleet accounts");
+        bail!(
+            "context has other unpublished edits; publish them before changing the fleet registry"
+        );
     }
     let mut backups = Vec::new();
     let result = (|| -> Result<()> {
         for (path, bytes) in files {
             if let Some(issue) = destination_parent_issue(path, std::slice::from_ref(&repo))? {
-                bail!("unsafe context account path: {issue}");
+                bail!("unsafe context registry path: {issue}");
             }
             if let Some(bytes) = bytes {
                 backup_file(path, &mut backups)?;
@@ -5228,10 +5230,10 @@ pub(crate) fn publish_account_change_locked(
         Ok(())
     })();
     if let Err(error) = result {
-        rollback_files(&backups).context("roll back unpublished account changes")?;
+        rollback_files(&backups).context("roll back unpublished registry changes")?;
         return Err(error);
     }
-    publish_with_options_locked(true, None, false).context("publish staged account changes")
+    publish_with_options_locked(true, None, false).context("publish staged registry changes")
 }
 
 const DEFAULT_PUBLISH_MESSAGE: &str = "chore(context): publish desired context";
