@@ -1143,6 +1143,7 @@ mod cloud_respawn_body_tests {
             stop_first: false,
             target_machine: None,
             fork_before: None,
+            return_early: false,
         }
     }
 

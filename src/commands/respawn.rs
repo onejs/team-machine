@@ -206,6 +206,10 @@ pub(crate) struct RespawnDaemonRequest {
     /// new one takes over its name, tasks, mail and children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_before: Option<u64>,
+    /// return once the new session runs instead of once its harness is ready: a
+    /// fork retires nothing and waits for the person.
+    #[serde(skip)]
+    pub return_early: bool,
 }
 
 impl std::ops::Deref for RespawnDaemonRequest {
@@ -470,6 +474,7 @@ fn respawn_resolved(request: &RespawnRequest, record: SessionRecord) -> Result<R
                 })
                 .transpose()?,
             fork_before: None,
+            return_early: false,
         },
     )?;
     // the daemon executor finishes custody, the link and retirement before it
@@ -716,6 +721,7 @@ fn healing_handoff_request(
         stop_first: false,
         target_machine: None,
         fork_before: None,
+        return_early: false,
     }
 }
 
@@ -1196,6 +1202,7 @@ fn reboot_restore_request(
         stop_first: false,
         target_machine: None,
         fork_before: None,
+        return_early: false,
     })
 }
 
@@ -1426,6 +1433,7 @@ fn restore_stopped_children(
             stop_first: false,
             target_machine: None,
             fork_before: None,
+            return_early: false,
         };
         if let Err(error) = respawn_record_on_daemon(&child, request, actor) {
             failures.push(format!("{}: {error:#}", saved.id));
@@ -3001,6 +3009,7 @@ pub(crate) fn respawn_with_placement(
             .get_or_insert_with(session::mint_launch_token)
             .clone();
         let take_over = !std::mem::replace(&mut request.keep_original, true);
+        request.return_early = !take_over;
         let fork = crate::session_fork::fork_before(record, event_seq, &request_id)?;
         let mut result = respawn_with_placement(&fork, request, actor, placement)?;
         result.old_id = Some(record.id.clone());
@@ -4570,7 +4579,11 @@ fn respawn_record_unlocked(
             })?;
             Ok(again)
         },
-        crate::commands::spawn::spawn_detached,
+        if request.return_early {
+            crate::commands::spawn::spawn_detached_early
+        } else {
+            crate::commands::spawn::spawn_detached
+        },
     );
     laps.lap("spawn");
     drop(retirement_fence);

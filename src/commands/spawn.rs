@@ -439,6 +439,11 @@ pub fn spawn_detached(request: &SpawnRequest) -> Result<String> {
     spawn_detached_inner(request, SESSION_START_TIMEOUT, None)
 }
 
+/// returns once the session runs, before its harness is ready.
+pub(crate) fn spawn_detached_early(request: &SpawnRequest) -> Result<String> {
+    spawn_detached_inner(request, SESSION_START_TIMEOUT, Some(&Arc::default()))
+}
+
 pub(crate) fn spawn_detached_with_deadline(
     request: &SpawnRequest,
     _startup_deadline: Instant,

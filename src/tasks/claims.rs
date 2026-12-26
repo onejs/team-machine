@@ -1123,15 +1123,20 @@ pub(crate) fn active_ownership_for_session(
                     let root_started = std::time::Instant::now();
                     let records = if let Some(lane) = lane {
                         ensure_lane_marker(dir, lane)?;
-                        let records = ownership_lane_records(dir, lane, filter)?;
-                        for record in &records {
-                            anyhow::ensure!(
-                                materialize_lookup_task(dir, &record.id)?,
-                                "ownership task `{}` disappeared during census",
-                                record.id
-                            );
+                        if let Some(key) = cloud_key(lane) {
+                            // the cloud holds these tasks, so git refs have nothing to add.
+                            cloud_records_for_read(dir, lane, &key, None, filter)?
+                        } else {
+                            let records = ownership_lane_records(dir, lane, filter)?;
+                            for record in &records {
+                                anyhow::ensure!(
+                                    materialize_lookup_task(dir, &record.id)?,
+                                    "ownership task `{}` disappeared during census",
+                                    record.id
+                                );
+                            }
+                            records
                         }
-                        records
                     } else {
                         scan_complete_matching(dir, None, filter)?
                     };
