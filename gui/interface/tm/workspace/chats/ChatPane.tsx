@@ -1,7 +1,7 @@
 import { nowMs } from '~/features/tm/now'
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { EmptyState } from '../../EmptyState'
-import { style, useIsFocused } from 'one'
+import { router, style, useIsFocused } from 'one'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
 import { Android } from 'one/android'
@@ -44,6 +44,8 @@ import {
   type SessionMainSurface,
 } from '~/features/session/mainSurfacePref'
 import { SessionFeed } from '../../mobile/SessionFeed'
+import { useForkChat } from '../../useForkChat'
+import { chatHref } from './chatUrl'
 import { ChatNotices, pendingChatRequest, withoutRequestRow } from '../../ChatRequest'
 import { ChatNoticeCard, ConnectionNoticeRow, useConnectionNotice } from '../../ConnectionNotice'
 import { markSessionViewed } from '../../mobile/sessionViewCursor'
@@ -479,6 +481,7 @@ const ChatFeed = memo(function ChatFeed({ active, session, loaded, topInset, com
     (option: { label: string; index: number }) => { void commands.answerSession(sessionId, option) },
     [commands, sessionId],
   )
+  const onFork = useForkChat(session, (id) => void router.push(chatHref(id)))
   return (
     <SessionFeed
       active={active}
@@ -488,6 +491,7 @@ const ChatFeed = memo(function ChatFeed({ active, session, loaded, topInset, com
       sessionLive={isLive(session) && session.state !== SESSION_STOPPING}
       sessionWorking={sessionStatus(session) === 'working'}
       onAnswer={onAnswer}
+      onFork={onFork}
       topInset={topInset}
       contentMaxWidth={IS_MACOS ? MAC_CHAT_WIDTH : IS_NON_MAC_DESKTOP ? CHAT_MAX_WIDTH : undefined}
       groundColor={IS_MACOS || IS_NON_MAC_DESKTOP ? 'transparent' : undefined}

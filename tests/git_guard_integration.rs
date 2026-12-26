@@ -41,9 +41,10 @@ fn agent_session_git_resolves_to_the_guard_in_every_shell_form() {
 
     // setup shell installs the binary it runs as, and refuses to from a
     // linked worktree's target dir; a copy outside any checkout installs as is.
+    let source = tmp.path().join("tm-source");
+    support::copy_fixture_executable(Path::new(env!("CARGO_BIN_EXE_tm")), &source);
+    support::install_fixture_executables(&source, tmp.path());
     let bin = tmp.path().join("bin/tm");
-    fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_tm"), &bin).unwrap();
     let setup = tm(&bin, &home, &tm_home)
         .args(["setup", "shell", "--yes", "--shell", "zsh"])
         .output()

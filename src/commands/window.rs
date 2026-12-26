@@ -133,8 +133,8 @@ const POLL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "macos")]
 const UNNICED_PRIORITY: i32 = 95;
-/// what an agent's heavy window asks for when it names no priority: before bulk publishing, after every CI lane.
-const AGENT_PRIORITY: i32 = 6;
+/// what a heavy window asks for when it names no priority: before bulk publishing, after every CI lane. an agent's build started over ssh carries no session, and publishing always names its own.
+const HEAVY_PRIORITY: i32 = 6;
 /// consecutive failed window rule runs a waiter rides out before it gives up.
 const POLICY_RETRIES: u32 = 120;
 /// how often an unchanged admission blocker is repeated to the caller.
@@ -1048,8 +1048,8 @@ fn run_in_window_terms(
         requires_console: requires.contains(&tm_policy::HostRequirement::Console),
         movable,
         service,
-        priority: priority.unwrap_or(match (kind, &session) {
-            (WindowKind::Heavy, Some(_)) => AGENT_PRIORITY,
+        priority: priority.unwrap_or(match kind {
+            WindowKind::Heavy => HEAVY_PRIORITY,
             _ => 0,
         }),
         boost: None,

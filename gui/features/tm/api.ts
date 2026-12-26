@@ -697,6 +697,10 @@ export type ApiSpawnSessionResponse = {
 export type ApiRespawnRequest = ApiLaunchSpec & {
   resumeMode?: 'check' | 'summary'
   resume: boolean
+  // carry on in a new chat from just before the message at this position. the new
+  // one takes over from this chat unless keepOriginal leaves both.
+  forkBefore?: number
+  keepOriginal?: boolean
   // the person confirmed the resume check: native resume proceeds despite the
   // reason instead of falling back to a summary prompt that starts a turn.
   confirmResume?: boolean
@@ -737,6 +741,8 @@ export function apiRespawnSessionBody(options: ApiRespawnRequest) {
     resume: options.resume,
     ...(options.resumeMode ? { resume_mode: options.resumeMode } : null),
     ...(options.confirmResume ? { confirm_resume: true } : null),
+    ...(options.forkBefore === undefined ? null : { fork_before: options.forkBefore }),
+    ...(options.keepOriginal ? { keep_original: true } : null),
     ...(options.handoff ? { handoff: options.handoff } : null),
     ...(options.idle ? { idle: true } : null),
     ...(options.targetMachine ? { target_machine: options.targetMachine } : null),

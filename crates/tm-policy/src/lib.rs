@@ -1842,7 +1842,8 @@ fn executed_shell_commands(command: String, mask_literals: bool) -> Vec<ShellCom
         if depth < MAX_DEPTH
             && let Some(segments) = split_shell_segments_detailed(&commands[cursor].text)
         {
-            for segment in segments {
+            for mut segment in segments {
+                drop_leading_keywords(&mut segment);
                 let detached = commands[cursor].detached
                     || skip_transparent_wrappers(&segment).is_some_and(|(_, idx)| {
                         segment
@@ -1885,6 +1886,24 @@ fn executed_shell_commands(command: String, mask_literals: bool) -> Vec<ShellCom
         cursor += 1;
     }
     commands
+}
+
+/// shell keywords that stand before a command, such as the `do` of a loop body.
+fn is_leading_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "!" | "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+    )
+}
+
+fn drop_leading_keywords(segment: &mut ShellSegment) {
+    let prefix = segment
+        .words
+        .iter()
+        .take_while(|word| is_leading_keyword(word))
+        .count();
+    segment.words.drain(..prefix);
+    segment.runs_substitution.drain(..prefix);
 }
 
 /// returns `(wrapper_start, target_cmd_idx)`, preserving argv quote boundaries.
@@ -2456,6 +2475,9 @@ fn mask_literal_message_args(raw: &str) -> String {
             (!word.dynamic).then(|| word_str(word))
         };
         let mut cmd_idx = 0;
+        while literal(cmd_idx).is_some_and(is_leading_keyword) {
+            cmd_idx += 1;
+        }
         while cmd_idx < words.len() {
             if let Some(w) = literal(cmd_idx)
                 && let Some((name, _)) = w.split_once('=')
@@ -6851,18 +6873,7 @@ fn shell_reads_env(command: &str, depth: usize) -> bool {
             return true;
         }
         for mut segment in segments {
-            let prefix = segment
-                .words
-                .iter()
-                .take_while(|word| {
-                    matches!(
-                        word.as_str(),
-                        "!" | "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
-                    )
-                })
-                .count();
-            segment.words.drain(..prefix);
-            segment.runs_substitution.drain(..prefix);
+            drop_leading_keywords(&mut segment);
             if segment_reads_env(&segment)
                 || executed_segments(&segment)
                     .into_iter()
@@ -9779,6 +9790,16 @@ say = "example guard"
                 ("sudo true", true),
                 ("cd /tmp && /usr/bin/sudo -n true", true),
                 ("env FOO=1 doas id", true),
+                ("ssh beast 'sudo -n true'", true),
+                (
+                    "for h in beast beast2; do ssh \"$h\" \"sudo -n true\"; done",
+                    true,
+                ),
+                ("if ! ssh $h 'sudo -n true'; then echo no; fi", true),
+                (
+                    "for h in a b; do ssh \"$h\" \"echo 'sudo true'\"; done",
+                    false,
+                ),
                 ("echo 'sudo true'", false),
                 ("grep sudo notes.txt", false),
                 ("osascript -e 'display dialog \"hi\"'", false),

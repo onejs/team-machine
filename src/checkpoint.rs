@@ -198,7 +198,8 @@ pub(crate) fn copy_session(
     fork.events_path = crate::paths::events_path(&fork.scope, &fork_id)?;
     fork.summary_path = crate::paths::summary_path(&fork.scope, &fork_id)?;
 
-    let copied_events = copy_event_prefix(&source.events_path, &fork.events_path, event_seq)?;
+    let copied_events =
+        copy_event_prefix(&source.events_path, &fork.events_path, event_seq, &fork_id)?;
     if copied_events < event_seq {
         bail!(
             "source session {} only has {copied_events} event row(s), below checkpoint event_seq {}",
@@ -247,7 +248,9 @@ fn select_bundle<'a>(
     }
 }
 
-fn copy_event_prefix(source: &Path, target: &Path, event_seq: u64) -> Result<u64> {
+/// a message id names one row in the synced store, so the copy's messages get ids of their own. the id keeps
+/// its start, which says who sent it.
+fn copy_event_prefix(source: &Path, target: &Path, event_seq: u64, fork_id: &str) -> Result<u64> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -259,7 +262,16 @@ fn copy_event_prefix(source: &Path, target: &Path, event_seq: u64) -> Result<u64
         if copied >= event_seq {
             break;
         }
-        let line = line.with_context(|| format!("read {}", source.display()))?;
+        let mut line = line.with_context(|| format!("read {}", source.display()))?;
+        if line.contains(r#""message_id":""#) {
+            let mut event: serde_json::Value = serde_json::from_str(&line)
+                .with_context(|| format!("read {}", source.display()))?;
+            if let Some(serde_json::Value::String(id)) = event.get_mut("message_id") {
+                id.push(':');
+                id.push_str(fork_id);
+            }
+            line = event.to_string();
+        }
         output.write_all(line.as_bytes())?;
         output.write_all(b"\n")?;
         copied += 1;

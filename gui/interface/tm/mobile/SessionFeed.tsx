@@ -97,6 +97,7 @@ import { AssistantMessageActions } from './AssistantMessageActions'
 import { useFeedLift, useFeedReserve, useFeedTail } from './sessionFeedMotion'
 import { OUTGOING_BUBBLE_MARGIN, OUTGOING_BUBBLE_SPRING, OutgoingBubbleBody, OutgoingPendingNote, OutgoingRow, useLiftWave } from './OutgoingBubble'
 import { useLatestRef, useStableCallback } from '../useStableCallback'
+import type { ForkChat } from '../useForkChat'
 import { useHeldValue } from './useStableMenuActions'
 import { useMacDensity } from '../macPrefs'
 import { attachmentGroupRenderKey, isUserAttachmentGroup } from '../sessionAttachments'
@@ -839,6 +840,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   sessionWorking,
   sessionId,
   onAnswer,
+  onFork,
   topInset,
   composerHeight,
   composerOccupiedHeight,
@@ -885,6 +887,8 @@ const SessionFeedBody = memo(function SessionFeedBody({
   topEdge?: 'soft' | 'hard'
   sessionId: string
   onAnswer: (option: { label: string; index: number }) => void
+  // carry on from before one of the person's messages, in a new chat
+  onFork?: ForkChat
   topInset: number
   composerHeight: number
   // card plus hanging chrome. extra above the reserved card grows the footer
@@ -976,7 +980,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   const [revealingEarlier, setRevealingEarlier] = useState<ReadonlySet<string>>(() => new Set())
   const revealingEarlierRef = useRef<Set<string>>(new Set())
   const liveKey = liveSlot?.id
-  const predecessorRows = usePredecessorChatRows(sessionId, !hasMore)
+  const predecessorRows = usePredecessorChatRows(sessionId, !hasMore, displayedActivity[0]?.tsMs)
   const listRows = useMemo(() => {
     const own = chat.timelineRows.filter((row) => !row.workId || toggledRowIds.has(row.workId))
     return rowsWithLiveReply(withPredecessorRows(predecessorRows, own), chat.pendingRows, liveSlot)
@@ -1051,6 +1055,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   const stableOnDeleteMessage = useStableCallback((messageId: string) => {
     commands.discardMessage(sessionId, messageId)
   })
+  const stableOnForkMessage = useStableCallback((...args: Parameters<ForkChat>) => onFork?.(...args))
   const phone = One.platform === 'ios'
   const feedViewportHeightRef = useRef(0)
   const toggleRowDisclosure = useStableCallback((row: ChatRow) => {
@@ -1303,8 +1308,9 @@ const SessionFeedBody = memo(function SessionFeedBody({
       onAnswer={stableOnAnswer}
       onResendMessage={stableOnResendMessage}
       onDeleteMessage={stableOnDeleteMessage}
+      onForkMessage={onFork ? stableOnForkMessage : undefined}
     />
-  ), [compactMac, revealEarlier, rowFlagsStore, sessionId, stableOnAnswer, stableOnDeleteMessage, stableOnResendMessage, toggleRowDisclosure])
+  ), [compactMac, onFork, revealEarlier, rowFlagsStore, sessionId, stableOnAnswer, stableOnDeleteMessage, stableOnForkMessage, stableOnResendMessage, toggleRowDisclosure])
   const listContentStyle = useMemo(() => contentMaxWidth
     ? { ...feedContentStyle, width: '100%', maxWidth: contentMaxWidth, alignSelf: 'center' }
     : feedContentStyle, [contentMaxWidth])
@@ -1780,6 +1786,7 @@ const TranscriptRow = memo(function TranscriptRow({
   onAnswer,
   onResendMessage,
   onDeleteMessage,
+  onForkMessage,
 }: {
   row: ChatRow
   compactMac: boolean
@@ -1790,6 +1797,7 @@ const TranscriptRow = memo(function TranscriptRow({
   onAnswer: (option: { label: string; index: number }) => void
   onResendMessage?: (messageId: string, text: string) => void
   onDeleteMessage?: (messageId: string) => void
+  onForkMessage?: ForkChat
 }) {
   const readFlags = useCallback(
     () => rowFlagsBitmask(row, rowFlagsStore.current),
@@ -1819,6 +1827,7 @@ const TranscriptRow = memo(function TranscriptRow({
     shares,
     onResend: onResendMessage,
     onDelete: onDeleteMessage,
+    onFork: onForkMessage,
     showAssistantActions: !isLive,
     disclosed,
     keepSpinning,
@@ -1892,6 +1901,7 @@ export function renderChatRow(
     shares?: ReadonlyMap<string, ShareItem>
     onResend?: (messageId: string, text: string) => void
     onDelete?: (messageId: string) => void
+    onFork?: ForkChat
     showAssistantActions?: boolean
     disclosed?: boolean
     keepSpinning?: boolean
@@ -1915,6 +1925,7 @@ export function renderChatRow(
             item={item}
             onResend={messageActions.onResend}
             onDelete={messageActions.onDelete}
+            onFork={messageActions.onFork}
             expanded={messageActions.disclosed === true}
             onToggleExpanded={messageActions.onToggleDisclosure}
           />
@@ -2811,12 +2822,14 @@ const UserRow = memo(function UserRow({
   item,
   onResend,
   onDelete,
+  onFork,
   expanded,
   onToggleExpanded,
 }: {
   item: Extract<ChatRow, { type: 'user' }>
   onResend?: (messageId: string, text: string) => void
   onDelete?: (messageId: string) => void
+  onFork?: ForkChat
   expanded: boolean
   onToggleExpanded?: () => void
 }) {
@@ -2855,6 +2868,7 @@ const UserRow = memo(function UserRow({
   const hasPendingActions =
     (sending || queued) && id.startsWith('local:') && !id.startsWith('local:control:') && !!onResend && !!onDelete
   const hasRowActions = hasFailedActions || hasPendingActions
+  const canFork = !!onFork && !sender && !pending && !failed && item.seq !== undefined
   // keep attachment metadata available after the upload settles.
   const labelText = useMemo(() => userMessageAccessibilityPreview(text), [text])
   const previewText = useMemo(() => showPreview ? collapsedUserMessageText(text, collapsedLines) : text, [collapsedLines, showPreview, text])
@@ -2907,12 +2921,12 @@ const UserRow = memo(function UserRow({
       ? `Failed message: ${labelText}`
       : pendingAccessibilityLabel
   const description = collapsible
-    ? `${expanded ? 'Tap to collapse.' : 'Tap to expand.'} Long press to Copy.`
+    ? `${expanded ? 'Tap to collapse.' : 'Tap to expand.'} Long press ${canFork ? 'for Copy, Rewind, and Fork' : 'to Copy'}.`
     : hasFailedActions
       ? 'Long press for Copy, Resend, and Delete'
       : hasPendingActions
         ? 'Long press for Copy, Send Now, and Cancel Send'
-        : 'Long press to Copy'
+        : canFork ? 'Long press for Copy, Rewind, and Fork' : 'Long press to Copy'
   // a message from another agent is prose, not a sent bubble: render it with
   // the same markdown as an assistant turn. the collapsed preview stays plain
   // text so the row keeps its measured clamp.
@@ -3050,6 +3064,7 @@ const UserRow = memo(function UserRow({
       queued={hasPendingActions}
       onResend={hasRowActions ? () => onResend?.(id, rawText ?? text) : undefined}
       onDelete={hasRowActions ? () => onDelete?.(id) : undefined}
+      onFork={canFork ? (rewind) => onFork?.(item.seq!, rawText ?? text, rewind) : undefined}
     >
       {bubble}
     </MessageMenu>

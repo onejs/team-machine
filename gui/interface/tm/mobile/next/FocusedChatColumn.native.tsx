@@ -54,6 +54,7 @@ import { useStableCallback } from '../../useStableCallback'
 import { SessionFeed } from '../SessionFeed'
 import { FocusedChatTerminal } from './FocusedChatTerminal.native'
 import { backFocusedChat, openFocusedChat, stepFocusedChat } from './openFocusedChat'
+import { useForkChat } from '../../useForkChat'
 import { ChatsTabActive } from './shellListMargin'
 import { useChatSidePage } from './chatSidePage'
 import { ChatSidePages } from './SheetStack.native'
@@ -550,6 +551,7 @@ const FocusedChatFeed = memo(function FocusedChatFeed({
     (option: { label: string; index: number }) => void commands.answerSession(sessionId, option),
     [commands, sessionId],
   )
+  const onFork = useForkChat(session, openFocusedChat)
   const ownsConversation = conversation.conversationSessionId === sessionId
   return (
     <SessionFeed
@@ -562,6 +564,7 @@ const FocusedChatFeed = memo(function FocusedChatFeed({
       sessionLive={isLive(session) && session.state !== SESSION_STOPPING}
       sessionWorking={sessionStatus(session) === 'working'}
       onAnswer={onAnswer}
+      onFork={onFork}
       topInset={0}
       composerHeight={composerHeight}
       composerClearance={0}

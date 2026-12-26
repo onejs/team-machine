@@ -13,21 +13,31 @@ const NO_ROWS: readonly ChatRow[] = []
 
 // a respawn keeps one chat per agent: once the newest run's own history is all
 // loaded, the runs it took over from read above it, oldest first, each closed by
-// a handoff row. three hops covers an agent's ordinary life.
-export function usePredecessorChatRows(sessionId: string | undefined, enabled: boolean): readonly ChatRow[] {
+// a handoff row. three hops covers an agent's ordinary life. a rewound chat
+// starts with a copy of the run it took over from, so that run is left out.
+export function usePredecessorChatRows(
+  sessionId: string | undefined,
+  enabled: boolean,
+  startedAt: number | undefined,
+): readonly ChatRow[] {
   const { session } = useSession(enabled ? sessionId : undefined)
   const first = usePredecessorRun(session?.id)
   const second = usePredecessorRun(first.session?.id)
   const third = usePredecessorRun(second.session?.id)
   return useMemo(() => {
     if (!session || !first.session) return NO_ROWS
-    const chain = [third, second, first].filter((run) => run.session)
+    let copiedFrom = startedAt ?? Infinity
+    const chain = [first, second, third].filter((run) => {
+      if (!run.session || (run.startedAt != null && copiedFrom <= run.startedAt)) return false
+      copiedFrom = run.startedAt ?? Infinity
+      return true
+    }).reverse()
     const successors = [...chain.slice(1).map((run) => run.session!), session]
     return chain.flatMap((run, index) => [
       ...run.rows,
       handoffRow(run.session!, successors[index]!),
     ])
-  }, [first, second, session, third])
+  }, [first, second, session, startedAt, third])
 }
 
 function usePredecessorRun(successorId: string | undefined) {
@@ -54,7 +64,9 @@ function usePredecessorRun(successorId: string | undefined) {
       }),
     }))
   }, [rows, session])
-  return useMemo(() => ({ session: session ?? undefined, rows: chatRows }), [chatRows, session])
+  // the copy leaves out how the old run started, so the first message is what they share
+  const startedAt = rows.findLast((row) => row.kind === 'message')?.ts_ms
+  return useMemo(() => ({ session: session ?? undefined, rows: chatRows, startedAt }), [chatRows, session, startedAt])
 }
 
 function party(session: SessionRow): HandoffParty {

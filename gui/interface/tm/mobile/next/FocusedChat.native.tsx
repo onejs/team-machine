@@ -87,6 +87,7 @@ import { useSharedMobileComposerOccupiedHeight, useSharedMobileComposerSurface }
 import { sessionDisplaySlug, sessionDisplayTitle } from '../../workspaceModel'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { sessionMenuActions, resumeSessionWithFeedback } from '../../sessionMenuActions'
+import { useForkChat, type ForkChat } from '../../useForkChat'
 import { useFloatingPip, usePipRailAvoidance, usePipSheetAvoidance } from '../../FloatingPip'
 import { MiniToastSheetViewport, useMiniToastBottomOffset } from '../MiniToast'
 import { OverviewMoreMenu } from '../overview/OverviewMoreMenu'
@@ -834,6 +835,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
   sessionLive,
   sessionWorking,
   onAnswer,
+  onFork,
   topInset,
   composerHeight,
   composerClearance,
@@ -853,6 +855,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
   sessionLive: boolean
   sessionWorking: boolean
   onAnswer: (option: { label: string; index: number }) => void
+  onFork: ForkChat | undefined
   topInset: number
   composerHeight: number
   composerClearance: number
@@ -906,6 +909,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
       sessionLive={sessionLive}
       sessionWorking={sessionWorking}
       onAnswer={onAnswer}
+      onFork={onFork}
       topInset={topInset}
       composerHeight={composerHeight}
       composerClearance={composerClearance}
@@ -1280,6 +1284,7 @@ const NextChat = memo(function NextChat({
       if (id !== sessionId && resumeView.current === view) onOpen(id)
     })
   })
+  const onFork = useForkChat(session, onOpen)
   const exited = session?.exited_at_ms != null && !starting
   const request = session && pendingChatRequest(session)
   const closedTail = useMemo(
@@ -1411,6 +1416,7 @@ const NextChat = memo(function NextChat({
           sessionLive={!!session && isLive(session) && session.state !== SESSION_STOPPING}
           sessionWorking={!!session && sessionStatus(session) === 'working'}
           onAnswer={handleAnswer}
+          onFork={onFork}
           topInset={hardwareSkin ? 80 + lcdBranchRoom : capsuleHeight + capsuleTop - insets.top}
           // the feed's tail clears the composer and the board under it. the
           // occupied height already holds every line the composer grows by, so

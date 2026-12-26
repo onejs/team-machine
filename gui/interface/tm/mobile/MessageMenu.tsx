@@ -5,17 +5,19 @@ import { column } from '~/interface/layout'
 import { renderMenuActions, type MenuAction } from '../menuActions'
 
 // a message's long-press (or right-click) menu: copy it, and for one of yours,
-// resend or delete it, or send or cancel it while queued
+// rewind to it or fork the chat there, resend or delete it, or send or cancel it while queued
 export function MessageMenu({
   children,
   text,
   queued = false,
+  onFork,
   onResend,
   onDelete,
 }: {
   children: ReactElement
   text: string
   queued?: boolean
+  onFork?: (rewind: boolean) => void
   onResend?: () => void
   onDelete?: () => void
 }) {
@@ -28,6 +30,12 @@ export function MessageMenu({
       void One.Haptics.impact('soft')
     },
   }]
+  if (onFork) {
+    actions.push(
+      { id: 'rewind', title: 'Rewind to Here', icon: 'arrow.uturn.backward', onSelect: () => onFork(true) },
+      { id: 'fork', title: 'Fork from Here', icon: 'arrow.triangle.branch', onSelect: () => onFork(false) },
+    )
+  }
   if (onResend) {
     actions.push({
       id: 'resend',

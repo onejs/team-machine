@@ -594,15 +594,24 @@ pub(super) fn writable_task_lane(dir: &Path) -> Result<Option<GitTaskLane>> {
     Ok(lane)
 }
 
+/// whether this process holds most of `dir`'s files parsed, as the daemon does. one that has read only a few
+/// would open every other file to answer from here. a sample of the listing tells them apart.
 pub(super) fn has_warm_task_cache(dir: &Path) -> bool {
-    listing_cache()
+    let listed = listing_cache()
         .lock()
         .ok()
-        .is_some_and(|cache| cache.contains_key(dir))
-        && PARSED_TASKS
-            .read()
-            .ok()
-            .is_some_and(|cache| !cache.is_empty())
+        .and_then(|cache| cache.get(dir).map(|listing| Arc::clone(&listing.files)));
+    listed.is_some_and(|files| {
+        PARSED_TASKS.read().ok().is_some_and(|parsed| {
+            let sample = files.len().min(64);
+            let held = files
+                .values()
+                .take(sample)
+                .filter(|file| parsed.contains_key(file.path.as_os_str()))
+                .count();
+            held * 2 > sample
+        })
+    })
 }
 
 pub(super) fn cloud_records_for_read(

@@ -838,7 +838,7 @@ export function useTeamMachineActions({
         result = await client.respawnSession(session.id, options);
       }
     }
-    if (selection.resumeMode === 'check') return result;
+    if (selection.resumeMode === 'check' || selection.keepOriginal) return result;
     dropTerminalInputLane(session.id);
     if (!result.resumed || result.new_id !== session.id) {
       setModel((previous) => removeActiveSession(previous, session.id));
