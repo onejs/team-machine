@@ -532,10 +532,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * `POST /api/network/rename` — relabel a paired peer. Peer labels are
-         *     coordinator-authoritative (a peer can't rename itself behind the operator),
-         *     so this updates durable config, the peer-record snapshot, and live fanout;
-         *     the Zero `machine` table follows on the next reconcile tick.
+         * `POST /api/network/rename` — change the name the app shows for a machine. Each machine publishes
+         *     its own row, so the change is made there; its label stays the handle config and commands match.
          */
         post: operations["network_rename_handler"];
         delete?: never;
@@ -3050,6 +3048,8 @@ export interface components {
         MachineInfo: {
             machine_id: string;
             label: string;
+            /** @description the name people gave it in the app, when it differs from `label` */
+            shown_name?: string | null;
             team_machine_version?: string | null;
             online: boolean;
             restarting: boolean;
@@ -3360,7 +3360,6 @@ export interface components {
         };
         NetworkRenameResp: {
             renamed: boolean;
-            was_connected: boolean;
         };
         OptionValue: string | boolean;
         OrganizeBody: {
@@ -6803,13 +6802,6 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["NetworkRenameResp"];
                 };
-            };
-            /** @description no such peer */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
         };
     };

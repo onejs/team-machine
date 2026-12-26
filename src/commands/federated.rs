@@ -1791,7 +1791,11 @@ fn resolve_machine_id_using(
         };
         machines
             .into_iter()
-            .map(|machine| (machine.machine_id, machine.label))
+            .flat_map(|machine| {
+                std::iter::once(machine.label)
+                    .chain(machine.shown_name)
+                    .map(move |name| (machine.machine_id.clone(), name))
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()

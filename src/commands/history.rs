@@ -412,7 +412,7 @@ fn push_record_entry(
     let live = if let Some(live) = owner_live {
         live
     } else {
-        session::enrich_latest_summary_read_only(&mut record);
+        session::enrich_latest_summary(&mut record);
         session::enrich_derived_from_events(&mut record);
         session::enrich_pty_retention(&mut record);
         session::is_record_live(&record)

@@ -193,6 +193,7 @@ fn destinations_with(
             crate::tree::merge(
                 &mut account_config,
                 serde_json::json!({ "accounts": patch }),
+                true,
             );
         }
     }

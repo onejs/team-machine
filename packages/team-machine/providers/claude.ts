@@ -706,7 +706,7 @@ export default defineHarness({
       )
     }
     return {
-      browserOrigin: 'https://claude.ai',
+      browserOrigin: 'https://claude.com',
       command: 'claude',
       args: ['auth', 'login'],
       envRemove: ['CLAUDE_CODE_OAUTH_TOKEN'],

@@ -194,7 +194,7 @@ impl Durable {
     }
 
     fn summary_chunk(&self, id: &str, headline: &str, body: &str) {
-        let path = crate::chunks::chunks_path_read_only(SCOPE, id).unwrap();
+        let path = crate::chunks::chunks_path(SCOPE, id).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,

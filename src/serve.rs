@@ -563,7 +563,6 @@ pub(crate) struct AppState {
     local_window_samples: Arc<machine_sample::LocalWindowSamples>,
     fleet_samples: Arc<machine_sample::FleetSamples>,
     pub(crate) load_governor: Arc<crate::governor::LoadGovernor>,
-    #[cfg(debug_assertions)]
     pub(crate) isolated: bool,
 }
 
@@ -1787,7 +1786,6 @@ async fn run_async(
         local_window_samples: Arc::default(),
         fleet_samples: Arc::default(),
         load_governor: Arc::new(crate::governor::LoadGovernor::new()),
-        #[cfg(debug_assertions)]
         isolated: request.isolated,
     };
     tokio::spawn(sync_account_mutation_loop(state.clone(), account_wake_rx));

@@ -1124,8 +1124,8 @@ fn validate_wait_command_owner(command: &str) -> Result<()> {
     {
         bail!(
             "tm wait refuses SSH-first --exec: its timeout kills only the local client, \
-             leaving remote and detached children running. Use a peer runner that enforces \
-             the deadline remotely and leave time for cleanup, for example \
+             leaving remote and detached children running. Start the remote job itself through \
+             the peer runner instead of starting it over ssh and waiting on its pid, for example \
              tm wait --exec \"tm run --wait --machine <machine> --wait-timeout 45m -- <command>\" --timeout 50m. \
              Shell aliases and wrappers are not inspected."
         );
@@ -1817,7 +1817,7 @@ fn supervise(job_id: &str) -> Result<i32> {
         paths.extend(shims.clone());
         paths.extend(std::env::split_paths(&current_path));
         if let Some(shims) = shims.as_ref() {
-            paths = crate::process_env::watcher_paths_with_direct_node(
+            paths = crate::process_env::watcher_paths_with_direct_runtimes(
                 Path::new(&job.cwd),
                 shims,
                 paths,

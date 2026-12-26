@@ -73,7 +73,7 @@ pub async fn rebuild(writer: &SyncWriter, machine_id: &str) -> Rebuild {
         let total = records.len();
         let mut heartbeat = Heartbeat::new();
         for (index, record) in records.iter_mut().enumerate() {
-            crate::session::enrich_latest_summary_read_only(record);
+            crate::session::enrich_latest_summary(record);
             crate::session::enrich_session_list_from_events_read_only(record);
             heartbeat.tick(|| format!("reading {}/{total} session records", index + 1));
         }

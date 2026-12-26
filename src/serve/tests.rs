@@ -2703,7 +2703,6 @@ fn test_app_state(machine: Arc<crate::machine::Machine>, coordinator: bool) -> A
         local_window_samples: Arc::default(),
         fleet_samples: Arc::default(),
         load_governor: Arc::new(crate::governor::LoadGovernor::new()),
-        #[cfg(debug_assertions)]
         isolated: true,
     }
 }
@@ -8756,6 +8755,7 @@ fn direct_machine(machine_id: &str, label: &str, role: &'static str) -> MachineI
     MachineInfo {
         machine_id: machine_id.to_string(),
         label: label.to_string(),
+        shown_name: None,
         team_machine_version: Some("0.1.0".to_string()),
         restarting: false,
         online: true,

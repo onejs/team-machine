@@ -3139,7 +3139,7 @@ pub(super) fn apply_local_data_request(
                 .into_iter()
                 .map(|mut record| {
                     normalize_local_record_identity(&mut record, state);
-                    session::enrich_latest_summary_read_only(&mut record);
+                    session::enrich_latest_summary(&mut record);
                     session::enrich_derived_from_events(&mut record);
                     let live = session::is_record_live(&record);
                     session_view(record, live, true, None)

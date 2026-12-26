@@ -317,85 +317,50 @@ pub(super) struct NetworkRenameBody {
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct NetworkRenameResp {
     pub(super) renamed: bool,
-    pub(super) was_connected: bool,
 }
 
-/// `POST /api/network/rename` — relabel a paired peer. Peer labels are
-/// coordinator-authoritative (a peer can't rename itself behind the operator),
-/// so this updates durable config, the peer-record snapshot, and live fanout;
-/// the Zero `machine` table follows on the next reconcile tick.
+/// `POST /api/network/rename` — change the name the app shows for a machine. Each machine publishes
+/// its own row, so the change is made there; its label stays the handle config and commands match.
 #[utoipa::path(post, path = "/api/network/rename", tag = "federation",
     request_body = NetworkRenameBody,
-    responses((status = 200, body = NetworkRenameResp), (status = 404, description = "no such peer")))]
+    responses((status = 200, body = NetworkRenameResp)))]
 pub(super) async fn network_rename_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     axum::Json(body): axum::Json<NetworkRenameBody>,
-) -> Result<axum::Json<NetworkRenameResp>, ApiError> {
+) -> Result<axum::Json<Json>, ApiError> {
     require_actor(
         &actor,
         crate::authorization::Action::NetworkAdmin,
         &crate::authorization::Resource::Network,
     )?;
-    let machine_id = body.machine_id.trim().to_string();
-    let label = body.label.trim().to_string();
-    if label.is_empty() {
-        return Err(ApiError::bad_request("label must not be empty"));
+    let id = body.machine_id;
+    paths::validate_machine_id(&id).map_err(|_| ApiError::bad_request("Unknown machine."))?;
+    let name = body.label.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("name must not be empty"));
     }
-    paths::validate_machine_id(&machine_id)
-        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
-    if machine_id == state.machine_id.as_ref() {
-        tokio::task::spawn_blocking(move || {
-            crate::machine::Machine::load_or_init()?.set_label(&label)
-        })
+    if id != state.machine_id.as_ref() {
+        let result = cloud_command(
+            &state,
+            id.clone(),
+            None,
+            crate::fleet::CommandKind::MachineRename,
+            serde_json::json!({"machine_id":id,"label":name}),
+            None,
+        )
         .await
-        .map_err(|_| ApiError::internal("Could not rename this machine."))?
-        .map_err(ApiError::from)?;
-        *state.reference_projection_next_reconcile.lock().await = Instant::now();
-        return Ok(axum::Json(NetworkRenameResp {
-            renamed: true,
-            was_connected: true,
-        }));
+        .map_err(fleet_error_to_api)?;
+        return Ok(axum::Json(result));
     }
-    let _peer_record_guard = lock_peer_record(&state, &machine_id).await;
-    // Config first: peer records are transport snapshots, while operator naming
-    // survives replacement records and re-pairing in config.
-    let mid = machine_id.clone();
-    let new_label = label.clone();
-    let renamed = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let Some(mut record) = PeerRecord::load(&mid)? else {
-            return Ok(false);
-        };
-        crate::config_engine::update_network(|network| {
-            network.peer_labels.insert(mid.clone(), new_label.clone());
-            Ok(())
-        })?;
-        record.label = new_label;
-        record.persist()?;
-        Ok(true)
+    tokio::task::spawn_blocking(move || {
+        crate::machine::Machine::load_or_init()?.set_shown_name(&name)
     })
     .await
-    .map_err(|e| ApiError::internal(format!("join: {e}")))?
+    .map_err(|_| ApiError::internal("Could not rename this machine."))?
     .map_err(ApiError::from)?;
-    if !renamed {
-        return Err(ApiError::not_found(format!(
-            "no peer record for {machine_id}"
-        )));
-    }
-    let was_connected = {
-        let peers = state.peers.read().await;
-        match peers.get(&machine_id) {
-            Some(peer) => {
-                peer.set_label(label);
-                true
-            }
-            None => false,
-        }
-    };
-    Ok(axum::Json(NetworkRenameResp {
-        renamed,
-        was_connected,
-    }))
+    *state.reference_projection_next_reconcile.lock().await = Instant::now();
+    Ok(axum::Json(serde_json::json!({"renamed":true})))
 }
 
 #[derive(Deserialize)]

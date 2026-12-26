@@ -587,7 +587,7 @@ pub(super) async fn project_retired_predecessor_immediately(state: &AppState, se
 pub(super) fn enrich_session_for_zero_mirror(record: &mut SessionRecord, state: &AppState) {
     // normalize local machine_id so Zero upserts and presence reconcile agree
     normalize_local_record_identity(record, state);
-    session::enrich_latest_summary_read_only(record);
+    session::enrich_latest_summary(record);
     session::enrich_session_list_from_events(record);
     if let Err(error) = session::enrich_usage(record) {
         tracing::warn!(session_id = record.id, "project session usage: {error:#}");
@@ -1055,7 +1055,7 @@ async fn mirror_projects_and_machines_to_sync(
             .sync_writer
             .write_machine_upsert(crate::sync::writer::MachineUpsert {
                 machine_id: &m.machine_id,
-                label: &m.label,
+                label: m.shown_name.as_ref().unwrap_or(&m.label),
                 online: m.online,
                 last_seen_ms: m.last_seen_ms,
                 role: m.role,

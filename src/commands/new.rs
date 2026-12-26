@@ -625,7 +625,7 @@ fn session_rows() -> Result<Vec<SessionRow>> {
     Ok(records
         .into_iter()
         .map(|mut record| {
-            session::enrich_latest_summary_read_only(&mut record);
+            session::enrich_latest_summary(&mut record);
             let live = session::is_record_live(&record);
             let slug = record
                 .slug

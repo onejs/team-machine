@@ -1148,6 +1148,7 @@ mod tests {
                 public: BASE64.encode(signing.public_key().as_ref()),
                 private: BASE64.encode([identity_seed; 32]),
             },
+            shown_name: None,
             encryption_keypair: Some(EncryptionKeypair {
                 version: 1,
                 algorithm: EncryptionKeyAlgorithm::X25519,

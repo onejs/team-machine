@@ -2035,6 +2035,7 @@ function isCloudCommandKind(value: unknown): value is CloudCommandKind {
     'worktree-release',
     'worktree-remove',
     'worktree-authority',
+    'machine-rename',
     'machine-update',
     'model-setting-save',
     'account-credential-save',

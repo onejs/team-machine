@@ -1834,7 +1834,7 @@ pub(crate) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
 pub struct PeerFanout {
     pub machine_id: String,
     pub session_prefix: String,
-    label: std::sync::Mutex<String>,
+    label: String,
     pub team_machine_version: Option<String>,
     pub outbound: tokio::sync::mpsc::Sender<FedServerMsg>,
     /// a full bulk queue must not delay stop/move/spawn/command/lifecycle, or a remote stop hangs
@@ -1910,7 +1910,7 @@ impl PeerFanout {
         PeerFanout {
             machine_id: machine_id.clone(),
             session_prefix,
-            label: std::sync::Mutex::new(label),
+            label,
             team_machine_version,
             outbound,
             control,
@@ -2056,16 +2056,7 @@ impl PeerFanout {
     }
 
     pub fn label(&self) -> String {
-        self.label
-            .lock()
-            .map(|label| label.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn set_label(&self, label: String) {
-        if let Ok(mut current) = self.label.lock() {
-            *current = label;
-        }
+        self.label.clone()
     }
 
     /// in memory; [`Self::flush_cursors`] makes it durable. replay is idempotent per (session,

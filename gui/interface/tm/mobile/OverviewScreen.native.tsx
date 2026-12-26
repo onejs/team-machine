@@ -16,7 +16,7 @@ import {
   setMultipleSelectionEnabled,
   takeMultipleMention,
 } from './multiSelection'
-import { One, Stack, systemColor, useIsFocused, useRouter, useSystemScheme, style, type StackScreenOptions } from 'one'
+import { One, Stack, systemColor, useIsFocused, useNavigation, useRouter, useSystemScheme, style, type StackScreenOptions } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { Skinned } from 'one/skin'
@@ -55,6 +55,7 @@ import {
   cancelScrollUpdate,
   coalesceBackgroundRosterWakes,
   deferWhileScrolling,
+  useZeroSlideReturn,
 } from '~/features/tm/zero/scrollUpdates'
 import { useTaskAssignments } from '~/features/tasks/useTasks'
 import {
@@ -298,6 +299,7 @@ type OverviewScreenProps = {
 export const OverviewScreen = memo(function OverviewScreen(props: OverviewScreenProps) {
   const conformanceScenario = useConformanceScenario()
   const routeFocused = useIsFocused()
+  useZeroSlideReturn(useNavigation(), routeFocused)
   const chatsTabActive = useContext(ChatsTabActive)
   const isFocused = routeFocused && chatsTabActive
   const pipCovering = usePipOverlayModal(isFocused && !props.wide && !props.detailShown)

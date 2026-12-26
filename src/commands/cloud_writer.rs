@@ -1111,6 +1111,7 @@ pub fn set_fleet_cloud(enabled: bool) -> Result<i32> {
     crate::tree::merge(
         &mut document,
         serde_json::json!({ "machines": { "defaults": { "cloud_writer": enabled } } }),
+        true,
     );
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;

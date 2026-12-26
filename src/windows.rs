@@ -722,13 +722,32 @@ fn reserved_heavy_cores(
     now_ms: u64,
     lent: Option<&std::collections::HashSet<String>>,
 ) -> u32 {
+    reserved_heavy_cores_mode(state, now_ms, lent, true)
+}
+
+fn nominal_heavy_cores(state: &WindowState, now_ms: u64) -> u32 {
+    reserved_heavy_cores_mode(state, now_ms, None, false)
+}
+
+fn reserved_heavy_cores_mode(
+    state: &WindowState,
+    now_ms: u64,
+    lent: Option<&std::collections::HashSet<String>>,
+    use_measured: bool,
+) -> u32 {
     let counted = || {
         counted_heavy(&state.grants).filter(|grant| lent.is_none_or(|ids| !ids.contains(&grant.id)))
     };
     counted()
         // in-process maintenance joins the gate for quiet ordering; its cpu is the daemon's, which measured idle still gates, so counting it would refuse the promotion that replaces it.
         .filter(|grant| !(grant.id.starts_with("maintenance-") && grant.pgid.is_none()))
-        .map(|grant| charged_heavy_cores(state, grant, now_ms))
+        .map(|grant| {
+            if use_measured {
+                charged_heavy_cores(state, grant, now_ms)
+            } else {
+                grant.cores
+            }
+        })
         .chain(
             state
                 .cpu_repayments
@@ -1606,32 +1625,39 @@ pub fn decide(
             } else {
                 patience_ms
             });
-    let blocker = match me.kind {
-        WindowKind::Quiet => crate::admission::blocker(reading, floors),
-        WindowKind::Heavy if overdue => crate::admission::heavy_blocker(
-            crate::admission::Reading {
-                cpu_idle_percent: Some(100.0),
-                ..reading
-            },
-            crate::admission::Floors {
-                idle_percent: 0.0,
-                ..floors
-            },
-            crate::admission::Capacity {
-                total_cores: measured.cores,
-                held_cores: held_cores.saturating_add(ahead_cores),
-                requested_cores: me.cores,
-            },
-        ),
-        WindowKind::Heavy => crate::admission::heavy_blocker(
+    let normal_heavy = |held| {
+        crate::admission::heavy_blocker(
             reading,
             floors,
             crate::admission::Capacity {
                 total_cores: measured.cores,
-                held_cores: held_cores.saturating_add(ahead_cores),
+                held_cores: held,
                 requested_cores: me.cores,
             },
-        ),
+        )
+    };
+    let blocker = match me.kind {
+        WindowKind::Quiet => crate::admission::blocker(reading, floors),
+        WindowKind::Heavy if overdue => normal_heavy(held_cores.saturating_add(ahead_cores))
+            .and_then(|_| {
+                crate::admission::heavy_blocker(
+                    crate::admission::Reading {
+                        cpu_idle_percent: Some(100.0),
+                        ..reading
+                    },
+                    crate::admission::Floors {
+                        idle_percent: 0.0,
+                        ..floors
+                    },
+                    crate::admission::Capacity {
+                        total_cores: measured.cores,
+                        held_cores: nominal_heavy_cores(state, measured.now_ms)
+                            .saturating_add(ahead_cores),
+                        requested_cores: me.cores,
+                    },
+                )
+            }),
+        WindowKind::Heavy => normal_heavy(held_cores.saturating_add(ahead_cores)),
     };
     if me.kind == WindowKind::Heavy
         && !light
@@ -1665,7 +1691,10 @@ pub(crate) fn quiet_queue_wait(
     let passed = successor_passes(state, me, policy, measured);
     let earlier = || state.pending.iter().take_while(|entry| entry.id != me.id);
     if passed.is_none()
-        && let Some(entry) = earlier().find(|entry| entry.queued_quiet(policy, measured.now_ms))
+        && let Some(entry) = earlier().find(|entry| {
+            entry.queued_quiet(policy, measured.now_ms)
+                && asked_priority(entry) >= asked_priority(me)
+        })
         && !simulator_claim_outranks(policy, me, entry)
     {
         return Some(Decision::Wait(earlier_quiet_reason(
@@ -3767,6 +3796,27 @@ mod tests {
             ));
             waiting.cores = 4;
             state.grants[0].cores = 14;
+            assert!(matches!(
+                decide(&state, &waiting, &policy, &measured),
+                Decision::Wait(_)
+            ));
+            // overdue admission ignores measured CPU idle, so it must count nominal held cores
+            // rather than measured-shrunk charges and never oversubscribe a busy host.
+            state.idle_samples.insert(
+                state.grants[0].id.clone(),
+                IdleSample {
+                    at_ms: measured.now_ms,
+                    cpu_cs: Vec::new(),
+                    tree_cpu_cs: None,
+                    idle_since_ms: None,
+                    light_since_ms: None,
+                    average: Some(HeavyCpuAverage {
+                        cores: 1.0,
+                        observed_ms: HEAVY_CPU_AVERAGE_MS,
+                        fresh_until_ms: measured.now_ms + HEAVY_CPU_AVERAGE_MS,
+                    }),
+                },
+            );
             assert!(matches!(
                 decide(&state, &waiting, &policy, &measured),
                 Decision::Wait(_)

@@ -496,7 +496,7 @@ pub(super) fn local_history_page(
             bail!("history archive `{}` changed after the snapshot", record.id);
         }
         normalize_local_record_identity(&mut record, state);
-        session::enrich_latest_summary_read_only(&mut record);
+        session::enrich_latest_summary(&mut record);
         session::enrich_derived_from_events(&mut record);
         let live = session::is_record_live(&record);
         let mut view = session_view(record, live, true, None);

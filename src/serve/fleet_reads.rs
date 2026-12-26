@@ -4,6 +4,9 @@ use super::*;
 pub(crate) struct MachineInfo {
     pub(crate) machine_id: String,
     pub(crate) label: String,
+    /// the name people gave it in the app, when it differs from `label`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shown_name: Option<String>,
     #[serde(rename = "team_machine_version")]
     pub(crate) team_machine_version: Option<String>,
     pub(crate) online: bool,
@@ -263,6 +266,11 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
     })
 }
 
+fn projected_shown_name(row: Option<&Json>, label: &str) -> Option<String> {
+    let name = row?.get("label")?.as_str()?;
+    (name != label).then(|| name.to_string())
+}
+
 pub(super) fn projected_machine_info(
     row: Option<&Json>,
     completeness: &crate::fleet::MachineCompleteness,
@@ -273,6 +281,7 @@ pub(super) fn projected_machine_info(
     let online = completeness.state == crate::fleet::ProjectionState::Complete;
     MachineInfo {
         machine_id: machine_id.clone(),
+        shown_name: projected_shown_name(row, &label),
         label,
         team_machine_version: None,
         restarting: row
@@ -735,6 +744,9 @@ pub(super) fn merge_projected_machines(
         if info.load.is_none() {
             info.load = projected_machine_load(projected.machine.as_ref());
         }
+        if info.shown_name.is_none() {
+            info.shown_name = projected_shown_name(projected.machine.as_ref(), &info.label);
+        }
         info.projection_state = Some(projected.completeness.state);
         machines.push(info);
     }
@@ -811,6 +823,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
     let mut out = vec![MachineInfo {
         machine_id: self_id.clone(),
         label: self_label.clone(),
+        shown_name: Some(state.machine.current_shown_name()).filter(|name| *name != self_label),
         team_machine_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         restarting: false,
         online: true,
@@ -839,6 +852,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
             out.push(MachineInfo {
                 machine_id: machine_id.clone(),
                 label: label.clone(),
+                shown_name: None,
                 team_machine_version: peer.team_machine_version.clone(),
                 restarting: false,
                 online: peer.is_online(),
@@ -876,6 +890,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
             out.push(MachineInfo {
                 machine_id: record.machine_id,
                 label: record.label,
+                shown_name: None,
                 team_machine_version: None,
                 restarting: false,
                 online: false,

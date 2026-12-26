@@ -360,9 +360,10 @@ export function createDaemonMachineClient(options: {
               worktreeResult: true,
             })
           }
+          case 'machine-rename':
           case 'machine-update':
-            if (payload.machine_id !== command.machine_id) throw new Error('wrong machine for update')
-            return call({ path: '/api/network/update', requestingDeviceID, payload, result: true })
+            if (payload.machine_id !== command.machine_id) throw new Error('wrong machine for ' + command.kind)
+            return call({ path: '/api/network/' + command.kind.slice(8), requestingDeviceID, payload, result: true })
           case 'model-setting-save':
             return call({
               method: 'PUT',
@@ -1140,6 +1141,10 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       ) {
         throw new Error('invalid account-status payload')
       }
+      return body
+    case 'machine-rename':
+      exactKeys(body, ['machine_id', 'label'])
+      if (typeof body.machine_id !== 'string' || typeof body.label !== 'string') throw new Error('invalid machine rename')
       return body
     case 'machine-update':
       exactKeys(body, ['machine_id'])

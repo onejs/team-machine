@@ -1474,7 +1474,7 @@ pub(super) async fn fleet_summaries_handler(
             if !matches!(record.kind, SessionKind::Worker) {
                 continue;
             }
-            session::enrich_latest_summary_read_only(&mut record);
+            session::enrich_latest_summary(&mut record);
             let Some(summary) = record.latest_summary.clone() else {
                 continue;
             };

@@ -59,13 +59,15 @@ export function checkProject(root: string) {
 
 const isObject = (value: unknown): value is Obj => typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/** objects merge key by key, null removes a key, anything else (arrays too) replaces */
-export function merge(base: unknown, over: unknown): any {
-  if (!isObject(over)) return over === undefined ? base : over
+/** objects merge key by key, null removes a key, anything else (arrays too) replaces.
+ * settings keep a null no layer below sets (never ask before a resume). `written` is what
+ * tm recorded, where null only ever means removed. */
+export function merge(base: unknown, over: unknown, written = false): any {
+  if (!isObject(over) || (!isObject(base) && !written)) return over === undefined ? base : over
   const out: Obj = isObject(base) ? { ...base } : {}
   for (const [key, value] of Object.entries(over)) {
     if (value === null) delete out[key]
-    else out[key] = merge(out[key], value)
+    else out[key] = merge(out[key], value, written)
   }
   return out
 }
@@ -280,7 +282,7 @@ export async function compile(roots: string[], machine: { id: string; label: str
     sources.add(file)
     fleetLayers.push(await load(file, 'fleet'))
   }
-  const plainFleet = fleetLayers.reduce<Obj>(merge, {})
+  const plainFleet = fleetLayers.reduce<Obj>((fleet, layer) => merge(fleet, layer), {})
 
   const byFolder = (folder: string) => [...files].filter(([id]) => id.startsWith(`${folder}/`)).map(([id, file]) => ({ id, name: id.slice(folder.length + 1), file }))
 
@@ -291,7 +293,7 @@ export async function compile(roots: string[], machine: { id: string; label: str
     if (!existsSync(path)) continue
     sources.add(path)
     const { access, model_settings, ...registry } = JSON.parse(readFileSync(path, 'utf8')) ?? {}
-    if (model_settings) preferences = merge(preferences, model_settings)
+    if (model_settings) preferences = merge(preferences, model_settings, true)
     registries.push(registry)
   }
 
@@ -388,7 +390,7 @@ export async function compile(roots: string[], machine: { id: string; label: str
   applySettings(layer => layer.settings)
   // what tm commands write fleet-wide (accounts, the cloud writer default), over fleet.ts
   for (const recorded of registries) {
-    engine = merge(engine, recorded)
+    engine = merge(engine, recorded, true)
     for (const [provider, settings] of Object.entries((recorded.accounts?.providers ?? {}) as Record<string, Obj>)) {
       const current = engine.accounts?.providers?.[provider]
       if (current && settings?.default_account) delete current.active_account_file

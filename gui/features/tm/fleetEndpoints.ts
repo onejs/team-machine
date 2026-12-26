@@ -84,9 +84,9 @@ export function parseFleetEndpoints(value: unknown): ApiFleetEndpoints | null {
 // screens connect to this address; the catalog comes from the pinned pairing.
 export function fleetTailnetAddress(
   catalog: ApiFleetEndpoints | undefined,
-  label: string,
+  name: string,
 ): string | undefined {
-  const machine = catalog?.machines.find((candidate) => candidate.label === label)
+  const machine = catalog?.machines.find((candidate) => candidate.machine_id === name || candidate.label === name)
   for (const url of machine?.urls ?? []) {
     const host = new URL(url).hostname
     const octets = host.split('.').map(Number)

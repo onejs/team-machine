@@ -8,7 +8,7 @@ import { IS_MACOS } from '~/features/tm/platform'
 import { TeamMachineClient } from '~/features/tm/api'
 import { loadConnectionProfile } from '~/features/tm/connectionProfile'
 import { fleetTailnetAddress } from '~/features/tm/fleetEndpoints'
-import { useTeamMachineConnectionValue } from '~/features/tm/store'
+import { useTeamMachineConnectionValue, useTeamMachineMachineRowsSelector } from '~/features/tm/store'
 import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import { GlassIconButton } from '../../GlassIconButton'
 import { uiState } from '../../uiState'
@@ -76,11 +76,13 @@ export function RemoteScreen({ host, onClose }: { host: string; onClose?: () => 
   const connected = status === 'connected'
   const advice = REACH_ADVICE[status]?.(host) ?? message
   const connection = useTeamMachineConnectionValue()
-  const address = useMemo(() => fleetTailnetAddress(loadConnectionProfile()?.fleetEndpoints, host) ?? host, [host])
+  // the name shown for a mac can differ from its name on the network
+  const machine = useTeamMachineMachineRowsSelector((rows) => rows.find((row) => row.label === host)?.machine_id) ?? host
+  const address = useMemo(() => fleetTailnetAddress(loadConnectionProfile()?.fleetEndpoints, machine) ?? host, [host, machine])
   const tunnelURL = new TeamMachineClient(
     { baseUrl: connection.url, token: connection.token ?? '', pin: connection.pin ?? '' },
     'daemon'
-  ).wsUrl('/ws/screen', { machine: host })
+  ).wsUrl('/ws/screen', { machine })
   // every status, including a failed save, reaches the device log, so a login loop
   // shows which step failed without anyone reproducing it.
   useEffect(() => {

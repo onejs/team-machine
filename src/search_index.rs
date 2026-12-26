@@ -1043,7 +1043,7 @@ impl SearchIndex {
                 }
                 continue;
             }
-            crate::session::enrich_latest_summary_read_only(record);
+            crate::session::enrich_latest_summary(record);
             crate::session::enrich_session_list_from_events_read_only(record);
             if let Err(error) = self.index_session_header(record) {
                 note_repair_failure(&mut quarantined, &mut deferred, record, "record", error);

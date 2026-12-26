@@ -157,46 +157,68 @@ pub(crate) fn find_on_path(
         .find(|candidate| is_executable_file(candidate))
 }
 
-const DIRECT_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DIRECT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const WATCHER_DIRECT_RUNTIMES: &[(&str, &[&str])] = &[
+    ("node", &["-p", "process.execPath"]),
+    ("bun", &["-e", "console.log(process.execPath)"]),
+];
 
-/// insert the directory of the real `node` for `cwd` ahead of `shims_dir`, when the shims change what `node` resolves to. a `tm wait` watcher and its children inherit this PATH; mise's `node` shim re-execs itself instead of the runtime when a child swaps HOME, hanging the job, so node is resolved once here under the real HOME. only `node` and its siblings move; if the shims change nothing, or any probe fails, the paths come back unchanged.
-pub(crate) fn watcher_paths_with_direct_node(
+/// insert the directories of the real `node` and `bun` for `cwd` ahead of `shims_dir`, when the shims intercept them. a `tm wait` watcher and its children inherit this PATH; mise shims re-exec or re-download runtimes when a child swaps HOME, hanging or breaking the job, so each runtime is resolved once here under the real HOME.
+pub(crate) fn watcher_paths_with_direct_runtimes(
     cwd: &Path,
     shims_dir: &Path,
     paths: Vec<PathBuf>,
 ) -> Vec<PathBuf> {
-    watcher_paths_with_direct_node_timeout(cwd, shims_dir, paths, DIRECT_NODE_PROBE_TIMEOUT)
+    watcher_paths_with_direct_runtimes_timeout(cwd, shims_dir, paths, DIRECT_RUNTIME_PROBE_TIMEOUT)
 }
 
-fn watcher_paths_with_direct_node_timeout(
+fn watcher_paths_with_direct_runtimes_timeout(
     cwd: &Path,
     shims_dir: &Path,
     mut paths: Vec<PathBuf>,
     timeout: Duration,
 ) -> Vec<PathBuf> {
-    let Some(shim_index) = paths.iter().position(|dir| dir.as_path() == shims_dir) else {
+    let Some(mut shim_index) = paths.iter().position(|dir| dir.as_path() == shims_dir) else {
         return paths;
     };
     let Ok(full_path) = std::env::join_paths(paths.iter()) else {
         return paths;
     };
-    let Some(resolved) = probe_node_exec_path(cwd, &full_path, timeout) else {
-        return paths;
-    };
-    let Some(parent) = resolved.parent().map(Path::to_path_buf) else {
-        return paths;
-    };
-    if node_without_shims_matches(&paths, shims_dir, &resolved) {
-        return paths;
+    for &(runtime, args) in WATCHER_DIRECT_RUNTIMES {
+        if !is_executable_file(&shims_dir.join(runtime)) {
+            continue;
+        }
+        let Some(resolved) = probe_runtime_exec_path(runtime, args, cwd, &full_path, timeout)
+        else {
+            continue;
+        };
+        let Some(parent) = resolved.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        if parent == shims_dir || paths[..shim_index].contains(&parent) {
+            continue;
+        }
+        let mise_managed = shims_dir
+            .parent()
+            .is_some_and(|data_dir| resolved.starts_with(data_dir));
+        if !mise_managed && runtime_without_shims_matches(&paths, shims_dir, runtime, &resolved) {
+            continue;
+        }
+        paths.insert(shim_index, parent);
+        shim_index += 1;
     }
-    paths.insert(shim_index, parent);
     paths
 }
 
-fn probe_node_exec_path(cwd: &Path, path: &OsStr, timeout: Duration) -> Option<PathBuf> {
-    let mut child = std::process::Command::new("node")
-        .arg("-p")
-        .arg("process.execPath")
+fn probe_runtime_exec_path(
+    runtime: &str,
+    args: &[&str],
+    cwd: &Path,
+    path: &OsStr,
+    timeout: Duration,
+) -> Option<PathBuf> {
+    let mut child = std::process::Command::new(runtime)
+        .args(args)
         .current_dir(cwd)
         .env("PATH", path)
         .env(
@@ -307,11 +329,16 @@ fn collect_probe_stdout(child: &mut std::process::Child, _deadline: Instant) -> 
     Some(collected)
 }
 
-fn node_without_shims_matches(paths: &[PathBuf], shims_dir: &Path, resolved: &Path) -> bool {
+fn runtime_without_shims_matches(
+    paths: &[PathBuf],
+    shims_dir: &Path,
+    runtime: &str,
+    resolved: &Path,
+) -> bool {
     let bare = paths
         .iter()
         .filter(|dir| dir.as_path() != shims_dir)
-        .map(|dir| dir.join("node"))
+        .map(|dir| dir.join(runtime))
         .find(|candidate| is_executable_file(candidate));
     let Some(bare) = bare else {
         return false;
@@ -1388,5 +1415,66 @@ mod tests {
             session_started_at_ms - MAX_WRAPPER_STARTUP_MS - 1,
             session_started_at_ms,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_paths_unwraps_both_node_and_bun_shims_ahead_of_shims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mise_data = dir.path().join("mise");
+        let shims = mise_data.join("shims");
+        let node_dir = mise_data.join("installs/node/22/bin");
+        let bun_dir = mise_data.join("installs/bun/1.5.0/bin");
+        for d in [&shims, &node_dir, &bun_dir] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let write_exec = |path: &Path, body: &str| {
+            std::fs::write(path, body).expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+        let real_node = node_dir.join("node");
+        let real_bun = bun_dir.join("bun");
+        write_exec(
+            &real_node,
+            &format!("#!/bin/sh\necho {}\n", real_node.display()),
+        );
+        write_exec(
+            &real_bun,
+            &format!("#!/bin/sh\necho {}\n", real_bun.display()),
+        );
+        write_exec(
+            &shims.join("node"),
+            &format!("#!/bin/sh\nexec {} \"$@\"\n", real_node.display()),
+        );
+        write_exec(
+            &shims.join("bun"),
+            &format!("#!/bin/sh\nexec {} \"$@\"\n", real_bun.display()),
+        );
+
+        // even when bun_dir already sits after shims on PATH, it must move ahead of shims.
+        let paths = watcher_paths_with_direct_runtimes(
+            dir.path(),
+            &shims,
+            vec![shims.clone(), bun_dir.clone()],
+        );
+        let shim_pos = paths
+            .iter()
+            .position(|p| p == &shims)
+            .expect("shims present");
+        let node_pos = paths
+            .iter()
+            .position(|p| p == &node_dir)
+            .expect("node_dir present");
+        let bun_pos = paths
+            .iter()
+            .position(|p| p == &bun_dir)
+            .expect("bun_dir present");
+        assert!(
+            node_pos < shim_pos,
+            "node_dir must precede shims: {paths:?}"
+        );
+        assert!(bun_pos < shim_pos, "bun_dir must precede shims: {paths:?}");
     }
 }

@@ -640,21 +640,8 @@ fn write_markdown_mirror(record: &crate::session::SessionRecord, log: &ChunkLog)
 }
 
 pub fn chunks_path(scope: &str, session_id: &str) -> Result<PathBuf> {
-    Ok(chunks_path_from_summary_path(&paths::summary_path(
-        scope, session_id,
-    )?))
-}
-
-pub fn chunks_path_read_only(scope: &str, session_id: &str) -> Result<PathBuf> {
-    paths::validate_scope(scope)?;
-    paths::validate_session_id(session_id)?;
-    Ok(chunks_path_from_summary_path(
-        &paths::state_dir()?
-            .join("scopes")
-            .join(scope)
-            .join("summaries")
-            .join(format!("{session_id}.md")),
-    ))
+    let paths = paths::session_record_paths(scope, session_id)?;
+    Ok(chunks_path_from_summary_path(&paths.summary))
 }
 
 pub fn chunks_path_from_summary_path(summary_path: &Path) -> PathBuf {
@@ -663,15 +650,6 @@ pub fn chunks_path_from_summary_path(summary_path: &Path) -> PathBuf {
 
 pub fn latest_preview(scope: &str, session_id: &str) -> Result<Option<SummaryPreview>> {
     let path = chunks_path(scope, session_id)?;
-    latest_preview_at(&path)
-}
-
-pub fn latest_preview_read_only(scope: &str, session_id: &str) -> Result<Option<SummaryPreview>> {
-    let path = chunks_path_read_only(scope, session_id)?;
-    latest_preview_at(&path)
-}
-
-fn latest_preview_at(path: &Path) -> Result<Option<SummaryPreview>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

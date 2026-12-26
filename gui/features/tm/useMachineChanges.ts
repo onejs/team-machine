@@ -25,6 +25,7 @@ export function useMachineChanges() {
     } catch {
       setError(action === 'join' ? 'Check the invitation and the connection to the other machine.'
         : action === 'update' ? 'Could not update this machine. Check that it runs an installed release.'
+        : action === 'rename' ? 'Could not rename this machine. Check that it is online.'
         : 'Could not change the fleet. Check your connection and permissions.')
     } finally {
       setPending(undefined)
@@ -40,7 +41,7 @@ export function useMachineChanges() {
     },
     status: (token: string, cancel = false) => send<{ label: string | null }>('invite/status', { token, cancel }),
     join: (link: string) => send<{ joined: boolean }>('join', { link: link.trim() }),
-    rename: (machineId: string, label: string) => send<{ renamed: boolean }>('rename', { machine_id: machineId, label: label.trim() }),
+    rename: (machineId: string, label: string) => send<{ renamed: boolean }>('rename', { machine_id: machineId, label: label.trim() }, machineId),
     update: (machineId: string) => send<{ updating: boolean }>('update', { machine_id: machineId }, machineId),
   }
 }

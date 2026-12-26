@@ -339,10 +339,9 @@ pub(crate) fn compose(patch: &mut Value, change: Value) {
     }
 }
 
-/// a JSON merge patch (RFC 7386): objects merge key by key, `null` removes a
-/// key, and anything else, arrays included, replaces.
-pub(crate) fn merge(base: &mut Value, over: Value) {
-    if over.is_object() && !base.is_object() {
+/// As in compile.ts, only recorded fleet patches treat nulls inside new objects as removals.
+pub(crate) fn merge(base: &mut Value, over: Value, written: bool) {
+    if written && over.is_object() && !base.is_object() {
         *base = Value::Object(Default::default());
     }
     match (base, over) {
@@ -351,7 +350,7 @@ pub(crate) fn merge(base: &mut Value, over: Value) {
                 if value.is_null() {
                     base.remove(&key);
                 } else {
-                    merge(base.entry(key).or_insert(Value::Null), value);
+                    merge(base.entry(key).or_insert(Value::Null), value, written);
                 }
             }
         }
@@ -580,7 +579,7 @@ fn load(
                 let bytes = fs::read(settings)?;
                 let local: Value = serde_json::from_slice(&bytes)
                     .with_context(|| format!("parse {}", settings.display()))?;
-                merge(&mut document.engine, local);
+                merge(&mut document.engine, local, false);
             }
             tm_machine::paths::atomic_write_private(
                 &stage.join("document.json"),

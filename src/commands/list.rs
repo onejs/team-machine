@@ -127,6 +127,8 @@ struct ListEntry {
 pub(crate) struct DaemonMachine {
     pub(crate) machine_id: String,
     pub(crate) label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shown_name: Option<String>,
     pub(crate) online: bool,
     #[serde(default)]
     pub(crate) restarting: bool,
@@ -2647,6 +2649,7 @@ pub(crate) fn known_machines_with_timeout(
                 .all(|machine| machine.machine_id != peer.machine_id)
             {
                 daemon_machines.push(DaemonMachine {
+                    shown_name: None,
                     machine_id: peer.machine_id,
                     label: peer.label,
                     restarting: false,
@@ -2686,6 +2689,7 @@ pub(crate) fn known_machines_for_spawn(
                 continue;
             }
             machines.push(DaemonMachine {
+                shown_name: None,
                 machine_id: id,
                 label,
                 online: false,
@@ -3053,6 +3057,7 @@ options:
                 entry("ab-self", "mc-local"),
             ];
             let peer = |machine_id: &str| DaemonMachine {
+                shown_name: None,
                 machine_id: machine_id.into(),
                 label: machine_id.into(),
                 restarting: false,
@@ -3079,6 +3084,7 @@ options:
 
             let local = machine_list_status(
                 DaemonMachine {
+                    shown_name: None,
                     machine_id: "mc-local".into(),
                     label: "primary-128".into(),
                     restarting: false,

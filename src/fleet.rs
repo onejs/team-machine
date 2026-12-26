@@ -517,13 +517,13 @@ pub fn record_learned_member_labels(
     Ok(())
 }
 
-/// a host whose writer only holds a route lease replicates no row; configured and learned
-/// labels still name it.
+/// the handle commands and config know a machine by. its row carries the name people gave it in the
+/// app, so configured and learned labels come first.
 pub fn machine_label(row: Option<&Value>, machine_id: &str) -> String {
-    row.and_then(|row| row.get("label"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| durable_member_labels().get(machine_id).cloned())
+    durable_member_labels()
+        .get(machine_id)
+        .cloned()
+        .or_else(|| Some(row?.get("label")?.as_str()?.to_string()))
         .unwrap_or_else(|| machine_id.to_string())
 }
 
@@ -735,6 +735,7 @@ pub enum CommandKind {
     WorktreeAuthority,
     AccountCredentialSave,
     ModelSettingSave,
+    MachineRename,
     MachineUpdate,
     MessengerPost,
     AgentStop,
@@ -762,6 +763,7 @@ impl CommandKind {
             | Self::WorktreeAuthority
             | Self::MessengerPost
             | Self::ModelSettingSave
+            | Self::MachineRename
             | Self::AccountCredentialSave
             | Self::LandingCheck => 30_000,
             Self::WorktreeAdopt | Self::WorktreeRelease | Self::WorktreeRemove => 120_000,

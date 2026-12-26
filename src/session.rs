@@ -2493,14 +2493,6 @@ pub enum SlugClaim {
 }
 
 pub fn enrich_latest_summary(record: &mut SessionRecord) {
-    enrich_summary(record, SlugClaim::Register);
-}
-
-pub fn enrich_latest_summary_read_only(record: &mut SessionRecord) {
-    enrich_summary(record, SlugClaim::ReadOnly);
-}
-
-fn enrich_summary(record: &mut SessionRecord, claim: SlugClaim) {
     if record.harness == Harness::Shell {
         let settled = matches!(record.state, State::Exited)
             && record
@@ -2525,12 +2517,9 @@ fn enrich_summary(record: &mut SessionRecord, claim: SlugClaim) {
                 });
         return;
     }
-    record.latest_summary = match claim {
-        SlugClaim::Register => crate::chunks::latest_preview(&record.scope, &record.id),
-        SlugClaim::ReadOnly => crate::chunks::latest_preview_read_only(&record.scope, &record.id),
-    }
-    .ok()
-    .flatten();
+    record.latest_summary = crate::chunks::latest_preview(&record.scope, &record.id)
+        .ok()
+        .flatten();
 }
 
 pub fn enrich_derived_from_events(record: &mut SessionRecord) {

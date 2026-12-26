@@ -487,7 +487,7 @@ pub(crate) fn execute_local(
             {
                 return true;
             }
-            session::enrich_latest_summary_read_only(&mut record);
+            session::enrich_latest_summary(&mut record);
             if tag_scoped
                 && !crate::chunks::preview_matches_filter(
                     record.latest_summary.as_ref(),

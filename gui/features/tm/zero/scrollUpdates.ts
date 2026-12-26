@@ -7,6 +7,7 @@ const pendingWakes = new Set<() => void>()
 const scrollSettleMs = 48
 const wheelScrollSettleMs = 120
 const backgroundRosterWakeIntervalMs = 200
+const slideHoldMs = 1000
 let publishFrame: number | undefined
 let wakeTimer: ReturnType<typeof setTimeout> | undefined
 let lastWakeAt = -Infinity
@@ -185,4 +186,39 @@ export function useZeroListScroll(active: boolean) {
   const trackScroll = useZeroScrollActivity(active)
   const onScroll = useCallback((event: ScrollEvent) => trackScroll(event.phase), [trackScroll])
   return active ? onScroll : undefined
+}
+
+// a page sliding back into view catches up once it has landed, not during the slide.
+// one disconnects a covered page's effects, so a reconnect is the start of its return.
+// uikit can drop a slide's end, so each hold is bounded.
+export function useZeroSlideReturn(
+  navigation: { addListener: (event: 'transitionEnd', listener: () => void) => () => void },
+  focused: boolean,
+) {
+  const slide = useRef<{ covered?: boolean; limit?: ReturnType<typeof setTimeout> }>({})
+  const land = useCallback(() => {
+    clearTimeout(slide.current.limit)
+    settleScroll(slide.current)
+  }, [])
+  const hold = useCallback(() => {
+    clearTimeout(slide.current.limit)
+    scrolling.add(slide.current)
+    slide.current.limit = setTimeout(land, slideHoldMs)
+  }, [land])
+  useEffect(() => {
+    const state = slide.current
+    if (state.covered) hold()
+    return () => {
+      state.covered = true
+      land()
+    }
+  }, [hold, land])
+  // a swipe gives the page focus when the finger lifts, with the rest of the slide to go.
+  // losing focus is a push, and the page it opens must fill at once.
+  useEffect(() => {
+    if (!focused) return
+    if (scrolling.has(slide.current)) hold()
+    return land
+  }, [focused, hold, land])
+  useEffect(() => navigation.addListener('transitionEnd', land), [land, navigation])
 }

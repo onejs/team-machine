@@ -6051,7 +6051,11 @@ fn update_engine<T>(update: impl FnOnce(&mut EngineFile) -> Result<T>) -> Result
     let path = crate::tree::local_settings_path()?;
     let result = crate::tree::update_local_settings(|patch| {
         let mut effective = crate::tree::fleet_base()?.engine.clone();
-        crate::tree::merge(&mut effective, serde_json::Value::Object(patch.clone()));
+        crate::tree::merge(
+            &mut effective,
+            serde_json::Value::Object(patch.clone()),
+            false,
+        );
         let mut engine = tm_machine::config_file::parse::<EngineFile>(effective, &path)?.value;
         let before = serde_json::to_value(&engine)?;
         let result = update(&mut engine)?;
