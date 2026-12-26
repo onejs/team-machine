@@ -1492,6 +1492,8 @@ pub(super) struct TasksListQuery {
     /// Include each task's field_marks; left out of listings by default.
     #[serde(default)]
     field_marks: bool,
+    /// Return only this many rows, first in list order; needs `cwd` and no `title` or `open`.
+    limit: Option<usize>,
     /// Count other project lanes only for an empty text listing.
     #[serde(default)]
     pub(super) other_project_count: bool,
@@ -1571,6 +1573,7 @@ pub(super) async fn tasks_list_handler(
                 query.all_projects,
                 query.global,
                 filter.clone(),
+                query.limit.filter(|_| query.title.is_none() && !query.open),
             )?;
             listing.tasks.retain(|task| {
                 query.id.as_deref().is_none_or(|id| task.id == id)

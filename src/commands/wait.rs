@@ -1104,7 +1104,15 @@ pub fn run(request: WaitRequest) -> Result<i32> {
             full,
         } => list(json, session, all, full),
         WaitRequest::Supervise { job } => supervise(&job),
-        WaitRequest::ProcessExit { pid, timeout_ms } => crate::process_exit::wait(pid, timeout_ms),
+        WaitRequest::ProcessExit { pid, timeout_ms } => {
+            if std::env::var("TM_WINDOW").as_deref() == Ok("heavy") {
+                bail!(
+                    "tm wait --process-exit refuses to run inside a heavy window (TM_WINDOW=heavy): \
+                     waiting holds heavy cores idle and starves builds. Run tm wait without --window heavy."
+                );
+            }
+            crate::process_exit::wait(pid, timeout_ms)
+        }
     }
 }
 

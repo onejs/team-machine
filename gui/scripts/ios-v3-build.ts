@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 import { fetchPhoneCommits } from './ios-v3-phone-paths.ts'
 
 type PhoneSources = { frameworkSHA: string; appSHA: string }
-type PhoneBuild = { number: string; device: string; profile: string; otaPublicKey: string; launchProfile: boolean }
+type PhoneBuild = { number: string; device: string; profile: string; otaPublicKey: string; launchProfile: boolean; coldSkia?: boolean }
 type Job = PhoneSources & { workspace: string; build?: PhoneBuild; delivery?: string }
 type Host = { label: string; disposition: string; score: number | null; local: boolean; reason: string; minimum_free_disk_gib: number }
 type NativeInputs = { nativeSources?: string; nativeSurface?: string; nativeKey?: string }
@@ -316,14 +316,18 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
     for (const host of candidates) ordered.push({ host })
   }
   for (const { host, busySims } of ordered) {
-    const cores = build ? Math.min(6, Math.floor(host.score ?? 2)) : 2
+    const cores = build
+      ? build.coldSkia
+        ? Math.min(12, Math.max(8, Math.floor(host.score ?? 8)))
+        : Math.min(6, Math.floor(host.score ?? 2))
+      : 2
     if (busySims) {
       writeSync(log, `Phone placement falling back to ${host.label} with ${busySims} iOS simulators claimed (boot smoke will wait-claim after build)\n`)
     }
     const delivery = build && randomUUID()
     const job: Job = { ...sources, workspace, build: remoteBuild, delivery }
     const started = performance.now()
-    writeSync(log, `Phone placement selected ${host.label} for ${build ? 'native build and sign' : 'generate and typecheck'} (${cores} cores)\n`)
+    writeSync(log, `Phone placement selected ${host.label} for ${build ? 'native build and sign' : 'generate and typecheck'} (${cores} cores${build?.coldSkia ? ', cold Skia' : ''})\n`)
     const child = Bun.spawn([
       'tm', 'run', '--machine', host.label, '--cwd', '/', '--window', build ? 'heavy' : 'narrow', '--cores', String(cores),
       // a cold build on two cores compiles every Swift file for the phone and again for the boot smoke: about 55 minutes.

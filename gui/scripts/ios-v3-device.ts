@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { iosDirectBundleId } from '../app.config'
 import { fetchPhoneCommits, isGitAncestor, macDeviceServiceExitCode, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, unavailableExitCode } from './ios-v3-phone-paths'
@@ -10,6 +10,9 @@ const deviceCooldownMs = 20 * 60_000
 const scope = 'iphone-physical'
 const staleExitCode = 76
 const cooldownExitCode = 77
+const inUseExitCode = 78
+const pauseMs = 60_000
+const longestHoldMs = 10 * 60_000
 const deployDir = join(homedir(), 'Library', 'Application Support', 'Team Machine', 'iphone-deploy')
 const attemptFile = (device: string) => join(deployDir, `${device.toLowerCase()}.timestamp`)
 type InstallPins = readonly [
@@ -23,6 +26,49 @@ function installAfter(device: string) {
   if (!Number.isSafeInteger(previousAttempt) || previousAttempt < 0)
     throw new Error('Invalid iPhone deployment timestamp')
   return previousAttempt + deviceCooldownMs
+}
+
+// when the current stretch of touches and dictation began, from the app's own log
+export function inUseSince(log: string, now: number) {
+  const times: number[] = []
+  for (const line of log.split('\n')) {
+    const voice = line.includes('"name":"voice.')
+    if (!voice && !line.includes('"name":"perf.one_profiler"')) continue
+    try {
+      const { tsMs, details } = JSON.parse(line)
+      if (voice) times.push(tsMs)
+      else for (const span of details?.spans ?? [])
+        if (/^(?:tap|press|type|scroll|navigate)$/.test(span.kind)) times.push(span.startWallMs ?? details.startWallMs)
+    } catch {}
+  }
+  let since = now
+  for (const time of times.sort((a, b) => b - a)) {
+    if (since - time >= pauseMs) break
+    since = Math.min(since, time)
+  }
+  return since < now ? since : undefined
+}
+
+// an install closes the app, so it waits for a minute without a touch, at most ten minutes into one stretch of use.
+function appInUse(device: string, bundle: string, app: string) {
+  const copy = mkdtempSync(join(tmpdir(), 'phone-log-'))
+  try {
+    const log = join(copy, 'log.jsonl')
+    execFileSync('xcrun', [
+      'devicectl', 'device', 'copy', 'from', '--device', device, '--timeout', '15',
+      '--domain-type', 'appDataContainer', '--domain-identifier', bundle,
+      '--source', 'Documents/team-machine-diagnostics.jsonl', '--destination', log,
+    ], { stdio: 'ignore', timeout: 20_000 })
+    const now = Date.now()
+    const since = inUseSince(readFileSync(log, 'utf8'), now)
+    const ready = Math.max(statSync(app).ctimeMs, installAfter(device))
+    return since !== undefined && now - Math.max(since, ready) < longestHoldMs
+  } catch (error) {
+    console.log(`Could not read whether the app is in use: ${error}`)
+    return false
+  } finally {
+    rmSync(copy, { recursive: true, force: true })
+  }
 }
 
 export async function installPreparedDevice(
@@ -43,6 +89,7 @@ export async function installPreparedDevice(
   if (status === macDeviceServiceExitCode) return 'mac'
   if (status === staleExitCode) return 'stale'
   if (status === cooldownExitCode) return { retryAt: installAfter(device) }
+  if (status === inUseExitCode) return { retryAt: Date.now() + 20_000 }
   if (status !== 0) throw new Error('iPhone deployment failed')
   return true
 }
@@ -70,6 +117,10 @@ if (import.meta.main) {
   if (unavailable) {
     console.log(unavailable === 'mac' ? "This Mac's CoreDeviceService is not answering" : 'iPhone is unavailable or locked')
     process.exit(unavailableExitCode(unavailable))
+  }
+  if (mode === 'install-only' && appInUse(device, bundle, app)) {
+    console.log('Waiting for a pause: the iPhone app is in use')
+    process.exit(inUseExitCode)
   }
 
   if (pins.length) {

@@ -623,12 +623,13 @@ pub(super) fn cloud_records_for_read(
 ) -> Result<Vec<TaskRecord>> {
     refresh_cloud_lane(dir, key, false);
     // a daemon already holds the directory listing and parsed task summaries in memory; non-terminal reads skip both the sqlite index and every unchanged terminal file on disk.
-    // a search reads the files' text, which the index does not hold.
-    if !filter.words.is_empty()
-        || (!filter.include_terminal
-            && filter.status.is_none_or(|status| !status.is_terminal())
-            && has_warm_task_cache(dir))
-    {
+    // a search over closed tasks reads the files' text, which neither holds.
+    let skip_index = if filter.reads_closed() {
+        !filter.words.is_empty()
+    } else {
+        has_warm_task_cache(dir)
+    };
+    if skip_index {
         return scan_complete_matching(dir, project, filter);
     }
     // a one-shot command parses no cache file twice only through the index: a cloud lane holds tens of thousands of files and a cold full scan outlasted finish's lane-read bound.

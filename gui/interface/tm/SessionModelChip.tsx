@@ -48,7 +48,7 @@ const LETTER_NUDGE_Y = One.platform === 'ios' ? 1 / 3 : 0
 const STACK_NUDGE_Y = -0.75
 
 const markGroup = style(row, { alignItems: 'center', flexShrink: 0, userSelect: 'none' })
-const logoWrap = style({ position: 'relative', flexShrink: 0 })
+const logoWrap = style({ position: 'relative', zIndex: 0, flexShrink: 0 })
 const logoFrame = style(row, { position: 'absolute', alignItems: 'center', justifyContent: 'center' })
 const modelEffortStack = style(column, { position: 'relative', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 })
 const modelStackLabel = style(textSize[1], {
@@ -90,7 +90,6 @@ const AccountInitial = memo(function AccountInitial({
     return (
       <span
         {...initialLabel}
-        aria-hidden
         style={{
           left: corner.left,
           top: corner.top + LETTER_NUDGE_Y,
@@ -120,7 +119,6 @@ const AccountInitial = memo(function AccountInitial({
         <span
           key={index}
           {...initialLabel}
-          aria-hidden
           style={{ ...baseStyle, left: corner.left + dx, top: corner.top + LETTER_NUDGE_Y + dy, color: 'var(--background)' }}
         >
           {initial}
@@ -128,7 +126,6 @@ const AccountInitial = memo(function AccountInitial({
       ))}
       <span
         {...initialLabel}
-        aria-hidden
         style={{ ...baseStyle, left: corner.left, top: corner.top + LETTER_NUDGE_Y, color }}
       >
         {initial}
@@ -254,7 +251,8 @@ export const SessionMarks = memo(function SessionMarks({
           gap: hasStack ? STACK_GAP * scale : 0,
         }}
       >
-        <div {...logoWrap} style={{ width: MARK_LOGO_WIDTH * scale, height: MARK_HEIGHT * scale }}>
+        {/* the group's label says all of this, and one hidden box costs iOS one view instead of one for each letter copy */}
+        <div {...logoWrap} aria-hidden style={{ width: MARK_LOGO_WIDTH * scale, height: MARK_HEIGHT * scale }}>
           <div {...logoFrame} style={{ left: LOGO_LEFT * scale, top: LOGO_TOP * scale, width: logo, height: logo }}>
             <HarnessLogo harness={provider ?? session.harness} size={logo} color={monochrome ? 'color12' : bare} singleLetter />
           </div>
@@ -272,11 +270,10 @@ export const SessionMarks = memo(function SessionMarks({
           ) : null}
         </div>
         {hasStack ? (
-          <div {...modelEffortStack} style={{ width: STACK_WIDTH * scale, height: STACK_HEIGHT * scale, top: STACK_NUDGE_Y * scale }}>
+          <div {...modelEffortStack} aria-hidden style={{ width: STACK_WIDTH * scale, height: STACK_HEIGHT * scale, top: STACK_NUDGE_Y * scale }}>
             {modelInitial ? (
               <span
                 {...modelStackLabel}
-                aria-hidden
                 style={{
                   color: ink,
                   fontSize: MODEL_LETTER * scale,

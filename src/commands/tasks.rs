@@ -444,6 +444,10 @@ fn list(
         if let Some(parent) = filter.parent_ids.first() {
             query.append_pair("parent_id", parent);
         }
+        // the service may only cut the list when nothing is left to drop here.
+        if let Some(limit) = limit.filter(|limit| *limit > 0 && !ready && blocker.is_none()) {
+            query.append_pair("limit", &limit.to_string());
+        }
     }
     let path = format!("{}?{}", url.path(), url.query().expect("task query"));
     if output != crate::cli::TaskListOutput::Text {
@@ -668,9 +672,15 @@ pub(crate) fn read_task_list(
     cwd: &Path,
     all_projects: bool,
     global: bool,
-    filter: tasks::TaskFilter,
+    mut filter: tasks::TaskFilter,
+    limit: Option<usize>,
 ) -> Result<TaskListing> {
     let reads = list_reads(cwd, all_projects, global)?;
+    // a limited list picks its rows without bodies, then reads only theirs.
+    let bodies_last = limit.is_some() && filter.bodies && filter.words.is_empty();
+    if bodies_last {
+        filter.bodies = false;
+    }
     // blocked or open status derives from blockers below, so the lanes drop only what that derivation cannot change.
     let candidates = tasks::TaskFilter {
         status: filter
@@ -733,6 +743,31 @@ pub(crate) fn read_task_list(
             .then(b.updated_at.cmp(&a.updated_at))
             .then(a.id.cmp(&b.id))
     });
+    if let Some(limit) = limit {
+        tasks.truncate(limit);
+    }
+    if bodies_last && !tasks.is_empty() {
+        let lookup = tasks::TaskFilter {
+            ids: Some(std::sync::Arc::new(
+                tasks.iter().map(|task| task.id.clone()).collect(),
+            )),
+            ..tasks::TaskFilter::everything()
+        };
+        let (records, _, lookup_errors) = read_listing_lanes(&reads, lookup);
+        let mut bodies: std::collections::HashMap<String, String> = records
+            .into_iter()
+            .map(|task| (task.id, task.body))
+            .collect();
+        tasks.retain_mut(|task| {
+            let body = bodies.remove(&task.id);
+            body.map(|body| task.body = body).is_some()
+        });
+        for error in lookup_errors {
+            if !errors.iter().any(|(lane, _)| *lane == error.0) {
+                errors.push(error);
+            }
+        }
+    }
 
     Ok(TaskListing {
         tasks,
@@ -2735,7 +2770,7 @@ mod tests {
                 ..crate::tasks::TaskFilter::everything()
             };
             let mut got: Vec<_> =
-                super::read_task_list(std::path::Path::new("/"), false, true, filter)
+                super::read_task_list(std::path::Path::new("/"), false, true, filter, None)
                     .unwrap()
                     .tasks
                     .into_iter()
@@ -2797,7 +2832,7 @@ mod tests {
             bodies: false,
             ..crate::tasks::TaskFilter::everything()
         };
-        let ids: Vec<String> = super::read_task_list(&project_root, false, false, filter)
+        let ids: Vec<String> = super::read_task_list(&project_root, false, false, filter, None)
             .unwrap()
             .tasks
             .into_iter()

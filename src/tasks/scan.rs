@@ -278,10 +278,10 @@ pub(crate) fn scan_complete_shared(
     dir: &Path,
     filter: &TaskFilter,
 ) -> Result<Vec<Arc<TaskRecord>>> {
-    let found = if filter.words.is_empty() {
-        None
-    } else {
+    let found = if filter.reads_closed() && !filter.words.is_empty() {
         Some(ids_with_words(dir, filter.ids.as_deref(), &filter.words)?)
+    } else {
+        None
     };
     scan_files_listed_matching(
         dir,
@@ -695,6 +695,11 @@ impl TaskFilter {
             ids: None,
             words: Vec::new(),
         }
+    }
+
+    /// open tasks stay parsed in memory; closed ones are read from their files.
+    pub(super) fn reads_closed(&self) -> bool {
+        self.include_terminal || self.status.is_some_and(|status| status.is_terminal())
     }
 
     pub(crate) fn search_words(text: &str) -> Vec<String> {

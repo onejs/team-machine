@@ -156,6 +156,7 @@ type State = {
   lastDiagnosticsAt?: number
   seenCrashes?: string[]
   pinRetry?: { advertised: string; observedAt: number; after: number }
+  skiaCheck?: { sha: string; published: boolean; nextCheckAt?: number }
   frameworkPin?: { app: string; source: string }
   pushClock?: PushClock
   deliveryAlerts?: Partial<Record<DeliveryProblem, string>>
@@ -888,16 +889,57 @@ if (required && (state.frameworkPin?.app !== advertisedApp || state.frameworkPin
   state.frameworkPin = { app: advertisedApp, source: required }
   save()
 }
+async function nativeSkiaPublished(sha: string): Promise<boolean> {
+  const cached = state.skiaCheck
+  if (cached?.sha === sha && (cached.published || Date.now() < (cached.nextCheckAt ?? 0))) {
+    return cached.published
+  }
+  await checkoutPhoneSource(framework.repo, framework.tree, sha)
+  const script = join(framework.tree, 'packages/peach-engine/core-abi/closure/prepare-native.ts')
+  if (!existsSync(script)) return true
+  const results = await Promise.all(['ios', 'ios-simulator'].map(async (target) => {
+    try {
+      const { stdout } = await exec(process.execPath, ['--no-env-file', script, target, '--check'], {
+        cwd: framework.tree, encoding: 'utf8', env: gitEnv, timeout: 15_000,
+      })
+      return stdout.trim()
+    } catch {
+      return undefined
+    }
+  }))
+  if (results.some((value) => value !== 'true' && value !== 'false')) return true
+  const published = results.every((value) => value === 'true')
+  state.skiaCheck = published ? { sha, published: true } : { sha, published: false, nextCheckAt: Date.now() + 60_000 }
+  save()
+  return published
+}
+
 const publicKeyFile = join(dir, 'ota-public-key.b64')
 const otaPublicKey = existsSync(publicKeyFile) ? readFileSync(publicKeyFile, 'utf8').trim() : ''
 const preparedBuild = state.prepared ?? { pair: state.observed, build: state.build }
 const preparedPair = preparedBuild.pair
 const [preparedFramework, preparedApp, preparedProfile] = preparedPair?.split(' ') ?? []
-const latestPair = `${latestFramework} ${advertisedApp}`
+let targetFramework = latestFramework
+let coldSkia = false
+if (latestFramework !== deliveredFramework && latestFramework !== state.prepared?.pair.split(' ')[0]) {
+  const wasHolding = state.skiaCheck?.sha === latestFramework && !state.skiaCheck.published
+  if (!await nativeSkiaPublished(latestFramework)) {
+    const canHold = Boolean(deliveredFramework && (!required || isGitAncestor(framework.repo, deliveredFramework, required)))
+    if (canHold) {
+      targetFramework = deliveredFramework!
+      if (!wasHolding) {
+        console.log(`Holding phone framework at ${deliveredFramework!.slice(0, 10)} while ${latestFramework.slice(0, 10)} native Skia archives publish`)
+      }
+    } else {
+      coldSkia = true
+    }
+  }
+}
+const latestPair = `${targetFramework} ${advertisedApp}`
 const viablePrepared = !launchProfile && preparedPair && !preparedProfile && preparedFramework && preparedApp &&
   preparedPair !== state.deployed && preparedPair !== state.skipped &&
   readPhoneBuild(join(prepared, String(preparedBuild.build)), preparedPair, String(preparedBuild.build), otaPublicKey) &&
-  isGitAncestor(framework.repo, latestFramework, preparedFramework) &&
+  isGitAncestor(framework.repo, targetFramework, preparedFramework) &&
   (!required || isGitAncestor(framework.repo, preparedFramework, required)) &&
   await fetchPhoneCommits(app.repo, preparedApp, advertisedApp).then(() => isGitAncestor(app.repo, advertisedApp, preparedApp))
 if (viablePrepared && preparedPair && !state.prepared) {
@@ -912,10 +954,15 @@ const waitingToInstall = Date.now() < (state.installAfter ?? 0)
 const heldByLock = state.unreachable?.native && preparedPair === state.observed &&
   Date.now() - Math.max(state.unreachable.since, state.observedAt ?? 0) < 60 * 60_000
 const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall || heldByLock)
-const frameworkSHA = canReusePrepared ? preparedFramework : latestFramework
+const frameworkSHA = canReusePrepared ? preparedFramework : targetFramework
 const appSHA = canReusePrepared ? preparedApp : advertisedApp
 const sources = `${frameworkSHA} ${appSHA}`
 const pair = launchProfile ? `${sources} launch-profile` : sources
+if (!launchProfile && (sources === state.deployed ||
+  (sources === state.skipped && (!state.prepared || Date.now() < (state.installAfter ?? 0))))) {
+  await collectDiagnostics()
+  process.exit(0)
+}
 if ((canReusePrepared && waitingToInstall) ||
   (state.observed === pair && Date.now() < (state.retryAfter ?? 0))) {
   await collectDiagnostics()
@@ -981,7 +1028,7 @@ async function prepareBuild(build: string, directory: string) {
       state.checkedSources = sources
       save()
     }
-    if (!await placePhoneJob(pins, dir, log, { number: build, device, profile, otaPublicKey, launchProfile })) return
+    if (!await placePhoneJob(pins, dir, log, { number: build, device, profile, otaPublicKey, launchProfile, coldSkia })) return
     const receipt = readPhoneBuild(directory, pair, build, otaPublicKey)
     if (!receipt) throw new Error('Prepared phone artifacts are missing')
     return receipt
