@@ -89,15 +89,7 @@ pub fn volume_mount_at(path: &Path) -> Option<std::path::PathBuf> {
 pub fn current_storage_volumes() -> Option<Vec<StorageVolume>> {
     let mut volumes = BTreeMap::<String, StorageVolume>::new();
     for (mount_path, filesystem_id) in mounted_filesystems()? {
-        let path = Path::new(&mount_path);
-        if filesystem_identity(path)? != filesystem_id {
-            return None;
-        }
-        let (total_bytes, free_bytes) = capacity_at(path)?;
-        // unmounting exposes the underlying directory; never label its capacity as the earlier mount's device.
-        if filesystem_identity(path)? != filesystem_id {
-            return None;
-        }
+        let (total_bytes, free_bytes) = mounted_capacity(Path::new(&mount_path), &filesystem_id)?;
         let volume = StorageVolume {
             mount_path,
             filesystem_id: filesystem_id.clone(),
@@ -124,10 +116,33 @@ fn u64_from(value: impl Into<u64>) -> u64 {
     value.into()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn mounted_capacity(path: &Path, expected: &str) -> Option<(u64, u64)> {
+    // statvfs doesn't include the device number. an unmount can expose the underlying directory.
+    if filesystem_identity(path)? != expected {
+        return None;
+    }
+    let capacity = capacity_at(path)?;
+    (filesystem_identity(path)? == expected).then_some(capacity)
+}
+
+#[cfg(target_os = "macos")]
+fn mounted_capacity(path: &Path, expected: &str) -> Option<(u64, u64)> {
+    let stat = statfs_at(path)?;
+    if macos_identity(&stat)? != expected {
+        return None;
+    }
+    macos_capacity(&stat)
+}
+
 /// total and available bytes of the filesystem holding `path`, read now.
 #[cfg(target_os = "macos")]
 pub fn capacity_at(path: &Path) -> Option<(u64, u64)> {
-    let stat = statfs_at(path)?;
+    macos_capacity(&statfs_at(path)?)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_capacity(stat: &libc::statfs) -> Option<(u64, u64)> {
     let block_size = u64::from(stat.f_bsize);
     if block_size == 0 || stat.f_blocks == 0 {
         return None;

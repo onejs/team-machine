@@ -152,8 +152,14 @@ export default (async ({ ctx, args, state, events }) => {
 
   async function alertBacklog(found: string[], now: number) {
     const breaches: Breach[] = []
+    const crowded = state.get<Record<string, number>>('crowded_since') ?? {}
     for (const root of found) {
-      if (roomy(root)) continue
+      if (roomy(root)) {
+        delete crowded[root]
+        continue
+      }
+      // entries may wait while the drive has room, so the drain gets the alert window from when it stops.
+      if (now - (crowded[root] ??= now) < alertMs) continue
       for (const bin of bins) {
         const found = await breach(join(root, bin), retiredEntries(join(root, bin)), alertMs, now, true)
         if (found) breaches.push(found)
@@ -161,6 +167,7 @@ export default (async ({ ctx, args, state, events }) => {
       const trees = await breach(`${root}/${checkTreePrefix}*`, checkTrees(root), alertMs, now, false)
       if (trees) breaches.push(trees)
     }
+    state.put('crowded_since', crowded)
     const episodes = state.get<Record<string, Episode>>('episodes') ?? {}
     for (const found of breaches) {
       const episode = episodes[found.key]

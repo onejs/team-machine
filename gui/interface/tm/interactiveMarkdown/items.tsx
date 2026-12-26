@@ -19,6 +19,8 @@ import {
 import { useSession } from '~/features/session/useSession'
 import { useSharesByIds } from '~/features/share/useShare'
 import { useTask } from '~/features/tasks/useTasks'
+import { loadConnectionProfile } from '~/features/tm/connectionProfile'
+import { fleetMachineNamed } from '~/features/tm/fleetEndpoints'
 import { useOptionalTeamMachineConnectionValue, useTeamMachineOverviewRowData } from '~/features/tm/store'
 import { getFixtureShareViewUrl } from '~/features/tm/storeConfig'
 import type { ShareItem } from '~/features/tm/types'
@@ -516,10 +518,12 @@ export const Machine = memo(function Machine({
 }) {
   const router = useRouter()
   const { machineRows: machines } = useTeamMachineOverviewRowData()
-  const machine = useMemo(
-    () => machines.find((row) => row.machine_id === id || row.label === id),
-    [id, machines],
-  )
+  const machine = useMemo(() => {
+    const shown = machines.find((row) => row.machine_id === id || row.label === id)
+    if (shown) return shown
+    const named = fleetMachineNamed(loadConnectionProfile()?.fleetEndpoints, id)
+    return named && machines.find((row) => row.machine_id === named.machine_id)
+  }, [id, machines])
   const itemValue = valueProp ?? id
   const label = machine?.label || id
   const { inPicker, inGrid, isSingle, selected, size, readOnly, toggle } = useItemSelection({

@@ -79,6 +79,14 @@ export function parseFleetEndpoints(value: unknown): ApiFleetEndpoints | null {
   }
 }
 
+// the catalog keeps each machine's name on the network, which the name shown for it can differ from.
+export function fleetMachineNamed(
+  catalog: ApiFleetEndpoints | undefined,
+  name: string,
+): ApiFleetEndpointMachine | undefined {
+  return catalog?.machines.find((machine) => machine.machine_id === name || machine.label === name)
+}
+
 // the tailnet address the paired fleet reports for a machine. a phone off the home
 // network may not apply the tailnet's search domain to a short machine name, so
 // screens connect to this address; the catalog comes from the pinned pairing.
@@ -86,8 +94,7 @@ export function fleetTailnetAddress(
   catalog: ApiFleetEndpoints | undefined,
   name: string,
 ): string | undefined {
-  const machine = catalog?.machines.find((candidate) => candidate.machine_id === name || candidate.label === name)
-  for (const url of machine?.urls ?? []) {
+  for (const url of fleetMachineNamed(catalog, name)?.urls ?? []) {
     const host = new URL(url).hostname
     const octets = host.split('.').map(Number)
     // tailscale assigns from the 100.64.0.0/10 shared address space
