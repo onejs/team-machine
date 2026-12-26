@@ -604,7 +604,7 @@ pub(crate) fn native_home_key(harness: Harness) -> Option<&'static str> {
         Harness::Codex => Some("CODEX_HOME"),
         Harness::Muse => Some("TM_MUSE_HOME"),
         Harness::Grok => Some("GROK_HOME"),
-        Harness::Agy => Some("HOME"),
+        Harness::Agy => Some("AGY_HOME"),
         _ => None,
     }
 }
@@ -694,7 +694,7 @@ fn native_files_at(
             );
         }
         Harness::Agy => {
-            let cli = root("").join(".gemini/antigravity-cli");
+            let cli = root(".gemini/antigravity-cli");
             let db = cli.join("conversations").join(format!("{native}.db"));
             optional.push(db.with_extension("db-wal"));
             required.push(db);

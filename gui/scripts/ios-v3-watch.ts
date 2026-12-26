@@ -47,6 +47,7 @@ const app = { repo: resolve(values['app-repo']), branch: 'main', tree: join(dir,
 const label = 'dev.tamagui.agentbus.v3.updater'
 const retryDelayMs = 3 * 60_000
 const deliveryStallMs = 35 * 60_000
+const skiaHoldMaxMs = 60 * 60_000
 const out = join(dir, 'build')
 const prepared = join(dir, 'prepared')
 const stateFile = join(dir, 'state.json')
@@ -156,7 +157,7 @@ type State = {
   lastDiagnosticsAt?: number
   seenCrashes?: string[]
   pinRetry?: { advertised: string; observedAt: number; after: number }
-  skiaCheck?: { sha: string; published: boolean; nextCheckAt?: number }
+  skiaCheck?: { sha: string; published: boolean; nextCheckAt?: number; heldSince?: number }
   frameworkPin?: { app: string; source: string }
   pushClock?: PushClock
   deliveryAlerts?: Partial<Record<DeliveryProblem, string>>
@@ -909,7 +910,9 @@ async function nativeSkiaPublished(sha: string): Promise<boolean> {
   }))
   if (results.some((value) => value !== 'true' && value !== 'false')) return true
   const published = results.every((value) => value === 'true')
-  state.skiaCheck = published ? { sha, published: true } : { sha, published: false, nextCheckAt: Date.now() + 60_000 }
+  state.skiaCheck = published
+    ? { sha, published: true }
+    : { sha, published: false, nextCheckAt: Date.now() + 60_000, heldSince: cached?.heldSince }
   save()
   return published
 }
@@ -922,18 +925,35 @@ const [preparedFramework, preparedApp, preparedProfile] = preparedPair?.split(' 
 let targetFramework = latestFramework
 let coldSkia = false
 if (latestFramework !== deliveredFramework && latestFramework !== state.prepared?.pair.split(' ')[0]) {
-  const wasHolding = state.skiaCheck?.sha === latestFramework && !state.skiaCheck.published
-  if (!await nativeSkiaPublished(latestFramework)) {
+  const wasHolding = state.skiaCheck?.sha === latestFramework && !state.skiaCheck.published && state.skiaCheck.heldSince !== undefined
+  if (await nativeSkiaPublished(latestFramework)) {
+    if (state.skiaCheck?.heldSince !== undefined) {
+      delete state.skiaCheck.heldSince
+      save()
+    }
+  } else {
     const canHold = Boolean(deliveredFramework && (!required || isGitAncestor(framework.repo, deliveredFramework, required)))
-    if (canHold) {
+    const now = Date.now()
+    const heldSince = state.skiaCheck?.heldSince ?? now
+    if (canHold && now - heldSince < skiaHoldMaxMs) {
+      if (state.skiaCheck && state.skiaCheck.heldSince === undefined) {
+        state.skiaCheck.heldSince = heldSince
+        save()
+      }
       targetFramework = deliveredFramework!
       if (!wasHolding) {
         console.log(`Holding phone framework at ${deliveredFramework!.slice(0, 10)} while ${latestFramework.slice(0, 10)} native Skia archives publish`)
       }
     } else {
       coldSkia = true
+      if (canHold && state.skiaCheck?.heldSince !== undefined && state.observed !== `${latestFramework} ${advertisedApp}`) {
+        console.log(`Phone framework Skia hold reached ${Math.round((now - heldSince) / 60_000)}m; building ${latestFramework.slice(0, 10)} cold with boosted cores`)
+      }
     }
   }
+} else if (state.skiaCheck?.heldSince !== undefined) {
+  delete state.skiaCheck.heldSince
+  save()
 }
 const latestPair = `${targetFramework} ${advertisedApp}`
 const viablePrepared = !launchProfile && preparedPair && !preparedProfile && preparedFramework && preparedApp &&

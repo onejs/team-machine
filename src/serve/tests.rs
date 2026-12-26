@@ -6678,13 +6678,14 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
         let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
         let state = test_app_state(Arc::clone(&machine), true);
         let (outbound, mut outbound_rx) = tokio::sync::mpsc::channel(16);
-        let peer = Arc::new(crate::federation::PeerFanout::new(
+        let peer = Arc::new(crate::federation::PeerFanout::with_lanes(
             "mc-peer".to_string(),
             "p".to_string(),
             "peer".to_string(),
             Some("0.1.0".to_string()),
             crate::federation::PeerHealth::default(),
             crate::federation::FedEventSeqMode::RawEventLine,
+            outbound.clone(),
             outbound,
         ));
         state
@@ -6692,6 +6693,41 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
             .write()
             .await
             .insert("mc-peer".to_string(), Arc::clone(&peer));
+
+        let actor = test_actor();
+        let lookup = super::reconcile_lost_spawn_token_until(
+            &state,
+            &actor,
+            "mc-peer",
+            "lt-lost",
+            false,
+            launch_lookup_deadline(),
+        );
+        tokio::pin!(lookup);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        let FedServerMsg::SpawnLookup { request_id, .. } = outbound_rx.try_recv().unwrap() else {
+            panic!("expected launch lookup");
+        };
+        // another peer must be able to reconnect while this owner is still answering.
+        drop(state.peers.try_write().expect("reconnect during lookup"));
+        peer.pending
+            .lock()
+            .await
+            .remove(&request_id)
+            .unwrap()
+            .send(FedServerMsg::CommandAck {
+                request_id,
+                ok: false,
+                error: Some("refused".into()),
+                error_status: Some(403),
+                session_id: None,
+                payload: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            lookup.await,
+            Err(super::PeerRequestError::Unreachable(_))
+        ));
 
         peer.set_protocol_version(crate::federation::FEDERATION_PROTOCOL_SHARE_SNAPSHOT);
         let mut projection = vec![
@@ -6702,6 +6738,33 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
             ),
             (retained_test_item("share-file-p3-a-b-3"), None),
         ];
+        use crate::federation::{FEDERATION_PROTOCOL_CURRENT, FEDERATION_PROTOCOL_INSTALL_RELEASE};
+        for msg in [
+            FedServerMsg::ShareSnapshot {
+                machine_id: machine.id().into(),
+                shares: projection.iter().map(|(item, _)| item.clone()).collect(),
+            },
+            FedServerMsg::HelloAck {
+                network_id: "net-test".into(),
+                protocol_version: FEDERATION_PROTOCOL_CURRENT,
+                protocol_min_supported: crate::federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
+                resume_from: HashMap::from([("p101".into(), 123)]),
+                coordinator_lan: vec![],
+            },
+        ] {
+            let super::Message::Text(legacy) =
+                super::server_frame(FEDERATION_PROTOCOL_INSTALL_RELEASE, &msg).unwrap()
+            else {
+                panic!("older peers require text");
+            };
+            let super::Message::Binary(gzip) =
+                super::server_frame(FEDERATION_PROTOCOL_CURRENT, &msg).unwrap()
+            else {
+                panic!("snapshot was not compressed");
+            };
+            let decoded = TungMessage::Binary(gzip);
+            assert_eq!(super::server_frame_text(&decoded).unwrap(), legacy.as_str());
+        }
         let mut last = HashMap::new();
         let mut reconnect = HashMap::new();
         for expected in [vec![1, 2], vec![2], vec![], vec![1, 2], vec![1], vec![]] {

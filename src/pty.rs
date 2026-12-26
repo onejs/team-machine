@@ -4069,6 +4069,7 @@ fn still_owned(starts: &[(u32, u64)]) -> Vec<(u32, u64)> {
     let live: HashMap<u32, u64> =
         crate::session::proc_bsdinfo_census(starts.iter().map(|&(pid, _)| pid).collect())
             .into_iter()
+            .filter(|(_, info)| !crate::session::bsdinfo_is_defunct(info))
             .map(|(pid, info)| (pid, crate::windows::bsdinfo_started_ms(&info)))
             .collect();
     starts
@@ -4083,7 +4084,10 @@ fn still_owned(starts: &[(u32, u64)]) -> Vec<(u32, u64)> {
     starts
         .iter()
         .copied()
-        .filter(|&(pid, start)| crate::windows::process_started_ms(pid) == Some(start))
+        .filter(|&(pid, start)| {
+            crate::windows::process_started_ms(pid) == Some(start)
+                && crate::session::pid_is_live(pid)
+        })
         .collect()
 }
 
@@ -7331,7 +7335,10 @@ mod tests {
     #[test]
     fn linux_window_tree_fast_path_matches_full_scan() {
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & sleep 30"])
+            .args(["-c", "sleep 30 & wait"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn child tree");
         let root = child.id();

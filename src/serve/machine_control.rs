@@ -418,14 +418,7 @@ pub(super) async fn machine_launch_lookup_handler(
         .map_err(|error| ApiError::internal(format!("launch lookup join: {error}")))?
         .map_err(|error| ApiError::internal(format!("{error:#}")))?
     } else {
-        let peer = {
-            let peers = state.peers.read().await;
-            peers
-                .get(machine_id)
-                .filter(|peer| peer.is_online())
-                .map(Arc::clone)
-        };
-        let Some(peer) = peer else {
+        let Some(peer) = online_peer(&state, machine_id).await else {
             // without a cloud lane the only route is the federation link; say it is down, since the launch's outcome is unknown, not refused.
             if !crate::commands::cloud_writer::command_transport_available() {
                 return Err(fleet_error_to_api(crate::fleet::FleetError::new(

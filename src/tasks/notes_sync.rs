@@ -364,7 +364,9 @@ fn push_notes_converging(
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let push_error = format!("notes push rejected: {}", stderr.trim());
-        if stderr.contains("The key you are authenticating with has been marked as read only.") {
+        if stderr.contains("The key you are authenticating with has been marked as read only.")
+            || stderr.contains("terminal prompts disabled")
+        {
             return Err(NotesPushReadOnly(push_error).into());
         }
         let definite_ref_rejection = stderr.contains("(stale info)")

@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) fn server_frame_text(frame: &TungMessage) -> Result<std::borrow::Cow<'_, str>> {
+    use std::io::Read;
+    if let TungMessage::Binary(bytes) = frame {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(bytes.as_ref())
+            .take(FEDERATION_WS_MAX_BYTES as u64 + 1)
+            .read_to_string(&mut text)?;
+        anyhow::ensure!(
+            text.len() <= FEDERATION_WS_MAX_BYTES,
+            "oversized federation snapshot"
+        );
+        return Ok(text.into());
+    }
+    Ok(frame.to_text()?.into())
+}
+
 /// drains outbound federation frames to the coordinator socket, bounding each flush by
 /// FED_WRITE_STALL.
 /// a coordinator that stops draining fills the OS send buffer, after which `tx.send` pends forever
@@ -322,51 +338,55 @@ async fn run_participant_session(
         bail!("no hello_ack from coordinator within {FED_HANDSHAKE_TIMEOUT:?}");
     };
     let mut resume_from = match ack {
-        Some(Ok(TungMessage::Text(t))) => match serde_json::from_str::<FedServerMsg>(&t) {
-            Ok(FedServerMsg::HelloAck {
-                network_id,
-                protocol_version,
-                protocol_min_supported,
-                resume_from,
-                coordinator_lan,
-            }) => {
-                if !federation::federation_protocols_overlap(
-                    federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
-                    federation::FEDERATION_PROTOCOL_CURRENT,
-                    protocol_min_supported,
+        Some(Ok(frame)) => {
+            match serde_json::from_str::<FedServerMsg>(&server_frame_text(&frame)?) {
+                Ok(FedServerMsg::HelloAck {
+                    network_id,
                     protocol_version,
-                ) {
-                    tracing::warn!(
-                        "federation client: incompatible protocol: peer supports v{}..=v{}, coordinator supports v{}..=v{}",
+                    protocol_min_supported,
+                    resume_from,
+                    coordinator_lan,
+                }) => {
+                    if !federation::federation_protocols_overlap(
                         federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
                         federation::FEDERATION_PROTOCOL_CURRENT,
                         protocol_min_supported,
                         protocol_version,
-                    );
+                    ) {
+                        tracing::warn!(
+                            "federation client: incompatible protocol: peer supports v{}..=v{}, coordinator supports v{}..=v{}",
+                            federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
+                            federation::FEDERATION_PROTOCOL_CURRENT,
+                            protocol_min_supported,
+                            protocol_version,
+                        );
+                        return Ok(SessionOutcome::Kicked);
+                    }
+                    if let Err(error) = federation::note_coordinator_lan_advertisement(
+                        &network.coordinator_url,
+                        &coordinator_lan,
+                    ) {
+                        tracing::warn!(
+                            "federation client: cache coordinator LAN failed: {error:#}"
+                        );
+                    }
+                    tracing::info!("federation client: joined network {network_id}");
+                    state
+                        .coordinator_link
+                        .send_replace((true, crate::commands::federated::coordinator_link_now()));
+                    // reaching hello_ack proves the route and credentials work; forget older failures
+                    // so a transient reset
+                    // reconnects in 1s instead of the stale 60s cap.
+                    reconnect_backoff.reset();
+                    resume_from
+                }
+                Ok(FedServerMsg::Kick { reason }) => {
+                    tracing::warn!("federation client: coordinator rejected hello — {reason}");
                     return Ok(SessionOutcome::Kicked);
                 }
-                if let Err(error) = federation::note_coordinator_lan_advertisement(
-                    &network.coordinator_url,
-                    &coordinator_lan,
-                ) {
-                    tracing::warn!("federation client: cache coordinator LAN failed: {error:#}");
-                }
-                tracing::info!("federation client: joined network {network_id}");
-                state
-                    .coordinator_link
-                    .send_replace((true, crate::commands::federated::coordinator_link_now()));
-                // reaching hello_ack proves the route and credentials work; forget older failures
-                // so a transient reset
-                // reconnects in 1s instead of the stale 60s cap.
-                reconnect_backoff.reset();
-                resume_from
+                other => bail!("expected hello_ack, got {other:?}"),
             }
-            Ok(FedServerMsg::Kick { reason }) => {
-                tracing::warn!("federation client: coordinator rejected hello — {reason}");
-                return Ok(SessionOutcome::Kicked);
-            }
-            other => bail!("expected hello_ack, got {other:?}"),
-        },
+        }
         other => bail!("no hello_ack from coordinator: {other:?}"),
     };
 
@@ -489,7 +509,11 @@ async fn run_participant_session(
                     last_inbound = Instant::now();
                 }
                 match msg {
-                    Some(Ok(TungMessage::Text(t))) => {
+                    Some(Ok(frame @ (TungMessage::Text(_) | TungMessage::Binary(_)))) => {
+                        let t = match server_frame_text(&frame) {
+                            Ok(text) => text,
+                            Err(error) => break Err(error),
+                        };
                         let parse_started = Instant::now();
                         if let Ok(server_msg) = serde_json::from_str::<FedServerMsg>(&t) {
                             if let FedServerMsg::AuthorizedDataRequest {

@@ -744,8 +744,9 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     let coord_cursors = peer.cursors.lock().await.sessions.clone();
     let _ = peer_resume;
     let network_id = federation::sha256_hex(state.machine.id().as_bytes());
-    let _ = send_fed(
+    if let Err(error) = send_server_frame(
         &mut ws_tx,
+        protocol_version,
         &FedServerMsg::HelloAck {
             network_id: format!("net-{}", &network_id[..16]),
             protocol_version: federation::FEDERATION_PROTOCOL_CURRENT,
@@ -757,7 +758,16 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
                 .collect(),
         },
     )
-    .await;
+    .await
+    {
+        tracing::warn!(
+            "federation: peer {machine_id} failed handshake: {}",
+            error.close_reason("hello_ack")
+        );
+        let _guard = lock_peer_record(&state, &machine_id).await;
+        deregister_peer_connection(&state, &peer).await;
+        return;
+    }
     if peer.supports_fleet_endpoints() {
         // send last cached snapshot before querying the newly connected peer whose outbound pump starts below
         let catalog = cached_or_local_fleet_catalog(&state).await;
@@ -781,7 +791,12 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     issue_and_broadcast_fleet_membership(&state).await;
 
     // bound each flush (FED_WRITE_STALL) so dead peer readers trigger teardown and reconnect
-    let mut writer = tokio::spawn(federation_peer_writer_loop(control_rx, bulk_rx, ws_tx));
+    let mut writer = tokio::spawn(federation_peer_writer_loop(
+        control_rx,
+        bulk_rx,
+        ws_tx,
+        protocol_version,
+    ));
     if peer.supports_fleet_endpoints() && !state.participant {
         tokio::spawn({
             let endpoint_state = state.clone();
@@ -1382,8 +1397,8 @@ async fn broadcast_direct_peers(state: &AppState) {
         }
     };
     let frame = direct_peer_message(&records);
-    let peers = state.peers.read().await;
-    for peer in peers.values() {
+    let peers: Vec<_> = state.peers.read().await.values().cloned().collect();
+    for peer in peers {
         let _ = peer.outbound.send(frame.clone()).await;
     }
 }
@@ -1754,14 +1769,7 @@ pub(super) async fn remote_spawn_token_lookup(
                 .map_err(|error| PeerRequestError::Unreachable(format!("{error:#}"))),
         );
     }
-    if let Some(peer) = state
-        .peers
-        .read()
-        .await
-        .get(machine_id)
-        .cloned()
-        .filter(|peer| peer.is_online())
-    {
+    if let Some(peer) = online_peer(state, machine_id).await {
         Some(
             peer_request(&peer, SPAWN_LOOKUP_TIMEOUT, {
                 let launch_token = launch_token.to_string();
@@ -2712,10 +2720,48 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
     }
 }
 
+// only compress replicated metadata. commands and terminal traffic stay on the text path.
+pub(super) fn server_frame(version: u32, msg: &FedServerMsg) -> Result<Message> {
+    let text = serde_json::to_string(msg)?;
+    if version >= federation::FEDERATION_PROTOCOL_GZIP_SNAPSHOTS
+        && matches!(
+            msg,
+            FedServerMsg::ShareSnapshot { .. } | FedServerMsg::HelloAck { .. }
+        )
+    {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(text.as_bytes())?;
+        return Ok(Message::Binary(gzip.finish()?.into()));
+    }
+    Ok(Message::Text(text.into()))
+}
+
+pub(super) async fn send_server_frame<S>(
+    sink: &mut S,
+    version: u32,
+    msg: &FedServerMsg,
+) -> Result<(), FedWriterClose>
+where
+    S: futures::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let frame = server_frame(version, msg).map_err(|_| FedWriterClose::EncodeFailed)?;
+    let (len, kind) = match &frame {
+        Message::Text(text) => (text.len(), "text"),
+        Message::Binary(bytes) => (bytes.len(), "gzip"),
+        _ => unreachable!(),
+    };
+    federation_sink_send(sink, frame, len, kind)
+        .await
+        .map(|_| ())
+        .map_err(FedWriterClose::Flush)
+}
+
 async fn send_fed(
     ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
     msg: &FedServerMsg,
 ) -> Result<(), ()> {
-    let text = serde_json::to_string(msg).map_err(|_| ())?;
-    ws_tx.send(Message::Text(text.into())).await.map_err(|_| ())
+    send_server_frame(ws_tx, federation::FEDERATION_PROTOCOL_LEGACY, msg)
+        .await
+        .map_err(|_| ())
 }

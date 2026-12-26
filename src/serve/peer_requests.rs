@@ -27,6 +27,20 @@ pub(super) async fn peer_for_session(
 pub(super) const PEER_RECONNECT_GRACE: Duration = Duration::from_secs(15);
 pub(crate) const PEER_RECENT_DROP_MS: u64 = 60_000;
 
+// release the registry before waiting for a reply. a queued reconnect would block ack readers.
+pub(super) async fn online_peer(
+    state: &AppState,
+    machine_id: &str,
+) -> Option<Arc<federation::PeerFanout>> {
+    state
+        .peers
+        .read()
+        .await
+        .get(machine_id)
+        .filter(|peer| peer.is_online())
+        .cloned()
+}
+
 async fn online_peer_within_reconnect_grace(
     state: &AppState,
     machine_id: &str,
@@ -36,13 +50,7 @@ async fn online_peer_within_reconnect_grace(
         let registered = state.peer_registered.notified();
         tokio::pin!(registered);
         registered.as_mut().enable();
-        let peer = state
-            .peers
-            .read()
-            .await
-            .get(machine_id)
-            .filter(|peer| peer.is_online())
-            .map(Arc::clone);
+        let peer = online_peer(state, machine_id).await;
         if peer.is_some()
             || tokio::time::Instant::now() >= deadline
             || !peer_link_dropped_recently(state, machine_id)
@@ -136,6 +144,7 @@ pub(super) async fn federation_peer_writer_loop<S>(
     mut control_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
     mut bulk_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
     mut ws_tx: S,
+    protocol_version: u32,
 ) -> FedWriterClose
 where
     S: futures::Sink<Message> + Unpin,
@@ -148,14 +157,8 @@ where
             Some(msg) = bulk_rx.recv() => msg,
             else => break,
         };
-        let Ok(text) = serde_json::to_string(&msg) else {
-            return FedWriterClose::EncodeFailed;
-        };
-        let frame_bytes = text.len();
-        if let Err(fault) =
-            federation_sink_send(&mut ws_tx, Message::Text(text.into()), frame_bytes, "text").await
-        {
-            return FedWriterClose::Flush(fault);
+        if let Err(error) = send_server_frame(&mut ws_tx, protocol_version, &msg).await {
+            return error;
         }
     }
     FedWriterClose::Drained
@@ -877,10 +880,19 @@ pub(super) async fn route_remote_lifecycle(
     // deadline covers the owner's teardown ladder bound before reporting timeout.
     let budget = crate::pty::SESSION_TEARDOWN_WORST_CASE;
     let started = Instant::now();
+    let mut failed_closed_peer: Option<Arc<federation::PeerFanout>> = None;
     loop {
         let peer = peer_for_session(state, session_id)
             .await
             .map_err(PeerRequestError::Unreachable)?;
+        if failed_closed_peer
+            .as_ref()
+            .is_some_and(|failed| Arc::ptr_eq(failed, &peer) && peer.control.is_closed())
+        {
+            return Err(PeerRequestError::Unreachable(
+                "peer connection closed".into(),
+            ));
+        }
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(PeerRequestError::Unreachable(
@@ -903,6 +915,8 @@ pub(super) async fn route_remote_lifecycle(
         match result {
             Ok(()) => return Ok(()),
             Err(error) if resendable && error.is_retryable() && started.elapsed() < budget => {
+                // a closed control lane on the same PeerFanout cannot recover; retry only if a reconnect replaces it.
+                failed_closed_peer = peer.control.is_closed().then_some(peer);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
