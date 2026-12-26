@@ -1,5 +1,6 @@
 import type { ApiSummaryChunk, ApiWsEvent } from './api'
 import { sessionParticipant } from './sessionView'
+import { publishSessionThought } from './sessionThought'
 import { publishSummaryChunk } from './streamingSummary'
 import type { ActivityItem, TeamMachineViewModel } from './types'
 import type { SessionRow } from './zeroSchema'
@@ -23,6 +24,7 @@ export function applyFrames(
   const modelFrames = frames.filter((frame) => {
     switch (frame.type) {
       case 'turn.end':
+      case 'thinking':
       case 'summary_chunk':
       case 'activity.tool_call':
       case 'activity.assistant_message':
@@ -170,6 +172,9 @@ function applyFrameToDraft(
       }
       break
     }
+    case 'thinking':
+      if (frame.type === 'thinking') publishSessionThought(frame.session_id, frame.text)
+      break
     case 'summary_chunk': {
       const summaryFrame = typed as typeof typed & { chunk: ApiSummaryChunk }
       if (sessionId) {

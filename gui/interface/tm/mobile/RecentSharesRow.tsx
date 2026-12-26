@@ -199,6 +199,7 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
             status: tool.status,
             statusDetail: tool.statusDetail,
             sessionId,
+            callId: tool.callId,
             filePath: tool.filePath,
           })
         },

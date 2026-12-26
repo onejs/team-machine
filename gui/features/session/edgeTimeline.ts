@@ -125,6 +125,7 @@ export function startEdgeTimeline({
       next.onmessage = ({ data }) => {
         if (stopped) return
         const frame: ApiWsEvent = JSON.parse(data)
+        if (frame.type === 'thinking' && frame.session_id === sessionId) onSessionFrame(frame)
         if (frame.type === 'activity.assistant_message' || frame.type === 'turn.end') {
           if (frame.session_id !== sessionId) return
           if (frame.type === 'activity.assistant_message') {

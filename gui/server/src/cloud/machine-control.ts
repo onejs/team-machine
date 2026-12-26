@@ -919,7 +919,7 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       }
       return body
     case 'respawn':
-      exactKeys(body, [...launchSpecKeys, 'resume', 'resume_mode', 'cwd', 'keep_original', 'request_id', 'idle', 'handoff', 'account_authority', 'reroute', 'confirm_model_change', 'confirm_resume', 'target_machine', 'cloud_origin'])
+      exactKeys(body, [...launchSpecKeys, 'resume', 'resume_mode', 'cwd', 'keep_original', 'request_id', 'idle', 'handoff', 'account_authority', 'reroute', 'confirm_model_change', 'confirm_resume', 'fork_before', 'target_machine', 'cloud_origin'])
       if (
         typeof body.resume !== 'boolean' ||
         (body.cloud_origin !== undefined && (typeof body.cloud_origin !== 'string' || !body.cloud_origin || body.cloud_origin.length > 16_384)) ||
@@ -928,6 +928,7 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         (body.reroute !== undefined && typeof body.reroute !== 'boolean') ||
         (body.confirm_model_change !== undefined && typeof body.confirm_model_change !== 'boolean') ||
         (body.confirm_resume !== undefined && typeof body.confirm_resume !== 'boolean') ||
+        (body.fork_before !== undefined && (!body.resume || !Number.isSafeInteger(body.fork_before) || Number(body.fork_before) < 1)) ||
         (body.account_authority != null && (typeof body.account_authority !== 'string' || !body.account_authority.trim())) ||
         (body.handoff != null && typeof body.handoff !== 'string') ||
         (body.keep_original !== undefined && typeof body.keep_original !== 'boolean') ||

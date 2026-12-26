@@ -392,6 +392,14 @@ impl Activity {
     }
 }
 
+/// an agent's check of its own goal, recorded as a call.
+pub(crate) const GOAL_TOOL: &str = "Goal";
+
+/// a call that reads as its own row in the chat, never folded into a burst of others.
+pub(crate) fn stands_alone(tool: &str) -> bool {
+    tool == helpers::TOOL || tool == GOAL_TOOL
+}
+
 /// a bounded preview of tool arguments, sized to match `ACTIVITY_GROUP_ITEM_BODY_MAX` (2,000 chars); keeps multi-line formatting so commands stay legible in detail sheets.
 pub(crate) fn args_preview(s: &str) -> String {
     const MAX: usize = 2_000;
@@ -887,6 +895,7 @@ mod agy_hook;
 mod agy_native;
 mod agy_transport;
 mod claude_native;
+pub(crate) use claude_native::user_message as claude_user_message;
 mod claude_transport;
 #[cfg(test)]
 mod codex_native;

@@ -1404,7 +1404,8 @@ fn enforce_stop_with_authority(
     let Some(successor) = intent.successor.as_deref() else {
         return Err(orphaning_refusal(targets, &blockers, federated).into());
     };
-    let transfer = transfer_to_successor_with_authority(targets, successor, None, authority, true)?;
+    let transfer =
+        transfer_to_successor_with_authority(targets, successor, None, authority, true, true)?;
     // a task or child that appeared between the transfer and the stop must not slip through:
     // re-enumerate and refuse on anything new. adopted subtrees are excluded because the fleet
     // snapshot can lag their confirmed moves.
@@ -1472,8 +1473,9 @@ pub(crate) fn transfer_to_successor(
     targets: &[SessionRecord],
     successor: &str,
     succession: Option<&str>,
+    announce: bool,
 ) -> Result<SuccessorTransfer> {
-    transfer_to_successor_with_authority(targets, successor, succession, None, false)
+    transfer_to_successor_with_authority(targets, successor, succession, None, false, announce)
 }
 
 fn transfer_to_successor_with_authority(
@@ -1482,6 +1484,7 @@ fn transfer_to_successor_with_authority(
     succession: Option<&str>,
     authority: Option<&SuccessorAuthority<'_>>,
     stopping: bool,
+    announce: bool,
 ) -> Result<SuccessorTransfer> {
     let mut laps = crate::commands::spawn::Laps::new(
         "successor transfer",
@@ -1554,7 +1557,7 @@ fn transfer_to_successor_with_authority(
     tasks_moved.sort();
     children_moved.sort();
     // the successor learns now what it inherited, not from `tm finish` refusing at the end.
-    if !tasks_moved.is_empty() || !children_moved.is_empty() {
+    if announce && (!tasks_moved.is_empty() || !children_moved.is_empty()) {
         let from = targets
             .iter()
             .map(|target| target.id.as_str())
@@ -2382,6 +2385,7 @@ mod tests {
                     std::slice::from_ref(&target),
                     &successor.id,
                     None,
+                    true,
                 )
                 .expect_err("adoption without a daemon must fail");
                 let message = format!("{error:#}");

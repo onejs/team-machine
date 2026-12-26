@@ -67,6 +67,31 @@ const PLAN = buildSessionChatSegments([
   run('bun run test:map', 'running'),
 ], false, false).timelineRows
 
+// an agent working towards a goal, checked after each round, then the same turn once it is over
+const goal = (met: boolean, reason: string, checks?: number) => item('tool', 'Goal', JSON.stringify({ checks, met, reason }), 'done')
+const GOAL_ACTIVITY = [
+  item('user', 'user', '/goal every map test passes and the tile cache stays under 40 MB', 'done'),
+  run('bun run test:map'),
+  say('Bounded the cache by bytes. Two tests still fail.'),
+  goal(false, 'Two map tests still fail, and the cache was last measured at 52 MB.'),
+  read('src/map/cache.ts'),
+  run('bun run test:map'),
+  say('All 31 map tests pass and the cache peaks at 36 MB.'),
+  goal(true, 'The last run shows all 31 map tests passing, and the cache peaked at 36 MB.', 2),
+]
+const GOAL_LIVE = buildSessionChatSegments(GOAL_ACTIVITY.slice(0, 6), true, true, { lastTurnRunning: true }).timelineRows
+const GOAL_DONE = buildSessionChatSegments(GOAL_ACTIVITY, false, true, { lastTurnRunning: false }).timelineRows
+
+// helpers an agent started inside its own harness
+const helper = (description: string, status: string) =>
+  item('tool', 'Agent', JSON.stringify({ description, prompt: 'Read src/map and report every cache.' }), status)
+const HELPERS = buildSessionChatSegments([
+  item('user', 'user', 'Find every place we cache tiles.', 'done'),
+  helper('Map the tile caches', 'done'),
+  helper('Check the replay trace', 'failed'),
+  helper('Count cache callers', 'running'),
+], true, false).timelineRows
+
 const { timelineRows } = buildSessionChatSegments(ACTIVITY, false, false)
 const OPEN = timelineRows.find((row) => row.type === 'eventGroup' && row.items.length > 2)
 const NOTE_ROW = timelineRows.find((row) => row.type === 'fleet' && row.chips.length === 1 && !!row.chips[0]?.message)
@@ -116,6 +141,14 @@ export default function ChatDesignRoute() {
       </div>
       <div {...column} data-testid="rows-plan">
         {PLAN.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'plan' }))}
+      </div>
+      {[GOAL_LIVE, GOAL_DONE].map((rows, index) => (
+        <div key={index} {...column} data-testid={index ? 'goal-done' : 'goal-live'}>
+          {rows.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'goal', disclosed: row.type === 'notice' && row.goal === 'met', onToggleDisclosure: () => {} }))}
+        </div>
+      ))}
+      <div {...column} data-testid="rows-helpers">
+        {HELPERS.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'helpers' }))}
       </div>
       <div {...column} data-testid="chat-typical">
         {TYPICAL.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'chat' }))}

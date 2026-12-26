@@ -3,7 +3,7 @@ import type { ChangedFile, DiffLine } from '~/features/tm/types'
 import type { Read } from '../codeState'
 import { hasFileDiff } from '../diffPatch'
 
-export type FeedEventDetailKind = 'command' | 'file' | 'message' | 'task'
+export type FeedEventDetailKind = 'command' | 'file' | 'message' | 'task' | 'helper'
 
 // one detail sheet per feed: rows publish what was tapped here instead of each
 // mounting a sheet or threading a callback through every row.
@@ -19,6 +19,8 @@ export type FeedEventDetail = {
   recipientSessionId?: string
   model?: string
   sessionId?: string
+  // names the call whose printed output the sheet reads
+  callId?: string
   filePath?: string
   fileReadOnly?: boolean
   fileDiff?: DiffLine[]
@@ -32,13 +34,18 @@ export function feedEventDetailTitle(detail: FeedEventDetail | null): string {
   return detail.filePath?.split('/').filter(Boolean).at(-1) ?? detail.title
 }
 
-export function feedEventDetailCopyText(detail: FeedEventDetail, file?: ChangedFile, source?: Read<string>): string {
+export function feedEventDetailCopyText(detail: FeedEventDetail, file?: ChangedFile, source?: Read<string>, output?: string): string {
   if (file && hasFileDiff(file)) return file.patch ?? copyDiffLines(file.diff)
   if (source?.status === 'ready') return source.value
   if (detail.fileDiff?.length) return copyDiffLines(detail.fileDiff)
   if (detail.taskId && detail.kind === 'task') return detail.taskId
   if (detail.kind === 'message' && detail.body) return detail.body
-  return detail.command
+  return [detail.command, output].filter(Boolean).join('\n\n')
+}
+
+// a helper was given a task and answered it; anything else ran a command that printed
+export function feedEventDetailSections(detail: FeedEventDetail) {
+  return detail.kind === 'helper' ? { command: 'Task', output: 'Answer' } : { command: 'Command', output: 'Output' }
 }
 
 function copyDiffLines(lines: DiffLine[]): string {

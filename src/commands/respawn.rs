@@ -201,6 +201,11 @@ pub(crate) struct RespawnDaemonRequest {
     /// after the successor is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_machine: Option<String>,
+    /// With `resume`, carry on in a new session from just before the message this
+    /// event recorded. `keep_original` leaves this one as it is; without it the
+    /// new one takes over its name, tasks, mail and children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_before: Option<u64>,
 }
 
 impl std::ops::Deref for RespawnDaemonRequest {
@@ -241,6 +246,7 @@ impl RespawnDaemonRequest {
             "cwd",
             "stop_first",
             "target_machine",
+            "fork_before",
         ];
         let defaults = [
             ("tier_authority", serde_json::Value::Null),
@@ -463,6 +469,7 @@ fn respawn_resolved(request: &RespawnRequest, record: SessionRecord) -> Result<R
                         .with_context(|| format!("unknown machine `{target}`"))
                 })
                 .transpose()?,
+            fork_before: None,
         },
     )?;
     // the daemon executor finishes custody, the link and retirement before it
@@ -708,6 +715,7 @@ fn healing_handoff_request(
         cwd: None,
         stop_first: false,
         target_machine: None,
+        fork_before: None,
     }
 }
 
@@ -1187,6 +1195,7 @@ fn reboot_restore_request(
         cwd: None,
         stop_first: false,
         target_machine: None,
+        fork_before: None,
     })
 }
 
@@ -1416,6 +1425,7 @@ fn restore_stopped_children(
             cwd: None,
             stop_first: false,
             target_machine: None,
+            fork_before: None,
         };
         if let Err(error) = respawn_record_on_daemon(&child, request, actor) {
             failures.push(format!("{}: {error:#}", saved.id));
@@ -1518,6 +1528,8 @@ fn transfer_custody(
         targets,
         &result.new_id,
         successor.launch_token.as_deref(),
+        // a rewound chat keeps its conversation and waits for the person
+        !result.resumed,
     )?;
     let transfer_ms = settled_at.elapsed().as_millis() - adopt_ms;
     transfer.revalidate(targets)?;
@@ -2978,6 +2990,32 @@ pub(crate) fn respawn_with_placement(
     }
     if request.resume_mode.is_some() && !request.resume {
         bail!("resume_mode requires resume");
+    }
+    if let Some(event_seq) = request.fork_before.take() {
+        anyhow::ensure!(
+            request.resume && request.resume_mode.is_none() && request.cwd.is_none() && !remote,
+            "a fork carries on the conversation in its own folder and machine"
+        );
+        let request_id = request
+            .request_id
+            .get_or_insert_with(session::mint_launch_token)
+            .clone();
+        let take_over = !std::mem::replace(&mut request.keep_original, true);
+        let fork = crate::session_fork::fork_before(record, event_seq, &request_id)?;
+        let mut result = respawn_with_placement(&fork, request, actor, placement)?;
+        result.old_id = Some(record.id.clone());
+        if take_over {
+            if let Some(parent) = &record.parent_id {
+                reparent_child(&result.new_id, parent)?;
+            }
+            let (_, path) = operation_key(&record.id, &request_id)?;
+            let creator = crate::events::ActionActor::from(actor);
+            let mut operation = RespawnOperation::new(&record.id, request_id, creator);
+            operation.result = Some(result.clone());
+            write_respawn_operation(&path, &operation)?;
+            complete_succession(record, &result, &mut operation, &path, actor)?;
+        }
+        return Ok(result);
     }
     if request.resume_mode == Some(ResumeMode::Check) {
         crate::hooks::resume::ResumeDecision::evaluate(record, actor)?;

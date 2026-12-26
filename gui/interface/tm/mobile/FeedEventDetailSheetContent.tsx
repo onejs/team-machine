@@ -11,11 +11,12 @@ import { AssistantMarkdown } from './ChatMarkdown'
 import { showMiniToast } from './MiniToast'
 import {
   closeFeedEventDetail,
-  feedEventDetailCopyText,
+  feedEventDetailCopyText, feedEventDetailSections,
   feedEventDetailTitle,
   useFeedEventDetail,
 } from './feedEventDetail'
 import { useSessionFile } from './useSessionChangedFiles'
+import { toolStatus, useToolOutput } from './useToolOutput'
 
 const TaskDialogDetail = lazy(() =>
   import('~/screens/tabs/TasksTab').then((m) => ({ default: m.TaskDialogDetail })),
@@ -57,6 +58,7 @@ export const FeedEventDetailSheet = memo(function FeedEventDetailSheet() {
   const focused = useIsFocused()
   const scheme = useShadowScheme()
   const { file, source, loadingDiff, image } = useSessionFile(detail?.sessionId, detail?.filePath, { readOnly: detail?.fileReadOnly })
+  const output = useToolOutput(detail)
   const commands = useTeamMachineCommands()
   const { refreshSessionGitActivity } = commands
   const sessionId = detail?.sessionId
@@ -96,7 +98,7 @@ export const FeedEventDetailSheet = memo(function FeedEventDetailSheet() {
       leading={detail ? {
         label: 'Copy',
         onPress: () => {
-          void One.Clipboard.setString(feedEventDetailCopyText(detail, file, source))
+          void One.Clipboard.setString(feedEventDetailCopyText(detail, file, source, output?.text))
           showMiniToast('Copied')
         },
       } : undefined}
@@ -130,7 +132,7 @@ export const FeedEventDetailSheet = memo(function FeedEventDetailSheet() {
               ) : null}
               {detail.status ? (
                 <div {...(isError ? badgeError : badge)}>
-                  <span {...(isError ? badgeErrorLabel : badgeLabel)}>{detail.status}</span>
+                  <span {...(isError ? badgeErrorLabel : badgeLabel)}>{toolStatus(detail, output)}</span>
                 </div>
               ) : null}
             </div>
@@ -152,13 +154,28 @@ export const FeedEventDetailSheet = memo(function FeedEventDetailSheet() {
           ) : null}
 
           {!filePath && detail.command && detail.command !== detail.body ? (
-            <section {...section} aria-label="Command">
-              <span {...sectionLabel}>Command</span>
-              <UI.Code
-                code={detail.command}
-                language="bash"
-                theme={scheme}
-              />
+            <section {...section} aria-label={feedEventDetailSections(detail).command}>
+              <span {...sectionLabel}>{feedEventDetailSections(detail).command}</span>
+              {detail.kind === 'helper' ? (
+                <div {...markdownCard}>
+                  <AssistantMarkdown text={detail.command} sessionId={detail.sessionId} />
+                </div>
+              ) : (
+                <UI.Code code={detail.command} language="bash" theme={scheme} />
+              )}
+            </section>
+          ) : null}
+
+          {output?.text ? (
+            <section {...section} aria-label={feedEventDetailSections(detail).output}>
+              <span {...sectionLabel}>{feedEventDetailSections(detail).output}</span>
+              {detail.kind === 'helper' ? (
+                <div {...markdownCard}>
+                  <AssistantMarkdown text={output.text} sessionId={detail.sessionId} />
+                </div>
+              ) : (
+                <UI.Code code={output.text} language="text" theme={scheme} />
+              )}
             </section>
           ) : null}
 

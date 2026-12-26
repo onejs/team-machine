@@ -275,9 +275,10 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
   const eligible = place(...(build ? ['--min-os', '26', '--min-free-disk-gib', '30'] : [])).filter(
     (host) => !host.local && macs.has(host.label) === Boolean(build),
   )
-  // place ranks free hosts first. queue only where the grant itself enforces the native disk floor.
+  // place ranks free hosts first. queue only where the grant itself enforces the native disk floor. the typecheck
+  // takes seconds in a narrow window, so a builder whose heavy slots are all held still takes it.
   const candidates = eligible.filter(({ label, disposition, reason }) => {
-    if (disposition === 'admit' || (build && disposition === 'wait' && (macs.get(label) ?? 0) >= 30)) return true
+    if (disposition === 'admit' || (disposition === 'wait' && (!build || (macs.get(label) ?? 0) >= 30))) return true
     writeSync(log, `Phone placement skipped ${label}: ${reason}\n`)
     return false
   })
@@ -319,10 +320,10 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
     const started = performance.now()
     writeSync(log, `Phone placement selected ${host.label} for ${build ? 'native build and sign' : 'generate and typecheck'} (${cores} cores)\n`)
     const child = Bun.spawn([
-      'tm', 'run', '--machine', host.label, '--cwd', '/', '--window', 'heavy', '--cores', String(cores),
+      'tm', 'run', '--machine', host.label, '--cwd', '/', '--window', build ? 'heavy' : 'narrow', '--cores', String(cores),
       // a cold build on two cores compiles every Swift file for the phone and again for the boot smoke: about 55 minutes.
       // new Skia sources whose archive is not published yet add about 20 more for each.
-      '--wait', '--wait-timeout', '5m', '--max', build ? '100m' : '10m',
+      '--wait', '--wait-timeout', build ? '5m' : '1m', '--max', build ? '100m' : '10m',
       ...(build ? ['--param', 'profile=phone-build'] : []), '--stdin', '--',
       'bun', '--no-env-file', 'run', '-', JSON.stringify(job),
     ], { stdin: Buffer.from(code), stdout: 'pipe', stderr: log })

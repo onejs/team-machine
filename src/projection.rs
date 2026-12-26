@@ -661,7 +661,7 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
         }
         match entry.kind {
             TimelineKind::ToolCall
-                if fleet_command_verb(args).is_some() || tool == crate::activity::helpers::TOOL =>
+                if fleet_command_verb(args).is_some() || crate::activity::stands_alone(tool) =>
             {
                 groups.push(ActivityGroup {
                     boundary_seq: latest_chat_boundary,

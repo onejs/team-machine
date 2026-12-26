@@ -1080,6 +1080,9 @@ fn cloud_respawn_body(body: &crate::commands::respawn::RespawnDaemonRequest) -> 
     {
         value["cwd"] = serde_json::Value::String(cwd.clone());
     }
+    if let Some(event_seq) = body.fork_before {
+        value["fork_before"] = event_seq.into();
+    }
     if let Some(target) = &body.target_machine {
         value["target_machine"] = serde_json::Value::String(target.clone());
     }
@@ -1139,6 +1142,7 @@ mod cloud_respawn_body_tests {
             cwd: None,
             stop_first: false,
             target_machine: None,
+            fork_before: None,
         }
     }
 

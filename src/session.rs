@@ -3997,7 +3997,7 @@ fn resolve_friendly_name(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn resolve_harness_session_id(native_id: &str) -> Result<Option<String>> {
+pub(crate) fn resolve_harness_session_id(native_id: &str) -> Result<Option<String>> {
     let mut candidates: Vec<(u64, String)> = Vec::new();
     let mut live_ids = HashSet::new();
     for mut record in live_dir_records()? {

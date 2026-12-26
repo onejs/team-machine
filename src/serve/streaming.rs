@@ -2101,7 +2101,9 @@ pub(super) fn spawn_line_tailer(
                             if let Ok(value) = serde_json::from_str::<Json>(line) {
                                 if let Some((_, _, fold_now)) = &event_context
                                     && (value["type"] == "plan"
-                                        || value["tool"] == crate::activity::helpers::TOOL)
+                                        || value["tool"]
+                                            .as_str()
+                                            .is_some_and(crate::activity::stands_alone))
                                 {
                                     fold_now.store(true, std::sync::atomic::Ordering::Release);
                                 }

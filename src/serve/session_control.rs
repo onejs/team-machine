@@ -3892,6 +3892,7 @@ async fn safe_send_inner(
             cwd: None,
             stop_first: false,
             target_machine: None,
+            fork_before: None,
         };
         if let Err(error) = resume_for_send(state, &record, resume, actor.clone()).await {
             return Ok(SendDelivery::Offline {

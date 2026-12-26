@@ -213,6 +213,16 @@ fn decode_transcript_record(record: &Json, out: &mut Vec<Activity>) {
     }
 }
 
+/// what the person or another agent sent, when this transcript row is a message.
+pub(crate) fn user_message(record: &Json) -> Option<String> {
+    let mut out = Vec::new();
+    decode_transcript_record(record, &mut out);
+    out.into_iter().find_map(|activity| match activity {
+        Activity::UserMessage { text, .. } => Some(text),
+        _ => None,
+    })
+}
+
 /// a provider quota refusal of this session's own turn. both are required: `isApiErrorMessage` on an assistant record (an agent that cats a log or quotes a banner yields user/tool-result records, which a terminal-text matcher cannot exclude), and a quota phrase (the flag alone also covers transient failures like a dropped connection or `529 Overloaded`, which must not pause an account).
 /// auth failures also carry the flag but are not decoded here: `claude_auth_status` measures signed-out accounts.
 fn decode_account_quota_refusal(record: &Json, message: Option<&Json>, out: &mut Vec<Activity>) {
@@ -362,9 +372,34 @@ fn user_message_text(message: Option<&Json>) -> Option<String> {
     Some(joined.trim().to_string())
 }
 
-/// the only attachment surfaced is a `queued_command` with a human `prompt` typed while the agent was busy; the transcript is its only source. other command modes (`task-notification`) are machine wrappers filtered by `is_system_wrapper`.
+/// claude checks a `/goal` after each turn. a `sentinel` record only sets or drops the goal, and a dropped one also reads as met.
+fn decode_goal_check(record: &Json, attachment: &Json, out: &mut Vec<Activity>) {
+    if attachment["sentinel"] == true {
+        return;
+    }
+    out.push(Activity::ToolCall {
+        call_id: record["uuid"].as_str().map(str::to_string),
+        tool: super::GOAL_TOOL.to_string(),
+        args_preview: super::args_preview(
+            &serde_json::json!({
+                "checks": attachment["iterations"],
+                "met": attachment["met"] == true,
+                "reason": attachment["reason"].as_str().unwrap_or_default().chars().take(1_500).collect::<String>(),
+            })
+            .to_string(),
+        ),
+        status: ToolStatus::Done,
+        result: Some(ToolResult::Ok { exit_code: None }),
+    });
+}
+
+/// surfaced attachments are a goal check and a `queued_command` with a human `prompt` typed while the agent was busy; the transcript is their only source. other command modes (`task-notification`) are machine wrappers filtered by `is_system_wrapper`.
 fn decode_attachment_record(record: &Json, out: &mut Vec<Activity>) {
     let attachment = record.get("attachment");
+    if let Some(goal) = attachment.filter(|attachment| attachment["type"] == "goal_status") {
+        decode_goal_check(record, goal, out);
+        return;
+    }
     if attachment
         .and_then(|a| a.get("type"))
         .and_then(Json::as_str)

@@ -22,6 +22,7 @@ import { AlertCircle, Bell, Bot, Check, ChevronDown, ChevronRight, Code, FileDif
 import { Component, createContext, memo, startTransition, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from 'react'
 import type { ActivityItem, ActivityOption, PlanStep, ShareItem } from '~/features/tm/types'
 import { sharedMarkdownParts } from '~/features/tm/feed/sharedMarkdown'
+import { useSessionThought } from '~/features/tm/sessionThought'
 import { useOptionalSessionMentionRowsReader, useOptionalTeamMachineConnectionValue, useSessionMentionRows, useSessionStopsActivity, useSessionStreaming, useTeamMachineCommands, useTeamMachineConnected, useTeamMachineSessionsSelector, type TeamMachineSessions } from '~/features/tm/store'
 import { onSessionSend } from '~/features/tm/useTeamMachineActions'
 import { useSession } from '~/features/session/useSession'
@@ -247,6 +248,17 @@ const planStep = style(activityHeader, {
 })
 const PLAN_INK = { done: 'var(--color8)', active: 'var(--color12)', pending: 'var(--color10)' } as const
 const PLAN_ICON = { done: Icons.StepDone, active: Icons.StepActive, pending: Icons.StepPending } as const
+
+// what the agent is thinking about while it works, under everything it has done
+const thoughtRow = style(planStep, { paddingTop: 2, paddingBottom: 2 })
+const ThoughtLine = memo(function ThoughtLine({ sessionId }: { sessionId: string }) {
+  const thought = useSessionThought(sessionId)
+  return thought ? (
+    <div {...thoughtRow} data-testid="session-thought">
+      <span {...activityLabel} style={{ color: 'var(--color8)' }}>{thought}</span>
+    </div>
+  ) : null
+})
 
 const PlanRow = memo(function PlanRow({ steps }: { steps: PlanStep[] }) {
   return (
@@ -1328,6 +1340,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
         <MobileComposerQuickReplies replies={quickReplies} onPick={onPickQuickReply} />
       ) : null}
       {tail}
+      {sessionWorking && sessionId ? <ThoughtLine sessionId={sessionId} /> : null}
       {showFeedSharesFooter ? (
         <RecentSharesRow items={shareItems} sessionId={sessionId} working={sessionWorking} activeTools={activeTools} onOpenBoard={onOpenBoard} />
       ) : null}
@@ -1942,6 +1955,7 @@ export function renderChatRow(
             text={item.text}
             tsMs={item.tsMs}
             detail={item.detail}
+            goal={item.goal}
             expanded={messageActions.disclosed === true}
             onToggleExpanded={messageActions.onToggleDisclosure}
           />
@@ -2006,6 +2020,7 @@ const NoticeRow = memo(function NoticeRow({
   tsMs,
   starter,
   detail: eventDetail,
+  goal,
   expanded,
   onToggleExpanded,
 }: {
@@ -2013,16 +2028,18 @@ const NoticeRow = memo(function NoticeRow({
   tsMs: number
   starter?: string
   detail?: string
+  goal?: 'met' | 'open'
   expanded?: boolean
   onToggleExpanded?: () => void
 }) {
   const time = clockTime(tsMs)
   const { label, meta, detail } = eventDetail === undefined
     ? noticeParts(text, time, starter)
-    : { label: text, meta: time, detail: eventDetail }
+    : { label: text, meta: goal ? !expanded && eventDetail : time, detail: eventDetail }
   const spokenLabel = meta ? `${label} ${meta}` : label
   const expandable = !!detail && !!onToggleExpanded
   const Header = expandable && eventDetail !== undefined ? UI.Button : 'div'
+  const GoalGlyph = PLAN_ICON[goal === 'met' ? 'done' : 'active']
   const isEnded = /^(?:session )?ended\b/i.test(label)
   const isResumed = /^resumed\b/i.test(label)
   return (
@@ -2034,11 +2051,13 @@ const NoticeRow = memo(function NoticeRow({
         aria-expanded={expandable ? !!expanded : undefined}
         onClick={expandable ? onToggleExpanded : undefined}
       >
-        {expandable ? (
+        {expandable && !goal ? (
           <DisclosureChevron expanded={!!expanded} />
         ) : (
           <div {...eventIcon}>
-            {isEnded ? (
+            {goal ? (
+              <GoalGlyph size={EVENT_CHEVRON_SIZE} color="color8" />
+            ) : isEnded ? (
               <Square size={10.5} color="color8" />
             ) : isResumed ? (
               <Play size={10.5} color="color8" />
@@ -2256,6 +2275,7 @@ function openEventItemDetail(item: ChatEventItem, sessionId?: string) {
     status: chip.status,
     statusDetail: item.statusDetail,
     sessionId,
+    callId: item.callId,
     taskId,
   })
 }
@@ -2298,6 +2318,7 @@ const FLEET_VERB_ICONS: Record<FleetCommandVerb, typeof Send> = {
   task: ListChecks,
   wait: Timer,
   git: GitBranch,
+  helper: Bot,
 }
 
 function shortFleetModel(raw: string | null | undefined): string | undefined {
@@ -2399,6 +2420,7 @@ function resolveFleetRowDisplays(
         case 'task': return chip.target ? chip.label.replace(` ${chip.target}`, '') : undefined
         case 'wait': return chip.target ? 'Waiting on' : undefined
         case 'git': return chip.target ? chip.label.replace(` ${chip.target}`, '') : undefined
+        case 'helper': return chip.running ? 'Helper working:' : chip.error ? 'Helper failed:' : 'Helper finished:'
         default: return undefined
       }
     }
@@ -2406,7 +2428,7 @@ function resolveFleetRowDisplays(
     if (!prefix) return { prefix: chip.label, fullLabel: chip.label }
 
     let resolved: { session?: SessionRow; slug?: string; targetId?: string } | undefined
-    if (chip.target) {
+    if (chip.target && chip.verb !== 'helper') {
       const clean = chip.target.replace(/^@/, '')
       const session = sessionByKey.get(clean)
       const mentionRow = mentionByKey?.get(clean)
@@ -2560,16 +2582,17 @@ const FleetRowContent = memo(function FleetRowContent({
         const expanded = canExpand && (singleExpandable ? disclosed : (disclosed !== Boolean(localOverrides[chip.id])))
         const openDetail = () => {
           openFeedEventDetail({
-            kind: chip.taskId ? 'task' : messageBody ? 'message' : 'command',
+            kind: chip.verb === 'helper' ? 'helper' : chip.taskId ? 'task' : messageBody ? 'message' : 'command',
             title: display.fullLabel,
             command: chip.command,
             body: messageBody,
-            recipient: subjectLabel,
+            recipient: chip.verb === 'helper' ? undefined : subjectLabel,
             recipientSessionId: targetId,
             model: display.meta,
             status: chip.item.status,
             statusDetail: chip.item.statusDetail,
             sessionId,
+            callId: chip.item.callId,
             taskId: chip.taskId,
           })
         }

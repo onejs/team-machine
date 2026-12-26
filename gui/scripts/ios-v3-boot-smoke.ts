@@ -98,9 +98,19 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
         failed: {},
       }))
     }
-    const launched = run('xcrun', ['simctl', 'launch', sim, bundle], 30_000, {
-      ...process.env, SIMCTL_CHILD_TM_FIXTURE_ONLY: '1',
-    })
+    // just after a boot, simctl reports an install as done while ios is still registering the app, and a launch
+    // then starts nothing. an app that cannot start fails every attempt.
+    let launched = ''
+    for (const deadline = Date.now() + 10_000; !launched;) {
+      try {
+        launched = run('xcrun', ['simctl', 'launch', sim, bundle], 30_000, {
+          ...process.env, SIMCTL_CHILD_TM_FIXTURE_ONLY: '1',
+        })
+      } catch (error) {
+        if (Date.now() > deadline || !String(error).includes('did not return a process handle')) throw error
+        await Bun.sleep(250)
+      }
+    }
     const pid = Number(launched.match(/:\s*(\d+)\s*$/)?.[1])
     const journal = Bun.file(join(data, 'Documents/team-machine-diagnostics.jsonl'))
     const axe = join(framework, 'scripts/lib/axe-input.sh')

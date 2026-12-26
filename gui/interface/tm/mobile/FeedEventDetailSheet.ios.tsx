@@ -12,7 +12,7 @@ import { WorkspaceFileDetail } from '../WorkspaceFileDetail'
 import { showMiniToast } from './MiniToast'
 import {
   closeFeedEventDetail,
-  feedEventDetailCopyText,
+  feedEventDetailCopyText, feedEventDetailSections,
   feedEventDetailTitle,
   useFeedEventDetail,
   type FeedEventDetail,
@@ -20,6 +20,7 @@ import {
 import { TaskDetailView } from './next/BoardTasks.native'
 import { WorktreeDiffList } from './next/CodeView.native'
 import { useSessionFile } from './useSessionChangedFiles'
+import { toolStatus, useToolOutput } from './useToolOutput'
 
 const Swift = iOS
 const MESSAGE_STYLE = { textStyle: 'body', textSelection: 'enabled', lineLimit: null } as const
@@ -57,6 +58,7 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
     setTaskTrail((trail) => (trail.length > 1 ? trail.slice(0, -1) : trail))
   }, [])
   const { file, source, loadingDiff, worktreeId, image } = useSessionFile(detail?.sessionId, detail?.filePath, { readOnly: detail?.fileReadOnly })
+  const output = useToolOutput(detail)
   const connection = useTeamMachineConnectionValue()
   const insets = useSafeAreaInsets()
   const diff = file?.patch && worktreeId && patchHasHunks(file.patch) ? { file, worktreeId } : undefined
@@ -69,6 +71,7 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
     || (isMessage && (detail?.body?.length ?? 0) > 160)
     || (detail?.command.length ?? 0) > 220
     || (detail?.statusDetail?.length ?? 0) > 180
+    || (output?.text.length ?? 0) > 180
   )
 
   return (
@@ -86,7 +89,7 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
         label: 'Copy',
         systemImage: 'doc.on.doc',
         onPress: () => {
-          const text = activeTask?.id ?? feedEventDetailCopyText(detail, file, source)
+          const text = activeTask?.id ?? feedEventDetailCopyText(detail, file, source, output?.text)
           void One.Clipboard.setString(text)
           void One.Haptics.impact('soft')
           showMiniToast('Copied')
@@ -130,7 +133,7 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
                 )
               ) : null}
               {detail.model ? <Swift.LabeledContent label="Model" value={detail.model} /> : null}
-              {detail.status ? <Swift.LabeledContent label="Status" value={detail.status} /> : null}
+              {detail.status ? <Swift.LabeledContent label="Status" value={toolStatus(detail, output) ?? detail.status} /> : null}
             </NativeSection>
           ) : null}
 
@@ -141,8 +144,14 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
           ) : null}
 
           {detail.command && detail.command !== detail.body ? (
-            <NativeSection title="Command">
-              <Swift.Text text={detail.command} swiftStyle={COMMAND_STYLE} />
+            <NativeSection title={feedEventDetailSections(detail).command}>
+              <Swift.Text text={detail.command} swiftStyle={detail.kind === 'helper' ? MESSAGE_STYLE : COMMAND_STYLE} />
+            </NativeSection>
+          ) : null}
+
+          {output?.text ? (
+            <NativeSection title={feedEventDetailSections(detail).output}>
+              <Swift.Text text={output.text} swiftStyle={detail.kind === 'helper' ? MESSAGE_STYLE : DETAIL_STYLE} />
             </NativeSection>
           ) : null}
 

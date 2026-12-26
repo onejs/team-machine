@@ -88,7 +88,8 @@ type ChatRowBody =
   // consecutive fleet commands (tm send, tm run, tm share...) as one row of chips
   | { type: 'fleet'; id: string; tsMs: number; seq?: number; chips: FleetChip[] }
   // a session-level event printed in the timeline as a centered line, like the session ending
-  | { type: 'notice'; sharing?: boolean; id: string; tsMs: number; seq?: number; text: string; detail?: string }
+  // or the agent's check of its goal, whose detail says why it is or isn't met
+  | { type: 'notice'; sharing?: boolean; goal?: 'met' | 'open'; id: string; tsMs: number; seq?: number; text: string; detail?: string }
   // a finished turn's calls and the sentences between them, folded to one line
   | { type: 'work'; id: string; tsMs: number; seq?: number; label: string; summary: string }
   // the agent's to-do list for this turn, kept current by its later updates
@@ -116,9 +117,11 @@ export type FleetCommandVerb =
   | 'task'
   | 'wait'
   | 'git'
+  | 'helper'
 
 export type ActiveToolItem = {
   id: string
+  callId?: string
   label: string
   command: string
   status?: string
@@ -158,6 +161,7 @@ export function extractActiveTools(rows: readonly ChatRow[], working: boolean): 
         const command = formatCommandText(item) ?? editExcerpt(item) ?? [item.title, item.body].filter(Boolean).join(' ')
         active.push({
           id: item.id,
+          callId: item.callId,
           label: eventLineText(item),
           command,
           status: item.status,
@@ -352,6 +356,7 @@ function launchSender(text: string): ActivityItem['sender'] | undefined {
 // harness plumbing delivered as a prompt: a background command's completion
 // notice or a finished `tm wait` job. each reads as one event line.
 const TASK_NOTIFICATION_RE = /^<task-notification>([\s\S]*?)<\/task-notification>/
+const HELPER_REPORT_RE = /^<task-notification>[\s\S]*?<summary>Agent "/
 const TM_WAIT_RE = /^\[tm wait\]\s*/i
 
 const harnessEventItems = new WeakMap<ActivityItem, ActivityItem | null>()
@@ -720,7 +725,7 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
       }
       const batch = IS_WEB || IS_MACOS ? batchedMailRows(item, text) : undefined
       if (batch) return batch
-      const harness = IS_MOBILE ? phoneWaitEvent(item, text) : harnessEventItem(item, text)
+      const harness = IS_MOBILE && !HELPER_REPORT_RE.test(text) ? phoneWaitEvent(item, text) : harnessEventItem(item, text)
       if (harness) return [eventRow(harness)]
       // wakes and Team Machine notices are part of the turn's activity, not messages
       if (id.startsWith('wake:')) return [eventRow(noticeEvent(item, 'wait', text))]
@@ -738,13 +743,21 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
     case 'state':
     case 'control':
     case 'notice':
-      return [eventRow(item, live)]
+      return [goalRow(item) ?? eventRow(item, live)]
     case 'plan':
       return item.steps ? [{ type: 'plan', id, tsMs, seq, steps: item.steps }] : []
     case 'summary':
     case 'question':
       return []
   }
+}
+
+function goalRow(item: ActivityItem): ChatRow | undefined {
+  const call = item.groupItems?.length === 1 ? item.groupItems[0]! : item
+  if (call.kind !== 'tool' || call.title !== 'Goal' || !call.body) return
+  const { checks, met, reason } = JSON.parse(call.body) as { checks?: number | null; met: boolean; reason: string }
+  const text = !met ? 'Goal not met yet' : checks && checks > 1 ? `Goal met after ${checks} checks` : 'Goal met'
+  return { type: 'notice', goal: met ? 'met' : 'open', id: `goal:${item.id}`, tsMs: item.tsMs ?? 0, seq: item.seq, text, detail: reason }
 }
 
 export function trailingToolGroup(rows: readonly ChatRow[]) {
@@ -1583,7 +1596,7 @@ function deduplicateRowIds(rows: ChatRow[]): ChatRow[] {
 // an agent repeating the same action back to back (a retried task create, a
 // resent message) is one action to the reader.
 function sameFleetAction(a: FleetChip | undefined, b: FleetChip | undefined) {
-  if (!a || !b || a.label !== b.label || a.target !== b.target) return false
+  if (!a || !b || a.verb === 'helper' || a.label !== b.label || a.target !== b.target) return false
   return a.verb === 'task' || a.message === b.message
 }
 
@@ -1707,7 +1720,7 @@ function fuseAdjacentAttachmentRows(rows: ChatRow[]): ChatRow[] {
 
 type WorkRow = Extract<ChatRow, { type: 'work' }>
 
-// keep the reply that closed the turn visible, along with shares, questions and notices.
+// keep the reply that closed the turn visible, along with shares, questions, notices and the goal once met.
 function foldTurn(turn: ChatRow[], startMs: number | undefined, out: ChatRow[]) {
   let reply = turn.length
   for (let index = turn.length - 1; index >= 0; index--) {
@@ -1717,7 +1730,7 @@ function foldTurn(turn: ChatRow[], startMs: number | undefined, out: ChatRow[]) 
     }
   }
   const folds = (row: ChatRow, index: number) =>
-    index !== reply && (row.type === 'eventGroup' || row.type === 'fleet' || row.type === 'plan' || row.type === 'assistant')
+    index !== reply && (row.type === 'eventGroup' || row.type === 'fleet' || row.type === 'plan' || row.type === 'assistant' || (row.type === 'notice' && row.goal === 'open'))
   const members = turn.filter(folds)
   const first = members[0]
   if (!first || members.every((row) => row.type === 'assistant')) {
@@ -1768,7 +1781,8 @@ function fleetRow(row: Extract<ChatRow, { type: 'eventGroup' }>): FleetCall | nu
   const item = row.items[0]
   if (!item) return null
   const command = formatCommandText(item) ?? item.body?.trim() ?? ''
-  const parsed = parseFleetCommand(command)
+  const helper = item.title === 'Agent' ? parseHelper(item.body) : undefined
+  const parsed = helper ?? parseFleetCommand(command)
   if (!parsed) return null
   const shareStatusLabel = parsed.verb === 'share'
     ? row.anyError ? 'Share failed' : row.anyRunning ? 'Sharing' : undefined
@@ -1784,7 +1798,7 @@ function fleetRow(row: Extract<ChatRow, { type: 'eventGroup' }>): FleetCall | nu
     taskId: parsed.taskId,
     modelHint: parsed.modelHint,
     message: parsed.message,
-    command,
+    command: helper ? helper.prompt ?? '' : command,
     item,
     running: row.anyRunning,
     error: row.anyError,
@@ -1811,6 +1825,16 @@ const FLEET_VALUE_FLAGS = new Set([
 ])
 
 const RUN_SHELL_FLAGS = new Set(['--window', '--pool', '--wait', '--wait-timeout', '--cores', '--max', '--prepare', '--kind'])
+
+// a helper the agent started inside its own harness. a long prompt is cut short
+// in storage, so each field is read without parsing the whole of them.
+function parseHelper(args: string | undefined): ParsedFleetCommand & { prompt?: string } {
+  const field = (key: string) => {
+    const text = new RegExp(`"${key}":"((?:[^"\\\\]|\\\\(?:["\\\\/bfnrt]|u[0-9a-f]{4}))*)`).exec(args ?? '')?.[1]
+    return (text && (JSON.parse(`"${text}"`) as string).trim()) || undefined
+  }
+  return { label: 'Helper', verb: 'helper', target: field('description'), prompt: field('prompt') }
+}
 
 type ParsedFleetCommand = {
   label: string

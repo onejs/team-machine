@@ -171,6 +171,7 @@ export const BoardActivity = memo(function BoardActivity({ active, sessionId }: 
                 status: tool.status,
                 statusDetail: tool.statusDetail,
                 sessionId,
+                callId: tool.callId,
                 filePath: tool.filePath,
               })}
             />
