@@ -176,9 +176,6 @@ pub fn verify_signature(pubkey_b64: &str, message: &[u8], signature_b64: &str) -
 pub struct Machine {
     pub id: String,
     pub label: String,
-    /// what the app shows; `label` stays the handle that config, schedules and commands match
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shown_name: Option<String>,
     /// immutable lowercase session-id namespace assigned to this machine
     #[serde(default)]
     pub session_prefix: String,
@@ -1737,7 +1734,6 @@ impl Machine {
             created_at_ms: now_ms(),
             keypair: Keypair::generate(),
             encryption_keypair: None,
-            shown_name: None,
         };
         // create-exclusive via hard_link so concurrent processes adopt one winner without tearing JSON
         if machine.persist_new()? {
@@ -1814,29 +1810,6 @@ impl Machine {
             Ok(machine) if machine.id == self.id => machine.label,
             _ => self.label.clone(),
         }
-    }
-
-    pub fn current_shown_name(&self) -> String {
-        match Machine::load_existing() {
-            Ok(machine) if machine.id == self.id => machine.shown_name.unwrap_or(machine.label),
-            _ => self.shown_name.as_ref().unwrap_or(&self.label).clone(),
-        }
-    }
-
-    pub fn set_shown_name(&mut self, name: &str) -> Result<()> {
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("machine name must not be empty");
-        }
-        let _lock = MachineUpdateLock::acquire()?;
-        let mut current = Self::load_existing()?;
-        if current.id != self.id || current.keypair != self.keypair {
-            bail!("machine identity changed while setting its name");
-        }
-        current.shown_name = (name != current.label).then(|| name.to_string());
-        current.persist()?;
-        *self = current;
-        Ok(())
     }
 
     /// Rename the machine and persist the change. The id, hostname,
@@ -2432,9 +2405,6 @@ mod tests {
 
                 let reloaded = Machine::load_or_init().expect("reload");
                 assert_eq!(reloaded.label, "n8-laptop");
-                assert_eq!(machine.current_label(), "n8-laptop");
-                machine.set_shown_name(" Kitchen ").expect("set name");
-                assert_eq!(machine.current_shown_name(), "Kitchen");
                 assert_eq!(machine.current_label(), "n8-laptop");
                 assert_eq!(reloaded.id, original_id);
                 assert_eq!(reloaded.keypair, original_keys);

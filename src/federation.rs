@@ -36,7 +36,8 @@ pub const FEDERATION_PROTOCOL_HELD_SEND: u32 = 7;
 pub const FEDERATION_PROTOCOL_FLEET_POLICIES: u32 = 8;
 pub const FEDERATION_PROTOCOL_TASK_SLOT_PREVIEW: u32 = 9;
 pub const FEDERATION_PROTOCOL_FLEET_ACCOUNTS: u32 = 10;
-pub const FEDERATION_PROTOCOL_CURRENT: u32 = FEDERATION_PROTOCOL_FLEET_ACCOUNTS;
+pub const FEDERATION_PROTOCOL_INSTALL_RELEASE: u32 = 11;
+pub const FEDERATION_PROTOCOL_CURRENT: u32 = FEDERATION_PROTOCOL_INSTALL_RELEASE;
 pub const FEDERATION_PROTOCOL_MIN_SUPPORTED: u32 = FEDERATION_PROTOCOL_LEGACY;
 
 fn legacy_federation_protocol() -> u32 {
@@ -1434,6 +1435,8 @@ pub enum FedTermOp {
 pub enum MachineAction {
     Version,
     RestartDaemon,
+    /// installs the latest published release of the channel the machine is on, then restarts it.
+    InstallRelease,
     InstallBinaryUpdate {
         transfer_id: String,
         sha256: String,
@@ -1992,6 +1995,12 @@ impl PeerFanout {
         self.protocol_version
             .load(std::sync::atomic::Ordering::SeqCst)
             >= FEDERATION_PROTOCOL_SESSION_CENSUS
+    }
+
+    pub fn supports_install_release(&self) -> bool {
+        self.protocol_version
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= FEDERATION_PROTOCOL_INSTALL_RELEASE
     }
 
     pub fn supports_task_slot_preview(&self) -> bool {

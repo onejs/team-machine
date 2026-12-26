@@ -1,11 +1,12 @@
-import { openExternalUrl } from '~/interface/platform/siteActions'
 import { SignInReturn } from '../../native/SignInReturn/SignInReturn.kt'
+import { openSignInPage, signInReturns } from './signInPage'
 
 export function signInBrowser(_local: string) {
   let closed = false
   let listening = false
   return {
     async open(link: string): Promise<string | undefined> {
+      if (!signInReturns(link)) return openSignInPage(link)
       const url = new URL(link)
       const state = url.searchParams.get('state')
       const redirect = url.searchParams.get('redirect_uri')
@@ -16,7 +17,7 @@ export function signInBrowser(_local: string) {
         await SignInReturn.listen(redirect)
       }
       if (closed) return ''
-      if (!await openExternalUrl(link)) throw new Error('Could not open your browser.')
+      await openSignInPage(link)
       if (first) return SignInReturn.receive(state)
       return undefined
     },

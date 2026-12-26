@@ -98,6 +98,15 @@ impl Callback {
     }
 }
 
+/// a link that carries its own code sends nothing back: the provider's command ends once it is approved.
+fn approves_code(url: &Url) -> bool {
+    let has = |names: &[&str]| {
+        url.query_pairs()
+            .any(|(key, value)| names.contains(&key.as_ref()) && !value.is_empty())
+    };
+    has(&["code", "user_code"]) && !has(&["redirect_uri"])
+}
+
 struct Profile {
     provider: crate::accounts::AccountProvider,
     account: Option<String>,
@@ -191,7 +200,7 @@ async fn begin(
     profile: &Profile,
     command: Command,
     origin: &str,
-) -> Result<(tokio::process::Child, Url, Callback)> {
+) -> Result<(tokio::process::Child, Url, Option<Callback>)> {
     let path = profile.directory.path().join("browser");
     let mut browser = BufReader::new(pipe::OpenOptions::new().open_receiver(&path)?).lines();
     let _keep_open = pipe::OpenOptions::new().open_sender(path)?;
@@ -217,8 +226,11 @@ async fn begin(
             let raw = part[offset..].split('\x1b').next().unwrap();
             if let Ok(url) = Url::parse(raw)
                 && url.origin().ascii_serialization() == origin
-                && let Some(callback) = Callback::parse(&url)
             {
+                let callback = Callback::parse(&url);
+                if callback.is_none() && !approves_code(&url) {
+                    continue;
+                }
                 // keep draining both pipes after the link, without sending output to a session.
                 tokio::spawn(async move {
                     tokio::join!(
@@ -346,7 +358,7 @@ pub(super) async fn handle(
                 Pending {
                     owner: actor.id,
                     complete: receiver,
-                    callback: Some(callback),
+                    callback,
                     save,
                 },
             );
@@ -399,12 +411,11 @@ pub(super) async fn handle(
             let (mut complete, destination) = {
                 let mut map = attempts.0.lock().unwrap();
                 let attempt = map.get_mut(&id).filter(owned).ok_or_else(expired)?;
-                (
-                    attempt.complete.clone(),
-                    attempt.callback.take().ok_or_else(expired)?,
-                )
+                let destination = callback.is_some().then(|| attempt.callback.take());
+                (attempt.complete.clone(), destination.flatten())
             };
             if let Some(query) = callback {
+                let destination = destination.ok_or_else(expired)?;
                 destination.deliver(&query).await.map_err(|_| {
                     stage_error(
                         "return_rejected",

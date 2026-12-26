@@ -92,7 +92,16 @@ export function useAccountSignIn() {
       const callback = await browser.open(ready.url)
       if (current.current !== attempt) return
       if (callback === '') return cancel()
-      await rpc({ action: 'wait', id, callback }, controller.signal)
+      while (true) {
+        try {
+          await rpc({ action: 'wait', id, callback }, controller.signal)
+          break
+        } catch (error) {
+          // a phone drops the request while its browser is in front; without a return to deliver it can ask again
+          if (callback !== undefined || controller.signal.aborted || error instanceof TeamMachineHttpError) throw error
+          await new Promise((resolve) => setTimeout(resolve, 1000))
+        }
+      }
       if (current.current !== attempt) return
       clearTimeout(expiry)
       attempt.reopen = undefined

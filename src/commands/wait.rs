@@ -4400,6 +4400,14 @@ fn list(json: bool, session: Option<String>, all: bool, full: bool) -> Result<i3
 
 /// the one way a sleeping session is woken, shared by the supervisor and `tm session wake`. returns the daemon's line about the delivery and the exit code, so a caller can tell a landed wake from a refused one.
 pub fn deliver_wake(session_id: &str, message: &str) -> Result<(String, i32)> {
+    deliver_wake_with_priority(session_id, message, crate::delivery::SendPriority::Regular)
+}
+
+pub fn deliver_wake_with_priority(
+    session_id: &str,
+    message: &str,
+    priority: crate::delivery::SendPriority,
+) -> Result<(String, i32)> {
     let delivery = crate::commands::federated::post_send(
         session_id,
         None,
@@ -4412,7 +4420,7 @@ pub fn deliver_wake(session_id: &str, message: &str) -> Result<(String, i32)> {
             crate::pause::WAKE_MESSAGE_ID_PREFIX,
             crate::federation::random_hex(6)
         )),
-        crate::delivery::SendPriority::Regular,
+        priority,
     );
     match delivery {
         Ok(delivery) => Ok((delivery.human_line(session_id), delivery.exit_code())),

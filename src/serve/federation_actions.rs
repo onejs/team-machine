@@ -2393,6 +2393,21 @@ async fn apply_rebound_machine_action_with_state(
             payload: serde_json::to_value(cached_machine_endpoints(state).await?)?,
         });
     }
+    if matches!(&action, federation::MachineAction::InstallRelease) {
+        let machine_id = state.machine_id.to_string();
+        let isolated = state.isolated;
+        tokio::task::spawn_blocking(move || {
+            let actor = refresh_long_lived_principal(&actor)
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            authorize_local_machine_action(&actor, &action, &machine_id)?;
+            install_release(isolated)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("install release: {error}"))??;
+        return Ok(MachineActionOutcome {
+            payload: serde_json::json!({ "updating": true }),
+        });
+    }
     if let federation::MachineAction::SessionMove { action } = action {
         let actor = if action.replacement_predecessor().is_some() {
             actor
@@ -2476,6 +2491,7 @@ pub(super) fn apply_local_machine_action(
                 }),
             })
         }
+        federation::MachineAction::InstallRelease => bail!("release installs run in the daemon"),
         federation::MachineAction::RestartDaemon => {
             crate::commands::daemon::validate_restartable()?;
             let helper_pid = spawn_delayed_daemon_restart(None)?;
@@ -2639,6 +2655,7 @@ pub(super) fn authorize_local_machine_action(
 ) -> Result<()> {
     let required = match action {
         federation::MachineAction::RestartDaemon
+        | federation::MachineAction::InstallRelease
         | federation::MachineAction::InstallBinaryUpdate { .. }
         // writes routing state on the target machine, so it needs the same admin rights as a
         // restart.

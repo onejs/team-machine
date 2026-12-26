@@ -532,8 +532,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * `POST /api/network/rename` — change the name the app shows for a machine. Each machine publishes
-         *     its own row, so the change is made there; its label stays the handle config and commands match.
+         * `POST /api/network/rename` — change the name the app shows for a machine. The daemon the app reads
+         *     the machine from keeps the name: itself, the coordinator for its peers, or the machine over the cloud.
          */
         post: operations["network_rename_handler"];
         delete?: never;

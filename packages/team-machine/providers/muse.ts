@@ -349,7 +349,7 @@ export default nativeHarness('muse', '.local/bin/muse', {
   loginHint: 'muse login',
   login({ ctx, home }: HarnessLoginInput): HarnessLoginResult {
     ensureProfileDirs(home)
-    return { command: 'muse', args: ['login'], env: museProfileEnv(home, ctx) }
+    return { browserOrigin: 'https://auth.meta.com', command: 'muse', args: ['login'], env: museProfileEnv(home, ctx) }
   },
   credentials({
     ctx,

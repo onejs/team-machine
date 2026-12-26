@@ -127,6 +127,8 @@ export const oneOptions = {
   native: {
     app: nativeOnlyApp,
     css: true,
+    // the pinned one needs its kotlin files listed; newer ones find them from imports and drop the option
+    ...{ androidModules: { sources: ['native/SignInReturn/SignInReturn.kt'] } },
     ...((process.env.TM_ONE_STANDALONE_IOS === '1' ||
       process.env.TM_ONE_STANDALONE_ANDROID === '1') && { reactNative: false }),
   },

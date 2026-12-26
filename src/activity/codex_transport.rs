@@ -262,7 +262,7 @@ struct CodexSessionLogState {
     /// short-yield polls made in all; most are one read after a short-yield command, which the loop steer never sees, so one hint covers them.
     short_reads: u32,
     /// steers to deliver into the running turn, drained after each batch like `pending_alerts`.
-    pending_poll_steers: Vec<String>,
+    pending_poll_steers: Vec<(String, crate::delivery::SendPriority)>,
     log_row_index: u64,
     recent_messages: VecDeque<RecentCodexMessage>,
 }
@@ -359,11 +359,19 @@ impl CodexSessionLogState {
             self.turn_sleeps += 1;
             let count = self.turn_sleeps;
             if count >= 2 && (count - 2).is_multiple_of(CODEX_POLL_STEER_EVERY) {
-                self.pending_poll_steers.push(format!(
-                    "Team Machine: you have called sleep {count} times this turn to wait for \
-                     something. Every wake resends your whole context and keeps this turn open, \
-                     so mail cannot reach you. Arm one `tm wait --exec '<check for the exact \
-                     condition>' --timeout <dur>` and end the turn, or continue other work in scope."
+                let priority = if count > 2 {
+                    crate::delivery::SendPriority::Urgent
+                } else {
+                    crate::delivery::SendPriority::Regular
+                };
+                self.pending_poll_steers.push((
+                    format!(
+                        "Team Machine: you have called sleep {count} times this turn to wait for \
+                         something. Every wake resends your whole context and keeps this turn open, \
+                         so mail cannot reach you. Arm one `tm wait --exec '<check for the exact \
+                         condition>' --timeout <dur>` and end the turn, or continue other work in scope."
+                    ),
+                    priority,
                 ));
             }
             return;
@@ -402,12 +410,20 @@ impl CodexSessionLogState {
         if count >= CODEX_POLL_STEER_AT
             && (count - CODEX_POLL_STEER_AT).is_multiple_of(CODEX_POLL_STEER_EVERY)
         {
-            self.pending_poll_steers.push(format!(
-                "Team Machine: you have polled {key} {count} times in a row with a short yield. \
-                 Every poll resends your whole context and keeps this turn open, so mail cannot \
-                 reach you. Wait once with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}, or run the \
-                 slow thing under `tm wait --exec '<cmd>' --timeout <dur>`; continue other work \
-                 and end the turn only when nothing else in scope can move."
+            let priority = if count > CODEX_POLL_STEER_AT {
+                crate::delivery::SendPriority::Urgent
+            } else {
+                crate::delivery::SendPriority::Regular
+            };
+            self.pending_poll_steers.push((
+                format!(
+                    "Team Machine: you have polled {key} {count} times in a row with a short yield. \
+                     Every poll resends your whole context and keeps this turn open, so mail cannot \
+                     reach you. Wait once with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}, or run the \
+                     slow thing under `tm wait --exec '<cmd>' --timeout <dur>`; continue other work \
+                     and end the turn only when nothing else in scope can move."
+                ),
+                priority,
             ));
         }
     }
@@ -430,13 +446,16 @@ impl CodexSessionLogState {
             self.note_short_read();
         }
         if !repeated.is_empty() {
-            self.pending_poll_steers.push(format!(
-                "Team Machine: you have polled exec session(s) {} {CODEX_POLL_STEER_AT} times with short yields. \
-                 For a running command, use one empty write_stdin with yield_time_ms \
-                 {CODEX_LONG_POLL_YIELD_MS}, or `tm wait --pid` if you know the exact local PID. \
-                 Do not restart it. Start new slow commands with `tm wait --exec '<command>' \
-                 --timeout <duration>` to get their exit status in one wake.",
-                repeated.join(", ")
+            self.pending_poll_steers.push((
+                format!(
+                    "Team Machine: you have polled exec session(s) {} {CODEX_POLL_STEER_AT} times with short yields. \
+                     For a running command, use one empty write_stdin with yield_time_ms \
+                     {CODEX_LONG_POLL_YIELD_MS}, or `tm wait --pid` if you know the exact local PID. \
+                     Do not restart it. Start new slow commands with `tm wait --exec '<command>' \
+                     --timeout <duration>` to get their exit status in one wake.",
+                    repeated.join(", ")
+                ),
+                crate::delivery::SendPriority::Regular,
             ));
         }
     }
@@ -444,11 +463,14 @@ impl CodexSessionLogState {
     fn note_short_read(&mut self) {
         self.short_reads += 1;
         if self.short_reads == CODEX_SHORT_READ_HINT_AT {
-            self.pending_poll_steers.push(format!(
-                "Team Machine: this session has made {CODEX_SHORT_READ_HINT_AT} short-yield reads of \
-                 running commands, each a full model call. Start slow commands with \
-                 `tm wait --exec '<command>' --timeout <duration>`. For a running command, use one \
-                 empty write_stdin with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}."
+            self.pending_poll_steers.push((
+                format!(
+                    "Team Machine: this session has made {CODEX_SHORT_READ_HINT_AT} short-yield reads of \
+                     running commands, each a full model call. Start slow commands with \
+                     `tm wait --exec '<command>' --timeout <duration>`. For a running command, use one \
+                     empty write_stdin with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}."
+                ),
+                crate::delivery::SendPriority::Regular,
             ));
         }
     }
@@ -597,10 +619,11 @@ fn code_mode_stdin_polls(code: &str) -> impl Iterator<Item = (u64, Option<u64>)>
 
 /// steer a session out of a short-yield poll loop, off-thread like the downgrade alert.
 fn fire_pending_poll_steers(session_id: &str, state: &mut CodexSessionLogState) {
-    for message in std::mem::take(&mut state.pending_poll_steers) {
+    for (message, priority) in std::mem::take(&mut state.pending_poll_steers) {
         let session_id = session_id.to_string();
         thread::spawn(move || {
-            let _ = crate::commands::wait::deliver_wake(&session_id, &message);
+            let _ =
+                crate::commands::wait::deliver_wake_with_priority(&session_id, &message, priority);
         });
     }
 }

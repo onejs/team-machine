@@ -816,6 +816,10 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
             .as_ref()
             .map(|engine| engine.machine_policy(machine_id, label).placement)
     };
+    let shown_name = |machine_id: &str, label: &str| {
+        let name = engine.as_ref()?.network.shown_names.get(machine_id)?;
+        (name != label).then(|| name.clone())
+    };
     let self_id = state.machine.id().to_string();
     let self_label = state.machine.current_label();
     let now_ms = events::now_ms();
@@ -823,7 +827,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
     let mut out = vec![MachineInfo {
         machine_id: self_id.clone(),
         label: self_label.clone(),
-        shown_name: Some(state.machine.current_shown_name()).filter(|name| *name != self_label),
+        shown_name: shown_name(&self_id, &self_label),
         team_machine_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         restarting: false,
         online: true,
@@ -852,7 +856,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
             out.push(MachineInfo {
                 machine_id: machine_id.clone(),
                 label: label.clone(),
-                shown_name: None,
+                shown_name: shown_name(&machine_id, &label),
                 team_machine_version: peer.team_machine_version.clone(),
                 restarting: false,
                 online: peer.is_online(),
@@ -888,9 +892,9 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
                 .and_then(|drops| drops.get(&record.machine_id).map(|(_, at_ms)| *at_ms))
                 .unwrap_or(0);
             out.push(MachineInfo {
+                shown_name: shown_name(&record.machine_id, &record.label),
                 machine_id: record.machine_id,
                 label: record.label,
-                shown_name: None,
                 team_machine_version: None,
                 restarting: false,
                 online: false,

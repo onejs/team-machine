@@ -319,8 +319,8 @@ pub(super) struct NetworkRenameResp {
     pub(super) renamed: bool,
 }
 
-/// `POST /api/network/rename` — change the name the app shows for a machine. Each machine publishes
-/// its own row, so the change is made there; its label stays the handle config and commands match.
+/// `POST /api/network/rename` — change the name the app shows for a machine. The daemon the app reads
+/// the machine from keeps the name: itself, the coordinator for its peers, or the machine over the cloud.
 #[utoipa::path(post, path = "/api/network/rename", tag = "federation",
     request_body = NetworkRenameBody,
     responses((status = 200, body = NetworkRenameResp)))]
@@ -340,7 +340,24 @@ pub(super) async fn network_rename_handler(
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty"));
     }
-    if id != state.machine_id.as_ref() {
+    if state.participant {
+        let change = serde_json::json!({"machine_id":&id,"label":&name});
+        let renamed = ask_leader("/api/network/rename", change, Duration::from_secs(30)).await?;
+        if id != state.machine_id.as_ref() {
+            return Ok(axum::Json(renamed));
+        }
+    }
+    let mid = id.clone();
+    let label = if id == state.machine_id.as_ref() {
+        Some(state.machine.current_label())
+    } else {
+        tokio::task::spawn_blocking(move || PeerRecord::load(&mid))
+            .await
+            .map_err(|_| ApiError::internal("Could not rename this machine."))?
+            .map_err(ApiError::from)?
+            .map(|peer| peer.label)
+    };
+    let Some(label) = label else {
         let result = cloud_command(
             &state,
             id.clone(),
@@ -352,15 +369,39 @@ pub(super) async fn network_rename_handler(
         .await
         .map_err(fleet_error_to_api)?;
         return Ok(axum::Json(result));
-    }
+    };
     tokio::task::spawn_blocking(move || {
-        crate::machine::Machine::load_or_init()?.set_shown_name(&name)
+        crate::config_engine::update_network(|network| {
+            if name == label {
+                network.shown_names.remove(&id);
+            } else {
+                network.shown_names.insert(id, name);
+            }
+            Ok(())
+        })
     })
     .await
     .map_err(|_| ApiError::internal("Could not rename this machine."))?
     .map_err(ApiError::from)?;
     *state.reference_projection_next_reconcile.lock().await = Instant::now();
     Ok(axum::Json(serde_json::json!({"renamed":true})))
+}
+
+/// a joined machine passes a change to the one that leads it, which apps read the fleet from.
+async fn ask_leader(path: &'static str, body: Json, timeout: Duration) -> Result<Json, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        crate::commands::federated::DaemonClient::load_coordinator()?
+            .post_json_with_timeout(path, &body, timeout)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("ask the leading machine: {error}")))?
+    .map_err(|error| ApiError {
+        status: crate::commands::federated::daemon_rejection_status(&error)
+            .and_then(|status| StatusCode::from_u16(status).ok())
+            .unwrap_or(StatusCode::BAD_GATEWAY),
+        message: crate::commands::federated::daemon_rejection_detail(&error)
+            .unwrap_or_else(|| format!("{error:#}")),
+    })
 }
 
 #[derive(Deserialize)]
@@ -427,38 +468,59 @@ pub(super) async fn network_update_handler(
         crate::authorization::Action::MachineAdmin,
         &crate::authorization::Resource::machine(&id),
     )?;
-    if id != state.machine_id.as_ref() {
-        let result = cloud_command(
+    if id == state.machine_id.as_ref() {
+        tokio::task::spawn_blocking(move || install_release(state.isolated))
+            .await
+            .map_err(|_| ApiError::internal("Could not update this machine."))?
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+        return Ok(axum::Json(serde_json::json!({"updating":true})));
+    }
+    if state.participant {
+        let target = serde_json::json!({"machine_id":&id});
+        return ask_leader("/api/network/update", target, Duration::from_secs(605))
+            .await
+            .map(axum::Json);
+    }
+    if state.peers.read().await.contains_key(&id) {
+        return route_remote_machine_request(
             &state,
-            id.clone(),
-            None,
-            crate::fleet::CommandKind::MachineUpdate,
-            serde_json::json!({"machine_id":id}),
-            None,
+            &actor,
+            &id,
+            federation::MachineAction::InstallRelease,
         )
         .await
-        .map_err(fleet_error_to_api)?;
-        return Ok(axum::Json(result));
+        .map(axum::Json)
+        .map_err(ApiError::bad_request);
     }
-    if option_env!("TM_RELEASE_TAG").is_none() {
-        return Err(ApiError::bad_request(
-            "This machine needs an installed release to update.",
-        ));
+    cloud_command(
+        &state,
+        id.clone(),
+        None,
+        crate::fleet::CommandKind::MachineUpdate,
+        serde_json::json!({"machine_id":id}),
+        None,
+    )
+    .await
+    .map(axum::Json)
+    .map_err(fleet_error_to_api)
+}
+
+pub(super) fn install_release(isolated: bool) -> Result<()> {
+    anyhow::ensure!(
+        option_env!("TM_RELEASE_TAG").is_some(),
+        "This machine needs an installed release to update."
+    );
+    if isolated {
+        // an isolated daemon can only replace its own disposable copy inside TM_HOME.
+        let root = paths::home_dir()?.canonicalize()?;
+        anyhow::ensure!(std::env::current_exe()?.canonicalize()?.parent() == Some(root.as_path()));
+    } else {
+        crate::commands::daemon::validate_restartable()?;
     }
-    tokio::task::spawn_blocking(move || {
-        if state.isolated {
-            // an isolated daemon can only replace its own disposable copy inside TM_HOME.
-            let root = paths::home_dir()?.canonicalize()?;
-            anyhow::ensure!(std::env::current_exe()?.canonicalize()?.parent() == Some(root.as_path()));
-        } else {
-            crate::commands::daemon::validate_restartable()?;
-        }
-        crate::commands::release_update::run(crate::commands::release_update::Channel::installed())?;
-        if !state.isolated {
-            spawn_delayed_daemon_restart(None)?;
-        }
-        Ok::<_, anyhow::Error>(())
-    }).await.map_err(|_| ApiError::internal("Could not update this machine."))?
-        .map_err(|_| ApiError::bad_request("Could not install the latest release. Try again."))?;
-    Ok(axum::Json(serde_json::json!({"updating":true})))
+    crate::commands::release_update::run(crate::commands::release_update::Channel::installed())
+        .context("Could not install the latest release. Try again.")?;
+    if !isolated {
+        spawn_delayed_daemon_restart(None)?;
+    }
+    Ok(())
 }

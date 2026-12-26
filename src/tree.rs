@@ -319,15 +319,19 @@ pub(crate) fn update_local_settings<T>(
     Ok(result)
 }
 
-/// Fold `change` into a stored merge patch, keeping its removals as `null` so
-/// a value the fleet sets stays removed on this machine.
-pub(crate) fn compose(patch: &mut Value, change: Value) {
+/// Fold `change` into a stored merge patch over `base`. A removal stays as `null` only for a value
+/// the fleet sets; one only this machine had is dropped, since a `null` over nothing is kept as a value.
+pub(crate) fn compose(patch: &mut Value, change: Value, base: &Value) {
     match (patch, change) {
         (Value::Object(patch), Value::Object(change)) => {
             for (key, value) in change {
+                let under = base.get(&key);
                 match (patch.get_mut(&key), value) {
+                    (_, Value::Null) if under.is_none() => {
+                        patch.remove(&key);
+                    }
                     (Some(existing @ Value::Object(_)), value @ Value::Object(_)) => {
-                        compose(existing, value)
+                        compose(existing, value, under.unwrap_or(&Value::Null))
                     }
                     (_, value) => {
                         patch.insert(key, value);
@@ -840,5 +844,18 @@ mod tests {
         let second = project(dir.path(), None).expect("warm tree load succeeds");
         assert_eq!(first.roots, second.roots);
         assert_eq!(first.stamp, second.stamp);
+    }
+
+    #[test]
+    fn removing_a_setting_leaves_a_null_only_over_the_fleets_value() {
+        let base = serde_json::json!({ "accounts": { "shared": {} } });
+        let mut patch = serde_json::json!({ "names": { "mc-a": "Kitchen", "mc-b": "Desk" } });
+        let change =
+            serde_json::json!({ "accounts": { "shared": null }, "names": { "mc-a": null } });
+        compose(&mut patch, change, &base);
+        assert_eq!(
+            patch,
+            serde_json::json!({ "accounts": { "shared": null }, "names": { "mc-b": "Desk" } })
+        );
     }
 }

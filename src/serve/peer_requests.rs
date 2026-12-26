@@ -685,7 +685,8 @@ pub(super) async fn peer_machine_request(
 ) -> Result<Json, String> {
     let request_id = federation::random_hex(8);
     let timeout = match &action {
-        federation::MachineAction::InstallBinaryUpdate { .. } => Duration::from_secs(600),
+        federation::MachineAction::InstallBinaryUpdate { .. }
+        | federation::MachineAction::InstallRelease => Duration::from_secs(600),
         federation::MachineAction::SessionMove { action } => action.timeout(),
         federation::MachineAction::Version
         | federation::MachineAction::RestartDaemon
@@ -758,6 +759,13 @@ pub(super) async fn route_remote_machine_request(
     };
     if !peer.is_online() {
         return Err(format!("peer {machine_id} is offline"));
+    }
+    if matches!(action, federation::MachineAction::InstallRelease)
+        && !peer.supports_install_release()
+    {
+        return Err(format!(
+            "peer {machine_id} is too old to update from the app; run `tm setup update` there once"
+        ));
     }
     if matches!(action, federation::MachineAction::TaskSlotPreview { .. })
         && !peer.supports_task_slot_preview()

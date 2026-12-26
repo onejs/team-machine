@@ -1996,6 +1996,9 @@ impl DiagnosticsSettings {
 pub struct NetworkSettings {
     #[serde(default)]
     pub peer_labels: BTreeMap<String, String>,
+    /// what the app shows for a machine, by id; labels stay the handles config, schedules and commands match
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shown_names: BTreeMap<String, String>,
     /// time between participant heartbeats, capped by the peer liveness protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_ms: Option<std::num::NonZeroU32>,
@@ -6050,7 +6053,8 @@ pub(crate) fn forget_runtime_global_snapshot_for_test() -> Result<()> {
 fn update_engine<T>(update: impl FnOnce(&mut EngineFile) -> Result<T>) -> Result<T> {
     let path = crate::tree::local_settings_path()?;
     let result = crate::tree::update_local_settings(|patch| {
-        let mut effective = crate::tree::fleet_base()?.engine.clone();
+        let base = crate::tree::fleet_base()?;
+        let mut effective = base.engine.clone();
         crate::tree::merge(
             &mut effective,
             serde_json::Value::Object(patch.clone()),
@@ -6068,7 +6072,7 @@ fn update_engine<T>(update: impl FnOnce(&mut EngineFile) -> Result<T>) -> Result
         }
         if let Some(change) = crate::tree::diff(&before, &serde_json::to_value(&engine)?) {
             let mut stored = serde_json::Value::Object(std::mem::take(patch));
-            crate::tree::compose(&mut stored, change);
+            crate::tree::compose(&mut stored, change, &base.engine);
             if let serde_json::Value::Object(stored) = stored {
                 *patch = stored;
             }

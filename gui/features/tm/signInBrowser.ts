@@ -1,11 +1,8 @@
-import { openExternalUrl } from '~/interface/platform/siteActions'
+import { openSignInPage } from './signInPage'
 
 export function signInBrowser(_local: string) {
   return {
-    async open(url: string): Promise<string | undefined> {
-      if (!await openExternalUrl(url)) throw new Error('Could not open your browser.')
-      return undefined
-    },
+    open: (url: string): Promise<string | undefined> => openSignInPage(url),
     close() {},
   }
 }
