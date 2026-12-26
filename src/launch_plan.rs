@@ -2724,6 +2724,15 @@ pub(crate) fn group_permission<'a>(
         .map(String::as_str)
 }
 
+/// the set a bare `tm run` (no --who, agent or group) takes when nothing names one: the configured
+/// `authorization.default_permissions`, else the shipped `global:worker`.
+pub(crate) fn implicit_run_permissions(snapshot: &EffectiveConfigSnapshot) -> String {
+    snapshot
+        .default_launch_permissions()
+        .unwrap_or("global:worker")
+        .to_string()
+}
+
 pub(crate) fn resolve_launch_permissions<'a>(
     snapshot: &'a EffectiveConfigSnapshot,
     group: Option<&str>,
@@ -3327,6 +3336,17 @@ mod tests {
         }
 
         {
+            assert_eq!(implicit_run_permissions(&snapshot(&[])), "global:worker");
+            assert_eq!(
+                implicit_run_permissions(&snapshot(&[
+                    (
+                        "engine.yaml",
+                        "schema: 1\nauthorization: {default_permissions: custom}\n",
+                    ),
+                    ("permissions/custom.yaml", test_permission()),
+                ])),
+                "global:custom"
+            );
             assert_eq!(
                 resolve_launch_permissions(&snapshot(&[]), None, None).as_deref(),
                 Some("global:worker")
