@@ -296,8 +296,7 @@ export default defineHarness({
   },
   login({ home }: HarnessLoginInput): HarnessLoginResult {
     mkdirSync(home, { recursive: true })
-    // a one-time code can be entered on any device; the browser sign-in only returns to this machine
-    return { command: 'codex', args: ['login', '--device-auth'] }
+    return { command: 'codex', args: ['login'] }
   },
   credentials({
     action,
