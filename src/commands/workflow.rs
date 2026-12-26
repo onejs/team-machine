@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -2052,11 +2052,10 @@ pub(crate) struct ScriptBatchItem<'a> {
     pub cwd: &'a Path,
 }
 
-/// run a TypeScript module script through the shared Bun workflow runner with typed JSON in and out.
 /// run a pure JSON-in/JSON-out module in a warm persistent Bun worker so rule
 /// evaluations (governor, windows, placement, mail) avoid spawning a fresh cold
-/// Bun process on every call. falls back to one-shot `run_bun_module` on worker
-/// transport failure or non-unix platforms.
+/// Bun process on every call. the worker exits when a file it loaded changes, and
+/// a call it never answered runs in a one-shot `run_bun_module`.
 pub(crate) fn run_bun_module_persistent(
     path: &Path,
     export_name: Option<&str>,
@@ -2078,14 +2077,6 @@ pub(crate) fn run_bun_module_persistent(
         {
             return run_bun_module(path, export_name, input, opts, None);
         }
-        let cache_bust = fs::metadata(path).ok().map(|meta| {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            format!("{mtime}-{}", meta.len())
-        });
         let env_key = (std::env::var_os("TM_HOME"), std::env::var_os("PATH"));
         let pool = WARM_MODULE_WORKER.get_or_init(|| Mutex::new(None));
         let mut slot = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2107,14 +2098,7 @@ pub(crate) fn run_bun_module_persistent(
             }
         }
         if let Some(worker) = slot.as_mut() {
-            match worker.call(
-                path,
-                export_name,
-                &input,
-                opts.cwd,
-                cache_bust.as_deref(),
-                opts.timeout,
-            ) {
+            match worker.call(path, export_name, &input, opts.cwd, opts.timeout) {
                 WarmCallOutcome::Answered(output) => return Ok(output),
                 WarmCallOutcome::TimedOut => {
                     if let Some(dead) = slot.take() {
@@ -2204,7 +2188,6 @@ impl WarmBunWorker {
         export_name: Option<&str>,
         input: &serde_json::Value,
         cwd: &Path,
-        cache_bust: Option<&str>,
         timeout: Duration,
     ) -> WarmCallOutcome {
         self.next_id += 1;
@@ -2216,7 +2199,6 @@ impl WarmBunWorker {
                 "exportName": export_name,
                 "input": input,
                 "cwd": cwd.to_string_lossy(),
-                "cacheBust": cache_bust,
             }
         });
         let Ok(mut encoded) = serde_json::to_vec(&request) else {
@@ -2696,9 +2678,10 @@ mod tests {
         let module = dir.path().join("rule.ts");
         std::fs::write(
             &module,
-            "export default (input: any) => ({ pid: process.pid, v: 1, x: input.x });\n",
+            "import { v } from './lib.ts';\nexport default (input: any) => ({ pid: process.pid, v, x: input.x });\n",
         )
         .unwrap();
+        std::fs::write(dir.path().join("lib.ts"), "export const v = 1;\n").unwrap();
         let empty = BTreeMap::new();
         let opts = |timeout| ScriptRunOptions {
             cwd: dir.path(),
@@ -2734,12 +2717,7 @@ mod tests {
         assert_eq!(first["v"], 1);
         assert_eq!(second["x"], "b");
 
-        // edit the module with a different byte length -> cacheBust must reload it
-        std::fs::write(
-            &module,
-            "export default (input: any) => ({ pid: process.pid, v: 2, edited: true, x: input.x });\n",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("lib.ts"), "export const v = 2;\n").unwrap();
         let reloaded = run_bun_module_persistent(
             &module,
             None,
@@ -2750,7 +2728,6 @@ mod tests {
         .result
         .unwrap();
         assert_eq!(reloaded["v"], 2);
-        assert_eq!(reloaded["edited"], true);
 
         // timeout kills the worker and the next call transparently respawns a fresh one
         let hang = dir.path().join("hang.ts");

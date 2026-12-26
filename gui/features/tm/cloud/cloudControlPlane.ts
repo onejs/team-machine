@@ -103,25 +103,32 @@ export function createMaterializedCloudControlPlaneLookup(
       readCompleteView(
         client.materialize(
           queries.cloudMachineRoute.cloudMachineRouteById({ machine_id: machineID }),
+          { ttl: 0 },
         ),
         deadlineAtMs,
         now,
       ),
     project: (projectID, deadlineAtMs, now) =>
       readCompleteView(
-        client.materialize(queries.project.projectById({ project_id: projectID })),
+        client.materialize(
+          queries.project.projectById({ project_id: projectID }),
+          { ttl: 0 },
+        ),
         deadlineAtMs,
         now,
       ),
     session: (sessionID, deadlineAtMs, now) =>
       readCompleteView(
-        client.materialize(queries.session.sessionById({ id: sessionID })),
+        client.materialize(queries.session.sessionById({ id: sessionID }), { ttl: 0 }),
         deadlineAtMs,
         now,
       ),
     worktree: (worktreeID, deadlineAtMs, now) =>
       readCompleteView(
-        client.materialize(queries.worktree.worktreeById({ worktree_id: worktreeID })),
+        client.materialize(
+          queries.worktree.worktreeById({ worktree_id: worktreeID }),
+          { ttl: 0 },
+        ),
         deadlineAtMs,
         now,
       ),
@@ -226,7 +233,9 @@ export function createCloudControlPlane(options: {
       if (!Number.isFinite(deadlineAtMs) || deadlineAtMs <= now()) {
         return Promise.reject(new Error('cloud session stop deadline expired'))
       }
-      const view = client.materialize(queries.session.sessionById({ id: sessionID }))
+      const view = client.materialize(queries.session.sessionById({ id: sessionID }), {
+        ttl: 0,
+      })
       return new Promise<void>((resolve, reject) => {
         let settled = false
         let unsubscribe: (() => void) | undefined
@@ -282,6 +291,7 @@ export function createCloudControlPlane(options: {
           command_id: commandID,
           requesting_device_id: options.requestingDeviceID,
         }),
+        { ttl: 0 },
       )
       return new Promise<CloudCommandRow>((resolve, reject) => {
         let settled = false

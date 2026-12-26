@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from 'node:fs';
 import * as readline from 'node:readline';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,11 +26,16 @@ const call = (method: string, params: unknown[]) => new Promise<any>((resolve) =
 });
 console.log = console.info = console.debug = (...values: unknown[]) => console.error(...values);
 const KIND = Symbol.for('team-machine.kind');
+// bun keeps every loaded module, and a failed import, for the life of the process
+let importFailed = false;
+const load = (path: string) => import(pathToFileURL(realpathSync(path)).href).catch((error) => {
+  importFailed = true;
+  throw error;
+});
 // a tree file's default export is a define* object; anything else is a plain function of its input.
 const invokeModule = async (spec: any) => {
   if (spec.cwd) process.chdir(spec.cwd);
-  const href = pathToFileURL(spec.path).href;
-  const mod = await import(spec.cacheBust ? `${href}?v=${encodeURIComponent(String(spec.cacheBust))}` : href);
+  const mod = await load(spec.path);
   const value = spec.exportName ? (mod[spec.exportName] ?? mod.default?.[spec.exportName]) : (mod.default ?? mod.run);
   const input = spec.input ?? {};
   const kind = value?.[KIND];
@@ -114,6 +120,17 @@ async function runStanding() {
 // keep an idle Bun process alive for hours while the busy daemon stays warm.
 const MODULE_WORKER_IDLE_MS = 30_000;
 
+const loaded = new Map<string, number>();
+const changedAt = (file: string) => statSync(file, { throwIfNoEntry: false })?.ctimeMs ?? 0;
+const stampLoaded = (since: number) => {
+  for (const file of Object.keys(require.cache)) {
+    if (loaded.has(file)) continue;
+    const at = changedAt(file);
+    // edited while it loaded: either version may be in memory
+    loaded.set(file, at < since ? at : -1);
+  }
+};
+
 async function runModuleWorker() {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const armIdle = () => {
@@ -127,7 +144,10 @@ async function runModuleWorker() {
       clearTimeout(idleTimer);
       idleTimer = undefined;
     }
+    // exiting unanswered makes the engine run this call in a fresh process
+    for (const [file, at] of loaded) if (changedAt(file) !== at) process.exit(0);
     let id = 0;
+    const startedAt = Date.now();
     try {
       const message = JSON.parse(line);
       id = message.id ?? 0;
@@ -136,6 +156,8 @@ async function runModuleWorker() {
     } catch (error) {
       await new Promise((resolve) => writeProtocol(JSON.stringify({ id, done: true, error: String(error && (error as any).stack || error) }) + '\n', resolve));
     }
+    if (importFailed) process.exit(0);
+    stampLoaded(startedAt);
     armIdle();
   }
   if (idleTimer) clearTimeout(idleTimer);

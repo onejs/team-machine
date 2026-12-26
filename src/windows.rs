@@ -1354,6 +1354,15 @@ pub fn decide(
     if let Some(reason) = crate::admission::disk_blocker(reading, floors) {
         return Decision::Unavailable(reason);
     }
+    // outside work can keep a host busy forever. overdue requests may use their nominal
+    // reservation after a short peak, with the same memory and disk checks.
+    let overdue = |entry: &WindowEntry| {
+        let mut patience = backfill_patience_ms(policy).saturating_mul(2);
+        if entry.cores > 0 && u64::from(entry.cores) * 4 <= measured.cores {
+            patience = patience.min(SMALL_HEAVY_OVERDUE_MS);
+        }
+        patience > 0 && measured.now_ms.saturating_sub(entry.since_ms) >= patience
+    };
     let mut ahead_cores = 0u32;
     let mut after_release_cores = 0u32;
     let held_cores = reserved_heavy_cores(state, measured.now_ms, None);
@@ -1522,8 +1531,30 @@ pub fn decide(
                             f64::from(largest.cores)
                         },
                     );
+                    // reserve the overdue head's start on nominal cores. if it still needs
+                    // a release, spare only what even the smallest release would leave.
+                    let spare = if overdue(ahead) {
+                        let needed = u64::from(nominal_heavy_cores(state, measured.now_ms))
+                            + u64::from(ahead.cores);
+                        let release = if needed > measured.cores {
+                            counted_heavy(&state.grants)
+                                .map(|g| g.cores)
+                                .min()
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        (measured.cores + u64::from(release)).checked_sub(needed)
+                    } else {
+                        None
+                    };
                     let fits_after = |extra_cores| {
-                        fits_after_release(freed, extra_cores, held_cores.saturating_sub(charge))
+                        spare.is_some_and(|cores| u64::from(extra_cores) <= cores)
+                            || fits_after_release(
+                                freed,
+                                extra_cores,
+                                held_cores.saturating_sub(charge),
+                            )
                     };
                     let after_base = ahead_cores.saturating_add(after_release_cores);
                     if fits_after(after_base.saturating_add(me.cores)) {
@@ -1624,16 +1655,6 @@ pub fn decide(
     if let Some(reason) = memory_wait(state, me, policy) {
         return Decision::Wait(reason);
     }
-    // commands that never queued can keep a host busy forever; an overdue request then starts once its cores fit the held reservations, and memory and disk still gate it. a request for a quarter of the host or less is overdue once a short peak has passed: waiting longer changes nothing for it, while a larger one started early slows every other job.
-    let patience_ms = backfill_patience_ms(policy).saturating_mul(2);
-    let small = me.cores > 0 && u64::from(me.cores).saturating_mul(4) <= measured.cores;
-    let overdue = policy.heavy_backfill_secs > 0
-        && measured.now_ms
-            >= me.since_ms.saturating_add(if small {
-                patience_ms.min(SMALL_HEAVY_OVERDUE_MS)
-            } else {
-                patience_ms
-            });
     let normal_heavy = |held| {
         crate::admission::heavy_blocker(
             reading,
@@ -1647,7 +1668,7 @@ pub fn decide(
     };
     let blocker = match me.kind {
         WindowKind::Quiet => crate::admission::blocker(reading, floors),
-        WindowKind::Heavy if overdue => normal_heavy(held_cores.saturating_add(ahead_cores))
+        WindowKind::Heavy if overdue(me) => normal_heavy(held_cores.saturating_add(ahead_cores))
             .and_then(|_| {
                 let nominal =
                     nominal_heavy_cores(state, measured.now_ms).saturating_add(ahead_cores);

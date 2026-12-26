@@ -35,11 +35,11 @@ export async function refreshParticipantFleetMembership(options: {
 }
 
 // refresh only recovers a coordinator broadcast this participant missed, so it
-// does not need lease cadence. each attempt is an encrypted command round trip
-// (row push, body upload, coordinator wake and pull, result upload, result
-// push), and at the 15s lease interval every participant's attempts doubled
-// the network's durable object requests and rows written.
-export const FLEET_MEMBERSHIP_REFRESH_INTERVAL_MS = 5 * 60_000
+// does not need lease or 5-minute cadence. each attempt is an encrypted command
+// round trip (row push, body upload, coordinator wake and pull, result upload,
+// result push); startup still runs immediately while steady-state fallback runs
+// every 30 minutes.
+export const FLEET_MEMBERSHIP_REFRESH_INTERVAL_MS = 30 * 60_000
 
 // the lease loop starts maintenance without awaiting a remote command. one
 // attempt owns its resources until it settles; shutdown drains it before Zero.

@@ -696,6 +696,7 @@ export async function runCloudWriter() {
             command_id: commandID,
             requesting_device_id: firstBatch.sourceID,
           }) as never,
+          { ttl: 0 },
         ) as unknown as CloudCommandResultView,
         transport,
         deadlineMs: rowDeadlineMs,
