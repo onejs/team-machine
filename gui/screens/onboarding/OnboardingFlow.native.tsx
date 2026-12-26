@@ -408,7 +408,7 @@ const DEMO_TEXT = { fontSize: 17, fontWeight: 'medium', foregroundStyle: DIM } a
 const screen = style(column, fill, { backgroundColor: GROUND })
 
 // the native page insets its content by the bottom safe area, which the footer already clears.
-const page = style(column, fill, { width: '100%', justifyContent: 'flex-end', paddingBottom: 44 })
+const page = style(column, fill, { width: '100%', minHeight: 0, overflowY: 'auto', paddingBottom: 44 })
 
 // the stack sits on the copy and loses its top first when the page is short.
 const heroWrap = style(column, fill, { position: 'relative', width: '100%', minHeight: 0, overflow: 'hidden' })
@@ -424,7 +424,8 @@ const heroFade = style({
   backgroundImage: `linear-gradient(to bottom, rgba(11, 12, 14, 0), ${GROUND})`,
 })
 
-const pageCopy = style(column, { width: '100%', flexShrink: 0, paddingLeft: 24, paddingRight: 24, gap: 12 })
+// the auto margin sits a short page at the bottom and still lets a tall one scroll to its title.
+const pageCopy = style(column, { width: '100%', flexShrink: 0, marginTop: 'auto', paddingLeft: 24, paddingRight: 24, gap: 12 })
 
 const brandMark = style({ display: 'block', width: 40, height: 26, objectFit: 'contain', marginBottom: 4 })
 

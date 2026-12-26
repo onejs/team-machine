@@ -455,11 +455,13 @@ function demoReads(commits: DemoCommit[], trees: Record<string, Tree>, sessions:
     }
     put(`${endpoint}/git/review?forge=false`, git)
     put(`${endpoint}/git/review?forge=true`, git)
-    for (const scope of ['working_tree', 'branch']) {
+    for (const scope of ['working_tree', 'branch', 'target']) {
       const changes = { session_id: tree.id, scope: 'working_tree', head, base: 'main', files: [file, binary] }
       const query = `${endpoint}/diff?scope=${scope}`
       put(`${query}&patches=false`, { ...changes, files: [{ ...file, patch: undefined }, ...(scope === 'working_tree' ? [{ ...render, patch: undefined }, binary, large] : [])] })
-      put(`${query}&patches=true`, { ...changes, files: scope === 'working_tree' ? [file, render, binary, large] : [file] })
+      const patched = { ...changes, files: scope === 'working_tree' ? [file, render, binary, large] : [file] }
+      put(`${query}&patches=true`, patched)
+      put(query, patched)
     }
   }
   for (const session of Object.values(sessions)) {

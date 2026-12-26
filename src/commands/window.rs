@@ -136,11 +136,16 @@ const UNNICED_PRIORITY: i32 = 95;
 /// what a heavy window asks for when it names no priority: before new bulk publishing, after every CI lane. an agent's build started over ssh carries no session, and publishing always names its own.
 const HEAVY_PRIORITY: i32 = 6;
 
-/// a job no wider than the machine's narrow size starts above everything that only aged, so bulk publishing cannot hold a short probe back. release lanes ask for more and stay ahead.
+/// a job no wider than the machine's narrow size starts ahead of fresh wide and bulk work,
+/// but below one aging step above HEAVY_PRIORITY and below the aging ceiling so waiting >narrow
+/// jobs age past fresh narrow loops instead of starving indefinitely.
 fn default_heavy_priority(cores: u32, policy: &crate::config_engine::MachinePolicy) -> i32 {
     match (policy.exec_narrow_cores, policy.priority_aging_ceiling) {
         (Some(narrow), Some(ceiling)) if (1..=narrow.get()).contains(&cores) => {
-            HEAVY_PRIORITY.max(ceiling.saturating_add(1))
+            let one_period = HEAVY_PRIORITY
+                .saturating_add(i32::try_from(policy.priority_aging_step).unwrap_or(i32::MAX))
+                .saturating_sub(1);
+            HEAVY_PRIORITY.max(one_period.min(ceiling.saturating_sub(1)))
         }
         _ => HEAVY_PRIORITY,
     }
@@ -4300,5 +4305,41 @@ mod tests {
                 assert_eq!(rank(0.0, narrow).disposition, Disposition::Admit);
             }
         }
+    }
+
+    #[test]
+    fn default_heavy_priority_lets_aged_wide_jobs_overtake_fresh_narrow_ones() {
+        let mut policy = crate::config_engine::machine_policy(
+            &Default::default(),
+            &Default::default(),
+            "fixture",
+            "fixture",
+        );
+        policy.exec_narrow_cores = std::num::NonZeroU32::new(4);
+        policy.priority_aging_secs = 600;
+        policy.priority_aging_step = 10;
+        policy.priority_aging_ceiling = Some(20);
+
+        let narrow = default_heavy_priority(4, &policy);
+        let wide = default_heavy_priority(8, &policy);
+        assert_eq!(narrow, 15);
+        assert_eq!(wide, HEAVY_PRIORITY);
+
+        let entry = |priority, since_ms| -> crate::windows::WindowEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": "w1",
+                "kind": "heavy",
+                "holder_pid": 1,
+                "holder_started_ms": 0,
+                "command": "build",
+                "since_ms": since_ms,
+                "priority": priority,
+            }))
+            .unwrap()
+        };
+        let fresh_narrow =
+            crate::windows::effective_priority(&entry(narrow, 600_000), &policy, 600_000);
+        let aged_wide = crate::windows::effective_priority(&entry(wide, 0), &policy, 600_000);
+        assert!(aged_wide > fresh_narrow);
     }
 }

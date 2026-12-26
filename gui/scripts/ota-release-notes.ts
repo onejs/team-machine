@@ -67,7 +67,14 @@ function displaySubject(subject: string): string | undefined {
   return /[.!?…]$/.test(sentence) ? sentence : `${sentence}.`
 }
 
-export function buildReleaseNotesEnvironment(git: GitRunner, gitSha: string) {
+// a store build carries the App Store's own What's New text in place of commit subjects
+export function buildReleaseNotesEnvironment(git: GitRunner, gitSha: string, storeText?: string) {
+  if (storeText !== undefined) {
+    const commits = storeText.split('\n').flatMap((line, index) => line.startsWith('- ') ? [{ sha: `line-${index}`, subject: line.slice(2).trim() }] : [])
+    if (!commits.length) throw new Error('The store notes have no lines')
+    const notes: BuildReleaseNotes = { history: [], commits, publishedAt: git(['show', '-s', '--format=%cI', gitSha]) }
+    return { __TM_BUILD_COMMIT__: gitSha, __TM_BUILD_NOTES__: JSON.stringify(notes) }
+  }
   const history = git([
     'log', '--topo-order', '--max-count=256', '--format=%H%x1f%P', gitSha,
   ]).split('\n').map((line) => {

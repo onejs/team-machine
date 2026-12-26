@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { ensureGuiNativeInstall } from './ensure-gui-native-install'
@@ -56,7 +56,7 @@ const git = (args: string[]) => execFileSync('git', args, { cwd: gui, encoding: 
 const hasGit = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: gui }).status === 0
 const environment = {
   ...process.env,
-  ...(hasGit ? buildReleaseNotesEnvironment(git, git(['rev-parse', 'HEAD'])) : null),
+  ...(hasGit && buildReleaseNotesEnvironment(git, git(['rev-parse', 'HEAD']), direct || values.dev ? undefined : readFileSync(join(gui, 'whats-new.txt'), 'utf8'))),
   ONE_V3_ROOT: framework,
   PEACH_CLOSURE_OUT: output,
   PEACH_HOST_PROJECT_ROOT: gui,

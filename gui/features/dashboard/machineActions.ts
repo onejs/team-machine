@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { invitationLink, promptToJoin, useMachineChanges as useCommands } from '../tm/useMachineChanges'
+import { FIXTURE_ONLY } from '../tm/storeConfig'
 import { useMachineConfigCatalogRow } from '../workspace/useWorkspace'
 import { IS_MOBILE } from '~/features/tm/platform'
 import { Alert } from '~/interface/platform/alert'
@@ -26,6 +27,10 @@ function useMachineInvite() {
       stop()
       const attempt: { stop?: () => void } = {}
       current.current = attempt
+      if (FIXTURE_ONLY) {
+        setState({ phase: 'failed', message: 'This is the demo. Connect your computer to add a Mac.' })
+        return
+      }
       setState({ phase: 'creating' })
       const result = await invite()
       if (current.current !== attempt) {

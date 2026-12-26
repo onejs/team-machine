@@ -1,0 +1,11 @@
+- Swipe a chat for quick actions, and hold one to pause it or select several.
+- Hold your own message for its menu, then select just the part you want.
+- Rewind a Claude chat to an earlier message, or start a new chat from there.
+- Choose a chat's mode, and change a working agent's model or effort right away.
+- Chats show an agent's thinking, command output, to-do list and goals.
+- Add, rename and update your Macs from Fleet.
+- React, write or dictate a reply right from a card in the feed.
+- On iPhone Duo, code opens beside the chat, and dragging the message bar sideways moves between chats.
+- Smoother swiping back and a smoother remote screen.
+- Fixed the tab bar covering the message bar after opening an iPhone Duo.
+- Some of these need the latest Team Machine on your Mac.

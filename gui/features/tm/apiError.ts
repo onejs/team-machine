@@ -19,6 +19,8 @@ export class TeamMachineHttpError extends Error {
 export function apiErrorDetail(body: unknown): string {
   if (typeof body !== 'object' || body === null) return ''
   const { error, message } = body as { error?: unknown; message?: unknown }
+  // how a daemon older than the app answers a route it does not have
+  if (typeof error === 'string' && error.startsWith('route authorization policy is missing')) return 'Update Team Machine on your Mac to use this.'
   if (typeof error === 'string' && error) return error
   if (typeof error === 'object' && error !== null) {
     const { message: fleetMessage, code } = error as { message?: unknown; code?: unknown }

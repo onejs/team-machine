@@ -20,6 +20,8 @@ Select a universal iPhone and iPad build from `main` with the native onboarding 
 
 ## 2. Store Listing Copy
 
+- **What's New**: write it in `gui/whats-new.txt`, one `- ` line per item, before the build. The app shows the same lines after an update.
+
 - **App Name** (30 chars max):
   `Team Machine`
 - **Subtitle** (30 chars max, 29 used):

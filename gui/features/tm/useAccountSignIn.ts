@@ -4,6 +4,7 @@ import { useAccountCommand } from './useAccountCommand'
 import { apiErrorDetail, TeamMachineHttpError } from './apiError'
 import { activeCloudBootstrapMachineID } from './cloud/cloudConnectionRuntime'
 import { signInBrowser } from './signInBrowser'
+import { FIXTURE_ONLY } from './storeConfig'
 import { useTeamMachineMachineRows } from './store'
 
 type Saved = { account: string; email: string; refreshed: boolean }
@@ -50,6 +51,10 @@ export function useAccountSignIn() {
   async function start(provider: string, account?: string) {
     if (current.current) return
     const identity = { provider, account }
+    if (FIXTURE_ONLY) {
+      setState({ ...identity, phase: 'unavailable', message: 'This is the demo. Connect your computer to add an account.' })
+      return
+    }
     const online = machines.filter(machine => machine.online)
     const host = edge ? online.find(machine => rows.some(row => row.machine_id === machine.machine_id &&
       row.harness_versions?.[provider]?.installed))?.machine_id ?? activeCloudBootstrapMachineID() : undefined

@@ -38,6 +38,10 @@ async function dockOverColumn(dock: Dock) {
   const { width, height } = await window.bounds
   await sheet.setPrefersPageSizing(false)
   await sheet.setPreferredPlacement('leading')
+  // the first unfold measures the list while the calls below run, so follow it before reading it
+  const unfollow = dockSheetColumn.subscribe(() => {
+    if (dockSheetColumn.width() > 0) void resize(dock, height)
+  })
   await resize(dock, height)
   await container.setFrame({ x: MARGIN - SHEET_EDGE, y: MARGIN - SHEET_EDGE, width: width - MARGIN + SHEET_EDGE, height: height - MARGIN - BOTTOM + SHEET_EDGE * 2 })
   await container.setNeedsLayout()
@@ -46,9 +50,7 @@ async function dockOverColumn(dock: Dock) {
   await presented.setCornerConfiguration(
     UICornerConfiguration.uniformTopRadius(UICornerRadius.fixed(CORNER), UICornerRadius.containerConcentric(CORNER), UICornerRadius.fixed(CORNER)),
   )
-  return dockSheetColumn.subscribe(() => {
-    if (dockSheetColumn.width() > 0) void resize(dock, height)
-  })
+  return unfollow
 }
 
 async function undock({ window, controller, sheet }: Dock) {
