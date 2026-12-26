@@ -119,7 +119,8 @@ export function ChatsTabLayout() {
   return (
     <>
       <Stack initialRouteName="index">
-        <Stack.Screen name="index" options={{ title: 'Chats' }} />
+        {/* pausing the covered list would restart all its effects on the first frame of a back swipe */}
+        <Stack.Screen name="index" options={{ title: 'Chats', inactive: 'keep' }} />
         <Stack.Screen
           name="duo-chat/[id]"
           options={{

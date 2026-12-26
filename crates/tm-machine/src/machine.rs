@@ -526,6 +526,9 @@ pub enum MemoryPressureLevel {
 /// all three `getloadavg` samples.
 pub fn current_load() -> Option<MachineLoad> {
     let mut load = current_admission_load(None)?;
+    load.os_version = current_os_version();
+    load.battery_percent = current_battery_percent();
+    load.storage_volumes = crate::storage::current_storage_volumes();
     load.io_stalled_processes = current_io_stalled_processes();
     Some(load)
 }
@@ -598,12 +601,12 @@ pub fn current_admission_load(confirmation: Option<&mut CpuIdleWindow>) -> Optio
         sampled_cpu_idle(confirmation).unwrap_or_default();
     Some(MachineLoad {
         operating_system: Some(std::env::consts::OS.into()),
-        os_version: current_os_version(),
+        os_version: None,
         load_1m,
         load_5m,
         load_15m,
         cores: host_cores(),
-        battery_percent: current_battery_percent(),
+        battery_percent: None,
         memory_pressure: current_memory_pressure(),
         cpu_idle_percent,
         cpu_idle_5m_percent,
@@ -615,7 +618,7 @@ pub fn current_admission_load(confirmation: Option<&mut CpuIdleWindow>) -> Optio
         agent_screen_recording: None,
         work_disk_is_home: Some(true),
         external_disk_total_bytes: None,
-        storage_volumes: crate::storage::current_storage_volumes(),
+        storage_volumes: None,
         stalled_volumes: Vec::new(),
         io_stalled_processes: None,
         live_sessions: None,

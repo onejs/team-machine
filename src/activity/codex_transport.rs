@@ -430,6 +430,7 @@ impl CodexSessionLogState {
 
     fn note_exec_polls(&mut self, polls: impl IntoIterator<Item = (u64, Option<u64>)>) {
         let mut repeated = Vec::new();
+        let mut max_count = 0u32;
         let mut short = false;
         for (id, yield_ms) in polls {
             if yield_ms.is_some_and(|ms| ms >= CODEX_LONG_POLL_YIELD_MS) {
@@ -438,7 +439,10 @@ impl CodexSessionLogState {
             short = true;
             let count = self.exec_polls.entry(id).or_default();
             *count += 1;
-            if *count == CODEX_POLL_STEER_AT {
+            if *count >= CODEX_POLL_STEER_AT
+                && (*count - CODEX_POLL_STEER_AT).is_multiple_of(CODEX_POLL_STEER_EVERY)
+            {
+                max_count = max_count.max(*count);
                 repeated.push(id.to_string());
             }
         }
@@ -446,31 +450,44 @@ impl CodexSessionLogState {
             self.note_short_read();
         }
         if !repeated.is_empty() {
+            let priority = if max_count > CODEX_POLL_STEER_AT {
+                crate::delivery::SendPriority::Urgent
+            } else {
+                crate::delivery::SendPriority::Regular
+            };
             self.pending_poll_steers.push((
                 format!(
-                    "Team Machine: you have polled exec session(s) {} {CODEX_POLL_STEER_AT} times with short yields. \
+                    "Team Machine: you have polled exec session(s) {} {max_count} times with short yields. \
                      For a running command, use one empty write_stdin with yield_time_ms \
                      {CODEX_LONG_POLL_YIELD_MS}, or `tm wait --pid` if you know the exact local PID. \
                      Do not restart it. Start new slow commands with `tm wait --exec '<command>' \
                      --timeout <duration>` to get their exit status in one wake.",
                     repeated.join(", ")
                 ),
-                crate::delivery::SendPriority::Regular,
+                priority,
             ));
         }
     }
 
     fn note_short_read(&mut self) {
         self.short_reads += 1;
-        if self.short_reads == CODEX_SHORT_READ_HINT_AT {
+        let count = self.short_reads;
+        if count >= CODEX_SHORT_READ_HINT_AT
+            && (count - CODEX_SHORT_READ_HINT_AT).is_multiple_of(CODEX_POLL_STEER_EVERY)
+        {
+            let priority = if count > CODEX_SHORT_READ_HINT_AT {
+                crate::delivery::SendPriority::Urgent
+            } else {
+                crate::delivery::SendPriority::Regular
+            };
             self.pending_poll_steers.push((
                 format!(
-                    "Team Machine: this session has made {CODEX_SHORT_READ_HINT_AT} short-yield reads of \
+                    "Team Machine: this session has made {count} short-yield reads of \
                      running commands, each a full model call. Start slow commands with \
                      `tm wait --exec '<command>' --timeout <duration>`. For a running command, use one \
                      empty write_stdin with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}."
                 ),
-                crate::delivery::SendPriority::Regular,
+                priority,
             ));
         }
     }

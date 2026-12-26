@@ -191,7 +191,14 @@ async function runJob(job: Job) {
     const smokeStarted = performance.now()
     const smoke = await Bun.spawn([process.execPath, '--no-env-file', 'scripts/ios-v3-boot-smoke.ts', join(root, 'simulator')], {
       cwd: gui, stdout: 'inherit', stderr: 'inherit',
-      env: { ...process.env, ...environment, TM_BOOT_SMOKE_NO_WINDOW: '1', PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}` },
+      env: {
+        ...process.env,
+        ...environment,
+        TM_BOOT_SMOKE_NO_WINDOW: '1',
+        // let the ~2m phone-build boot smoke go one over the simulator cap so two active test runs never discard a finished build.
+        ...(Number.isInteger(policy.simulators) && policy.simulators > 0 && { SIM_CLAIM_MAX: String(policy.simulators + 1) }),
+        PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}`,
+      },
     }).exited
     if (smoke === 75) process.exit(75)
     if (smoke !== 0) throw new Error(`Phone boot smoke exited with ${smoke}`)

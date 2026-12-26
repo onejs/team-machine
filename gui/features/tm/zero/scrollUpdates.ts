@@ -189,13 +189,14 @@ export function useZeroListScroll(active: boolean) {
 }
 
 // a page sliding back into view catches up once it has landed, not during the slide.
-// one disconnects a covered page's effects, so a reconnect is the start of its return.
 // uikit can drop a slide's end, so each hold is bounded.
 export function useZeroSlideReturn(
-  navigation: { addListener: (event: 'transitionEnd', listener: () => void) => () => void },
+  navigation: {
+    addListener: (event: 'transitionStart' | 'transitionEnd', listener: () => void) => () => void
+  },
   focused: boolean,
 ) {
-  const slide = useRef<{ covered?: boolean; limit?: ReturnType<typeof setTimeout> }>({})
+  const slide = useRef<{ limit?: ReturnType<typeof setTimeout> }>({})
   const land = useCallback(() => {
     clearTimeout(slide.current.limit)
     settleScroll(slide.current)
@@ -205,20 +206,12 @@ export function useZeroSlideReturn(
     scrolling.add(slide.current)
     slide.current.limit = setTimeout(land, slideHoldMs)
   }, [land])
-  useEffect(() => {
-    const state = slide.current
-    if (state.covered) hold()
-    return () => {
-      state.covered = true
-      land()
-    }
-  }, [hold, land])
   // a swipe gives the page focus when the finger lifts, with the rest of the slide to go.
   // losing focus is a push, and the page it opens must fill at once.
   useEffect(() => {
-    if (!focused) return
+    if (!focused) return navigation.addListener('transitionStart', hold)
     if (scrolling.has(slide.current)) hold()
     return land
-  }, [focused, hold, land])
+  }, [focused, hold, land, navigation])
   useEffect(() => navigation.addListener('transitionEnd', land), [land, navigation])
 }

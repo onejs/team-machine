@@ -89,7 +89,13 @@ export function useAccountSignIn() {
       }, ready.expires_in * 1000)
       setState({ ...identity, phase: 'ready' })
       attempt.reopen = () => { void browser?.open(ready.url).catch(() => {}) }
-      const callback = await browser.open(ready.url)
+      let callback: string | undefined
+      try {
+        callback = await browser.open(ready.url)
+      } catch {
+        if (current.current === attempt) setState({ ...identity, phase: 'failed', message: 'The sign-in page couldn’t open. Try again.' })
+        return
+      }
       if (current.current !== attempt) return
       if (callback === '') return cancel()
       while (true) {

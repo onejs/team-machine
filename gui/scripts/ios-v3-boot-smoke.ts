@@ -66,7 +66,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     bundle = run('plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plist])
     const claimEnvironment = { ...process.env, SIM_CLAIM_RESULT_ONLY: '1', SIM_CLAIM_NO_ROUTE: '1' }
     const waited = spawnSync(claim, ['wait-claim', '--type', 'iPhone 17 Pro', '--every', '5', ...owner], {
-      cwd: gui, encoding: 'utf8', timeout: 300_000, env: claimEnvironment, stdio: ['ignore', 'pipe', 'inherit'],
+      cwd: gui, encoding: 'utf8', timeout: 900_000, env: claimEnvironment, stdio: ['ignore', 'pipe', 'inherit'],
     })
     if (waited.error && 'code' in waited.error && waited.error.code === 'ETIMEDOUT') throw new SimulatorBusy()
     const claimed = waited.stdout.match(/^SIM_CLAIM_RESULT ([\da-f-]{36})$/im)?.[1]
