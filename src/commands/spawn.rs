@@ -6755,7 +6755,7 @@ fn resolve_spawn_candidate(
             snapshot,
             group,
             &binding.permissions.value,
-            agent.map(|agent| agent.scope),
+            agent.map(|agent| agent.authority_scope()),
         )?;
         Some((group, floor))
     });
@@ -13107,6 +13107,7 @@ mod tests {
                     value: AgentRecord {
                         definition,
                         prompt: String::new(),
+                        repository: None,
                     },
                 }
             };

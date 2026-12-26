@@ -16,7 +16,7 @@ struct Asset {
     etag: &'static str,
 }
 
-const ASSETS: &[Asset] = include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+static ASSETS: &[Asset] = include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 pub(crate) const LOGIN_PATH: &str = "/__tm/web";
 pub(crate) const COOKIE_PREFIX: &str = "tm_web=";
 const SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;

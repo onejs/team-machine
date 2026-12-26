@@ -58,17 +58,6 @@ pub(crate) const CLAUDE_PARENT_IDENTITY_ENV: &[&str] = &[
     "CLAUDE_EFFORT",
 ];
 
-pub(crate) fn scrub_claude_parent_identity(command: &mut portable_pty::CommandBuilder) {
-    for key in CLAUDE_PARENT_IDENTITY_ENV {
-        command.env_remove(key);
-    }
-}
-
-/// roster hiding belongs to the wrapper's own record, never to the command it wraps. call after every child env overlay so none can restore the inherited flag.
-pub(crate) fn scrub_wrapper_roster_hidden(command: &mut portable_pty::CommandBuilder) {
-    command.env_remove(crate::session::ROSTER_HIDDEN_ENV);
-}
-
 /// mise's per-cwd shim directory. non-interactive children never run the `mise activate` hook, so without these shims first on PATH a repo's pinned toolchain (node, bun) resolves to something else. agents get them too, with their own binary resolved beforehand (see `resolve_harness_argv0`), since `codex` also has a shim.
 pub(crate) fn mise_shims_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")

@@ -110,6 +110,8 @@ debug = 1
 # Keep runtime testing prod-like (`opt-level=3`, Cargo's default release
 # optimizations), but make repeated daemon rebuilds reuse prior codegen work.
 incremental = true
+# skip intra-crate thin-local LTO so clean release builds cut ~45% CPU and ~3.3 GB peak RSS on 7 GB macOS runners.
+lto = "off"
 # Keep dependencies at two units so their existing artifacts remain compact.
 codegen-units = 2
 

@@ -119,7 +119,11 @@ export default defineScript({
 
 ## Repositories
 
-A repository can carry its own tree in `.team-machine/`: agents, scripts, events and `rules/tool-call.ts` guards. It cannot define the fleet, models, schedules or other rules. A broken file in a repository switches off only that repository's additions.
+A repository can carry its own tree in `.team-machine/`: agents, schedules, scripts, events and `rules/tool-call.ts` guards. Its agents name models the same way yours do. It cannot define the fleet, models or other rules.
+
+Agents, scripts, events and guards apply to work inside that repository. Two things run once for the whole fleet, from the checkout under `projects.roots`: every file in `schedules/`, and an agent with `scope: 'network'`. Both start in the repository unless they name another folder. If your own tree already defines the same name, yours is used, so to move one into a repository, land it there first and then delete your file.
+
+A broken file in a repository switches off only that repository's additions. Its schedules and fleet-wide agents keep the last version that loaded.
 
 Loading a repository's tree runs that repository's code, so only repositories you list load one. List each by its first commit (`git rev-list --max-parents=0 HEAD`), which every clone and worktree shares:
 

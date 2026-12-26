@@ -368,7 +368,7 @@ impl SessionAuthorization {
                     snapshot,
                     group,
                     &base.value,
-                    binding.agent.map(|agent| agent.scope),
+                    binding.agent.map(|agent| agent.authority_scope()),
                 )
                 .context("model permission floor could not be confirmed")
             })
@@ -1233,7 +1233,7 @@ pub(crate) fn resolve_record_permissions<'a>(
     let mut agent_scope = None;
     let base = if let Some(agent_id) = record.agent.as_deref() {
         let agent = snapshot.resolve_agent(agent_id)?;
-        agent_scope = Some(agent.scope);
+        agent_scope = Some(agent.authority_scope());
         let agent_permissions =
             snapshot.resolve_permission_set(&agent.value.definition.permissions, agent.scope)?;
         if let Some(permission_override) = record.permission_override.as_deref() {

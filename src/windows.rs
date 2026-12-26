@@ -774,11 +774,21 @@ fn measured_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -
 
 fn charged_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -> u32 {
     let reserved = f64::from(grant.cores);
+    // only discount grants that have stayed mostly idle over the average window;
+    // active bursty or contention-throttled compilers (30-50%) keep their full cores.
     measured_heavy_cores(state, grant, now_ms)
-        .filter(|&cores| cores <= reserved / 2.0)
-        .map_or(grant.cores, |cores| {
-            cores.clamp(reserved / 4.0, reserved).ceil() as u32
-        })
+        .filter(|&cores| cores <= reserved / 4.0)
+        .map_or(grant.cores, |_| (reserved / 4.0).ceil() as u32)
+}
+
+fn nominal_overcommit_blocker(nominal: u32, requested: u32, total_cores: u64) -> Option<String> {
+    if total_cores == 0 {
+        return None;
+    }
+    let cap = total_cores.saturating_add((total_cores / 8).max(1));
+    (u64::from(nominal).saturating_add(u64::from(requested)) > cap).then(|| {
+        format!("{nominal} cores reserved of {total_cores} cores, under the {requested} requested")
+    })
 }
 
 /// a wide grant takes a slot, `per_slot` narrow grants share one; services use the core budget instead.
@@ -1366,6 +1376,7 @@ pub fn decide(
     let mut ahead_cores = 0u32;
     let mut after_release_cores = 0u32;
     let held_cores = reserved_heavy_cores(state, measured.now_ms, None);
+    let nominal_held = nominal_heavy_cores(state, measured.now_ms);
     match me.kind {
         WindowKind::Heavy => {
             if policy.heavy_windows == 0 {
@@ -1464,6 +1475,12 @@ pub fn decide(
                         },
                     )
                     .is_none()
+                        && nominal_overcommit_blocker(
+                            nominal_held.saturating_add(ahead_cores),
+                            cores,
+                            measured.cores,
+                        )
+                        .is_none()
                 };
                 let fits_after_release = |freed: f64, extra_cores: u32, held_after: u32| {
                     let cpu_idle_percent = reading
@@ -1655,7 +1672,7 @@ pub fn decide(
     if let Some(reason) = memory_wait(state, me, policy) {
         return Decision::Wait(reason);
     }
-    let normal_heavy = |held| {
+    let normal_heavy = |held, nominal| {
         crate::admission::heavy_blocker(
             reading,
             floors,
@@ -1665,39 +1682,45 @@ pub fn decide(
                 requested_cores: me.cores,
             },
         )
+        .or_else(|| nominal_overcommit_blocker(nominal, me.cores, measured.cores))
     };
     let blocker = match me.kind {
         WindowKind::Quiet => crate::admission::blocker(reading, floors),
-        WindowKind::Heavy if overdue(me) => normal_heavy(held_cores.saturating_add(ahead_cores))
-            .and_then(|_| {
-                let nominal =
-                    nominal_heavy_cores(state, measured.now_ms).saturating_add(ahead_cores);
-                if measured.cores > 0
-                    && u64::from(nominal).saturating_add(u64::from(me.cores)) > measured.cores
-                {
-                    Some(format!(
-                        "{nominal} cores reserved of {} cores, under the {} requested",
-                        measured.cores, me.cores
-                    ))
-                } else {
-                    crate::admission::heavy_blocker(
-                        crate::admission::Reading {
-                            cpu_idle_percent: Some(100.0),
-                            ..reading
-                        },
-                        crate::admission::Floors {
-                            idle_percent: 0.0,
-                            ..floors
-                        },
-                        crate::admission::Capacity {
-                            total_cores: measured.cores,
-                            held_cores: nominal,
-                            requested_cores: me.cores,
-                        },
-                    )
-                }
-            }),
-        WindowKind::Heavy => normal_heavy(held_cores.saturating_add(ahead_cores)),
+        WindowKind::Heavy if overdue(me) => normal_heavy(
+            held_cores.saturating_add(ahead_cores),
+            nominal_held.saturating_add(ahead_cores),
+        )
+        .and_then(|_| {
+            let nominal = nominal_held.saturating_add(ahead_cores);
+            if measured.cores > 0
+                && u64::from(nominal).saturating_add(u64::from(me.cores)) > measured.cores
+            {
+                Some(format!(
+                    "{nominal} cores reserved of {} cores, under the {} requested",
+                    measured.cores, me.cores
+                ))
+            } else {
+                crate::admission::heavy_blocker(
+                    crate::admission::Reading {
+                        cpu_idle_percent: Some(100.0),
+                        ..reading
+                    },
+                    crate::admission::Floors {
+                        idle_percent: 0.0,
+                        ..floors
+                    },
+                    crate::admission::Capacity {
+                        total_cores: measured.cores,
+                        held_cores: nominal,
+                        requested_cores: me.cores,
+                    },
+                )
+            }
+        }),
+        WindowKind::Heavy => normal_heavy(
+            held_cores.saturating_add(ahead_cores),
+            nominal_held.saturating_add(ahead_cores),
+        ),
     };
     if me.kind == WindowKind::Heavy
         && !light
@@ -3968,6 +3991,93 @@ mod tests {
                     "{name} ({cores} cores) must wait while first five shards are setting up"
                 );
             }
+        }
+
+        // replay beast2 20:01Z: bursty/contention-throttled compilers (36% avg) keep their
+        // reservation, and even quiet-averaging grants cannot overcommit past 112.5% nominal.
+        {
+            let engine: crate::config_engine::EngineFile =
+                serde_yaml::from_str("schema: 1\n").unwrap();
+            let mut policy = crate::config_engine::machine_policy(
+                &engine.placement,
+                &engine.machines,
+                "test",
+                "test",
+            );
+            policy.heavy_windows = 16;
+            let mut state = WindowState::default();
+            let now_ms = 500_000;
+            let measured = Measured {
+                cores: 128,
+                host: MeasuredHost::default(),
+                governor_paused_jobs: 0,
+                recovery_idle_percent: 10.0,
+                cpu_idle_percent: Some(60.0),
+                gpu_busy_percent: None,
+                free_disk_gib: Some(200.0),
+                home_free_disk_gib: Some(200.0),
+                memory_pressure: Some(MemoryPressureLevel::Normal),
+                memory_available_bytes: Some(256 * 1024 * 1024 * 1024),
+                load_1m: None,
+                io_stalled_processes: None,
+                now_ms,
+            };
+            let mut active = entry("expo-16", WindowKind::Heavy);
+            active.cores = 16;
+            state.grants.push(active.clone());
+            state.idle_samples.insert(
+                active.id.clone(),
+                IdleSample {
+                    at_ms: now_ms,
+                    average: Some(HeavyCpuAverage {
+                        cores: 5.7,
+                        observed_ms: HEAVY_CPU_AVERAGE_MS,
+                        fresh_until_ms: now_ms + HEAVY_CPU_AVERAGE_MS,
+                    }),
+                    ..IdleSample::default()
+                },
+            );
+            assert_eq!(charged_heavy_cores(&state, &active, now_ms), 16);
+
+            for i in 0..7 {
+                let mut quiet = entry(&format!("quiet-{i}"), WindowKind::Heavy);
+                quiet.cores = 16;
+                state.idle_samples.insert(
+                    quiet.id.clone(),
+                    IdleSample {
+                        at_ms: now_ms,
+                        average: Some(HeavyCpuAverage {
+                            cores: 2.0,
+                            observed_ms: HEAVY_CPU_AVERAGE_MS,
+                            fresh_until_ms: now_ms + HEAVY_CPU_AVERAGE_MS,
+                        }),
+                        ..IdleSample::default()
+                    },
+                );
+                state.grants.push(quiet);
+            }
+            // 128 nominal cores (44 charged): a 16-core request fits inside 112.5% (144),
+            // while a 24-core request cannot overcommit to 152 nominal cores.
+            let mut fits_16 = entry("req-16", WindowKind::Heavy);
+            fits_16.cores = 16;
+            fits_16.since_ms = now_ms;
+            state.pending = vec![fits_16.clone()];
+            assert_eq!(
+                decide(&state, &fits_16, &policy, &measured),
+                Decision::Grant
+            );
+
+            let mut over_24 = entry("req-24", WindowKind::Heavy);
+            over_24.cores = 24;
+            over_24.since_ms = now_ms;
+            state.pending = vec![over_24.clone()];
+            let Decision::Wait(reason) = decide(&state, &over_24, &policy, &measured) else {
+                panic!("24-core request must not push 128-core host to 152 nominal cores");
+            };
+            assert!(
+                reason.contains("128 cores reserved of 128 cores"),
+                "{reason}"
+            );
         }
     }
 

@@ -18,7 +18,7 @@ use crate::hooks::HookEnvelope;
 use crate::hooks::runner::{Decision, Message, Reply};
 use crate::windows::BackgroundWindow;
 
-const DEFAULT_TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/default_tree.rs"));
+static DEFAULT_TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/default_tree.rs"));
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedScript {

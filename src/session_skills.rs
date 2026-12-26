@@ -50,7 +50,42 @@ pub fn skill_dirs(
                 dirs.push(home.join(".codex/skills/.system"));
             }
         }
+        Harness::Agy => {
+            project(&[".agents/skills"]);
+            let account_root = account_home.map(|path| {
+                let path = PathBuf::from(path);
+                if path.file_name().is_some_and(|n| n == "antigravity-cli")
+                    && path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .is_some_and(|n| n == ".gemini")
+                {
+                    path.parent()
+                        .and_then(|p| p.parent())
+                        .map(Path::to_path_buf)
+                        .unwrap_or(path)
+                } else {
+                    path
+                }
+            });
+            for home in [account_root, home_dir()].into_iter().flatten() {
+                dirs.push(home.join(".gemini/config/skills"));
+                dirs.push(home.join(".agents/skills"));
+            }
+        }
+        Harness::Grok => {
+            project(&[".grok/skills", ".claude/skills"]);
+            if let Some(home) = account_home {
+                dirs.push(PathBuf::from(home).join("skills"));
+            }
+            if let Some(home) = home_dir() {
+                dirs.push(home.join(".grok/skills"));
+                dirs.push(home.join(".claude/skills"));
+            }
+        }
+        Harness::Pi => project(&[".agents/skills"]),
         Harness::Muse => {
+            project(&[".claude/skills", ".agents/skills"]);
             if let Some(home) = account_home {
                 let home = PathBuf::from(home);
                 dirs.push(home.join("config/muse/skills"));
@@ -67,12 +102,7 @@ pub fn skill_dirs(
                 dirs.push(home.join(".config/opencode/skills"));
             }
         }
-        Harness::Pi
-        | Harness::Grok
-        | Harness::Agy
-        | Harness::Fx
-        | Harness::Shell
-        | Harness::Other => {}
+        Harness::Fx | Harness::Shell | Harness::Other => {}
     }
     dirs
 }
@@ -281,6 +311,18 @@ mod tests {
                 Some("Quoted one.".to_string())
             );
             assert_eq!(frontmatter_description("# no frontmatter\n"), None);
+        }
+
+        {
+            let dirs = skill_dirs(
+                Harness::Agy,
+                Some("/profiles/acct/.gemini/antigravity-cli"),
+                None,
+                "/repo/sub",
+            );
+            assert!(dirs.contains(&PathBuf::from("/repo/sub/.agents/skills")));
+            assert!(dirs.contains(&PathBuf::from("/profiles/acct/.gemini/config/skills")));
+            assert!(dirs.contains(&PathBuf::from("/profiles/acct/.agents/skills")));
         }
     }
 }

@@ -134,6 +134,65 @@ fn git_observed(
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
+/// lists files Team Machine writes into `dir` in the checkout's own `info/exclude`, so they never show in `git status`. outside a repository this does nothing.
+pub(crate) fn exclude_locally(dir: &Path, names: &[impl AsRef<str>]) -> Result<()> {
+    let output = git_output(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+            "--show-prefix",
+        ],
+    )?;
+    if !output.status.success() {
+        return Ok(());
+    }
+    let reply = std::str::from_utf8(&output.stdout)?;
+    let Some((exclude, prefix)) = reply
+        .strip_suffix('\n')
+        .and_then(|out| out.split_once('\n'))
+    else {
+        return Ok(());
+    };
+    let exclude = Path::new(exclude);
+    let _lock = crate::session_id::FileLock::acquire(&exclude.with_extension("tm.lock"))?;
+    let mut text = match std::fs::read_to_string(exclude) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let known = text.len();
+    if known > 0 && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for name in names {
+        let path = format!("{prefix}{}", name.as_ref());
+        if path.contains(['\r', '\n']) {
+            continue;
+        }
+        let mut pattern = String::from("/");
+        for ch in path.chars() {
+            if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        if !text.lines().any(|line| line == pattern) {
+            text.push_str(&pattern);
+            text.push('\n');
+        }
+    }
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(exclude)?
+        .write_all(&text.as_bytes()[known..])?;
+    Ok(())
+}
+
 /// run `git -C <repo> <args>` bounded, with null stdin. output goes to temp files, never pipes, so a
 /// descendant inheriting stdout/stderr cannot outlive the call. git leads its own process group, ended
 /// (the shared `end_owned_group` policy) both on a read past [`GIT_METADATA_TIMEOUT`] and after a

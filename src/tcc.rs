@@ -125,7 +125,7 @@ fn request_may_use_computer(request: &crate::cli::RunRequest) -> Result<bool> {
                     &snapshot,
                     group,
                     &binding.permissions.value,
-                    binding.agent.map(|agent| agent.scope),
+                    binding.agent.map(|agent| agent.authority_scope()),
                 )
             })
             .unwrap_or(binding.permissions);

@@ -253,7 +253,7 @@ pub fn build_runtime(source_root: &Path, target_dir: &Path) -> Result<i32> {
     Ok(0)
 }
 
-pub(crate) const RELEASE_RUNTIME: Option<&[u8]> = match option_env!("TM_RELAY_RUNTIME") {
+pub(crate) static RELEASE_RUNTIME: Option<&[u8]> = match option_env!("TM_RELAY_RUNTIME") {
     Some(_) => Some(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/release-writer.js"

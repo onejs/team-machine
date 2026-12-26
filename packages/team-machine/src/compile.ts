@@ -40,19 +40,21 @@ function parseArgs(argv: string[]) {
   let machine = ''
   let label = ''
   let project = false
+  let models = ''
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === '--machine') machine = argv[++i] ?? ''
     else if (arg === '--label') label = argv[++i] ?? ''
     else if (arg === '--project') project = true
+    else if (arg === '--models') models = argv[++i] ?? ''
     else roots.push(arg)
   }
-  return { roots, machine, label, project }
+  return { roots, machine, label, project, models }
 }
 
-/** a repository's tree adds agents, scripts, events and tool-call guards; checked before anything is imported */
+/** a repository's tree adds agents, scripts, schedules, events and tool-call guards; checked before anything is imported */
 export function checkProject(root: string) {
-  const refused = ['fleet.ts', 'models', 'schedules', 'channels'].filter((name) => existsSync(join(root, name)))
+  const refused = ['fleet.ts', 'models', 'channels'].filter((name) => existsSync(join(root, name)))
   refused.push(...tsFiles(join(root, 'rules')).filter((name) => name !== 'tool-call.ts').map((name) => `rules/${name}`))
   if (refused.length) fail(root, `a repository's tree cannot define ${refused.join(', ')}; those belong to the fleet`)
 }
@@ -162,7 +164,7 @@ function runnerGroups(sizes: FleetSpec['sizes']): Obj {
   return out
 }
 
-function agentDefinition(name: string, file: string, spec: AgentSpec, models: Record<string, ModelSpec>): Obj {
+function agentDefinition(name: string, file: string, spec: AgentSpec, models: Record<string, Pick<ModelSpec, 'provider' | 'id'>>): Obj {
   const start = spec.start ?? (spec.standing ? 'always' : 'manual')
   const workspace = spec.workspace ?? 'project'
   const definition: Obj = {
@@ -273,7 +275,8 @@ function seconds(duration: string): number {
 
 // ---------------------------------------------------------------- compile
 
-export async function compile(roots: string[], machine: { id: string; label: string }) {
+/** `repository` marks a repository's own tree: its agents name the fleet's enabled models, and its schedules stay out of `hooks` for the engine to add to the fleet's */
+export async function compile(roots: string[], machine: { id: string; label: string }, repository?: { models: Record<string, Pick<ModelSpec, 'provider' | 'id'>> }) {
   const { files, fleets, schedules, modelLayers } = collect(roots)
   const sources = new Set<string>()
 
@@ -479,7 +482,7 @@ export async function compile(roots: string[], machine: { id: string; label: str
     const skillsDir = basename(file) === 'agent.ts' ? join(file, '..', 'skills') : null
     agents[name] = {
       file,
-      definition: agentDefinition(name, file, spec, models),
+      definition: agentDefinition(name, file, spec, { ...repository?.models, ...models }),
       instructions,
       skills: skillsDir ? subdirs(skillsDir).map((skill) => join(skillsDir, skill)) : [],
     }
@@ -527,6 +530,8 @@ export async function compile(roots: string[], machine: { id: string; label: str
     }
   }
   const automations: Obj = {}
+  // every schedule this tree names, null for one it turns off
+  const scheduled: Record<string, Obj | null> = {}
   for (const [name, layers] of schedules) {
     const shipped = join(roots[0]!, 'schedules', `${name}.ts`) === layers[0] && roots.length > 1
     let spec: (ScheduleSpec & Obj) | undefined
@@ -566,9 +571,10 @@ export async function compile(roots: string[], machine: { id: string; label: str
         always: spec.always === true,
       }
     }
-    if (!enabled) continue
     const operation = spec.command ? { run: spec.command } : { module: source }
-    hooks.push({ id: name, on: spec.always ? 'standing' : 'schedule', ...operation, ...hookOptions(spec) })
+    const hook = { id: name, on: spec.always ? 'standing' : 'schedule', ...operation, ...hookOptions(spec) }
+    scheduled[name] = enabled ? hook : null
+    if (enabled && !repository) hooks.push(hook)
   }
   for (const { name, file } of byFolder('events')) {
     sources.add(file)
@@ -638,6 +644,7 @@ export async function compile(roots: string[], machine: { id: string; label: str
     permissions,
     agents,
     automations,
+    schedules: scheduled,
     plugins,
     hooks,
     rules,
@@ -650,10 +657,10 @@ export async function compile(roots: string[], machine: { id: string; label: str
 }
 
 if (import.meta.main) {
-  const { roots, machine, label, project } = parseArgs(process.argv.slice(2))
+  const { roots, machine, label, project, models } = parseArgs(process.argv.slice(2))
   try {
     if (project) roots.forEach(checkProject)
-    const doc = await compile(roots, { id: machine, label })
+    const doc = await compile(roots, { id: machine, label }, project ? { models: JSON.parse(readFileSync(models, 'utf8')) } : undefined)
     process.stdout.write(JSON.stringify(doc))
   } catch (error) {
     if (error instanceof TreeError) {

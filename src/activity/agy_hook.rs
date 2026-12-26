@@ -495,7 +495,7 @@ pub(crate) fn install_workspace_plugin(plugin: &WorkspacePlugin, cwd: &Path) -> 
         hooks_json_text(plugin)?.as_bytes(),
         true,
     )?;
-    let _ = ensure_git_info_exclude(plugin, cwd);
+    let _ = crate::git::exclude_locally(&plugin_dir, &["plugin.json", "hooks.json"]);
     Ok(())
 }
 
@@ -506,70 +506,6 @@ pub(crate) fn install_session_hooks(cwd: &Path) -> anyhow::Result<()> {
     }
     if let Err(error) = install_workspace_plugin(&SHELL_PLUGIN, cwd) {
         crate::note!("agy shell plugin not installed: {error:#}");
-    }
-    Ok(())
-}
-
-fn ensure_git_info_exclude(plugin: &WorkspacePlugin, cwd: &Path) -> anyhow::Result<()> {
-    let output = crate::git::git_output(
-        cwd,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "info/exclude",
-            "--show-prefix",
-        ],
-    )?;
-    if !output.status.success() {
-        return Ok(());
-    }
-    let reply = std::str::from_utf8(&output.stdout)?;
-    let Some((exclude, prefix)) = reply
-        .strip_suffix('\n')
-        .and_then(|out| out.split_once('\n'))
-    else {
-        return Ok(());
-    };
-    if !Path::new(exclude).is_absolute() || prefix.contains(['\r', '\n']) {
-        return Ok(());
-    }
-    let mut escaped = String::new();
-    for ch in prefix.chars() {
-        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    let Some(_lock) = crate::session_id::FileLock::try_acquire(
-        &Path::new(exclude).with_extension(format!("{}.lock", plugin.name)),
-    )?
-    else {
-        return Ok(());
-    };
-    let existing = match std::fs::read_to_string(exclude) {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mut append = String::new();
-    for name in ["plugin.json", "hooks.json"] {
-        let pattern = format!("/{escaped}.agents/plugins/{}/{name}", plugin.name);
-        if !existing.lines().any(|line| line == pattern) {
-            append.push_str(&pattern);
-            append.push('\n');
-        }
-    }
-    if !append.is_empty() {
-        use std::io::Write;
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            append.insert(0, '\n');
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(exclude)?
-            .write_all(append.as_bytes())?;
     }
     Ok(())
 }

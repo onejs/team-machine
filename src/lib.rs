@@ -127,6 +127,7 @@ mod service_credentials;
 mod service_sender;
 mod session;
 mod session_fork;
+mod session_launch;
 mod session_move;
 mod session_placement;
 mod session_relocate;

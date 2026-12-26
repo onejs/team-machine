@@ -40,6 +40,12 @@ pub(crate) struct Document {
     pub agents: BTreeMap<String, Agent>,
     #[serde(default)]
     pub automations: BTreeMap<String, Automation>,
+    /// every schedule this tree names; null is one it turns off.
+    #[serde(default)]
+    schedules: BTreeMap<String, Option<Value>>,
+    /// repository definitions left out, by file.
+    #[serde(default)]
+    pub notices: Vec<(PathBuf, String)>,
     pub plugins: Vec<Plugin>,
     pub hooks: Vec<Value>,
     pub rules: BTreeMap<String, PathBuf>,
@@ -68,11 +74,66 @@ impl Document {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
+    /// Add what a trusted repository runs once for the whole fleet. A name this tree
+    /// already defines stays as it is, so a definition can move into a repository
+    /// without running twice or stopping in between.
+    fn adopt(&mut self, checkout: &Path, repository: &Document) {
+        const TAKEN: &str =
+            "not used: this name is already defined by your settings or another trusted repository";
+        for (id, agent) in &repository.agents {
+            if !agent.runs_once() {
+                continue;
+            }
+            let file = repository.original(&agent.file);
+            if self.agents.contains_key(id) {
+                self.notices.push((file, TAKEN.into()));
+                continue;
+            }
+            let mut agent = Agent {
+                file,
+                repository: Some(checkout.to_path_buf()),
+                ..agent.clone()
+            };
+            let workspace = &mut agent.definition["workspace"];
+            let folder = match workspace["kind"].as_str() {
+                Some("project") => Some(checkout.to_path_buf()),
+                Some("path") => workspace["path"]
+                    .as_str()
+                    .map(|path| inside(checkout, path)),
+                _ => None,
+            };
+            if let Some(folder) = folder {
+                *workspace = serde_json::json!({ "kind": "path", "path": folder });
+            }
+            self.agents.insert(id.clone(), agent);
+        }
+        for (name, hook) in &repository.schedules {
+            let Some(hook) = hook else { continue };
+            if self.schedules.contains_key(name) {
+                let file = checkout.join(format!(".team-machine/schedules/{name}.ts"));
+                self.notices.push((file, TAKEN.into()));
+                continue;
+            }
+            let mut hook = hook.clone();
+            let folder = inside(checkout, hook["cwd"].as_str().unwrap_or_default());
+            hook["cwd"] = folder.to_string_lossy().into();
+            self.hooks.push(hook.clone());
+            self.schedules.insert(name.clone(), Some(hook));
+        }
+    }
+
     pub(crate) fn fleet_file(&self) -> PathBuf {
         self.origin
             .last()
             .map(|root| root.join("fleet.ts"))
             .unwrap_or_default()
+    }
+
+    fn fresh_clone(&self) -> Self {
+        Self {
+            policy_layer: Default::default(),
+            ..self.clone()
+        }
     }
 
     fn policy_layer(&self) -> tm_policy::Layer {
@@ -92,6 +153,28 @@ pub(crate) struct Agent {
     pub definition: Value,
     pub instructions: String,
     pub skills: Vec<PathBuf>,
+    /// the checkout of the trusted repository that defines it, for one the fleet's tree adopted.
+    #[serde(default)]
+    pub repository: Option<PathBuf>,
+}
+
+impl Agent {
+    /// one copy for the whole fleet, so it belongs to the fleet's tree wherever it is defined.
+    pub(crate) fn runs_once(&self) -> bool {
+        let lifecycle = &self.definition["lifecycle"];
+        lifecycle["placement"] == "network" && lifecycle["activation"] != "project-active"
+    }
+}
+
+/// a path a repository names, from its checkout; `~` and absolute paths stand.
+fn inside(checkout: &Path, path: &str) -> PathBuf {
+    if path.is_empty() || path == "." {
+        checkout.to_path_buf()
+    } else if path.starts_with('~') {
+        path.into()
+    } else {
+        checkout.join(path)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -391,27 +474,144 @@ pub(crate) fn global() -> Result<Arc<Document>> {
     load_tree(&crate::paths::config_dir()?, None)
 }
 
-pub(crate) fn load_tree(root: &Path, sources: Option<&mut SourceStamps>) -> Result<Arc<Document>> {
-    load(
+pub(crate) fn load_tree(
+    root: &Path,
+    mut sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
+    let fleet = load(
         &[crate::scripts::defaults_dir()?, root.to_path_buf()],
         Kind::Fleet { local: true },
-        sources,
-    )
+        "",
+        sources.as_deref_mut(),
+    )?;
+    with_repositories(fleet, sources)
+}
+
+type Adopted = (String, Instant, Arc<Document>);
+static ADOPTED: LazyLock<Mutex<HashMap<Vec<PathBuf>, Adopted>>> = LazyLock::new(Default::default);
+
+/// The fleet's tree with what each trusted repository runs once for the whole fleet,
+/// read from the checkouts in `projects.roots`.
+fn with_repositories(
+    fleet: Arc<Document>,
+    mut sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
+    let projects: crate::config_engine::ProjectsSettings = fleet
+        .engine
+        .get("projects")
+        .and_then(|projects| serde_json::from_value(projects.clone()).ok())
+        .unwrap_or_default();
+    if projects.trusted.is_empty() {
+        return Ok(fleet);
+    }
+    let adopted = || ADOPTED.lock().unwrap_or_else(|error| error.into_inner());
+    if sources.is_none()
+        && let Some((stamp, checked, document)) = adopted().get(&fleet.origin)
+        && *stamp == fleet.stamp
+        && checked.elapsed() < FRESH
+    {
+        return Ok(document.clone());
+    }
+    let mut merged = None::<Document>;
+    for root in &projects.roots {
+        let checkout = PathBuf::from(crate::paths::expand_home(&root.to_string_lossy()));
+        let bundle = checkout.join(".team-machine");
+        if let Some(sources) = sources.as_deref_mut() {
+            sources.record(&bundle);
+        }
+        if !bundle.is_dir()
+            || crate::bundle::is_same_dir(&bundle, &crate::paths::home_dir()?)
+            || !projects.trusts(&bundle)
+        {
+            continue;
+        }
+        let repository = match project(&bundle, Some(&fleet), sources.as_deref_mut()) {
+            Ok(document) => document,
+            Err(error) => {
+                // its agents and schedules keep running from the last tree that compiled.
+                tracing::warn!("tree: {}: {error:#}", bundle.display());
+                let merged = merged.get_or_insert_with(|| fleet.fresh_clone());
+                merged.notices.push((bundle.clone(), format!("{error:#}")));
+                match last_staged(&bundle)? {
+                    Some(document) => Arc::new(document),
+                    None => continue,
+                }
+            }
+        };
+        if repository.schedules.is_empty() && !repository.agents.values().any(Agent::runs_once) {
+            continue;
+        }
+        let merged = merged.get_or_insert_with(|| fleet.fresh_clone());
+        merged.adopt(&checkout, &repository);
+        merged.inputs.extend(repository.inputs.iter().cloned());
+        merged.stamp = format!("{}+{}", merged.stamp, repository.stamp);
+    }
+    let document = merged.map_or_else(|| fleet.clone(), Arc::new);
+    adopted().insert(
+        fleet.origin.clone(),
+        (fleet.stamp.clone(), Instant::now(), document.clone()),
+    );
+    Ok(document)
+}
+
+/// the newest compiled revision of a repository's tree, kept on disk so a restart
+/// while its files are broken still finds it.
+fn last_staged(bundle: &Path) -> Result<Option<Document>> {
+    let roots = vec![bundle.to_path_buf()];
+    let stage = stage_path(&roots, Kind::Project, &"0".repeat(20))?;
+    let Some(entries) = stage.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
+        return Ok(None);
+    };
+    let newest = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter_map(|path| {
+            let modified = fs::metadata(path.join("document.json"))
+                .ok()?
+                .modified()
+                .ok()?;
+            Some((modified, path))
+        })
+        .max();
+    Ok(newest.and_then(|(_, path)| {
+        let mut document = read_staged(&path)?;
+        document.stamp = path.file_name()?.to_string_lossy().into_owned();
+        document.origin = roots;
+        Some(document)
+    }))
 }
 
 pub(crate) fn fleet_base() -> Result<Arc<Document>> {
     load(
         &[crate::scripts::defaults_dir()?, crate::paths::config_dir()?],
         Kind::Fleet { local: false },
+        "",
         None,
     )
 }
 
 /// A project's own tree (`<project>/.team-machine`), compiled alone: a
-/// repository adds agents, commands, events and tool-call guards, never fleet
-/// rules, models or arbitrary schedules.
-pub(crate) fn project(root: &Path, sources: Option<&mut SourceStamps>) -> Result<Arc<Document>> {
-    load(&[root.to_path_buf()], Kind::Project, sources)
+/// repository adds agents, commands, schedules, events and tool-call guards, never
+/// fleet rules or models. Its agents name `fleet`'s models.
+pub(crate) fn project(
+    root: &Path,
+    fleet: Option<&Document>,
+    sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
+    let models = fleet
+        .iter()
+        .flat_map(|fleet| &fleet.models)
+        .filter(|(_, model)| model["enabled"] == true)
+        .map(|(name, model)| {
+            let model = serde_json::json!({ "provider": model["provider"], "id": model["id"] });
+            (name.clone(), model)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    load(
+        &[root.to_path_buf()],
+        Kind::Project,
+        &serde_json::to_string(&models)?,
+        sources,
+    )
 }
 
 pub(crate) fn project_root_for(cwd: &Path) -> Option<PathBuf> {
@@ -429,10 +629,10 @@ pub(crate) fn policy_layers(cwd: &Path) -> Result<tm_policy::Layers> {
         tracing::warn!("tree: {error:#}; guarding with the last tree that compiled");
         last_good(&[crate::scripts::defaults_dir()?, crate::paths::config_dir()?]).ok_or(error)
     })?;
-    let mut documents = vec![fleet];
+    let mut documents = vec![fleet.clone()];
     let mut broken = None;
     if let Some(root) = project_root_for(cwd) {
-        match project(&root, None) {
+        match project(&root, Some(&fleet), None) {
             Ok(document) => documents.push(document),
             Err(error) => {
                 tracing::warn!("tree: {}: {error:#}; its guards are off", root.display());
@@ -506,6 +706,10 @@ pub(crate) fn forget() {
         .write()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    ADOPTED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     crate::config_engine::forget_project_bundle_cache();
 }
 
@@ -520,6 +724,7 @@ fn last_good(roots: &[PathBuf]) -> Option<Arc<Document>> {
 fn load(
     roots: &[PathBuf],
     kind: Kind,
+    models: &str,
     sources: Option<&mut SourceStamps>,
 ) -> Result<Arc<Document>> {
     #[cfg(test)]
@@ -559,7 +764,7 @@ fn load(
     let inputs = Inputs::collect(roots, &package, sources);
     // a machine overlay is chosen by label, so a relabel recompiles
     let identity = format!("{}\0{}", machine.id(), machine.label());
-    let stamp = inputs.fingerprint(settings.as_deref(), &package, &identity, kind);
+    let stamp = inputs.fingerprint(settings.as_deref(), &package, &identity, models, kind);
     let watched = inputs.watched();
     if let Some((previous, document, checked)) = cached.as_mut()
         && *previous == stamp
@@ -576,6 +781,9 @@ fn load(
         Some(document) => document,
         None => {
             let staged_roots = inputs.stage(&stage, &package)?;
+            if kind == Kind::Project {
+                fs::write(stage.join("fleet-models.json"), models)?;
+            }
             let mut document = compile(&staged_roots, &stage, machine.id(), machine.label(), kind)?;
             if let Some(settings) = &settings
                 && settings.exists()
@@ -667,11 +875,13 @@ impl Inputs {
         settings: Option<&Path>,
         package: &Path,
         machine: &str,
+        models: &str,
         kind: Kind,
     ) -> String {
         let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         ctx.update(package.as_os_str().as_encoded_bytes());
         ctx.update(machine.as_bytes());
+        ctx.update(models.as_bytes());
         ctx.update(format!("{kind:?}").as_bytes());
         for root in &self.roots {
             ctx.update(root.as_os_str().as_encoded_bytes());
@@ -796,7 +1006,9 @@ fn compile(
         .arg(package.join("src").join("compile.ts"))
         .args(["--machine", machine, "--label", label]);
     if kind == Kind::Project {
-        command.arg("--project");
+        command
+            .args(["--project", "--models"])
+            .arg(stage.join("fleet-models.json"));
     }
     // a tree runs with nothing the caller holds: no tokens, no inherited environment
     command
@@ -840,10 +1052,116 @@ mod tests {
     fn cold_load_inserts_into_rwlock_cache_without_deadlocking() {
         let dir = tempfile::tempdir().unwrap();
         forget();
-        let first = project(dir.path(), None).expect("cold tree load succeeds");
-        let second = project(dir.path(), None).expect("warm tree load succeeds");
+        let first = project(dir.path(), None, None).expect("cold tree load succeeds");
+        let second = project(dir.path(), None, None).expect("warm tree load succeeds");
         assert_eq!(first.roots, second.roots);
         assert_eq!(first.stamp, second.stamp);
+    }
+
+    #[test]
+    fn a_trusted_repository_adds_what_runs_once_for_the_fleet() {
+        let (_env, home) = crate::test_env::EnvGuard::isolated_home();
+        let write = |path: PathBuf, body: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("import {{ defineAgent, defineSchedule }} from 'team-machine'\nexport default {body}\n")).unwrap();
+        };
+        let checkout = home.join("repo");
+        let tree = checkout.join(".team-machine");
+        write(
+            tree.join("agents/brain.ts"),
+            "defineAgent({ model: 'sol', scope: 'network' })",
+        );
+        write(
+            tree.join("agents/taken.ts"),
+            "defineAgent({ model: 'sol', scope: 'network' })",
+        );
+        write(
+            tree.join("agents/greedy.ts"),
+            "defineAgent({ model: 'sol', scope: 'network', permissions: 'admin' })",
+        );
+        write(
+            tree.join("agents/helper.ts"),
+            "defineAgent({ model: 'sol' })",
+        );
+        write(
+            tree.join("schedules/nightly.ts"),
+            "defineSchedule({ every: '1h', cwd: 'ops', command: ['true'] })",
+        );
+        write(
+            tree.join("schedules/kept.ts"),
+            "defineSchedule({ every: '1h', command: ['true'] })",
+        );
+        write(
+            home.join("config/agents/taken.ts"),
+            "defineAgent({ model: 'sol', label: 'Fleet', scope: 'network' })",
+        );
+        write(
+            home.join("config/schedules/kept.ts"),
+            "defineSchedule({ every: '2h', command: ['true'] })",
+        );
+        crate::config_engine::trust_repository_for_tests(&checkout);
+        let snapshot = |cwd: &Path| {
+            forget();
+            crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
+            crate::config_engine::runtime_snapshot(cwd).unwrap()
+        };
+        assert!(
+            snapshot(&home).resolve_agent("brain").is_none(),
+            "only listed checkouts are read"
+        );
+        update_local_settings(|settings| {
+            settings["projects"]["roots"] = serde_json::json!([checkout]);
+            Ok(())
+        })
+        .unwrap();
+
+        // the same single agent from anywhere, the repository's own folder included.
+        let anywhere: &Path = &home;
+        for cwd in [anywhere, checkout.as_path()] {
+            let snapshot = snapshot(cwd);
+            let brain = snapshot.resolve_agent("brain").unwrap();
+            assert_eq!(brain.qualified_id, "global:brain");
+            assert_eq!(
+                brain.value.definition.workspace.path.as_deref(),
+                Some(checkout.as_path())
+            );
+            assert_eq!(
+                snapshot
+                    .resolve_agent("taken")
+                    .unwrap()
+                    .value
+                    .definition
+                    .presentation
+                    .label,
+                "Fleet"
+            );
+            assert!(snapshot.ensure_agent_usable("brain").is_ok());
+            assert!(
+                snapshot.ensure_agent_usable("greedy").is_err(),
+                "a repository cannot grant itself admin"
+            );
+            assert_eq!(snapshot.resolve_agent("helper").is_some(), cwd == checkout);
+            let schedule = |id: &str| {
+                let hooks = snapshot
+                    .hooks
+                    .iter()
+                    .filter(|hook| hook.id == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(hooks.len(), 1, "{id} runs once");
+                crate::hooks::runner::options(&hooks[0].value)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(
+                schedule("nightly").cwd.as_deref(),
+                checkout.join("ops").to_str()
+            );
+            assert_eq!(schedule("kept").every.unwrap().0, Duration::from_secs(7200));
+        }
+
+        // a broken edit keeps the agent; the last tree that compiled is on disk.
+        fs::write(tree.join("agents/helper.ts"), "export default nonsense(").unwrap();
+        assert!(snapshot(&home).resolve_agent("brain").is_some());
     }
 
     #[test]

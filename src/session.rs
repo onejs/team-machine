@@ -624,7 +624,7 @@ pub(crate) const RUNNER_COMPACTION_ENV_KEYS: &[&str] = &[
     CLAUDE_AUTOCOMPACT_PERCENT_ENV,
 ];
 
-fn capture_provider_env() -> BTreeMap<String, String> {
+pub(crate) fn capture_provider_env() -> BTreeMap<String, String> {
     PROVIDER_ENV_KEYS
         .iter()
         .filter_map(|&k| {

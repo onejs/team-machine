@@ -61,13 +61,6 @@ pub fn run(
             "cannot launch a session from a destroyed macOS login bootstrap namespace; launch through a daemon in a current login context"
         );
     }
-    // before anything spawns, so the agent and every tool it runs inherit it; a config that fails to load fails the launch below.
-    if let Ok(cfg) = config::Config::load()
-        && cfg.session.agent_nice > 0
-    {
-        // SAFETY: setpriority on the calling process has no memory effects.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, cfg.session.agent_nice) };
-    }
     // a spawn in flight when its workflow run ended must not become an orphan: refuse before creating any record.
     if let Some(run_id) = crate::commands::workflow::stopped_run_id_from_env() {
         eprintln!("workflow run {run_id} was stopped; refusing to boot past it");
@@ -100,45 +93,19 @@ pub fn run(
         .harness
         .or_else(|| Some(Harness::detect(&child_command)))
         .unwrap();
+    // headless = no human at the keyboard; drives the session-record flag.
+    let headless = !io::stdin().is_terminal();
     crate::note!("phase account_resolution");
-    let mut account_launch = resolved_run_account_environment();
-    let mut home_already_prepared =
-        std::env::var_os(crate::commands::spawn::HARNESS_HOME_PREPARED_ENV).is_some();
-    // direct agy `_session` launches that bypassed spawn.rs need prepareHome before headless settings are written, so the profile HOME is mirrored first.
-    if !home_already_prepared && harness == Harness::Agy {
-        let mut agy_env = account_launch.env.clone();
-        for (key, value) in std::env::vars() {
-            agy_env.entry(key).or_insert(value);
-        }
-        let home = crate::activity::agy_home(&agy_env);
-        match crate::scripts::harness_prepare_home(
-            "agy",
-            Some(&home),
-            Some(&child_cwd),
-            crate::scripts::HarnessPreparePurpose::Launch,
-            false,
-        ) {
-            Ok(Some(prepared)) => {
-                for key in &prepared.env_remove {
-                    account_launch.env.remove(key);
-                }
-                account_launch.env.extend(prepared.env);
-                home_already_prepared = true;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                crate::tm_eprintln!("warning: could not prepare agy home: {err:#}");
-            }
-        }
-    }
+    let prepared = crate::session_launch::prepare(harness, &child_cwd, headless)?;
+    let account_env = &prepared.account_env;
     let mut contract_env = crate::harness_contract::ambient_environment();
-    contract_env.extend(account_launch.env.clone());
+    contract_env.extend(account_env.clone());
     let verified_contract =
         crate::harness_contract::verify(harness, &child_command, &contract_env)?;
     crate::note!("phase blocked_model_policy");
     {
         let blocked_models = crate::policy::load_blocked_models_for(config_cwd)?;
-        let mut model_env = account_launch.env.clone();
+        let mut model_env = account_env.clone();
         for (key, value) in std::env::vars() {
             model_env.entry(key).or_insert(value);
         }
@@ -158,22 +125,6 @@ pub fn run(
         )?;
     }
 
-    // codex gates a new working dir behind an interactive "trust this folder?" prompt that `--yolo` does not skip; detached it auto-answers "No, quit" and exits. pre-trust the cwd in ~/.codex/config.toml; best effort, a failure only brings the prompt back.
-    if harness == Harness::Codex
-        && let Err(err) = crate::codex_trust::ensure_trusted_with_home(
-            &child_cwd,
-            account_launch
-                .env
-                .get("CODEX_HOME")
-                .map(std::path::Path::new),
-        )
-    {
-        crate::tm_eprintln!("warning: could not pre-trust codex cwd: {err:#}");
-    }
-
-    if harness == Harness::Agy && !io::stdin().is_terminal() {
-        prepare_agy_headless_settings(account_launch.env.get("HOME").map(Path::new))?;
-    }
     laps.lap("account_and_policy");
 
     // reserve the session id up front: native activity transports bind session-keyed capture paths and may rewrite argv before spawn, so they need the id and events log ahead of `create_record_full`.
@@ -327,25 +278,7 @@ pub fn run(
     )?;
     let mut authorization_env = authorization.env(&session_id);
     crate::note!("phase config_machine_env");
-    let machine_id = crate::machine::Machine::load_or_init()
-        .context("load process ownership machine identity")?
-        .id()
-        .to_string();
-    authorization_env.push((
-        crate::process_env::PROCESS_MACHINE_ENV.to_string(),
-        std::ffi::OsString::from(machine_id),
-    ));
-    // every agent's git runs through the shared-checkout guard; this env list reaches the PTY child and codex's app-server. shims go first so tool shells resolve the cwd's pinned toolchain; the raw base stays so the harness binary resolves as before.
-    let raw_base_path = account_launch
-        .env
-        .get("PATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    let base_path = crate::process_env::prepend_mise_shims(raw_base_path.clone());
-    authorization_env.extend(crate::process_env::session_tool_env(
-        &child_cwd,
-        base_path.as_deref(),
-    )?);
+    authorization_env.extend(prepared.env.iter().cloned());
 
     let split_output = std::env::var_os(crate::child_startup::SPLIT_OUTPUT_ENV).is_some();
     let state_machine = Arc::new(if split_output {
@@ -366,8 +299,6 @@ pub fn run(
             .with_session_id(session_id.clone())
             .with_cwd(child_cwd.clone());
     let mut native_transport = NativeTransport::none();
-    // headless = no human at the keyboard; drives the session-record flag.
-    let headless = !io::stdin().is_terminal();
     crate::note!("phase hook_bridge");
     laps.lap("config_and_authorization");
     let target_binding = crate::execution_target::Binding::from_env()?;
@@ -385,7 +316,7 @@ pub fn run(
         &request.command,
         shell_hook.as_deref(),
         &child_cwd,
-        &account_launch.env,
+        account_env,
         &authorization_env,
         artifact_config.capture.provider_raw,
         activity_sink,
@@ -406,54 +337,8 @@ pub fn run(
     events.set_native_user_message_capture(native_transport.captures_user_messages());
 
     let mut launch = finalize_launch(harness, launch, headless);
-    append_account_env(&mut launch.env, &transport_env_keys, &account_launch.env);
+    append_account_env(&mut launch.env, &transport_env_keys, account_env);
     validate_claude_provider_env(harness)?;
-
-    // strip the marker spawn.rs sets when it already ran prepareHome, so the harness never sees it and we do not run twice.
-    launch.env.retain(|(key, _)| {
-        if key == crate::commands::spawn::HARNESS_HOME_PREPARED_ENV {
-            home_already_prepared = true;
-            false
-        } else {
-            true
-        }
-    });
-
-    // direct wrapper / `_session` Claude launches that bypassed spawn.rs still need workspace trust and headless startup gates seeded before the PTY opens.
-    if !home_already_prepared && harness == Harness::Claude {
-        let config_dir = launch
-            .env
-            .iter()
-            .rev()
-            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-            .map(|(_, value)| std::path::PathBuf::from(value))
-            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from));
-        match crate::scripts::harness_prepare_home(
-            "claude",
-            config_dir.as_deref(),
-            Some(&child_cwd),
-            crate::scripts::HarnessPreparePurpose::Launch,
-            false,
-        ) {
-            Ok(Some(prepared)) => {
-                for key in &prepared.env_remove {
-                    launch.env.retain(|(k, _)| k != key);
-                }
-                for (key, value) in prepared.env {
-                    if !launch.env.iter().any(|(k, _)| k == &key) {
-                        launch.env.push((key, value.into()));
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                crate::tm_eprintln!("warning: could not prepare claude home: {err:#}");
-            }
-        }
-    }
-
-    // materialize the project bundle into this harness's conventions (AGENTS.md -> CLAUDE.md import, skills -> .claude/skills, roles.md §8); non-destructive, removed on exit, no-op without `.team-machine/`.
-    let bundle = crate::bundle::Materialization::apply(harness, &child_cwd);
 
     // open the child PTY at the local terminal size, or a roomy default when headless; the winsize negotiator takes over once a remote viewport attaches.
     let size = local_pty_size().unwrap_or(PtySize {
@@ -483,7 +368,9 @@ pub fn run(
 
     // the runner's cpu ceiling: taskpolicy sets the QoS clamp and execs the harness in place, so the pid stays the harness's and its children inherit the clamp.
     let mut argv = launch.argv;
-    argv = resolve_agent_argv0(harness, argv, raw_base_path.as_deref(), &child_cwd);
+    if let Some(first) = argv.first_mut() {
+        *first = prepared.program(harness, first, &child_cwd);
+    }
     let claude = match &native_transport {
         NativeTransport::Claude { .. } => argv.first().cloned(),
         _ => None,
@@ -502,39 +389,24 @@ pub fn run(
         .transpose()?;
     let mut command = CommandBuilder::from_argv(child_startup.wrap(argv)?);
     command.env_remove(crate::child_startup::OUTPUT_DIRECTORY_ENV);
-    command.env_remove(crate::reboot_recovery::REBOOT_ADOPTION_ENV);
     command.env_remove("TM_EXEC_SPLIT_ACTIVE");
     command.env_remove(crate::child_startup::SPLIT_OUTPUT_ENV);
-    // a detached wrapper may opt out of its launcher's lifetime, but its agent always belongs to this new session.
-    command.env_remove(crate::process_env::PROCESS_LIFETIME_ENV);
-    command.env_remove(crate::authorization::LAUNCH_ACTOR_KIND_ENV);
-    // the hidden marker describes this session only; an agent a hidden `tm exec` job starts with `tm run` is a normal visible session unless its caller marks it.
-    command.env_remove(crate::session::ROSTER_HIDDEN_ENV);
-    command.env_remove(crate::commands::spawn::HARNESS_HOME_PREPARED_ENV);
-    // an outer agy session's shell hook belongs to it; this launch sets its own.
-    command.env_remove(crate::activity::AGY_SHELL_HOOK_ENV);
     // detached launches can inherit TERM=dumb from a REST/CLI caller, but interactive harnesses refuse it inside a real PTY, so describe the PTY consistently.
     if headless {
         command.env("TERM", "xterm-256color");
     }
     // portable-pty defaults to $HOME when cwd is unset: pin the resolved child cwd.
     command.cwd(&child_cwd);
+    for (key, value) in &prepared.defaults {
+        command.env(key, value);
+    }
     for (key, value) in launch.env {
         command.env(&key, value);
-    }
-    for &(key, value) in harness.autoupdate_opt_out() {
-        command.env(key, value);
     }
     for (key, value) in authorization_env {
         command.env(key, value);
     }
-    // a session launched from inside Claude is a new process tree: parent Claude identity would make a later `claude` in this PTY look nested and disable transcript persistence. applied last so no resolver restores it.
-    crate::process_env::scrub_claude_parent_identity(&mut command);
-    // the wrapper's own roster hiding must not reach the wrapped command, or a `tm run` inside a `tm exec` shell launches hidden too; last, after every overlay.
-    crate::process_env::scrub_wrapper_roster_hidden(&mut command);
-    command.env_remove("TM_EXECUTION_ID");
-    command.env_remove("TM_EXECUTION_OUTPUT_DIRECTORY");
-
+    prepared.scrub(|key| command.env_remove(key));
     if split_output {
         command.env(
             crate::child_startup::OUTPUT_DIRECTORY_ENV,
@@ -601,7 +473,7 @@ pub fn run(
             request.spawner_id.clone(),
             &request.artifact_overrides,
             headless,
-            account_launch.metadata,
+            crate::accounts::metadata_from_env(),
             request.sidecars_off,
             request.throttle_interval_ms,
             launch_actor_kind,
@@ -964,7 +836,7 @@ pub fn run(
     let finalize_result = session_guard.finalize(exit_code);
 
     // a same-id resume may replace this launch the moment the record finalizes or during the scans below: re-check before each id-attributed teardown step so the replacement keeps its simulators, browsers, tmp dirs, descendants, bundle and worktree attachment.
-    let cleanup = if session_replaced_by_relaunch(&record) {
+    let cleanup = if crate::session_launch::session_replaced_by_relaunch(&record) {
         Default::default()
     } else {
         // resource scans take seconds: publish the drained command's exit before reclaiming its resources.
@@ -986,7 +858,7 @@ pub fn run(
     session_cleanup_complete.store(true, Ordering::Release);
 
     // this session is ending (agent exited, terminal closed, wrapper signalled), so end every sub-agent it spawned, or a parent's children outlive it as orphans. explicit stop also cascades before signalling the parent; host shutdown leaves descendants intact for the next boot's recovery.
-    if !host_shutdown && !session_replaced_by_relaunch(&record) {
+    if !host_shutdown && !crate::session_launch::session_replaced_by_relaunch(&record) {
         let parent_actor = crate::events::ActionActor::agent_session(&record.id);
         let reaped = crate::commands::control_verbs::stop_descendants_with_cause(
             &record.id,
@@ -1003,135 +875,13 @@ pub fn run(
         }
     }
 
-    // remove what bundle materialization created (roles.md §8) and release a managed worktree this session owned. when replaced, the new launch re-materialized those paths and re-attached `record.id`, which `release_on_exit` would otherwise strip.
-    if !host_shutdown && !session_replaced_by_relaunch(&record) {
-        bundle.cleanup();
-        cleanup_managed_worktree(&record);
-    }
+    prepared.finish(&record, host_shutdown);
     finalize_result?;
 
     // closing bookend to the startup badge, only for a human at an interactive TTY (as `print_session_banner`).
     crate::diag::print_session_exit_banner(&record.id);
 
     Ok(exit_code)
-}
-
-/// configures Antigravity's first-launch choices before a headless worker starts: the TUI otherwise opens a color-scheme picker and never reaches the composer where `tm run --prompt` delivers its brief. initialized profiles stay byte-for-byte unchanged.
-fn prepare_agy_headless_settings(home_override: Option<&Path>) -> Result<()> {
-    let home = home_override
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
-        .context("agy headless launch requires HOME to preconfigure first-run settings")?;
-    let config_dir = home.join(".gemini/antigravity-cli");
-    let onboarding_path = config_dir.join("cache/onboarding.json");
-    if let Ok(bytes) = std::fs::read(&onboarding_path)
-        && serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("onboardingComplete")
-                    .and_then(|value| value.as_bool())
-            })
-            == Some(true)
-    {
-        return Ok(());
-    }
-
-    let settings_path = config_dir.join("settings.json");
-    let mut settings = match std::fs::read(&settings_path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .with_context(|| format!("parse agy settings at {}", settings_path.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read agy settings at {}", settings_path.display()));
-        }
-    };
-    let object = settings.as_object_mut().with_context(|| {
-        format!(
-            "agy settings at {} must contain a JSON object",
-            settings_path.display()
-        )
-    })?;
-    let mut changed = false;
-    if !object.contains_key("colorScheme") {
-        object.insert(
-            "colorScheme".to_string(),
-            serde_json::Value::String("terminal".to_string()),
-        );
-        changed = true;
-    }
-    if !object.contains_key("altScreenMode") {
-        object.insert(
-            "altScreenMode".to_string(),
-            serde_json::Value::String("default".to_string()),
-        );
-        changed = true;
-    }
-    if !changed {
-        return Ok(());
-    }
-
-    std::fs::create_dir_all(&config_dir)
-        .with_context(|| format!("create agy config directory {}", config_dir.display()))?;
-    let bytes = serde_json::to_vec_pretty(&settings).context("serialize agy first-run settings")?;
-    crate::paths::atomic_write_private(&settings_path, &bytes).with_context(|| {
-        format!(
-            "write agy first-run settings at {}",
-            settings_path.display()
-        )
-    })
-}
-
-/// releases a managed worktree this session ran in and removes leftover reviewer sandbox settings; best effort. reviewer isolation is a managed worktree, so this is the one release path: a second force-remove would override the release rules (a dirty tree is snapshotted and kept).
-/// pins an agent harness's own binary before it launches under the shimmed PATH: resolves bare argv[0] against the pre-shim base so the agent runs the binary its PATH always named while its tool shells see the pinned toolchain. raw commands (`tm exec`, `tm run -- <cmd>`) resolve through the shims, keeping a bare argv[0].
-fn resolve_agent_argv0(
-    harness: Harness,
-    mut argv: Vec<std::ffi::OsString>,
-    base: Option<&std::ffi::OsStr>,
-    child_cwd: &Path,
-) -> Vec<std::ffi::OsString> {
-    if !matches!(harness, Harness::Shell | Harness::Other)
-        && let Some(first) = argv.first_mut()
-    {
-        *first = crate::process_env::resolve_harness_argv0(first.as_os_str(), base, child_cwd);
-    }
-    argv
-}
-
-/// whether a same-id replacement already owns `record`'s id (the live record carries a different launch receipt); reads without repairing, so a fresh replacement that has not bound its socket is never archived by asking.
-fn session_replaced_by_relaunch(record: &crate::session::SessionRecord) -> bool {
-    let Some(receipt) = record.launch_receipt.as_ref() else {
-        return false;
-    };
-    crate::session::load_record_readonly(&record.id)
-        .ok()
-        .and_then(|current| current.launch_receipt)
-        .is_some_and(|current| current != *receipt)
-}
-
-fn cleanup_managed_worktree(record: &crate::session::SessionRecord) {
-    let cwd = std::env::var("TM_MANAGED_WORKTREE_PATH")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| record.cwd.clone());
-    if let Err(error) = crate::worktree_lifecycle::on_session_exit(&record.id, Path::new(&cwd)) {
-        crate::note!("could not release managed worktree {cwd}: {error:#}");
-    }
-    cleanup_review_settings();
-}
-
-fn cleanup_review_settings() {
-    let Ok(settings) = std::env::var("TM_REVIEW_SETTINGS") else {
-        return;
-    };
-    let settings = std::path::PathBuf::from(settings);
-    let expected_settings_dir = crate::paths::state_dir()
-        .ok()
-        .map(|dir| dir.join("review-sandboxes"));
-    if settings.parent() == expected_settings_dir.as_deref() {
-        let _ = std::fs::remove_file(settings);
-    }
 }
 
 pub(crate) fn detect_auth_or_startup_failure(
@@ -1452,27 +1202,6 @@ pub(crate) fn read_attempt_pty_tail_stripped(
     };
     let text = String::from_utf8_lossy(&range.bytes).replace('\u{0}', "");
     crate::ansi::strip(&text)
-}
-
-struct DirectRunAccountLaunch {
-    env: std::collections::BTreeMap<String, String>,
-    metadata: Option<crate::accounts::LaunchAccountMetadata>,
-}
-
-fn resolved_run_account_environment() -> DirectRunAccountLaunch {
-    let env = session::PROVIDER_ENV_KEYS
-        .iter()
-        .filter_map(|key| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .map(|value| ((*key).to_string(), value))
-        })
-        .collect();
-    DirectRunAccountLaunch {
-        env,
-        metadata: crate::accounts::metadata_from_env(),
-    }
 }
 
 /// the live native activity transport for a session, if the harness has one: kept alive by `tm _session` for the session and torn down on exit. pi / shell / other harnesses use the PTY parser and carry [`NativeTransport::None`].
@@ -1887,20 +1616,8 @@ fn setup_native_transport(
     }
 }
 
-/// resolves the final launch: configured runners already encode every product choice, so this layer only keeps the shell-wrapper recursion guard and the headless Codex protocol guard.
+/// configured runners already encode every product choice, so this only adds the shell-wrapper recursion guard and the headless codex protocol guard.
 fn finalize_launch(harness: Harness, launch: NativeLaunch, headless: bool) -> NativeLaunch {
-    finalize_launch_inner(harness, launch, headless, |key| {
-        std::env::var_os(key).is_some()
-    })
-}
-
-/// pure core of [`finalize_launch`] (env read hoisted for unit tests): applies the resolved command override, then protocol-only arguments that do not select model, effort, approval or sandbox policy.
-fn finalize_launch_inner(
-    harness: Harness,
-    launch: NativeLaunch,
-    headless: bool,
-    ambient_has: impl Fn(&str) -> bool,
-) -> NativeLaunch {
     let mut launch = apply_headless_protocol_options(harness, launch, headless);
     // pass the sentinel to every child whose argv can resolve a harness name through the setup-shell PATH shim: the override runs an interactive shell that re-adds the shim dir, so `codex resume <id>` re-entered `tm _session` and the second PTY layer appended a second `--remote`, which codex rejects.
     // a shell session is excluded: its child is the user's shell, and an agent started inside it must still be wrapped into its own tracked session.
@@ -1908,40 +1625,6 @@ fn finalize_launch_inner(
         launch.env.push((
             crate::headless_cli::NO_WRAP_ENV.to_string(),
             std::ffi::OsString::from("1"),
-        ));
-    }
-    // agent-spawned sessions must never open an interactive editor on the user's desktop: GIT_EDITOR=true and GIT_MERGE_AUTOEDIT=no fail safe when no -m message was given.
-    if !matches!(harness, Harness::Shell) {
-        if !launch.env.iter().any(|(k, _)| k == "GIT_EDITOR") {
-            launch
-                .env
-                .push(("GIT_EDITOR".to_string(), std::ffi::OsString::from("true")));
-        }
-        if !launch.env.iter().any(|(k, _)| k == "GIT_MERGE_AUTOEDIT") {
-            launch.env.push((
-                "GIT_MERGE_AUTOEDIT".to_string(),
-                std::ffi::OsString::from("no"),
-            ));
-        }
-    }
-    // nobody pages through output in a headless session or an agent's tool shell (a headless `git diff` sat an hour at less's `:` prompt); a human's interactive shell keeps its pager and an explicit value always wins, including a runner's env.
-    if headless || !matches!(harness, Harness::Shell) {
-        for key in ["GIT_PAGER", "PAGER"] {
-            if !launch.env.iter().any(|(k, _)| k == key) && !ambient_has(key) {
-                launch
-                    .env
-                    .push((key.to_string(), std::ffi::OsString::from("cat")));
-            }
-        }
-    }
-    // every Muse run must use the file credential backend: the macOS keychain holds one Meta credential per user, so the default backend migrates a profile's token into that shared item and makes every profile the same account (see `accounts::muse_profile_env`). account-routed launches carry the pin; this closes the bare `_session --harness muse` path.
-    if harness == Harness::Muse {
-        launch
-            .env
-            .retain(|(key, _)| key != "TBH_CREDENTIAL_BACKEND");
-        launch.env.push((
-            "TBH_CREDENTIAL_BACKEND".to_string(),
-            std::ffi::OsString::from("file"),
         ));
     }
     launch

@@ -69,7 +69,7 @@ export default defineFleet({
   permissions: {
     admin: { description: 'Operate sessions and the apps on this computer', grants: [...grants('network', ['fleet.observe', 'inbox.read', 'workspace.read', 'task.read', 'session.content.read']), ...grants('machine', ['account.read', 'account.write', 'automation.write', 'machine.remote_access', 'inbox.write', 'task.write', 'session.summary.read', 'session.send', 'session.control', 'session.interrupt', 'session.spawn', 'session.stop'])] },
     manager: { description: 'Lead a lane, staff worker sessions, and manage tasks', delegable_to_repository: true, grants: grants('network', [...operator, 'workspace.write']) },
-    worker: { description: 'Run an agent without operator permissions', grants: [] },
+    worker: { description: 'Run an agent without operator permissions', delegable_to_repository: true, grants: [] },
   },
 
   // each launch draws one model of its size by spare quota; a member may pin an effort (astra-high)

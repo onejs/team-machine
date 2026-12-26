@@ -366,26 +366,14 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
         request.parent_id.as_deref(),
         &launch_actor,
     )?;
+    let prepared = crate::session_launch::prepare(harness, &cwd, true)?;
     let mut child_env = authorization.env(&session_id);
+    child_env.extend(prepared.env.iter().cloned());
     if harness == Harness::Agy {
         let binding = crate::execution_target::Binding::from_env()?;
         if let Some(hook) = crate::execution_target::shell_hook(binding.as_ref(), &snapshot) {
             child_env.push(crate::activity::agy_shell_env(&cwd, &hook)?);
         }
-    }
-    let machine_id = crate::machine::Machine::load_or_init()
-        .context("load process ownership machine identity")?
-        .id()
-        .to_string();
-    child_env.push((
-        crate::process_env::PROCESS_MACHINE_ENV.to_string(),
-        OsString::from(machine_id),
-    ));
-    if !child_env.iter().any(|(k, _)| k == "GIT_EDITOR") {
-        child_env.push(("GIT_EDITOR".to_string(), OsString::from("true")));
-    }
-    if !child_env.iter().any(|(k, _)| k == "GIT_MERGE_AUTOEDIT") {
-        child_env.push(("GIT_MERGE_AUTOEDIT".to_string(), OsString::from("no")));
     }
     let command: Vec<OsString> = request.command.clone();
     let explicit_resume = harness.native_resume_id(&command);
@@ -397,17 +385,19 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             launch.retain(|arg| !arg.to_string_lossy().starts_with("--conversation="));
         }
     }
+    if let Some(first) = launch.first_mut() {
+        *first = prepared.program(harness, first, &cwd);
+    }
     let cancel_requested = Arc::new(AtomicBool::new(false));
     let child_startup = crate::child_startup::ChildStartup::new()?;
-    let mut acp = StdioAcp::spawn(
-        harness,
+    let transport = StdioTransport::spawn(
         &session_id,
-        &command,
-        child_startup.wrap(launch)?,
+        &child_startup.wrap(launch)?,
         &cwd,
+        &prepared,
         &child_env,
-        Arc::clone(&cancel_requested),
     )?;
+    let mut acp = StdioAcp::new(harness, &command, transport, Arc::clone(&cancel_requested));
     let child_pid = acp.child_pid();
     crate::note!("phase record_writes");
     let (mut record, mut guard) =
@@ -553,6 +543,7 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             let _ = session::clear_startup_prompt(&record.id);
             drop(acp);
             guard.finalize(1)?;
+            prepared.finish(&record, false);
             return Ok(1);
         }
     };
@@ -598,7 +589,9 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
         }
     };
     drop(acp);
-    guard.finalize(exit_code)?;
+    let finalize_result = guard.finalize(exit_code);
+    prepared.finish(&record, false);
+    finalize_result?;
     Ok(exit_code)
 }
 
@@ -1168,15 +1161,21 @@ impl StdioTransport {
         owner: &str,
         command: &[OsString],
         cwd: &Path,
+        prepared: &crate::session_launch::PreparedLaunch,
         env: &[(String, OsString)],
     ) -> Result<Self> {
         let (program, args) = command.split_first().context("ACP command is empty")?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(cwd)
-            .env_remove(crate::activity::AGY_SHELL_HOOK_ENV)
-            .envs(env.iter().map(|(key, value)| (key, value)))
-            .env_remove(crate::process_env::PROCESS_LIFETIME_ENV)
+            .envs(&prepared.account_env)
+            .envs(prepared.defaults.iter().map(|(key, value)| (key, value)))
+            .envs(env.iter().map(|(key, value)| (key, value)));
+        prepared.scrub(|key| {
+            command.env_remove(key);
+        });
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1280,21 +1279,18 @@ struct StdioAcp {
 }
 
 impl StdioAcp {
-    fn spawn(
+    fn new(
         harness: Harness,
-        owner: &str,
         command: &[OsString],
-        launch: Vec<OsString>,
-        cwd: &Path,
-        env: &[(String, OsString)],
+        transport: StdioTransport,
         cancel_requested: Arc<AtomicBool>,
-    ) -> Result<Self> {
+    ) -> Self {
         let current_model = command_option(command, "--model");
         let current_effort = command_option(command, "--reasoning-effort");
-        let mut client = AcpClient::new(StdioTransport::spawn(owner, &launch, cwd, env)?);
+        let mut client = AcpClient::new(transport);
         // a Grok launch whose brief is never confirmed submitted must fail loudly with a `prompt_unconfirmed` receipt. Antigravity stays silent on stdout during long prefill and compaction (500K+ tokens can exceed 60s), so `agy` stays unbounded.
         client.prompt_submit_timeout = (harness == Harness::Grok).then_some(ACP_SUBMIT_TIMEOUT);
-        Ok(Self {
+        Self {
             source: if harness == Harness::Grok {
                 "grok_acp"
             } else {
@@ -1308,7 +1304,7 @@ impl StdioAcp {
             current_effort,
             configuration: Value::Null,
             offered: Arc::default(),
-        })
+        }
     }
 
     fn child_pid(&self) -> u32 {

@@ -1383,6 +1383,13 @@ pub struct ProjectsSettings {
     pub trusted: BTreeMap<String, String>,
 }
 
+impl ProjectsSettings {
+    pub(crate) fn trusts(&self, bundle: &Path) -> bool {
+        let roots = repository_roots(bundle);
+        self.trusted.values().any(|root| roots.contains(root))
+    }
+}
+
 /// The order surfaces offer profiles, runners and groups in. Anything a list does
 /// not name keeps its existing relative order behind the named entries, so a
 /// partial list is a promotion rather than a whitelist.
@@ -3495,6 +3502,18 @@ pub enum AgentWorkspaceKind {
 pub struct AgentRecord {
     pub definition: AgentDefinition,
     pub prompt: String,
+    /// the trusted checkout that defines a global agent, when the fleet's own tree does not.
+    pub repository: Option<PathBuf>,
+}
+
+impl Sourced<AgentRecord> {
+    /// a repository's agent keeps a repository's limits even when it runs for the whole fleet.
+    pub(crate) fn authority_scope(&self) -> ConfigScope {
+        match self.value.repository {
+            Some(_) => ConfigScope::Project,
+            None => self.scope,
+        }
+    }
 }
 
 #[derive(
@@ -5530,7 +5549,7 @@ impl SourceStamps {
             .or_insert_with(|| Some(file_stamp(metadata)));
     }
 
-    fn record(&mut self, path: &Path) {
+    pub(crate) fn record(&mut self, path: &Path) {
         self.stamps
             .entry(path.to_path_buf())
             .or_insert_with(|| stamp_of(path));
@@ -5667,18 +5686,13 @@ fn project_config_bundle_uncached(cwd: &Path) -> Result<Option<PathBuf>> {
     else {
         return Ok(None);
     };
-    let roots = repository_roots(&bundle);
     // a fleet that does not load trusts no repository
     let trusted = runtime_snapshot_for_context(global_config_context()?, REFRESH_DEBOUNCE)
         .is_ok_and(|fleet| {
-            fleet.engine.as_ref().is_some_and(|engine| {
-                engine
-                    .value
-                    .projects
-                    .trusted
-                    .values()
-                    .any(|root| roots.contains(root))
-            })
+            fleet
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.value.projects.trusts(&bundle))
         });
     Ok(trusted.then_some(bundle))
 }
@@ -6609,17 +6623,23 @@ impl Loader {
         if let Ok(settings) = crate::tree::local_settings_path() {
             self.sources.record(&settings);
         }
-        match crate::tree::load_tree(&global_root, Some(&mut self.sources)) {
-            Ok(document) => self.load_document(&document, ConfigScope::Global),
-            Err(error) => self.errors.push(ConfigError::new(
-                global_root.join("fleet.ts"),
-                "/",
-                format!("{error:#}"),
-            )),
-        }
+        let fleet = match crate::tree::load_tree(&global_root, Some(&mut self.sources)) {
+            Ok(document) => {
+                self.load_document(&document, ConfigScope::Global);
+                Some(document)
+            }
+            Err(error) => {
+                self.errors.push(ConfigError::new(
+                    global_root.join("fleet.ts"),
+                    "/",
+                    format!("{error:#}"),
+                ));
+                None
+            }
+        };
         self.load_principals();
         if let Some(project_root) = self.project_root.clone() {
-            match crate::tree::project(&project_root, Some(&mut self.sources)) {
+            match crate::tree::project(&project_root, fleet.as_deref(), Some(&mut self.sources)) {
                 Ok(document) => self.load_document(&document, ConfigScope::Project),
                 Err(error) => {
                     self.errors
@@ -6680,7 +6700,23 @@ impl Loader {
             self.insert_values::<RunnerDefinition>(&document.runners, &fleet, scope);
         }
         self.insert_values::<PermissionSetDefinition>(&document.permissions, &fleet, scope);
+        for (file, message) in &document.notices {
+            let notice = ConfigError::new(file, "/", message.clone());
+            self.push_agent_warning(scope, None, notice);
+        }
         for (id, agent) in &document.agents {
+            // one copy for the whole fleet: the global tree has it.
+            if scope == ConfigScope::Project && agent.runs_once() {
+                if !self.agents.contains_key(&format!("global:{id}")) {
+                    let error = ConfigError::new(
+                        document.original(&agent.file),
+                        "/lifecycle/placement",
+                        "an agent with scope 'network' needs its repository in projects.roots",
+                    );
+                    self.push_agent_warning(scope, Some(id), error);
+                }
+                continue;
+            }
             match tm_machine::config_file::parse::<AgentDefinition>(
                 agent.definition.clone(),
                 &agent.file,
@@ -6697,6 +6733,7 @@ impl Loader {
                             value: AgentRecord {
                                 definition: definition.value,
                                 prompt: agent.instructions.trim().to_string(),
+                                repository: agent.repository.clone(),
                             },
                         },
                     );
@@ -8465,7 +8502,7 @@ impl Loader {
             match permission_id {
                 Some(permission_id) => {
                     errors.push_if(
-                        agent.scope == ConfigScope::Project
+                        agent.authority_scope() == ConfigScope::Project
                             && permission_id.starts_with("global:")
                             && self
                                 .permissions
@@ -8487,7 +8524,7 @@ impl Loader {
                 )),
             }
             errors.push_if(
-                agent.scope == ConfigScope::Project
+                agent.authority_scope() == ConfigScope::Project
                     && (definition.account.is_some()
                         || definition.account_strategy.is_some()
                         || !definition.account_pool.is_empty()),
@@ -8500,7 +8537,10 @@ impl Loader {
                     if path.is_absolute() || path.starts_with("~") =>
                 {
                     errors.push_if(
-                        agent.scope == ConfigScope::Project,
+                        match &agent.value.repository {
+                            Some(checkout) => !path.starts_with(checkout),
+                            None => agent.scope == ConfigScope::Project,
+                        },
                         &agent.path,
                         "/workspace/path",
                         "repository agents cannot name an absolute workspace",
