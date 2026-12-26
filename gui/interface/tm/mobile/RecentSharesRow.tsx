@@ -38,6 +38,8 @@ import { useNowTick } from '../useNowTick'
 import { formatSessionDuration } from '../overviewModel'
 import { openSessionTerminal } from './next/openSessionTerminal'
 import { ExecutionTargetMark } from '../ExecutionTargetMark'
+import { SessionSpeedMark } from '../SessionSpeedMark'
+import { sessionFasterSpeed } from '~/features/tm/sessionSpeed'
 import { CHIP_GLYPH, CHIP_OPACITY, CHIP_PAD_X, ChipBody } from '../footerChip'
 import { useSessionShares } from '~/features/share/useShare'
 import { useMacStartupSettled } from '~/features/tm/macLaunchState'
@@ -232,6 +234,8 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
         }]
       : []
   ), [executionTarget])
+  // the composer beside inline chips already names the speed with its model
+  const speed = session && !inline ? sessionFasterSpeed(session) : undefined
   // each kind is one icon and its count, no names; a tap
   // shows the list.
   return (
@@ -240,8 +244,16 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
         {...(inline ? composerInlineFooter : IS_MOBILE ? recentSharesFooter : desktopFeedFooter)}
         data-testid={inline ? 'composer-widgets-bar' : 'recent-shares-footer'}
       >
-        {/* single-icon controls lead at the front: status, remote. */}
+        {/* single-icon controls lead at the front: status, speed, remote. */}
         {session && isLive(session) ? <ChatStatusControl session={session} sessionId={sessionId} working={working} pause={agentPause} inline={inline} /> : null}
+        {speed ? (
+          <SectionedListChip
+            testID="in-chat-speed-button"
+            label={`${speed.label} speed`}
+            icon={<SessionSpeedMark speed={speed.id} size={glyph.size} />}
+            sections={[{ id: 'speed', title: 'Speed', items: [{ id: speed.id, label: speed.label, symbol: 'bolt.fill' }] }]}
+          />
+        ) : null}
         {executionTarget ? (
           <SectionedListChip
             testID="in-chat-execution-target-button"

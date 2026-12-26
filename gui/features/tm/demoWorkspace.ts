@@ -174,12 +174,13 @@ export type DemoChat = {
   status: DemoChatStatus
   headline: string
   parent?: string
+  speed?: 'fast' | 'ultrafast'
 }
 
 const chat = (
   slug: string, project: DemoProjectId, machine: DemoChat['machine'], harness: number,
-  ago: number, status: DemoChatStatus, headline: string, parent?: string,
-): DemoChat => ({ slug, project, machine, harness, ago, status, headline, parent })
+  ago: number, status: DemoChatStatus, headline: string, parent?: string, speed?: DemoChat['speed'],
+): DemoChat => ({ slug, project, machine, harness, ago, status, headline, parent, speed })
 
 const WORDS: Record<string, string> = {
   ios: 'iOS', pdf: 'PDF', sqlite: 'SQLite', grpc: 'gRPC', e2e: 'e2e', ci: 'CI', maplibre: 'MapLibre', sighup: 'SIGHUP',
@@ -200,8 +201,8 @@ export const DEMO_CHATS: DemoChat[] = [
   chat('worker-reconnect-backoff', 'relay', 'linux', 1, 1, 'waiting', 'Wants to rerun the queue tests'),
   chat('sync-conflict-resolution', 'field-notes', 'studio', 0, 3, 'waiting', 'Needs a call on merging edits'),
   chat('offline-tile-cache', 'atlas', 'studio', 3, 2, 'working', 'Splitting cache work across two helpers'),
-  chat('cache-eviction-policy', 'atlas', 'linux', 1, 4, 'idle', 'LRU by byte size is in', 'offline-tile-cache'),
-  chat('measure-cache-hit-rate', 'atlas', 'studio', 4, 9, 'review', 'Hit rate 71% to 93% on the replay', 'offline-tile-cache'),
+  chat('cache-eviction-policy', 'atlas', 'linux', 1, 4, 'idle', 'LRU by byte size is in', 'offline-tile-cache', 'ultrafast'),
+  chat('measure-cache-hit-rate', 'atlas', 'studio', 4, 9, 'review', 'Hit rate 71% to 93% on the replay', 'offline-tile-cache', 'fast'),
   chat('broker-failover-drill', 'relay', 'linux', 0, 30, 'review', 'Failover took 4.2s, no lost jobs'),
   chat('markdown-tables', 'field-notes', 'mbp', 2, 15, 'idle', 'Tables render and round-trip'),
   chat('vector-label-collisions', 'atlas', 'studio', 0, 7, 'review', 'Labels no longer overlap at street level'),

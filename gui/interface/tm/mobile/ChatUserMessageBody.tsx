@@ -15,8 +15,6 @@ const iosMessageBody = style({
   maxWidth: '100%',
   overflow: 'hidden',
   whiteSpace: 'pre-wrap',
-  // holding the words opens the message's menu, as it does beside them
-  userSelect: 'none',
   flexShrink: 1,
 })
 const defaultMessageBody = style({

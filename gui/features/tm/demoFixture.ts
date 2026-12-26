@@ -537,7 +537,7 @@ export function buildDemoFixture() {
     tree.sessionIds.push(id)
     sessions[id] = {
       id, title, slug: chat.slug, status, machineId: chat.machine,
-      projectId: project.id, cwd: project.path, harness, model, runner: `fixture-${harness}`, participantIds: [harness], runnerOptions: {},
+      projectId: project.id, cwd: project.path, harness, model, runner: `fixture-${harness}`, participantIds: [harness], runnerOptions: chat.speed ? { 'service-tier': chat.speed } : {},
       agentCommands: harness === 'agy' ? GEMINI_COMMANDS : undefined,
       parentId: chat.parent ? idBySlug.get(chat.parent) : undefined,
       awaitingAnswer,

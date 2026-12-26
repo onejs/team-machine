@@ -7,26 +7,31 @@ import {
   modelDisplayLabel,
   modelFullLabel,
 } from '~/features/tm/spawnModel'
+import { sessionFasterSpeed, type SessionSpeedSource } from '~/features/tm/sessionSpeed'
 import { backendProvider, harnessBrand, type BackendIdentitySession, type Harness } from './modelLogoData'
 import { HarnessLogo } from './modelLogos'
 import { machineColor } from './machineColor'
 import { sessionAccountName } from './overviewModel'
 import { SessionMetaHint } from './SessionMetaHint'
+import { SessionSpeedMark } from './SessionSpeedMark'
 import { One, style } from 'one'
 import { column, row, textSize } from '~/interface/layout'
 import { META_FONT } from './style'
 
 // one mark per session: the provider's logo (with account initial on its bottom
-// left), followed by a compact vertical stack of model initial (top) and effort
+// left and a faster speed's bolt on its bottom right), followed by a compact vertical stack of model initial (top) and effort
 // pie (bottom) mirroring the machine status stack on the left of the chip.
 const MARK_HEIGHT = 18
 const LOGO_SIZE = 14.5
-const ACCOUNT_INSET_X = 2.2
-const ACCOUNT_INSET_Y = 2
+// how far in from the logo's bottom corners the account initial and the speed bolt are centered
+const ACCOUNT_INSET_X = 3.4
+const ACCOUNT_INSET_Y = 3.7
+const SPEED_INSET_X = 2.4
+const SPEED_INSET_Y = 3.7
 const ACCOUNT_LETTER = 7.5
 const ACCOUNT_BOX = 12
-const LETTER_REACH = 2.5
-const LOGO_LEFT = LETTER_REACH - ACCOUNT_INSET_X + 0.25
+const SPEED_BOLT = 10
+const LOGO_LEFT = 0.55
 const LOGO_TOP = (MARK_HEIGHT - LOGO_SIZE) / 2
 const STACK_GAP = 5 / 3
 const STACK_WIDTH = 8.5
@@ -53,6 +58,7 @@ const modelStackLabel = style(textSize[1], {
   letterSpacing: 0,
   whiteSpace: 'nowrap',
 })
+const speedCorner = style({ position: 'absolute' })
 const effortPie = style({ display: 'block', flexShrink: 0 })
 const initialLabel = style(textSize[1], {
   position: 'absolute',
@@ -181,8 +187,8 @@ export type SessionMarksSession = BackendIdentitySession & {
   model?: string | null
   effort?: string | null
   runner_schema?: ApiResolvedRunnerSchema | null
-  launch_account?: { name?: string | null } | null
-}
+  launch_account?: ({ name?: string | null } & NonNullable<SessionSpeedSource['launch_account']>) | null
+} & Pick<SessionSpeedSource, 'runner_options'>
 
 export function sameSessionMarks(a: SessionMarksSession | undefined, b: SessionMarksSession | undefined) {
   if (a === b) return true
@@ -192,6 +198,7 @@ export function sameSessionMarks(a: SessionMarksSession | undefined, b: SessionM
     && a.effort === b.effort
     && a.runner_schema === b.runner_schema
     && sessionAccountName(a) === sessionAccountName(b)
+    && sessionFasterSpeed(a)?.id === sessionFasterSpeed(b)?.id
     && backendProvider(a) === backendProvider(b)
 }
 
@@ -224,7 +231,8 @@ export const SessionMarks = memo(function SessionMarks({
   const ink = bare ?? 'var(--color12)'
   const effort = modelName ? sessionEffort(session) : undefined
   const accountSeed = accountLabel?.trim().toLowerCase()
-  const hint = [accountLabel && `Account ${accountLabel}`, modelName && sessionModelEffortLabel(session)].filter(Boolean).join(', ')
+  const speed = modelName ? sessionFasterSpeed(session) : undefined
+  const hint = [accountLabel && `Account ${accountLabel}`, modelName && sessionModelEffortLabel(session), speed?.label].filter(Boolean).join(', ')
   const logo = LOGO_SIZE * scale
   const pie = PIE_DRAWN * scale
   const hasStack = !logoOnly && Boolean(modelName || (effort && effort.count > 0))
@@ -238,6 +246,7 @@ export const SessionMarks = memo(function SessionMarks({
         aria-label={[
           accountLabel && `Account ${accountLabel}`,
           modelName && `${provider ?? session.harness ?? 'session'} ${modelDisplayLabel(modelName)} effort ${effort!.label}`,
+          speed && `${speed.label} speed`,
         ].filter(Boolean).join(', ')}
         style={{
           width: (hasStack ? MARK_FULL_WIDTH : MARK_LOGO_WIDTH) * scale,
@@ -250,6 +259,17 @@ export const SessionMarks = memo(function SessionMarks({
             <HarnessLogo harness={provider ?? session.harness} size={logo} color={monochrome ? 'color12' : bare} singleLetter />
           </div>
           {accountSeed && !logoOnly ? <AccountInitial initial={accountSeed.charAt(0).toUpperCase() || '?'} color={machineColor(accountSeed)} scale={scale} /> : null}
+          {speed && !logoOnly ? (
+            <div
+              {...speedCorner}
+              style={{
+                left: (LOGO_LEFT + LOGO_SIZE - SPEED_INSET_X - SPEED_BOLT / 2) * scale,
+                top: (LOGO_TOP + LOGO_SIZE - SPEED_INSET_Y - SPEED_BOLT / 2) * scale,
+              }}
+            >
+              <SessionSpeedMark speed={speed.id} size={SPEED_BOLT * scale} outlined />
+            </div>
+          ) : null}
         </div>
         {hasStack ? (
           <div {...modelEffortStack} style={{ width: STACK_WIDTH * scale, height: STACK_HEIGHT * scale, top: STACK_NUDGE_Y * scale }}>

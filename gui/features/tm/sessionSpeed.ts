@@ -27,10 +27,20 @@ export function runnerApprovalOptions(
   return namedChoices(runner, 'approval', selected)
 }
 
-export function sessionServiceTier(session: {
+export type SessionSpeedSource = {
   runner_options?: Readonly<Record<string, ApiRunnerOptionValue>> | null
   launch_account?: { service_tier?: string | null } | null
-}) {
+}
+
+const FASTER = { fast: 'Fast', ultrafast: 'Ultrafast' } as const
+
+// the speed worth marking, one above the usual
+export function sessionFasterSpeed(session: SessionSpeedSource) {
+  const id = sessionServiceTier(session)
+  return id === 'fast' || id === 'ultrafast' ? { id, label: FASTER[id] } : undefined
+}
+
+export function sessionServiceTier(session: SessionSpeedSource) {
   const tier = session.runner_options?.['service-tier'] ?? session.launch_account?.service_tier
   if (typeof tier !== 'string' || tier === 'default') return undefined
   return tier === 'priority' ? 'fast' : tier

@@ -12,7 +12,7 @@ import { launchChromium } from './playwright-launch'
 // starts this checkout's web dev server when it is not up, opens the board's
 // hidden route on demo data at 3x and crops each case by data-testid.
 const BOARDS: Record<string, { route: string; ids: string[] }> = {
-  chip: { route: '/dev/chip', ids: ['chip-working', 'chip-idle', 'chip-waiting'] },
+  chip: { route: '/dev/chip', ids: ['chip-working', 'chip-idle', 'chip-waiting', 'chip-fast', 'chip-ultrafast'] },
   rows: { route: '/dev/chat', ids: ['rows-collapsed', 'rows-open', 'rows-note'] },
   chat: { route: '/dev/chat', ids: ['chat-typical'] },
   plan: { route: '/dev/chat', ids: ['rows-plan'] },

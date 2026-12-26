@@ -17,7 +17,7 @@ import { useStableCallback } from './useStableCallback'
 import { nowMs } from '~/features/tm/now'
 import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
 import { modelDisplayLabel } from '~/features/tm/spawnModel'
-import { sessionServiceTier } from '~/features/tm/sessionSpeed'
+import { sessionFasterSpeed } from '~/features/tm/sessionSpeed'
 import { One, style, systemColor } from 'one'
 import { column, row, singleLine, textSize } from '~/interface/layout'
 import { META_FONT, useShadowScheme, type ShadowScheme } from './style'
@@ -262,7 +262,6 @@ export const SessionRowMeta = memo(function SessionRowMeta({
   compactSidebar,
   showMachine = true,
   showModel = true,
-  showSpeed = true,
   showAccount = true,
   hideDuration = false,
   offline = false,
@@ -283,7 +282,6 @@ export const SessionRowMeta = memo(function SessionRowMeta({
   // the desktop sidebar turns the model/effort chip off: the rail is a scanning
   // surface, and which model a session runs on is not what you scan it for.
   showModel?: boolean
-  showSpeed?: boolean
   showAccount?: boolean
   // a chat header keeps its working spinner but not the duration it already shows elsewhere
   hideDuration?: boolean
@@ -296,9 +294,7 @@ export const SessionRowMeta = memo(function SessionRowMeta({
   const ageToken = statusTextToken(card.status)
   const ageColor = color || (IS_MACOS && ageToken === 'color9' ? systemColor.tertiaryLabel : `var(--${ageToken})`)
   const showModelChip = showModel && canShowSessionModelChip(card.session)
-  const tier = showSpeed ? sessionServiceTier(card.session) : undefined
-  const speed = tier === 'ultrafast' || tier === 'fast' ? tier : undefined
-  const speedLabel = speed === 'ultrafast' ? 'Ultrafast' : speed === 'fast' ? 'Fast' : undefined
+  const speedLabel = sessionFasterSpeed(card.session)?.label
   // read off the row itself rather than through a prop every caller has to
   // remember: that prop existed, nobody passed it, and the account quietly
   // vanished from every surface that shows a session.

@@ -14,10 +14,12 @@ const rows = buildFixtureRows(buildDemoFixture().mock)
 const machines = new Map(rows.machines.map((machine) => [machine.machine_id, machine]))
 const labels = compactMachineLabels(rows.machines)
 
-const CASES: { id: string; session: number; active: number; total: number }[] = [
+const CASES: { id: string; session: number; active: number; total: number; speed?: 'fast' | 'ultrafast' }[] = [
   { id: 'chip-working', session: 0, active: 2, total: 3 * 60 },
   { id: 'chip-idle', session: 5, active: 15, total: 26 * 60 },
   { id: 'chip-waiting', session: 3, active: 45, total: 9 * 24 * 60 },
+  { id: 'chip-fast', session: 5, active: 15, total: 26 * 60, speed: 'fast' },
+  { id: 'chip-ultrafast', session: 3, active: 45, total: 9 * 24 * 60, speed: 'ultrafast' },
 ]
 
 const board = style(column, { flex: 1, gap: 16, padding: 24, alignItems: 'flex-start', backgroundColor: 'var(--background)' })
@@ -28,7 +30,8 @@ export default function ChipDesignRoute() {
   return (
     <div {...board}>
       {CASES.map((entry) => {
-        const session = rows.sessions[entry.session] as SessionRow
+        const row = rows.sessions[entry.session] as SessionRow
+        const session = { ...row, runner_options: entry.speed ? { 'service-tier': entry.speed } : {} }
         const card = sessionMetaCard(session, entry.id, machines, labels)
         return (
           <div key={entry.id} {...frame} data-testid={entry.id}>
