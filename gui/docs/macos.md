@@ -51,7 +51,7 @@ in memory and skip the local daemon and preferences reads.
 The build caches the pinned GhosttyKit and RoyalVNC libraries in its output
 directory. It uses Team Machine's GhosttyKit Zig toolchain and the macOS 26
 Command Line Tools SDK for GhosttyKit, and SwiftPM for RoyalVNC.
-`--native-dependencies <directory>` reuses an existing native build.
+`--native-dependencies <directory>` shares another build's `native-dependencies` folder and builds what it lacks.
 The same React terminal and screen-sharing components call One Swift on both
 platforms. The Mac build resolves those calls to the AppKit packages in
 `gui/macos/native`. iPhone builds continue to use the UIKit packages in `gui/native`.

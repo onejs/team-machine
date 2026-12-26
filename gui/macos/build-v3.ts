@@ -104,9 +104,7 @@ function run(command: string, args: string[], env = process.env) {
   if (result.status !== 0) throw new Error(`${command} failed with ${result.signal ?? result.status}`)
 }
 
-const nativeDependencies = values['native-dependencies']
-  ? resolve(values['native-dependencies'])
-  : prepareNativeDependencies(join(output, 'native-dependencies'))
+const nativeDependencies = prepareNativeDependencies(resolve(values['native-dependencies'] ?? join(output, 'native-dependencies')))
 const main = join(output, 'benchmark.mm')
 if (benchmark) {
   mkdirSync(output, { recursive: true })
