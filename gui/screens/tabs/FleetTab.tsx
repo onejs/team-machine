@@ -61,7 +61,7 @@ import { useNowTick } from '~/interface/tm/useNowTick'
 import { OverviewCard, OverviewStat, OverviewStats } from '~/interface/tm/OverviewCard'
 import { ActionButton, Section, Switch as ShellSwitch } from '~/interface/tm/shellParts'
 
-import { useShellOverviewCards, useShellOverviewCardsSource } from '~/interface/tm/useShellOverviewCards'
+import { useShellOverviewCards } from '~/interface/tm/useShellOverviewCards'
 import { style } from 'one'
 import * as UI from 'one/ui'
 import { clearingTabBar, column, fill, quietScroll, row, scrollY, singleLine, smallButton, textSize } from '~/interface/layout'
@@ -158,6 +158,8 @@ const accountDetailSubhead = style(textSize[2], {
   marginTop: 'var(--c-space-1)',
 })
 
+const sectionTitle = style(accountDetailSubhead, { marginRight: 'auto' })
+
 const accountDetailHint = style(textSize[1], { color: 'var(--color9)' })
 
 const closeIconButton = style(row, {
@@ -229,16 +231,6 @@ const interactiveTile = style(dashboardTile, {
   backgroundColor: {
     default: panelBackground,
     hover: ink.hover,
-    active: ink.pressed,
-  },
-})
-const selectedTile = style(dashboardTile, {
-  backgroundColor: 'light-dark(rgba(0, 0, 0, 0.075), rgba(255, 255, 255, 0.11))',
-})
-const selectedInteractiveTile = style(interactiveTile, {
-  backgroundColor: {
-    default: 'light-dark(rgba(0, 0, 0, 0.075), rgba(255, 255, 255, 0.11))',
-    hover: 'light-dark(rgba(0, 0, 0, 0.095), rgba(255, 255, 255, 0.14))',
     active: ink.pressed,
   },
 })
@@ -384,34 +376,17 @@ export function FleetSidebar({ selection }: Pick<SectionProps, 'selection'>) {
 }
 
 export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
-  const { top: topInset, wide, active: tabActive } = useWorkspaceInsets()
+  const { top: topInset, active: tabActive } = useWorkspaceInsets()
   const openWorkspaceRoute = useWorkspaceRoute()
   const { cards, machineRows } = useShellOverviewCards()
   const machines = overviewMachines(cards, machineRows)
-    const accounts = useAccounts(tabActive)
+  const accounts = useAccounts(tabActive)
   const catalogRows = useMachineConfigCatalogGlobals(tabActive).rows
   const catalogAgents = dashboardAgentOptions(catalogRows)
   const [missed, setMissed] = useState<string>()
-  const [localMachineId, setLocalMachineId] = useState<string>()
-  const [localAccountKey, setLocalAccountKey] = useState<string>()
   const storedScope = useDesktopDashboardScope()
   const scope = selection ? selection.id ?? 'overview' : storedScope
   const selectScope = selection?.select ?? desktopDashboardScope.set
-  const routedDetail = wide || !!selection
-  const openMachineId = routedDetail
-    ? (scope.startsWith('machine:') ? scope.slice('machine:'.length) : undefined)
-    : localMachineId
-  const openAccountKey = routedDetail
-    ? (scope.startsWith('account:') ? scope.slice('account:'.length) : undefined)
-    : localAccountKey
-  const setOpenMachineId = (id: string | undefined) => {
-    if (routedDetail) selectScope(id ? `machine:${id}` : 'overview')
-    else setLocalMachineId(id)
-  }
-  const setOpenAccountKey = (key: string | undefined) => {
-    if (routedDetail) selectScope(key ? `account:${key}` : 'overview')
-    else setLocalAccountKey(key)
-  }
   const signIn = useSignInFlow()
   const changes = useAccountChanges()
   const addMachine = useAddMachine()
@@ -422,10 +397,8 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
   const activeSessions = machines.reduce((total, machine) => total + (machine.activeCount ?? 0), 0)
   const all = accounts.groups.flatMap((group) => group.accounts)
   const usable = all.filter((account) => STATUS[account.status]?.usable).length
-  const openMachine = machines.find((machine) => machine.machineId === openMachineId)
-  const openAccount = all.find((account) => accountKey(account.provider, account.account) === openAccountKey)
-  const focusedMachine = routedDetail ? openMachine : undefined
-  const focusedAccount = routedDetail ? openAccount : undefined
+  const openMachine = machines.find((machine) => scope === `machine:${machine.machineId}`)
+  const openAccount = all.find((account) => scope === `account:${accountKey(account.provider, account.account)}`)
   const loads = online.flatMap((machine) => (machine.cpuIdlePercent == null ? [] : [100 - machine.cpuIdlePercent]))
   const averageLoad = loads.length ? loads.reduce((total, load) => total + load, 0) / loads.length : null
   const { requested, disabledFor, togglePaused, toggleAgentDisabled } = useAccountPolicyActions(
@@ -444,13 +417,11 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
     const hourReset = quota ? tileHourResetClock(quota, now) : undefined
     const disabledAgents = disabledFor(account)
     const disabledText = disabledAgentsSummary(disabledAgents, catalogAgents)
-    const selected = openAccountKey === key
     return (
       <Tile
         key={key}
         label={`${label}, ${status.label}${disabledText ? `, ${disabledText}` : ''}`}
-        selected={selected}
-        onPress={() => setOpenAccountKey(selected ? undefined : key)}
+        onPress={() => selectScope(`account:${key}`)}
       >
         <div {...tileHeading} data-testid={`account-card-${account.provider}-${account.account}`}>
           <ProviderMark provider={account.provider} tint={status.color} size={14} />
@@ -492,7 +463,8 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
     )
   }
 
-  const accountDetail = (account: Account, onClose: () => void) => {
+  const accountDetail = (account: Account) => {
+    const onClose = () => selectScope('overview')
     const key = accountKey(account.provider, account.account)
     const disabledAgents = disabledFor(account)
     return (
@@ -523,7 +495,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
       <FlowSheet open={addMachine.open} step={addMachine.step} onClose={addMachine.close} />
       <div {...dashboardScrollContent} style={topInset > 0 ? { paddingTop: topInset } : undefined}>
         <div {...dashboard} style={{ maxWidth: MAX_WIDTH }}>
-          {focusedMachine ? (
+          {openMachine ? (
             <>
               <UI.Button
                 {...scopeBackButton}
@@ -533,9 +505,9 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
                 <ArrowLeft size={14} color="color10" />
                 <span {...scopeBackText}>Overview</span>
               </UI.Button>
-              <MachineDetail machine={focusedMachine} harnesses={machineHarnessVersions(accounts.rows, focusedMachine.machineId)} />
+              <MachineDetail machine={openMachine} harnesses={machineHarnessVersions(accounts.rows, openMachine.machineId)} />
             </>
-          ) : focusedAccount ? (
+          ) : openAccount ? (
             <>
               <UI.Button
                 {...scopeBackButton}
@@ -545,7 +517,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
                 <ArrowLeft size={14} color="color10" />
                 <span {...scopeBackText}>Overview</span>
               </UI.Button>
-              {accountDetail(focusedAccount, () => selectScope('overview'))}
+              {accountDetail(openAccount)}
             </>
           ) : (
             <>
@@ -569,7 +541,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
 
           <div {...providerGroup}>
             <div {...sectionBar}>
-              <span {...accountDetailSubhead}>Machines</span>
+              <span {...sectionTitle}>Machines</span>
               <ActionButton label="Join with link" onPress={addMachine.join} />
               <ActionButton label={ADD_MACHINE} systemImage="plus" onPress={addMachine.begin}>
                 <Plus size={13} color="color11" />
@@ -583,15 +555,13 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
               <Tiles>
                 {machines.map((machine) => {
                   const load = machine.online && machine.cpuIdlePercent != null ? 100 - machine.cpuIdlePercent : null
-                  const open = machine.machineId === openMachineId
                   return (
                     <Tile
                       key={machine.machineId}
                       label={`${machine.label}, ${summary(machine)}`}
-                      selected={open}
                       onPress={() => {
                         if (!openWorkspaceRoute({ pathname: '/machine/[id]', params: { id: machine.machineId } })) {
-                          setOpenMachineId(open ? undefined : machine.machineId)
+                          selectScope(`machine:${machine.machineId}`)
                         }
                       }}
                     >
@@ -618,7 +588,6 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
                 })}
               </Tiles>
             )}
-            {openMachine ? <MachineDetail machine={openMachine} harnesses={machineHarnessVersions(accounts.rows, openMachine.machineId)} /> : null}
           </div>
 
           {accounts.error ? (
@@ -632,7 +601,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
             </span>
           ) : null}
           <div {...sectionBar}>
-            <span {...accountDetailSubhead}>Accounts</span>
+            <span {...sectionTitle}>Accounts</span>
             <ActionButton
               label="Add account"
               systemImage="plus"
@@ -650,8 +619,6 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
             </div>
           ))}
 
-          {openAccount ? accountDetail(openAccount, () => setOpenAccountKey(undefined)) : null}
-
           {all.length ? (
             <span {...pausedAccountHint}>
               {ACCOUNTS_HINT}
@@ -663,20 +630,6 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
       </div>
     </div>
   )
-}
-
-export const FleetNarrow = FleetDetail
-
-export function FleetMachine({ id }: { id: string }) {
-  const { cards, machineRows } = useShellOverviewCardsSource()
-  const accounts = useAccounts()
-  const machine = overviewMachines(cards, machineRows).find((candidate) => candidate.machineId === id)
-  return machine ? (
-    <MachineDetail
-      machine={machine}
-      harnesses={machineHarnessVersions(accounts.rows, machine.machineId)}
-    />
-  ) : null
 }
 
 const MACHINE_STATE_LABEL: Record<AccountMachineStatus['state'], { label: string; tint: Tint }> = {
@@ -902,20 +855,18 @@ function Tiles({ children }: { children: ReactNode }) {
 
 function Tile({
   label,
-  selected,
   onPress,
   children,
 }: {
   label: string
-  selected?: boolean
-  onPress?: () => void
+  onPress: () => void
   children: ReactNode
 }) {
   return (
     <div
-      {...(onPress ? (selected ? selectedInteractiveTile : interactiveTile) : (selected ? selectedTile : dashboardTile))}
+      {...interactiveTile}
       aria-label={label}
-      role={onPress ? 'button' : undefined}
+      role="button"
       onClick={onPress}
     >
       {children}

@@ -1,13 +1,7 @@
-import { Stack, useParams } from 'one'
-import { scrollY } from '~/interface/layout'
-import { FleetMachine } from '~/screens/tabs/FleetTab'
+import { useParams } from 'one'
+import { FleetPage } from '~/interface/tm/mobile/FleetPage.android'
 
 export default function MachineRoute() {
   const { id } = useParams<{ id: string }>()
-  return (
-    <div {...scrollY} data-testid="machine-detail-screen">
-      <Stack.Screen options={{ title: '', headerTransparent: false }} />
-      <FleetMachine id={id ?? ''} />
-    </div>
-  )
+  return <FleetPage scope={`machine:${id ?? ''}`} />
 }

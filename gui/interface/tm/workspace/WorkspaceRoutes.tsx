@@ -43,7 +43,7 @@ import { SectionStrip, WebTabBar } from './SectionNavigation'
 import { SidebarBand } from './SidebarBand'
 import { WorkspaceContent, WorkspaceGround } from './WorkspaceSurface'
 import { SidebarControls } from './SidebarControls'
-import { navigateWorkspaceSection, useSettleWorkspaceSection, workspaceCommandId, workspaceSections, workspaceTabRoutes, type SectionProps, type ShellTab, type WorkspaceSection } from './sections'
+import { fleetHref, navigateWorkspaceSection, useSettleWorkspaceSection, workspaceCommandId, workspaceSections, workspaceTabRoutes, type SectionProps, type ShellTab, type WorkspaceSection } from './sections'
 import { resolveDesktopSidebarWidth, useWebSidebarWidth, useWorkspaceSidebar } from './sidebarState'
 import { useStableCallback } from '../useStableCallback'
 import { isTerminalOnly } from '~/features/tm/sessionView'
@@ -584,14 +584,7 @@ function useWorkspaceRouteSelection(tab: ShellTab): SectionProps['selection'] {
       void router.push({ pathname: '/task/[id]', params: { id: target } }, { scroll: false })
       return
     }
-    if (tab === 'fleet') {
-      if (target === 'overview') void router.push('/fleet', { scroll: false })
-      else if (target.startsWith('machine:')) {
-        void router.push({ pathname: '/machine/[id]', params: { id: target.slice('machine:'.length) } }, { scroll: false })
-      } else if (target.startsWith('account:')) {
-        void router.push({ pathname: '/account/[id]', params: { id: target.slice('account:'.length) } }, { scroll: false })
-      }
-    }
+    if (tab === 'fleet') void router.push(fleetHref(target), { scroll: false })
   }, [router, tab])
   return useMemo(
     () => (tab === 'tasks' || tab === 'fleet' ? { id: selectionId, select } : undefined),

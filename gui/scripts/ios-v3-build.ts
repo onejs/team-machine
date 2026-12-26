@@ -128,19 +128,6 @@ export function pruneBuildSymbols(iosOut: string, current?: string) {
 
 async function runJob(job: Job) {
   const policy = JSON.parse(execFileSync('tm', ['machine', 'policy', '--json'], { encoding: 'utf8' }))
-  // the boot smoke must run here. yield a full host before checkout, then let
-  // wait-claim arbitrate any change in occupancy during the build.
-  if (job.build && Number.isInteger(policy.simulators)) {
-    const claims = spawnSync(join(homedir(), 'team-machine/scripts/sim-claim.sh'), ['list'], {
-      encoding: 'utf8', timeout: 5_000,
-    })
-    const held = new Set<string>()
-    for (const [, id] of (claims.stdout ?? '').matchAll(/^\[LIVE\]\s+([\da-f-]{36})\s/gim)) held.add(id!.toUpperCase())
-    if (held.size >= policy.simulators) {
-      console.log(`Phone placement skipped ${policy.label}: ${held.size}/${policy.simulators} iOS simulators claimed`)
-      process.exit(75)
-    }
-  }
   const root = join(policy.heavy_data_dir ?? join(homedir(), 'builders'), phoneBuildDirectory, job.workspace)
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const lock = openSync(join(root, 'job.lock'), 'a')
@@ -288,12 +275,13 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
   const code = await bundle.outputs[0]!.text()
   const workspace = createHash('sha256').update(stateDir).digest('hex').slice(0, 16)
   const remoteBuild = build && { ...build, profile: basename(build.profile) }
-  for (const host of candidates) {
-    const cores = build ? Math.min(6, Math.floor(host.score ?? 2)) : 2
-    if (remoteBuild) {
+  const ordered: { host: (typeof candidates)[number]; busySims?: string }[] = []
+  if (remoteBuild) {
+    const busySims: typeof ordered = []
+    for (const host of candidates) {
       const profile = 'test -r "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"' + quote(remoteBuild.profile)
       // a host that never built the phone app compiles every native dependency, which outlasts the job deadline.
-      // check simulator claim occupancy before requesting a heavy window so saturated Macs bail in <1s.
+      // prefer a Mac with a free simulator, but fall back to one whose simulators are busy: boot smoke runs at the end and wait-claims one.
       const preflight = [
         'PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"',
         'policy=$(tm machine policy --json)',
@@ -307,13 +295,23 @@ export async function placePhoneJob(sources: PhoneSources, stateDir: string, log
         encoding: 'utf8', timeout: 6_000,
       })
       if (probe.status === 21) {
-        writeSync(log, `Phone placement skipped ${host.label}: ${probe.stdout.trim()} iOS simulators claimed\n`)
+        busySims.push({ host, busySims: probe.stdout.trim() })
         continue
       }
       if (probe.status !== 0) {
         writeSync(log, 'Phone placement skipped ' + host.label + ': requires a provisioning profile and a previous phone build\n')
         continue
       }
+      ordered.push({ host })
+    }
+    ordered.push(...busySims)
+  } else {
+    for (const host of candidates) ordered.push({ host })
+  }
+  for (const { host, busySims } of ordered) {
+    const cores = build ? Math.min(6, Math.floor(host.score ?? 2)) : 2
+    if (busySims) {
+      writeSync(log, `Phone placement falling back to ${host.label} with ${busySims} iOS simulators claimed (boot smoke will wait-claim after build)\n`)
     }
     const delivery = build && randomUUID()
     const job: Job = { ...sources, workspace, build: remoteBuild, delivery }

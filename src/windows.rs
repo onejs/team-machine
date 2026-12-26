@@ -325,7 +325,8 @@ pub const IDLE_HEAVY_LEND_MS: u64 = 0;
 
 pub const IDLE_HEAVY_SAMPLE_MS: u64 = 0;
 
-const HEAVY_CPU_AVERAGE_MS: u64 = 30_000;
+const HEAVY_CPU_AVERAGE_MS: u64 = 120_000;
+const HEAVY_CPU_FRESH_MS: u64 = 30_000;
 
 const SMALL_HEAVY_OVERDUE_MS: u64 = 20_000;
 
@@ -488,7 +489,7 @@ impl WindowState {
                         _ => 0.0,
                     };
                     let cores = live_cores.max(tree_cores);
-                    let fresh_ms = sample_ms.saturating_mul(2).max(HEAVY_CPU_AVERAGE_MS);
+                    let fresh_ms = sample_ms.saturating_mul(2).max(HEAVY_CPU_FRESH_MS);
                     previous.average = (!grant.hold_cores
                         && grant.command_started_ms.is_some_and(|at| at <= since)
                         && !before.is_empty()
@@ -773,9 +774,11 @@ fn measured_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -
 
 fn charged_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -> u32 {
     let reserved = f64::from(grant.cores);
-    measured_heavy_cores(state, grant, now_ms).map_or(grant.cores, |cores| {
-        cores.clamp(reserved / 4.0, reserved).ceil() as u32
-    })
+    measured_heavy_cores(state, grant, now_ms)
+        .filter(|&cores| cores <= reserved / 2.0)
+        .map_or(grant.cores, |cores| {
+            cores.clamp(reserved / 4.0, reserved).ceil() as u32
+        })
 }
 
 /// a wide grant takes a slot, `per_slot` narrow grants share one; services use the core budget instead.
@@ -1640,22 +1643,32 @@ pub fn decide(
         WindowKind::Quiet => crate::admission::blocker(reading, floors),
         WindowKind::Heavy if overdue => normal_heavy(held_cores.saturating_add(ahead_cores))
             .and_then(|_| {
-                crate::admission::heavy_blocker(
-                    crate::admission::Reading {
-                        cpu_idle_percent: Some(100.0),
-                        ..reading
-                    },
-                    crate::admission::Floors {
-                        idle_percent: 0.0,
-                        ..floors
-                    },
-                    crate::admission::Capacity {
-                        total_cores: measured.cores,
-                        held_cores: nominal_heavy_cores(state, measured.now_ms)
-                            .saturating_add(ahead_cores),
-                        requested_cores: me.cores,
-                    },
-                )
+                let nominal =
+                    nominal_heavy_cores(state, measured.now_ms).saturating_add(ahead_cores);
+                if measured.cores > 0
+                    && u64::from(nominal).saturating_add(u64::from(me.cores)) > measured.cores
+                {
+                    Some(format!(
+                        "{nominal} cores reserved of {} cores, under the {} requested",
+                        measured.cores, me.cores
+                    ))
+                } else {
+                    crate::admission::heavy_blocker(
+                        crate::admission::Reading {
+                            cpu_idle_percent: Some(100.0),
+                            ..reading
+                        },
+                        crate::admission::Floors {
+                            idle_percent: 0.0,
+                            ..floors
+                        },
+                        crate::admission::Capacity {
+                            total_cores: measured.cores,
+                            held_cores: nominal,
+                            requested_cores: me.cores,
+                        },
+                    )
+                }
             }),
         WindowKind::Heavy => normal_heavy(held_cores.saturating_add(ahead_cores)),
     };
@@ -3021,8 +3034,10 @@ pub fn summarize(
             + emulator_heavy,
         heavy_reserved_cores: reserved_heavy_cores(state, now_ms, None),
         heavy_waiting: state.heavy_queue().count() as u32,
+        // work a scope keeps out cannot start here yet, so admission lets others pass it and placement must not reserve for it.
         heavy_waiting_cores: state
             .heavy_queue()
+            .filter(|entry| scope_wait(state, entry, &[]).is_none())
             .map(|entry| entry.cores)
             .fold(0u32, u32::saturating_add),
         heavy_waiting_priority: state
@@ -3265,7 +3280,7 @@ mod tests {
                 .into()
             };
             let sample_ms = 10_000;
-            for interval in 0..=6 {
+            for interval in 0..=24 {
                 measured.now_ms = 1_000 + interval * sample_ms;
                 state.record_idle_samples(
                     &totals(interval * 1_000),
@@ -3273,7 +3288,7 @@ mod tests {
                     0.0,
                     sample_ms,
                 );
-                if interval < 3 {
+                if interval < 12 {
                     assert!(matches!(
                         decide(&state, &build, &policy, &measured),
                         Decision::Wait(_)
@@ -3821,6 +3836,106 @@ mod tests {
                 decide(&state, &waiting, &policy, &measured),
                 Decision::Wait(_)
             ));
+        }
+
+        // replay beast2 10:08:16Z: 48 older active cores + five 16-core shards setting up
+        // for 61-72s must not admit a 24-core producer or two more 16-core shards.
+        {
+            let engine: crate::config_engine::EngineFile =
+                serde_yaml::from_str("schema: 1\n").unwrap();
+            let mut policy = crate::config_engine::machine_policy(
+                &engine.placement,
+                &engine.machines,
+                "test",
+                "test",
+            );
+            policy.heavy_windows = 16;
+            let mut state = WindowState::default();
+            let mut measured = Measured {
+                cores: 128,
+                host: MeasuredHost::default(),
+                governor_paused_jobs: 0,
+                recovery_idle_percent: 10.0,
+                cpu_idle_percent: Some(60.0),
+                gpu_busy_percent: None,
+                free_disk_gib: Some(200.0),
+                home_free_disk_gib: Some(200.0),
+                memory_pressure: Some(MemoryPressureLevel::Normal),
+                memory_available_bytes: Some(256 * 1024 * 1024 * 1024),
+                load_1m: None,
+                io_stalled_processes: None,
+                now_ms: 1_000,
+            };
+            let mut older = entry("older-work", WindowKind::Heavy);
+            older.cores = 48;
+            older.command_started_ms = Some(1_000);
+            state.grants.push(older.clone());
+            // older work ran hot for 3 minutes before the shards arrived.
+            let sample_ms = 10_000;
+            let mut older_cpu_cs = 0u64;
+            for step in 0..=18 {
+                measured.now_ms = 1_000 + step * sample_ms;
+                if step > 0 {
+                    older_cpu_cs += 48 * (sample_ms / 10);
+                }
+                let sample = [(
+                    older.id.clone(),
+                    crate::process_hygiene::WindowCpuSample {
+                        live: [((1, 100), older_cpu_cs)].into(),
+                        tree_cpu_cs: None,
+                    },
+                )]
+                .into();
+                state.record_idle_samples(&sample, measured.now_ms, 0.0, sample_ms);
+            }
+            let shard_start = measured.now_ms;
+            let mut shard_ids = Vec::new();
+            for i in 0..5 {
+                let mut shard = entry(&format!("shard-{i}"), WindowKind::Heavy);
+                shard.cores = 16;
+                shard.command_started_ms = Some(shard_start);
+                shard_ids.push(shard.id.clone());
+                state.grants.push(shard);
+            }
+            // for 70s the shards sit near 1 core setting up and older work dips briefly.
+            let mut shard_cpu_cs = [0u64; 5];
+            for step in 0..=7 {
+                measured.now_ms = shard_start + step * sample_ms;
+                if step > 0 {
+                    older_cpu_cs += 8 * (sample_ms / 10);
+                    for cpu in &mut shard_cpu_cs {
+                        *cpu += 1 * (sample_ms / 10);
+                    }
+                }
+                let mut samples = std::collections::HashMap::new();
+                samples.insert(
+                    older.id.clone(),
+                    crate::process_hygiene::WindowCpuSample {
+                        live: [((1, 100), older_cpu_cs)].into(),
+                        tree_cpu_cs: None,
+                    },
+                );
+                for (i, id) in shard_ids.iter().enumerate() {
+                    samples.insert(
+                        id.clone(),
+                        crate::process_hygiene::WindowCpuSample {
+                            live: [((10 + i as u32, 100), shard_cpu_cs[i])].into(),
+                            tree_cpu_cs: None,
+                        },
+                    );
+                }
+                state.record_idle_samples(&samples, measured.now_ms, 0.0, sample_ms);
+            }
+            for (name, cores) in [("producer-24", 24), ("shard-5", 16), ("shard-6", 16)] {
+                let mut req = entry(name, WindowKind::Heavy);
+                req.cores = cores;
+                req.since_ms = measured.now_ms;
+                state.pending = vec![req.clone()];
+                assert!(
+                    matches!(decide(&state, &req, &policy, &measured), Decision::Wait(_)),
+                    "{name} ({cores} cores) must wait while first five shards are setting up"
+                );
+            }
         }
     }
 

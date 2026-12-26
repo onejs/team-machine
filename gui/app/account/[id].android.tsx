@@ -1,10 +1,9 @@
 import { useIsFocused, useParams } from 'one'
 import { usePipHidden } from '~/interface/tm/FloatingPip'
-import { AccountScreen } from '~/interface/tm/mobile/next/Fleet.native'
+import { FleetPage } from '~/interface/tm/mobile/FleetPage.android'
 
 export default function AccountRoute() {
   const { id, inspectShare } = useParams<{ id: string; inspectShare?: string }>()
-  const isFocused = useIsFocused()
-  usePipHidden(isFocused && inspectShare === '1')
-  return <AccountScreen accountId={id ?? ''} />
+  usePipHidden(useIsFocused() && inspectShare === '1')
+  return <FleetPage scope={`account:${id ?? ''}`} />
 }
