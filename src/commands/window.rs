@@ -133,8 +133,18 @@ const POLL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "macos")]
 const UNNICED_PRIORITY: i32 = 95;
-/// what a heavy window asks for when it names no priority: before bulk publishing, after every CI lane. an agent's build started over ssh carries no session, and publishing always names its own.
+/// what a heavy window asks for when it names no priority: before new bulk publishing, after every CI lane. an agent's build started over ssh carries no session, and publishing always names its own.
 const HEAVY_PRIORITY: i32 = 6;
+
+/// a job no wider than the machine's narrow size starts above everything that only aged, so bulk publishing cannot hold a short probe back. release lanes ask for more and stay ahead.
+fn default_heavy_priority(cores: u32, policy: &crate::config_engine::MachinePolicy) -> i32 {
+    match (policy.exec_narrow_cores, policy.priority_aging_ceiling) {
+        (Some(narrow), Some(ceiling)) if (1..=narrow.get()).contains(&cores) => {
+            HEAVY_PRIORITY.max(ceiling.saturating_add(1))
+        }
+        _ => HEAVY_PRIORITY,
+    }
+}
 /// consecutive failed window rule runs a waiter rides out before it gives up.
 const POLICY_RETRIES: u32 = 120;
 /// how often an unchanged admission blocker is repeated to the caller.
@@ -1049,7 +1059,7 @@ fn run_in_window_terms(
         movable,
         service,
         priority: priority.unwrap_or(match kind {
-            WindowKind::Heavy => HEAVY_PRIORITY,
+            WindowKind::Heavy => default_heavy_priority(cores, &policy),
             _ => 0,
         }),
         boost: None,

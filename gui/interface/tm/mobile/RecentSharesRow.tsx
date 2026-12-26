@@ -20,25 +20,29 @@ import { useQuery } from '~/features/tm/zeroClient'
 import { ComposerActionMenu } from '~/one-ui/ComposerActionMenu'
 import { type AgentPauseControl, PlayGlyph, useAgentPauseControl } from '../agentPause'
 import { Alert } from '~/interface/platform/alert'
+import { showToast } from '~/interface/platform/toast'
 import { IS_MOBILE } from '~/features/tm/platform'
 import { CHAT_LEADING_CENTER, CHAT_PROSE_INSET, CHAT_STATUS_GLYPH_SIZE } from './chatLeadingColumn'
 import { useFloatingPip } from '../FloatingPip'
 import { usePipOverlayModal } from '../SharedMobileComposer'
 import { shellJobLabel } from '../overviewGridNativeModel'
 import { attachmentShares } from '../sessionAttachments'
+import { useOpenSharedAttachment } from '../useSharedAttachment'
 import { sessionDisplayTitle } from '../workspaceModel'
 import { isFinishedTask, openTasksForSession } from '~/features/tasks/taskView'
 import { openMobileChat } from './openMobileChat'
 import { openFeedEventDetail } from './feedEventDetail'
 import { isRunningStatus, type ActiveToolItem } from './sessionFeedModel'
 import { ChipGroup, ListChip, SectionedListChip, TasksChip } from './chipLists'
-import { tasksChipButton, type ChipListItem, type ChipSection, type SFSymbolName } from './chipListParts'
+import { chipButton, tasksChipButton, type ChipListItem, type ChipSection, type SFSymbolName } from './chipListParts'
 import { useStableValue } from './useStableMenuActions'
 import { useNowTick } from '../useNowTick'
 import { formatSessionDuration } from '../overviewModel'
 import { openSessionTerminal } from './next/openSessionTerminal'
 import { ExecutionTargetMark } from '../ExecutionTargetMark'
+import { SettingMenu } from '../RecipeMenu'
 import { SessionSpeedMark } from '../SessionSpeedMark'
+import { useSessionSettings } from '../useSessionSettings'
 import { sessionFasterSpeed } from '~/features/tm/sessionSpeed'
 import { CHIP_GLYPH, CHIP_OPACITY, CHIP_PAD_X, ChipBody } from '../footerChip'
 import { useSessionShares } from '~/features/share/useShare'
@@ -246,14 +250,7 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
       >
         {/* single-icon controls lead at the front: status, speed, remote. */}
         {session && isLive(session) ? <ChatStatusControl session={session} sessionId={sessionId} working={working} pause={agentPause} inline={inline} /> : null}
-        {speed ? (
-          <SectionedListChip
-            testID="in-chat-speed-button"
-            label={`${speed.label} speed`}
-            icon={<SessionSpeedMark speed={speed.id} size={glyph.size} />}
-            sections={[{ id: 'speed', title: 'Speed', items: [{ id: speed.id, label: speed.label, symbol: 'bolt.fill' }] }]}
-          />
-        ) : null}
+        {session && speed ? <SpeedChip session={session} speed={speed} /> : null}
         {executionTarget ? (
           <SectionedListChip
             testID="in-chat-execution-target-button"
@@ -378,6 +375,7 @@ export const RecentSharesRow = memo(function RecentSharesRow({
   onOpenBoard?: (target: ChatBoardTarget) => void
 }) {
   const pip = useFloatingPip()
+  const openAttachment = useOpenSharedAttachment()
   const recent = useChatAttachments(sessionId, items)
   const storedActivity = useSessionActivity(inline && !activeToolsProp && working ? (sessionId ?? '') : '')
   const activeTools = useMemo<readonly ActiveToolItem[]>(() => {
@@ -438,10 +436,10 @@ export const RecentSharesRow = memo(function RecentSharesRow({
     [sessionId],
   )
   const children = useTeamMachineSessionsSelector(selectLiveChildren, sameLiveChildren)
-  const openContextRef = useRef({ pip, recent })
+  const openContextRef = useRef({ openAttachment, pip, recent })
   useLayoutEffect(() => {
-    openContextRef.current = { pip, recent }
-  }, [pip, recent])
+    openContextRef.current = { openAttachment, pip, recent }
+  }, [openAttachment, pip, recent])
 
   const openShare = useCallback((itemId: string) => {
     const current = openContextRef.current
@@ -453,7 +451,8 @@ export const RecentSharesRow = memo(function RecentSharesRow({
       createdAtMs: item.createdAtMs,
       presentation: 'expanded',
     })
-    current.pip.openShare(item, { presentation: 'expanded' })
+    if (IS_MOBILE) current.pip.openShare(item, { presentation: 'expanded' })
+    else current.openAttachment(item)
   }, [])
 
   const executionTarget = session?.execution_target
@@ -682,13 +681,30 @@ export function sameLiveChildren(
   return sameChipListItems(a.agents, b.agents) && sameChipListItems(a.jobs, b.jobs)
 }
 
+// the bolt opens the speeds the model menu offers
+function SpeedChip({ session, speed }: { session: SessionRow; speed: NonNullable<ReturnType<typeof sessionFasterSpeed>> }) {
+  const { speedOptions, changeSpeed, updating } = useSessionSettings(session, showSpeedError)
+  return (
+    <SettingMenu
+      testID="in-chat-speed-button"
+      triggerLabel={`${speed.label} speed`}
+      setting={{ key: 'speed', label: 'Speed', options: speedOptions.length ? speedOptions : [speed], value: speed.id, onChange: changeSpeed }}
+      trigger={<ChipBody icon={<SessionSpeedMark speed={speed.id} size={CHIP_GLYPH.size} />} opacity={updating ? 0.4 : undefined} />}
+    />
+  )
+}
+
+function showSpeedError(message: string) {
+  showToast('Could not change the speed', { type: 'error', description: message })
+}
+
 // a chip that opens one view of the chat's drawer instead of a menu.
 function BoardChip({ testID, label, description, onPress, children }: { testID: string; label: string; description: string; onPress: () => void; children: ReactNode }) {
   return (
-    <div
-      {...column}
+    <button
+      {...chipButton}
+      type="button"
       data-testid={testID}
-      role="button"
       aria-label={label}
       aria-description={description}
       onClick={() => {
@@ -697,7 +713,7 @@ function BoardChip({ testID, label, description, onPress, children }: { testID: 
       }}
     >
       {children}
-    </div>
+    </button>
   )
 }
 

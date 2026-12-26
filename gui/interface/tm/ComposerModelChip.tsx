@@ -1,14 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback } from 'react'
 import type { ApiRunnerOptionValue } from '~/features/tm/api'
-import { useAgentCatalog } from '~/features/tm/useAgentCatalog'
-import { useTeamMachineCommands } from '~/features/tm/store'
 import { launchEfforts, launchModels, recipeFor } from '~/features/tm/catalogProfiles'
 import {
   runnerOptionOverridesForValues,
   runnerOptionOverridesWithChange,
 } from '~/features/tm/runnerOptions'
 import { effortDisplayLabel, modelFullLabel } from '~/features/tm/spawnModel'
-import { runnerApprovalOptions, runnerSpeedOptions, sessionServiceTier } from '~/features/tm/sessionSpeed'
+import { runnerApprovalOptions } from '~/features/tm/sessionSpeed'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { startVoiceMode, stopVoiceMode, useVoiceMode, VOICE_SERVICES } from '~/features/voice/voiceMode'
 import { HarnessLogo } from './modelLogos'
@@ -18,8 +16,8 @@ import { ChevronDown } from '~/interface/icons/lucide'
 import { RecipeMenu, type RecipeMenuSetting } from './RecipeMenu'
 import { formatMinutes, throttleMinutes } from './chatControlOptions'
 import { showToast } from '../platform/toast'
-import { confirmLiveChange } from './confirmLiveChange'
-import { confirmSessionSpeed, SessionSpeedMark } from './SessionSpeedMark'
+import { SessionSpeedMark } from './SessionSpeedMark'
+import { useSessionSettings } from './useSessionSettings'
 import { COMPOSER_CHIP_FONT_SIZE, COMPOSER_GLYPH, COMPOSER_PILL_HEIGHT } from './style'
 import { toolbarLabel, toolbarPill, toolbarStaticPill, toolbarValue } from './composerToolbar'
 import { One, style } from 'one'
@@ -79,58 +77,25 @@ export const ComposerModelChip = memo(function ComposerModelChip({
   logo?: { width: number; height: number }
   color?: string
 }) {
-  const catalog = useAgentCatalog(session.machine_id ?? undefined, session.project_id ?? undefined)
-  const commands = useTeamMachineCommands()
+  const {
+    catalog, commands, runner, optionValues, selectedOptions, selectedModel,
+    speedOptions, speed, changeSpeed, applySettings, update, updating,
+  } = useSessionSettings(session, onError)
   const hardwareSkin = useIsHardwareSkin()
-  const [updating, setUpdating] = useState(false)
-
-  useEffect(() => {
-    setUpdating(false)
-  }, [session.id])
-
-  const runner = useMemo(
-    () => catalog.catalog.runners.runners.find((candidate) => candidate.id === session.runner),
-    [catalog.catalog.runners.runners, session.runner],
-  )
-  const optionValues = session.runner_options ?? {}
   const provider = runner?.presentation.provider
-  const selectedOptions = { ...runner?.defaults, ...optionValues }
-  const selectedModel = typeof selectedOptions.model === 'string' ? selectedOptions.model : session.model
   const selectedEffort = typeof selectedOptions.effort === 'string' ? selectedOptions.effort : session.effort
-  const modelOptions = provider ? launchModels(catalog.catalog, provider) : []
-  const effortOptions = provider ? launchEfforts(catalog.catalog, provider, selectedModel ?? undefined) : []
-  const speedOptions = runnerSpeedOptions(runner, { ...selectedOptions, ...(selectedModel ? { model: selectedModel } : {}) })
-  const speed = sessionServiceTier({ runner_options: optionValues, launch_account: session.launch_account })
-    ?? String(runner?.defaults['service-tier'] ?? 'default')
-
+  const modelOptions = provider ? launchModels(catalog, provider) : []
+  const effortOptions = provider ? launchEfforts(catalog, provider, selectedModel ?? undefined) : []
   const approvalOptions = runnerApprovalOptions(runner, selectedOptions)
   const approval = typeof selectedOptions.approval === 'string' ? selectedOptions.approval : undefined
 
   const modelName = selectedModel ? modelFullLabel(selectedModel) : session.harness || 'agent'
   const effortName = effortDisplayLabel(selectedEffort)
 
-  const applySettings = useCallback((runner: string, options: Record<string, ApiRunnerOptionValue>) => {
-    confirmLiveChange(session, (interrupt) => {
-      setUpdating(true)
-      void commands.updateSessionSettings(session, { runner, options, interrupt })
-        .catch((error) => onError?.(error instanceof Error ? error.message : String(error)))
-        .finally(() => setUpdating(false))
-    })
-  }, [commands, onError, session])
-
-  const changeSpeed = (next: string) => {
-    if (!runner || updating || next === speed) return
-    const options = runnerOptionOverridesForValues(runner, { ...optionValues, 'service-tier': next })
-    if (options) confirmSessionSpeed(next, () => applySettings(runner.id, options))
-  }
-
   // a running chat switches at once, so there is no turn to wait for
   const changeApproval = (next: string) => {
     if (!runner || updating || next === approval) return
-    setUpdating(true)
-    void commands.updateSessionSettings(session, { runner: runner.id, options: { ...optionValues, approval: next } })
-      .catch((error) => onError?.(error instanceof Error ? error.message : String(error)))
-      .finally(() => setUpdating(false))
+    update({ runner: runner.id, options: { ...optionValues, approval: next } })
   }
 
   const changeRecipe = useCallback(
@@ -142,7 +107,7 @@ export const ComposerModelChip = memo(function ComposerModelChip({
         (!selection.model || selection.model === currentModel)
         && (!selection.effort || selection.effort === currentEffort)
       if (unchanged) return
-      const recipe = recipeFor(catalog.catalog, {
+      const recipe = recipeFor(catalog, {
         provider: runner.presentation.provider,
         model: selection.model ?? (typeof currentModel === 'string' ? currentModel : undefined),
         effort: selection.effort ?? (typeof currentEffort === 'string' ? currentEffort : undefined),
@@ -151,7 +116,7 @@ export const ComposerModelChip = memo(function ComposerModelChip({
         onError?.(recipe?.unavailableReason || 'No configured recipe matches this selection.')
         return
       }
-      const nextRunner = catalog.catalog.runners.runners.find((candidate) => candidate.id === recipe.id)
+      const nextRunner = catalog.runners.runners.find((candidate) => candidate.id === recipe.id)
       const tier = optionValues['service-tier'] ?? runner.defaults['service-tier']
       let requested: Record<string, ApiRunnerOptionValue> = typeof tier === 'string'
         && nextRunner?.options['service-tier']?.type === 'enum'
@@ -172,7 +137,7 @@ export const ComposerModelChip = memo(function ComposerModelChip({
       }
       applySettings(nextRunner.id, nextOptions)
     },
-    [applySettings, catalog.catalog, onError, optionValues, runner, updating],
+    [applySettings, catalog, onError, optionValues, runner, updating],
   )
 
   // claude's fast mode is a toggle inside the harness with no state we can read

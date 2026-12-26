@@ -2,11 +2,7 @@ import { One, style, systemColor } from 'one'
 import { iOS } from 'one/ios'
 import { memo, useCallback, useMemo, type ReactNode } from 'react'
 import { column, fill } from '~/interface/layout'
-import { activeWaitsBySession } from '~/features/tm/data/session/queries'
-import { useSessionActivity, useTeamMachineCommands, useTeamMachineRosterSession, useTeamMachineSessionsSelector } from '~/features/tm/store'
-import { isLive, sessionStatus } from '~/features/tm/sessionView'
-import { useQuery } from '~/features/tm/zeroClient'
-import type { SessionRow } from '~/features/tm/zeroSchema'
+import { useSessionActivity, useTeamMachineCommands, useTeamMachineRosterSession } from '~/features/tm/store'
 import { showToast } from '~/interface/platform/toast'
 import { formatMinutes, restartLabels, restartPolicies, throttleMinutes } from '../../chatControlOptions'
 import { useFloatingPip } from '../../FloatingPip'
@@ -14,8 +10,8 @@ import { NativeChoice } from '~/ui/NativeChoice.ios'
 import { formatStatusDuration } from '../../overviewModel'
 import { useNowTick } from '../../useNowTick'
 import { openFeedEventDetail } from '../feedEventDetail'
-import { liveChildrenForSession, sameLiveChildren, shareSymbol, useChatAttachments } from '../RecentSharesRow'
-import { buildSessionChat, extractActiveTools } from '../sessionFeedModel'
+import { shareSymbol, useChatAttachments } from '../RecentSharesRow'
+import { useChatRunning } from '../useChatRunning'
 import { openSessionTerminal } from './openSessionTerminal'
 import { useSheetEdges } from './SheetStack.native'
 
@@ -134,20 +130,7 @@ export const BoardAttachments = memo(function BoardAttachments({ sessionId }: { 
 // what the open chat has running besides its own turn: the waits it armed and
 // its shell jobs. a job opens its terminal.
 export const BoardActivity = memo(function BoardActivity({ active, sessionId }: { active: boolean; sessionId: string }) {
-  const session = useTeamMachineRosterSession(sessionId)
-  const live = !!session && isLive(session)
-  const working = !!session && sessionStatus(session) === 'working'
-  const activity = useSessionActivity(sessionId)
-  const activeTools = useMemo(
-    () => (working && activity?.length ? extractActiveTools(buildSessionChat(activity, false), true) : []),
-    [activity, working],
-  )
-  const [waits] = useQuery(activeWaitsBySession, { sessionId }, { enabled: active && live })
-  const selectChildren = useCallback(
-    (sessions: { readonly rows: readonly SessionRow[] }) => liveChildrenForSession(sessions.rows, sessionId),
-    [sessionId],
-  )
-  const { jobs } = useTeamMachineSessionsSelector(selectChildren, sameLiveChildren)
+  const { live, activeTools, jobs, waits } = useChatRunning(sessionId, active)
   const now = useNowTick(30_000, active && waits.length > 0)
   const empty = activeTools.length === 0 && waits.length === 0 && jobs.length === 0
   return (

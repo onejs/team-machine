@@ -96,6 +96,16 @@ if [ -z "$real" ]; then
   echo "$name: not found on PATH (only the Team Machine guard at $0)" >&2
   exit 127
 fi
+# launchd reads the disabled list only while a simulator starts, so write it before the boot.
+if [ "$simulator_work" = boot ]; then
+  for arg in "$@"; do
+    case $arg in
+      ????????-????-????-????-????????????)
+        python3 "$HOME/team-machine/scripts/sim-background-services.py" preseed "$arg" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done
+fi
 if [ -n "$simulator_work" ] && [ -n "${TM_SESSION:-}" ] && ! tm machine grant show >/dev/null; then
   if [ "$simulator_work" = record ]; then
     exec tm run --here --window heavy --cores 2 --wait --wait-timeout 2m -- "$real" "$@"

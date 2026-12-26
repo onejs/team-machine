@@ -507,8 +507,10 @@ export function TasksNarrow(props: SectionProps) {
   return <TasksTab {...props} wide={false} taskId={props.selection?.id} />
 }
 
-export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, onOpenSession, selection }: SectionProps & {
+export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, titled = true, onOpenSession, selection }: SectionProps & {
   wide: boolean
+  // false where the pane around it already names it, which also leaves out the day's chart
+  titled?: boolean
   taskId?: string
   sessionId?: string
 }) {
@@ -564,6 +566,7 @@ export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, onOpen
       onChangeFilter={setFilter}
       shownId={shownId}
       split={split}
+      titled={titled}
       configureSlots={configureSlots}
       openTask={openTask}
     />
@@ -585,7 +588,7 @@ export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, onOpen
 
 function TasksList({
   tasks, sessionById, loaded, loadMore, activeCounts, listRows, sections, filter, filters, onChangeFilter,
-  shownId, split, workspaceSidebar = false, configureSlots, openTask,
+  shownId, split, titled = true, workspaceSidebar = false, configureSlots, openTask,
 }: ReturnType<typeof useTasksWorkspace> & ReturnType<typeof useTaskListRows> & {
   sections: FlatTaskNode[][]
   filter: TaskFilter | 'chat'
@@ -593,6 +596,7 @@ function TasksList({
   onChangeFilter(value: TaskFilter | 'chat'): void
   shownId?: string
   split: boolean
+  titled?: boolean
   workspaceSidebar?: boolean
   configureSlots(id: string, seatNumber?: number): void
   openTask(id: string): void
@@ -792,19 +796,23 @@ function TasksList({
 
   const list = (
     <div {...taskList}>
-      <div {...taskListHeader} style={topInset ? { paddingTop: topInset + 16 } : undefined}>
-        <span {...taskListTitle}>
-          Tasks
-        </span>
-        {loaded ? (
-          <span {...taskCountText}>
-            {count}
-          </span>
-        ) : null}
-      </div>
-      <div {...taskFilters}>
-        <WidgetSurfaceView surface="tasks" frame="ground" active />
-      </div>
+      {titled ? (
+        <>
+          <div {...taskListHeader} style={topInset ? { paddingTop: topInset + 16 } : undefined}>
+            <span {...taskListTitle}>
+              Tasks
+            </span>
+            {loaded ? (
+              <span {...taskCountText}>
+                {count}
+              </span>
+            ) : null}
+          </div>
+          <div {...taskFilters}>
+            <WidgetSurfaceView surface="tasks" frame="ground" active />
+          </div>
+        </>
+      ) : null}
       <div {...taskListGroups}>
         <Segmented options={filters} value={filter} onChange={changeFilter} />
       </div>

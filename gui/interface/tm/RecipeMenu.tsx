@@ -15,6 +15,44 @@ export type RecipeMenuSetting = {
   onChange: (id: string) => void
 }
 
+// a function, not a component: native menus read their items from these elements
+function settingOptions({ options, value, onChange }: RecipeMenuSetting) {
+  return (
+    <UI.Menu.RadioGroup value={value} onValueChange={onChange}>
+      {options.map((option) => (
+        <UI.Menu.RadioItem key={option.id} value={option.id} disabled={option.disabled} className="tm-menu-item" closeOnClick>
+          {option.label}
+        </UI.Menu.RadioItem>
+      ))}
+    </UI.Menu.RadioGroup>
+  )
+}
+
+// one setting's choices, straight from the control that shows it
+export function SettingMenu({ setting, trigger, triggerLabel, testID }: {
+  setting: RecipeMenuSetting
+  trigger: ReactNode
+  triggerLabel: string
+  testID?: string
+}) {
+  return (
+    <UI.Menu.Root>
+      <UI.Menu.Trigger className="tm-menu-trigger" aria-label={triggerLabel} data-testid={testID}>
+        {trigger}
+      </UI.Menu.Trigger>
+      {menuPopup({
+        side: 'top',
+        children: (
+          <UI.Menu.Group>
+            <UI.Menu.GroupLabel className="tm-menu-label">{setting.label}</UI.Menu.GroupLabel>
+            {settingOptions(setting)}
+          </UI.Menu.Group>
+        ),
+      })}
+    </UI.Menu.Root>
+  )
+}
+
 // the model, effort and speed menu behind the composer's model chip and the new
 // chat's model row. the top level names each choice with its current value, and
 // each opens as a submenu; a list shows only when it offers a choice.
@@ -81,19 +119,7 @@ export function RecipeMenu({
                     </UI.Menu.SubmenuTrigger>
                     <UI.Menu.Popup className="tm-menu">
                       <div className="tm-menu-scroll">
-                        <UI.Menu.RadioGroup value={section.value} onValueChange={section.onChange}>
-                          {section.options.map((option) => (
-                            <UI.Menu.RadioItem
-                              key={option.id}
-                              value={option.id}
-                              disabled={option.disabled}
-                              className="tm-menu-item"
-                              closeOnClick
-                            >
-                              {option.label}
-                            </UI.Menu.RadioItem>
-                          ))}
-                        </UI.Menu.RadioGroup>
+                        {settingOptions(section)}
                       </div>
                     </UI.Menu.Popup>
                   </UI.Menu.SubmenuRoot>

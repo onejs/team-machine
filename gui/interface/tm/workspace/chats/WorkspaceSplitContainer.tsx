@@ -22,6 +22,7 @@ import {
   type CustomPaneKind,
 } from '../paneRegistry'
 import {
+  ChatBoardOpener,
   clampBottomTerminalHeight,
   clampSplitRatio,
   closeSideSplit,
@@ -34,6 +35,7 @@ import {
   setBottomTerminalOpen,
   setSplitRatio,
   toggleActiveSplitPane,
+  toggleBoardInSideSplit,
   toggleBottomTerminal,
   toggleSideSplit,
   useBottomTerminalHeight,
@@ -42,6 +44,7 @@ import {
   useSplitRatio,
   type SecondaryPane,
 } from '../splitState'
+import { CHAT_BOARD_TITLES, ChatBoardPane } from './ChatBoardPane'
 import { ChatPane } from './ChatPane'
 import { CustomPaneView } from './CustomPaneView'
 import { SessionDiffPane } from './SessionDiffPane'
@@ -391,6 +394,8 @@ function SecondaryPaneHeader({
     )
   } else if (paneIdentity) {
     identity = paneIdentity
+  } else if (pane.kind === 'board') {
+    identity = <span {...sessionMenuLabel}>{CHAT_BOARD_TITLES[pane.board]}</span>
   } else if (pane.kind === 'terminal' && primarySlug) {
     identity = <span {...targetSlug}>{primarySlug}</span>
   }
@@ -531,6 +536,10 @@ function WorkspaceSecondaryPane({
           </WorkspaceInsets.Provider>
         ) : activeSecondary.kind === 'terminal' ? (
           <TerminalPane key={primarySessionId} sessionId={primarySessionId} windowMaterial={IS_MACOS} />
+        ) : activeSecondary.kind === 'board' ? (
+          <WorkspaceInsets.Provider value={secondaryInsets}>
+            <ChatBoardPane key={primarySessionId} board={activeSecondary.board} sessionId={primarySessionId} />
+          </WorkspaceInsets.Provider>
         ) : activeSecondary.kind === 'add-custom' ? (
           <AddCustomPaneForm onAdded={(paneId) => openInSideSplit({ kind: 'custom', paneId })} />
         ) : activeSecondary.kind === 'custom' && activeCustomPane ? (
@@ -648,7 +657,7 @@ export function WorkspaceSplitContainer({
           onPointerDownCapture={activeSecondary ? () => setActiveSplitPane('primary') : undefined}
           onFocusCapture={activeSecondary ? () => setActiveSplitPane('primary') : undefined}
         >
-          {children}
+          <ChatBoardOpener value={collapsed ? undefined : toggleBoardInSideSplit}>{children}</ChatBoardOpener>
         </div>
 
         {activeSecondary ? (

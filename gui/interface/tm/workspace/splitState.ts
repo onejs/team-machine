@@ -1,5 +1,6 @@
-import { useSyncExternalStore } from 'react'
+import { createContext, useSyncExternalStore } from 'react'
 import type { ShareItem } from '~/features/tm/types'
+import type { ChatBoardTarget } from '../mobile/RecentSharesRow'
 import { uiState } from '../uiState'
 
 export type SecondaryPane =
@@ -7,8 +8,11 @@ export type SecondaryPane =
   | { kind: 'share'; shareId: string }
   | { kind: 'terminal' }
   | { kind: 'diff' }
+  | { kind: 'board'; board: ChatBoardTarget }
   | { kind: 'custom'; paneId: string }
   | { kind: 'add-custom' }
+
+const CHAT_BOARDS: readonly unknown[] = ['tasks', 'family', 'activity', 'attachments'] satisfies ChatBoardTarget[]
 
 type ActiveSplitPane = 'primary' | 'secondary'
 
@@ -18,6 +22,7 @@ function isSecondaryPane(value: unknown): value is SecondaryPane | null {
   const rec = value as Record<string, unknown>
   if (rec.kind === 'chat') return typeof rec.sessionId === 'string' && rec.sessionId.length > 0
   if (rec.kind === 'share') return typeof rec.shareId === 'string' && rec.shareId.length > 0
+  if (rec.kind === 'board') return CHAT_BOARDS.includes(rec.board)
   if (rec.kind === 'custom') return typeof rec.paneId === 'string' && rec.paneId.length > 0
   if (rec.kind === 'terminal' || rec.kind === 'diff' || rec.kind === 'add-custom') return true
   return false
@@ -141,6 +146,16 @@ export function openShareInSideSplit(item: ShareItem) {
 export function closeSideSplit() {
   secondaryPaneState.set(null)
   setActiveSplitPane('primary')
+}
+
+// opens one of the main chat's lists beside it. only the split container's main side provides it,
+// so a chat inside the split, a detached window and a narrow one keep the chips' popovers
+export const ChatBoardOpener = createContext<((board: ChatBoardTarget) => void) | undefined>(undefined)
+
+export function toggleBoardInSideSplit(board: ChatBoardTarget) {
+  const open = secondaryPaneState.get()
+  if (open?.kind === 'board' && open.board === board) closeSideSplit()
+  else openInSideSplit({ kind: 'board', board })
 }
 
 export function toggleSideSplit(primarySessionId: string, alternateSessionId?: string) {
