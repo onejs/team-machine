@@ -11,15 +11,16 @@ function findGh(): string | null {
     '/opt/homebrew/bin/gh',
     '/usr/local/bin/gh',
   ]
-  for (const path of candidates) {
-    try {
-      accessSync(path, fsConstants.X_OK)
-      return path
-    } catch {
-      // keep searching
-    }
+  return candidates.find(executable) ?? null
+}
+
+function executable(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
   }
-  return null
 }
 
 /**
@@ -30,7 +31,17 @@ export default (() => {
   const gh = findGh()
   if (!gh) return
   if (spawnSync(gh, ['auth', 'status'], { stdio: 'ignore' }).status !== 0) return
-  spawnSync(gh, ['auth', 'setup-git'], { stdio: 'ignore' })
+  // `setup-git` empties the helper list and adds `gh` in a second write, and git
+  // reading between the two has no credentials, so only run it when `gh` is missing.
+  const helpers = spawnSync(
+    'git',
+    ['config', '--global', '--get-all', 'credential.https://github.com.helper'],
+    { encoding: 'utf8' },
+  )
+  const configured = helpers.stdout?.match(/^!'?(.+?)'? auth git-credential$/m)?.[1]
+  if (!configured || !executable(configured)) {
+    spawnSync(gh, ['auth', 'setup-git'], { stdio: 'ignore' })
+  }
   const cfg = spawnSync(
     'git',
     ['config', '--global', 'url.https://github.com/.insteadOf', 'git@github.com:'],
