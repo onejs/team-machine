@@ -169,6 +169,28 @@ impl Checkpoint {
             *slot = work;
         }
     }
+
+    /// perf: deletes and tree checks split a pass by time spent. each retired entry can wait 120s for the
+    /// volume's delete lock, so four of them used a whole 480s pass and idle trees were never released.
+    /// roots, bins and exits still go first.
+    fn take_turn(&mut self, draining: Duration, checking: Duration) {
+        if draining < checking
+            || !self
+                .queue
+                .front()
+                .is_some_and(|work| is_drain_unit(&work.unit))
+        {
+            return;
+        }
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|work| !is_drain_unit(&work.unit))
+        {
+            let work = self.queue.remove(index).expect("position checked");
+            self.queue.push_front(work);
+        }
+    }
 }
 
 /// expired entries and check trees by age, then everything still in its retention window.
@@ -426,6 +448,7 @@ fn run_mode(
     let remote_refs_cache = directory.path().join("remote-refs");
     let mut report = SweepReport::default();
     let mut cleanup_remaining = config.cleanup_batch_size;
+    let (mut draining_time, mut checking_time) = (Duration::ZERO, Duration::ZERO);
     loop {
         // with budget left, resume entries that checkpointed partway through a large delete: one
         // quantum per pass cannot keep up with a volume archiving several large worktrees an hour.
@@ -458,6 +481,7 @@ fn run_mode(
         if state.queue.is_empty() {
             break;
         }
+        state.take_turn(draining_time, checking_time);
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(remaining) = remaining.checked_sub(CLEANUP_RESERVE) else {
             break;
@@ -501,8 +525,13 @@ fn run_mode(
             }
             cleanup_remaining -= 1;
         }
-        let quantum = unit_quantum(&work);
-        let budget = remaining.min(quantum);
+        let mut budget = remaining.min(unit_quantum(&work));
+        let drain = is_drain_unit(&work.unit);
+        // a retried delete's longer turn must still leave the waiting trees their half.
+        if drain && state.queue.iter().any(|work| !is_drain_unit(&work.unit)) {
+            budget =
+                budget.min((Duration::from_secs(budget_secs) / 2).max(MIN_SCHEDULED_DRAIN_BUDGET));
+        }
         let request = Request {
             unit: work.unit.clone(),
             apply,
@@ -514,10 +543,16 @@ fn run_mode(
         };
         phase(&work.unit.key());
         write_progress(&progress_file, &state, &mut progress, Some(&work.unit));
+        let started = Instant::now();
         let result = execute(directory.path(), &request, budget, false);
+        *(if drain {
+            &mut draining_time
+        } else {
+            &mut checking_time
+        }) += started.elapsed();
         state.queue.pop_front();
         absorb_unit_result(&mut state, &mut report, work, result);
-        if !is_drain_unit(&request.unit) {
+        if !drain {
             state.prioritize(&config);
         }
         // a killed worker may have persisted an archive-pending receipt; its retry uses that receipt, never a preview.
@@ -1315,6 +1350,31 @@ mod tests {
         assert_eq!(state.queue[3].unit.key(), trash.key());
         assert!(matches!(state.queue[4].unit, Unit::Entry(_)));
         assert!(matches!(state.queue[5].unit, Unit::Discover(_)));
+    }
+
+    #[test]
+    fn deletes_and_tree_checks_take_turns() {
+        let secs = Duration::from_secs;
+        let entry = Unit::Entry(PathBuf::from("/retired/.trash/entry"));
+        let tree = Unit::Tree(PathBuf::from("/worktree"));
+        let front = |units: &[&Unit], draining, checking| {
+            let mut state = Checkpoint::default();
+            for unit in units {
+                state.enqueue((*unit).clone());
+            }
+            state.prioritize(&WorktreeConfig::default());
+            state.take_turn(draining, checking);
+            assert_eq!(state.queue.len(), units.len());
+            state.queue[0].unit.key()
+        };
+        let both = [&entry, &tree];
+        assert_eq!(front(&both, secs(120), secs(5)), tree.key());
+        assert_eq!(front(&both, secs(120), secs(121)), entry.key());
+        assert_eq!(front(&[&entry], secs(120), secs(0)), entry.key());
+        assert_eq!(
+            front(&[&entry, &tree, &Unit::Roots], secs(120), secs(5)),
+            Unit::Roots.key()
+        );
     }
 
     #[test]

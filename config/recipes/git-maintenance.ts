@@ -460,16 +460,18 @@ function runInWindow(
     // the ordinary worker reports inaccessible repositories.
   }
   const kind = admission === 'quiet' ? 'quiet' : 'heavy'
+  // back-to-back quiet windows pause up to 90s between batches, so a missed repository queues for its turn.
+  const waitSecs = kind === 'quiet' && missedPass ? 10 * 60 : 30
   return new Promise(resolve => {
     // the window's direct child stays interruptible even if the worker blocks in storage i/o.
     const child = spawn('tm', [
       'window', 'run', kind, ...(kind === 'heavy' ? ['--narrow', '--cores', '1', '--max', `${repoMinutes}m`, '--tree', repo] : []),
-      '--local', '--timeout', '30s',
+      '--local', '--timeout', `${waitSecs}s`,
       ...(kind === 'heavy' && (recoveryFloor || admission === 'git-maintenance') ? ['--profile', 'git-maintenance'] : []),
       '--', '/bin/sh', '-c', '"$@" & wait "$!"', 'maintenance',
       process.execPath, '--no-env-file', import.meta.path, repo, stateDir, lockDir, String(recoveryFloor),
       // an admission refusal can replace the lock error before the next worker runs.
-      ...(missedPass && kind === 'heavy' && !recoveryFloor ? ['wait-volume'] : []),
+      ...(missedPass && !recoveryFloor ? ['wait-volume'] : []),
     ], {
       env: { ...process.env, TM_HOME: stateDir },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -484,7 +486,7 @@ function runInWindow(
       child.stderr.destroy()
       child.unref()
       resolve({ operations: [], issue: 'repository exceeded its maintenance window' })
-    }, (repoMinutes * 60 + 60) * 1000)
+    }, (repoMinutes * 60 + 30 + waitSecs) * 1000)
     child.on('error', error => {
       clearTimeout(timer)
       resolve({ operations: [], issue: error.message })
