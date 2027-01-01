@@ -246,6 +246,7 @@ action = "block"
                 effort: None,
                 runner: None,
                 origin,
+                call: None,
             };
             let blocked = |caller: &crate::policy::PrivilegeCaller| {
                 policy

@@ -139,6 +139,17 @@ pub fn forward_hook_payload(session_id: &str, shell_hook: Option<&Path>) -> i32 
         return 0;
     }
     payload.push(b'\n');
+    // sampled before an older session process judges the call and spends an allow-once without naming it.
+    let unspent = ClaudeNativeAdapter::parse_hook(&payload)
+        .filter(|hook| hook.hook_event_name == "PreToolUse")
+        .and_then(|hook| {
+            crate::approval::unspent(
+                policy::PrivilegeCaller::from_session(session_id).approval_principal(),
+                &policy::command_haystack(hook.tool_input.as_ref()),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
     let mut verdict = match bridge_reply(session_id, &payload) {
         Some(value) => value,
         // a missing bridge must not change where a shell command runs.
@@ -161,7 +172,18 @@ pub fn forward_hook_payload(session_id: &str, shell_hook: Option<&Path>) -> i32 
             return 0;
         };
         let cwd = hook.cwd.as_deref().map(Path::new).unwrap_or(&dir);
-        let own = policy_verdict(&policy::Policy::load_for(cwd), session_id, &hook, cwd);
+        let handed = if verdict["decision"] == "allow" {
+            unspent
+        } else {
+            Vec::new()
+        };
+        let own = policy_verdict(
+            &policy::Policy::load_for(cwd),
+            session_id,
+            &hook,
+            cwd,
+            handed,
+        );
         verdict = verdict_reply(&own);
     }
     // held mail the bridge claimed rides the turn as hook context. a failed write must not panic the hook (`println!` would): the bridge restores the mail when the transcript never records it.
@@ -1164,14 +1186,20 @@ fn policy_verdict(
     session_id: &str,
     payload: &ClaudeHookPayload,
     cwd: &Path,
+    handed: Vec<String>,
 ) -> Verdict {
+    let mut caller = policy::PrivilegeCaller::from_session(session_id);
+    caller.call = payload
+        .tool_use_id
+        .clone()
+        .map(|id| policy::ToolCall { id, handed });
     policy::evaluate_hook_with_caller(
         policy,
         &payload.hook_event_name,
         payload.tool_name.as_deref(),
         &policy::command_haystack(payload.tool_input.as_ref()),
         cwd,
-        Some(policy::PrivilegeCaller::from_session(session_id)),
+        Some(caller),
     )
 }
 
@@ -1190,7 +1218,13 @@ fn evaluate_payload(ctx: &PolicyCtx, payload: &ClaudeHookPayload) -> Verdict {
         return Verdict::allow();
     }
     let cwd = payload.cwd.as_deref().map(Path::new).unwrap_or(&ctx.cwd);
-    policy_verdict(&ctx.policy.current(cwd), &ctx.session_id, payload, cwd)
+    policy_verdict(
+        &ctx.policy.current(cwd),
+        &ctx.session_id,
+        payload,
+        cwd,
+        Vec::new(),
+    )
 }
 
 /// non-block verdict effects: `message` delivers mailbox mail to the rule's target (agent id or session reference); `interrupt` injects the harness interrupt key. `block` is enforced by the shim; `warn`/`log`/`allow` are observation-only here.

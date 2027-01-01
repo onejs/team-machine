@@ -672,6 +672,16 @@ pub struct ApprovalAsk<'a> {
     pub command: &'a str,
     pub cwd: &'a Path,
     pub reason: &'a str,
+    pub call: Option<&'a ToolCall>,
+}
+
+/// one tool call, so that judging it again reuses the allow-once it already used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// the harness's id for it.
+    pub id: String,
+    /// questions an earlier judge that records no call may have just spent on it.
+    pub handed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7646,6 +7656,7 @@ fn gate_approval(
         command: input.command.unwrap_or_default().trim(),
         cwd,
         reason: say,
+        call: caller.call.as_ref(),
     };
     let reason = match approve(&ask) {
         Ok(Approval::Allowed) => return policy.evaluate_rules(input, Some(caller), false).0,
@@ -7877,6 +7888,8 @@ pub struct PrivilegeCaller {
     pub effort: Option<String>,
     pub runner: Option<String>,
     pub origin: Option<PrivilegeOrigin>,
+    /// the tool call being judged, when the harness names it.
+    pub call: Option<ToolCall>,
 }
 
 impl PrivilegeCaller {
@@ -7915,6 +7928,7 @@ impl PrivilegeCaller {
             effort: field("effort").or_else(|| option("effort")),
             runner: field("runner"),
             origin,
+            call: None,
         }
     }
 
@@ -10518,6 +10532,7 @@ say = "example guard"
                 effort: Some(effort.into()),
                 runner: None,
                 origin: None,
+                call: None,
             };
             let large = caller("claude-opus-5-5", "medium");
             let small = caller("claude-sonnet-5-5", "high");
