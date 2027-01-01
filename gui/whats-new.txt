@@ -1,11 +1,11 @@
-- On an open iPhone Duo or an iPad, a card can sit beside the chat. Tap Beside on the card.
-- Name a chat when you start it, or rename it later from its menu.
-- Automations shows what runs on a schedule on every machine. Swipe the bottom bar to find it.
-- Hand off a chat now, at the end of its turn, or let the agent pick the moment.
-- Configure a bot from its menu: name, icon, models and whether it always runs. There are many more icons.
-- The chat list no longer shows rows for staffing slots, and folded groups stay folded after a restart.
-- A plug marks a chat whose commands run on another machine.
-- Fixed filters showing chats that didn't match, and moving a chat opening it.
-- Fixed an invitation being called invalid on a phone with no Mac.
-- Forms stay clear of the closed Duo's side buttons.
+- Set up a new chat by voice. Tap the microphone at the top of New Chat and say the project, machine or model you want. It needs a decision model set up on your Mac.
+- Settings shows your decision model and tests whether it answers.
+- Models in Settings has a link to your accounts, and copies the commands to add one or check its limits.
+- Fixed a chat sometimes opening with an empty screen.
+- Fixed a gray screen after opening an invitation from the welcome screen.
+- Fixed Settings and Help opening nothing on an open iPhone Duo.
+- Fixed the tab bar covering the message box after a restart on an open iPhone Duo.
+- On an open iPhone Duo with a card beside the chat, a swipe from the left edge slides the chat list over both.
+- Fixed dictation missing words from microphones with more than one channel.
+- OpenCode chats use the API keys saved in OpenCode 2.
 - Some of these need the latest Team Machine on your Mac.

@@ -35,7 +35,7 @@ Choose **Handoff** in a chat's menu. **Quick Handoff** continues the work in a f
 
 ## Keep something beside the chat
 
-On an open iPhone Duo or an iPad, tap **Beside** on a floating card to keep it next to the chat. Tap **Show as Card** to shrink it again and bring the chat list back.
+On an open iPhone Duo or an iPad, tap **Beside** on a floating card to keep it next to the chat. Tap **Show as Card** to shrink it again and bring the chat list back. On the iPhone Duo you can also swipe from the left edge to slide the chat list over both.
 
 ## Snooze a chat
 

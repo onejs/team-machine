@@ -4,6 +4,7 @@ import {
   Split,
   Stack,
   type StackScreenOptions,
+  routerStore,
   style,
   systemColor,
   useIsFocused,
@@ -142,7 +143,9 @@ export function ChatsTabLayout() {
   const pathname = usePathname()
   const router = useRouter()
   useLayoutEffect(() => {
-    if (detailShown && focused && pathname === '/') void router.navigate(CHAT_BESIDE_HREF as Href)
+    // pathname is this tab's own route. a page pushed over it stays open through an unfold
+    const current = routerStore.routeInfo?.pathname ?? pathname
+    if (detailShown && focused && pathname === '/' && current === '/') void router.navigate(CHAT_BESIDE_HREF as Href)
   }, [detailShown, focused, pathname, router])
   const Layout = splits ? Split : Stack
   return (

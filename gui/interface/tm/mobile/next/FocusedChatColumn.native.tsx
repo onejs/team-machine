@@ -2,7 +2,7 @@ import { deliverReply } from '../../replyDelivery'
 import { stopVoiceMode, type VoiceMode } from '~/features/voice/voiceMode'
 import { toggleVoiceMute } from '../../VoiceModeControl'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
-import { type Href, One, type SFSymbolName, Stack, type StackScreenOptions, style, systemColor, useRouter, useScreen } from 'one'
+import { type Href, One, type SFSymbolName, Stack, type StackScreenOptions, style, systemColor, useIsFocused, useRouter, useScreen } from 'one'
 import { column, fill } from '~/interface/layout'
 import { CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from '../../style'
 import { Activity, memo, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
@@ -300,9 +300,11 @@ export function ChatBesidePage() {
   const pane = paneOpen ? controls : undefined
   const collapsed = !!useScreen().split?.collapsed
   const router = useRouter()
+  // a page over the chat stays open through a fold
+  const focused = useIsFocused()
   useLayoutEffect(() => {
-    if (collapsed) void router.navigate('/')
-  }, [collapsed, router])
+    if (collapsed && focused) void router.navigate('/')
+  }, [collapsed, focused, router])
   const options = useMemo(() => besideBar({
     chat, voice, pane, onFeed: foldable ? showFeedPanel : undefined, listAside: foldable,
     onList: columns === 'detailOnly' && !(foldable && pane) ? showChatList : undefined,
