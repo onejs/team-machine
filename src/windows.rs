@@ -621,6 +621,14 @@ impl WindowEntry {
         self.kind == WindowKind::Quiet && !self.unavailable && !self.quiet_deferred
     }
 
+    /// a quiet window longer than the ordinary limit, whose samples any upkeep beside it would spoil.
+    pub(crate) fn needs_isolation(&self) -> bool {
+        self.kind == WindowKind::Quiet
+            && self
+                .lease_ms
+                .is_some_and(|lease| lease > ORDINARY_QUIET_MAX_MS)
+    }
+
     fn queued_quiet(&self, policy: &MachinePolicy, now_ms: u64) -> bool {
         self.quiet_barrier() && quiet_wait_remaining_ms(self, policy, now_ms) != Some(0)
     }
@@ -988,6 +996,16 @@ pub(crate) fn record_quiet_yield(
     }
 }
 
+/// the lease ordinary quiet windows stay within; only a longer profile goes past it.
+const ORDINARY_QUIET_MAX_MS: u64 = 600_000;
+
+/// a quiet window that needs isolation is held, or is the next to start.
+fn isolated_quiet_next(state: &WindowState, policy: &MachinePolicy, now_ms: u64) -> bool {
+    state.grants.iter().any(WindowEntry::needs_isolation)
+        || quiet_head(state.pending.iter(), policy, now_ms, None)
+            .is_some_and(|head| head.needs_isolation() && !quiet_is_draining(state, head, policy))
+}
+
 /// maintenance has its own capacity admission but must join the gate so an active quiet measurement blocks it.
 pub(crate) struct BackgroundWindow(WindowEntry, BackgroundMode);
 
@@ -1039,8 +1057,11 @@ fn background_denial(
     mode: BackgroundMode,
 ) -> Option<BackgroundDenial> {
     let capped = !matches!(mode, BackgroundMode::Light | BackgroundMode::Scheduled);
-    // a measuring host starts schedules at background priority, which its measurements tolerate.
+    // a measuring host starts schedules at background priority, which its short measurements tolerate.
     if matches!(mode, BackgroundMode::Scheduled) && policy.measures_only() {
+        if isolated_quiet_next(state, policy, now) {
+            return Some(BackgroundDenial::Quiet);
+        }
         return crate::daemon_restart::launches_closed().then_some(BackgroundDenial::Busy);
     }
     // scheduled hooks and cleanup children apply their own quiet gate; let them
@@ -4402,7 +4423,7 @@ mod tests {
             Some(super::BackgroundDenial::Quiet)
         );
 
-        // 4. a host that only measures runs its schedules through a held quiet grant
+        // 4. a host that only measures runs its schedules through an ordinary quiet grant
         let mut measuring = policy;
         measuring.heavy_windows = 0;
         measuring.quiet_background_jobs = true;
@@ -4414,6 +4435,36 @@ mod tests {
                 &me,
                 super::BackgroundMode::Scheduled
             ),
+            None
+        );
+
+        // 5. but not through a long one, held or next to start
+        let scheduled = |state: &WindowState| {
+            super::background_denial(
+                state,
+                &measuring,
+                4_000,
+                &me,
+                super::BackgroundMode::Scheduled,
+            )
+        };
+        let window = |id: &str, minutes: u64| {
+            let mut window = entry(id, WindowKind::Quiet);
+            window.lease_ms = Some(minutes * 60_000);
+            window.since_ms = 2_000;
+            window
+        };
+        let state = |grants: Vec<WindowEntry>, pending: Vec<WindowEntry>| WindowState {
+            grants,
+            pending,
+            ..Default::default()
+        };
+        let quiet = Some(super::BackgroundDenial::Quiet);
+        assert_eq!(scheduled(&state(vec![window("long", 45)], vec![])), quiet);
+        assert_eq!(scheduled(&state(vec![], vec![window("long", 45)])), quiet);
+        assert_eq!(scheduled(&state(vec![window("short", 7)], vec![])), None);
+        assert_eq!(
+            scheduled(&state(vec![], vec![window("short", 7), window("long", 45)])),
             None
         );
     }

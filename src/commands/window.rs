@@ -1324,11 +1324,17 @@ fn run_in_window_terms(
         // sample outside the gate, then keep the queue place until the same
         // detector used for intrusion warnings has observed a quiet interval.
         let simulator_policy = cfg!(target_os = "macos") && policy.quiet_blocks_simulators;
-        let quiet_sample = quiet_admission
-            .as_mut()
-            .map_or(quiet::Admission::Quiet, |monitor| {
-                monitor.admission_wait(sampling, predecessor.as_ref())
-            });
+        // background work is not noise on a measuring host, so a long window waits for it by name.
+        let upkeep = (sampling && policy.quiet_background_jobs && me.needs_isolation())
+            .then(crate::scheduled_commands::running_schedule)
+            .flatten();
+        let quiet_sample = match (upkeep, quiet_admission.as_mut()) {
+            (Some(schedule), _) => quiet::Admission::Sampling(format!(
+                "waiting for the running schedule `{schedule}` to finish"
+            )),
+            (None, Some(monitor)) => monitor.admission_wait(sampling, predecessor.as_ref()),
+            (None, None) => quiet::Admission::Quiet,
+        };
         let mut on_cpu_idle = false;
         let mut orphans: Vec<u32> = Vec::new();
         let mut admitted = None;

@@ -234,6 +234,17 @@ impl PlacementRequest {
             .filter(|name| !matches!(*name, "" | "active" | "project"))
     }
 
+    /// whether a local shell for this launch would disturb a measurement that another machine could
+    /// avoid. a named machine, the launcher's own checkout and a replacement stay where they belong.
+    pub(crate) fn yields_to_quiet(&self, load: Option<&MachineLoad>, shell: Option<&str>) -> bool {
+        self.implied_machine().is_none()
+            && !self.replacement
+            && shell.is_none_or(|shell| shell == "local")
+            && load
+                .and_then(|load| load.windows.as_ref())
+                .is_some_and(|windows| windows.held_for_quiet())
+    }
+
     /// the machine this launch names, explicitly or by implication:
     /// `--in-place` shares the launching machine's own checkout, so with no
     /// `--machine` it implies the launching machine and no peer is tried.
@@ -446,6 +457,14 @@ fn rank_candidates(
             } else {
                 reason
             };
+            // a preference, never a refusal: with no other machine left the launch still runs here.
+            let yields = eligible
+                && request.yields_to_quiet(candidate.load.as_ref(), execution_target.as_deref());
+            let reason = if yields {
+                format!("{reason} (after others: a quiet measurement is running or next)")
+            } else {
+                reason
+            };
             let fallback_only =
                 eligible && only_fallback_launchable(candidate.catalog.as_ref(), request);
             let load_per_core = candidate
@@ -454,7 +473,7 @@ fn rank_candidates(
                 .filter(|load| load.cores > 0)
                 .map(|load| load.load_1m / load.cores as f64);
             (
-                last_resort,
+                (yields, last_resort),
                 RankedCandidate {
                     machine_id: candidate.machine_id,
                     label: candidate.label,
@@ -470,11 +489,11 @@ fn rank_candidates(
             )
         })
         .collect();
-    ranked.sort_by(|(left_last_resort, left), (right_last_resort, right)| {
+    ranked.sort_by(|(left_last, left), (right_last, right)| {
         right
             .eligible
             .cmp(&left.eligible)
-            .then_with(|| left_last_resort.cmp(right_last_resort))
+            .then_with(|| left_last.cmp(right_last))
             .then_with(|| left.fallback_only.cmp(&right.fallback_only))
             .then_with(|| {
                 right
@@ -1270,4 +1289,82 @@ fn resolve_catalog_runner_spec(
                 .map(|runner| (runner.id.as_str(), &runner.options)),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_movable_launch_leaves_a_machine_with_a_waiting_quiet_window() {
+        let candidate = |id: &str, windows: serde_json::Value| CandidateInput {
+            machine_id: id.into(),
+            label: id.into(),
+            online: true,
+            last_seen_ms: 0,
+            load: Some(
+                serde_json::from_value(serde_json::json!({
+                    "load_1m": 0.0, "load_5m": 0.0, "load_15m": 0.0, "cores": 16, "windows": windows
+                }))
+                .unwrap(),
+            ),
+            inventory_error: None,
+            project_paths: Vec::new(),
+            worktree_paths: Vec::new(),
+            git_paths: Vec::new(),
+            cwd_confirmed: false,
+            mapped_cwd: None,
+            mapped_has_git: false,
+            catalog: None,
+            catalog_error: None,
+        };
+        let engine = crate::config_engine::EngineFile::default();
+        let chosen = |request: &PlacementRequest, windows: serde_json::Value, other: bool| {
+            rank_candidates(
+                request,
+                &engine.placement,
+                &engine.machine_pools,
+                &engine.machines,
+                vec![
+                    candidate("measuring", windows),
+                    candidate("other", serde_json::Value::Null),
+                ],
+                |candidate| {
+                    let score = match candidate.machine_id.as_str() {
+                        "measuring" => Ok((12.0, "idle".into())),
+                        _ if other => Ok((2.0, "busy".into())),
+                        _ => Err("no checkout".into()),
+                    };
+                    (None, score)
+                },
+            )
+            .chosen_machine_id
+            .unwrap()
+        };
+        let window = |quiet: bool, blocks: bool| {
+            serde_json::json!({
+                "heavy_held": 0, "heavy_waiting": 0, "quiet": quiet,
+                "quiet_waiting": !quiet, "quiet_blocks_heavy": blocks
+            })
+        };
+        let movable = PlacementRequest {
+            source_machine_id: "measuring".into(),
+            ..Default::default()
+        };
+        assert_eq!(chosen(&movable, window(false, true), true), "other");
+        assert_eq!(chosen(&movable, window(true, false), true), "other");
+        // a request taking its turn behind other work, or the only machine left, still takes the launch.
+        assert_eq!(chosen(&movable, window(false, false), true), "measuring");
+        assert_eq!(chosen(&movable, window(false, true), false), "measuring");
+        let named = PlacementRequest {
+            explicit_machine: Some("measuring".into()),
+            ..movable.clone()
+        };
+        assert_eq!(chosen(&named, window(false, true), true), "measuring");
+        let replacement = PlacementRequest {
+            replacement: true,
+            ..movable
+        };
+        assert_eq!(chosen(&replacement, window(false, true), true), "measuring");
+    }
 }

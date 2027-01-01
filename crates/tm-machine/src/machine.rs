@@ -460,6 +460,11 @@ impl WindowSummary {
         })
     }
 
+    /// a quiet window is running, or waiting in a way that already holds new heavy work.
+    pub fn held_for_quiet(&self) -> bool {
+        self.quiet || self.quiet_blocks_heavy.unwrap_or(self.quiet_waiting)
+    }
+
     /// true if grant age exceeds its admitted lease duration
     pub fn quiet_defect_at(&self, now_ms: u64) -> Option<String> {
         if !self.quiet {

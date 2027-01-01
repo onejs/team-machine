@@ -165,18 +165,13 @@ impl OpenCodeTransport {
         let opencode_dir = data_dir.join("opencode");
         std::fs::create_dir_all(&opencode_dir)
             .with_context(|| format!("create {}", opencode_dir.display()))?;
-        // opencode appends its name to XDG_DATA_HOME; the Go key goes through OPENCODE_API_KEY but other providers read auth.json, so keep a private copy.
-        let shared_auth = PathBuf::from(crate::paths::expand_home(
-            "~/.local/share/opencode/auth.json",
-        ));
-        if shared_auth.is_file() {
-            std::fs::copy(&shared_auth, opencode_dir.join("auth.json")).with_context(|| {
-                format!(
-                    "copy {} into {}",
-                    shared_auth.display(),
-                    opencode_dir.display()
-                )
-            })?;
+        // opencode appends its name to XDG_DATA_HOME and imports auth.json into the session's new database.
+        let logins = saved_logins();
+        if !logins.is_empty() {
+            crate::paths::atomic_write_private(
+                &opencode_dir.join("auth.json"),
+                &serde_json::to_vec(&logins)?,
+            )?;
         }
 
         let mut env = build_opencode_env(&plugin_dir, base_config_content)?;
@@ -580,6 +575,11 @@ fn turn_failure_reason(value: &Json) -> Option<String> {
             .map(str::trim)
             .filter(|text| !text.is_empty());
         match (message, kind) {
+            (Some(message), Some("provider.no-route")) => {
+                return Some(format!(
+                    "provider.no-route: {message}. Check that OpenCode is signed in to this provider with an API key: a browser sign-in is not shared with Team Machine sessions."
+                ));
+            }
             (Some(message), Some(kind)) if !message.contains(kind) => {
                 return Some(format!("{kind}: {message}"));
             }
@@ -591,15 +591,59 @@ fn turn_failure_reason(value: &Json) -> Option<String> {
     None
 }
 
+/// the owner's OpenCode logins in `auth.json` form. v2 keeps them in its database, so its keys win over the file.
+/// a browser sign-in found only there is left out: refreshing a copy can sign the owner out.
+fn saved_logins() -> serde_json::Map<String, Json> {
+    let dir = PathBuf::from(crate::paths::expand_home("~/.local/share/opencode"));
+    let mut logins = std::fs::read(dir.join("auth.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    let database = dir.join("opencode.db");
+    if database.is_file()
+        && let Err(error) = add_database_keys(&database, &mut logins)
+    {
+        tracing::warn!(
+            "read OpenCode logins from {}: {error:#}",
+            database.display()
+        );
+    }
+    logins
+}
+
+fn add_database_keys(database: &Path, logins: &mut serde_json::Map<String, Json>) -> Result<()> {
+    let db = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    // v1 has no credential table.
+    let has_logins = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'")?
+        .exists([])?;
+    if !has_logins {
+        return Ok(());
+    }
+    let mut rows = db.prepare(
+        "SELECT integration_id, value FROM credential WHERE integration_id IS NOT NULL ORDER BY active, time_updated",
+    )?;
+    let rows = rows.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (provider, value) = row?;
+        let mut login: Json = serde_json::from_str(&value)?;
+        if login["type"] == "key" {
+            login["type"] = "api".into();
+            logins.insert(provider, login);
+        }
+    }
+    Ok(())
+}
+
 fn read_opencode_api_key() -> Result<String> {
-    let path = PathBuf::from(crate::paths::expand_home(
-        "~/.local/share/opencode/auth.json",
-    ));
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let parsed: Json =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    let logins = saved_logins();
     for provider in ["opencode", "opencode-go"] {
-        let key = parsed
+        let key = logins
             .get(provider)
             .and_then(|entry| entry.get("key"))
             .and_then(Json::as_str)
@@ -609,10 +653,7 @@ fn read_opencode_api_key() -> Result<String> {
             return Ok(key.to_string());
         }
     }
-    bail!(
-        "{} has no usable `opencode` or `opencode-go` api key",
-        path.display()
-    );
+    bail!("OpenCode has no usable `opencode` or `opencode-go` api key saved");
 }
 
 /// decodes the plugin's capture rows; one per session, owned by the tail thread.
@@ -851,6 +892,23 @@ mod tests {
             let mut env = crate::test_env::EnvGuard::new();
             env.set_var("HOME", home.path());
             env.set_var("TM_HOME", home.path());
+            write_auth_json(
+                home.path(),
+                r#"{"openai":{"type":"oauth","refresh":"r"},"zai":{"type":"api","key":"old"}}"#,
+            );
+            let shared =
+                rusqlite::Connection::open(home.path().join(".local/share/opencode/opencode.db"))
+                    .unwrap();
+            shared
+                .execute_batch(
+                    r#"CREATE TABLE credential (id text PRIMARY KEY, integration_id text, label text NOT NULL,
+                        value text NOT NULL, active integer, time_created integer NOT NULL, time_updated integer NOT NULL);
+                    INSERT INTO credential VALUES
+                        ('a', 'zai', 'API key', '{"type":"key","key":"new"}', 1, 1, 1),
+                        ('b', 'zai', 'API key', '{"type":"key","key":"other"}', NULL, 2, 2),
+                        ('c', 'xai', 'OAuth', '{"type":"oauth","refresh":"s"}', NULL, 1, 1);"#,
+                )
+                .unwrap();
             let start = || {
                 let events =
                     crate::events::EventLog::create(home.path().join("events.jsonl")).unwrap();
@@ -859,6 +917,15 @@ mod tests {
             };
 
             let (transport, vars) = start();
+            let data = PathBuf::from(env_value(&vars, "XDG_DATA_HOME").unwrap());
+            let logins = std::fs::read_to_string(data.join("opencode/auth.json")).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Json>(&logins).unwrap(),
+                serde_json::json!({
+                    "openai": {"type": "oauth", "refresh": "r"},
+                    "zai": {"type": "api", "key": "new"},
+                })
+            );
             let database = PathBuf::from(env_value(&vars, "OPENCODE_DB").unwrap());
             std::fs::write(&database, b"conversation").unwrap();
             transport.shutdown();

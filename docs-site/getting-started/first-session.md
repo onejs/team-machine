@@ -25,7 +25,7 @@ Each chat runs the provider's real CLI under Team Machine, so you can switch to 
 tm run claude
 ```
 
-That opens Claude Code's own terminal, supervised by Team Machine. Use `codex`, `opencode`, `pi` or another provider name if that is the one you signed in to.
+That opens Claude Code's own terminal, supervised by Team Machine. Use `codex` or `agy` if that is the one you signed in to. OpenCode and Pi need [a short setup](/concepts/providers-accounts-profiles#add-opencode-or-pi) first.
 
 Press **F12** to detach. The agent keeps running:
 

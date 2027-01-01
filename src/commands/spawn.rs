@@ -62,6 +62,7 @@ pub(crate) const LAUNCH_METADATA_ENV_KEYS: &[&str] = &[
     session::WORKFLOW_ENV,
     session::ROSTER_HIDDEN_ENV,
     crate::commands::execution::NARROW_START_ENV,
+    crate::commands::execution::QUIET_START_ENV,
     RUNNER_EXECUTION_ENV,
     PROVIDER_ROUTE_ENV,
 ];

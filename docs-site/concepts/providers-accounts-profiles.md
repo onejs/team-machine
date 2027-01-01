@@ -10,6 +10,44 @@ order: 2
 
 With several agents running, one subscription can hit its 5-hour or weekly limit well before the day is over. Team Machine syncs encrypted credentials to your machines and spreads automatic launches across every healthy login, so ten new workers do not all queue on one rate-limited account while another is nearly unused.
 
+## Add OpenCode or Pi
+
+A new install has runners for Claude Code, Codex and Antigravity. To run OpenCode or Pi, sign in with its own CLI, then add it to `~/.team-machine/config/fleet.ts`. This example adds both:
+
+```ts
+import { defineFleet } from 'team-machine'
+
+export default defineFleet({
+  providers: {
+    opencode: {
+      adapter: 'opencode',
+      command: ['opencode'],
+      mode: 'control',
+      capture_provider_raw: true,
+      defaults: { model: 'zai-coding-plan/glm-5.4' },
+      presentation: { label: 'OpenCode', create_session: true },
+    },
+    pi: {
+      adapter: 'pi',
+      command: ['pi'],
+      mode: 'control',
+      capture_provider_raw: true,
+      presentation: { label: 'Pi', create_session: true },
+    },
+  },
+})
+```
+
+OpenCode also needs a file for each model you use, such as `~/.team-machine/config/models/glm.ts`. Use a name from `opencode models`:
+
+```ts
+import { defineModel } from 'team-machine'
+
+export default defineModel({ provider: 'opencode', id: 'zai-coding-plan/glm-5.4' })
+```
+
+Run `tm context check` to check the files, then `tm run opencode` or `tm run pi`.
+
 ## Managing accounts
 
 ```sh
@@ -34,7 +72,7 @@ A key bills for each use, so the account starts paused and automatic launches le
 
 ### Manage accounts in the app
 
-Open **Fleet** to sign in, pause or enable an account, and see how fast each one is using its limits. When a provider has given you a limit reset you haven't used, you can use it there.
+Open **Fleet**, or choose **Settings -> Models -> Manage in Fleet**, to sign in, pause or enable an account, and see how fast each one is using its limits. When a provider has given you a limit reset you haven't used, you can use it there.
 
 Pause an account to keep automatic launches off it:
 

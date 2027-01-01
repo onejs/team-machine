@@ -119,10 +119,19 @@ impl Request {
             _ => return None,
         };
         (env.contains_key(crate::session::ROSTER_HIDDEN_ENV)
+            && !env.contains_key(crate::commands::execution::QUIET_START_ENV)
             && !(env.contains_key(crate::commands::execution::NARROW_START_ENV)
                 && crate::windows::configured_local_policy()
                     .is_ok_and(|policy| policy.quiet_admits_narrow)))
         .then(|| parent.iter().chain(spawner).cloned().collect())
+    }
+
+    fn actor_mut(&mut self) -> Option<&mut crate::authorization::Actor> {
+        match self {
+            Self::Local { actor, .. } => Some(actor),
+            Self::Peer(spec) => Some(&mut spec.actor),
+            _ => None,
+        }
     }
 
     fn admit_task_slot(&self) -> Result<Option<(fs::File, crate::windows::BackgroundWindow)>> {
@@ -372,6 +381,55 @@ fn resolve_with_pending_proof<T>(
 mod pending_proof_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_launch_that_waited_is_judged_on_current_permissions() {
+        crate::test_env::with_temp_team_machine_home(|home| {
+            let write = |relative: &str, body: &str| {
+                let path = home.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            };
+            let principal = "config/principals/peer.yaml";
+            write(
+                "config/permissions/peer.yaml",
+                "schema: 1\ngrants:\n  - action: session.spawn\n    scope: network\n",
+            );
+            write(
+                principal,
+                "schema: 1\nkind: service\nsubject: mc-peer\npermissions: global:peer\n",
+            );
+            let may_spawn = |actor: &crate::authorization::Actor| {
+                crate::authorization::authorize(
+                    actor,
+                    crate::authorization::Action::SessionSpawn,
+                    &crate::authorization::Resource::SpawnTarget {
+                        machine_id: None,
+                        project_id: Some("proj".into()),
+                        parent_id: None,
+                        team_run_id: None,
+                    },
+                    crate::session::now_ms(),
+                )
+                .allowed
+            };
+            let mut actor = crate::authorization::global_principal_actor(
+                crate::config_engine::PrincipalKind::Service,
+                Some("mc-peer"),
+                crate::session::now_ms() - 11 * 60 * 1_000,
+            )
+            .unwrap();
+            actor.machine_id = Some("mc-peer".into());
+            assert!(!may_spawn(&actor));
+            renew_actor(&mut actor);
+            assert!(may_spawn(&actor));
+            assert_eq!(actor.machine_id.as_deref(), Some("mc-peer"));
+
+            std::fs::remove_file(home.join(principal)).unwrap();
+            renew_actor(&mut actor);
+            assert!(!may_spawn(&actor));
+        });
+    }
 
     #[test]
     fn remote_launch_preparation_requires_a_proven_receipt() {
@@ -630,6 +688,25 @@ pub(crate) fn run() -> Result<i32> {
     Ok(0)
 }
 
+/// a machine or device credential lasts five minutes, and a launch can wait longer than that for a
+/// quiet window. its permissions are read again when the wait ends, so a grant removed meanwhile
+/// refuses the launch and the time spent waiting does not.
+fn renew_actor(actor: &mut crate::authorization::Actor) {
+    use crate::authorization::ActorKind;
+    if !matches!(actor.kind, ActorKind::Service | ActorKind::HumanDevice) {
+        return;
+    }
+    match refresh_long_lived_principal(actor) {
+        Ok(mut renewed) => {
+            renewed.machine_id = actor.machine_id.take();
+            *actor = renewed;
+        }
+        Err(error) => {
+            tracing::warn!(actor = %actor.id, error = %error.message, "renew launch actor")
+        }
+    }
+}
+
 async fn wait_outside_quiet(
     owners: Vec<String>,
     token: Option<&str>,
@@ -692,7 +769,7 @@ pub(super) fn handoff(
 }
 
 pub(super) async fn execute<T: serde::de::DeserializeOwned>(
-    request: Request,
+    mut request: Request,
     attempt: Option<crate::launch_attempt::PendingAttempt>,
     gate: tokio::sync::OwnedRwLockReadGuard<()>,
     inventory: Option<crate::spawn_inventory::ActiveSpawn>,
@@ -705,6 +782,12 @@ pub(super) async fn execute<T: serde::de::DeserializeOwned>(
     let failure_notice = request.failure_notice();
     if let Some(owners) = request.quiet_deferrable() {
         wait_outside_quiet(owners, pending_token.as_deref(), inventory.as_ref()).await;
+        request = tokio::task::spawn_blocking(move || {
+            request.actor_mut().map(renew_actor);
+            request
+        })
+        .await
+        .context("renew launch actor")?;
     }
     let (sender, mut receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new()

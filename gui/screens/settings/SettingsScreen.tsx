@@ -3,8 +3,8 @@ import { openMobileIssueReporter } from '~/interface/tm/mobile/mobileDiagnostics
 import { One, style, systemColor, type SFSymbolName } from 'one'
 import { useRouter } from 'one'
 import * as UI from 'one/ui'
-import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react'
-import { SettingsInDialog, useOpenSettingsPage } from './settingsPanes'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { useLeaveSettings, useOpenSettingsPage } from './settingsPanes'
 import {
 } from '~/features/tm/spawnModel'
 import {
@@ -193,7 +193,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
   const connection = connectionState.connection
   const router = useRouter()
   const openPage = useOpenSettingsPage()
-  const dialog = useContext(SettingsInDialog)
+  const leave = useLeaveSettings()
   const feedHistoryLoad = useFeedHistoryLoad()
   const defaultMainSurface = useDefaultMainSurface()
   const attentionPlacement = useAttentionPlacement()
@@ -876,8 +876,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
         title="Welcome"
         onPress={() => {
           reopenOnboarding()
-          if (dialog) dialog.close(() => router.navigate('/new'))
-          else router.navigate(ios ? '/' : '/new')
+          leave(ios ? '/' : '/new')
         }}
       />
       <NavRow leading={paneIcon('clock.fill', '#FF9F0A')} title="Automations" onPress={() => openPage('automations')} />

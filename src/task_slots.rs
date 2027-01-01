@@ -2673,16 +2673,21 @@ fn choose_series_shell(
                 }
             }
         })
-        .max_by(|(left, _, left_verdict), (right, _, right_verdict)| {
-            let last_resort = |machine: &crate::commands::network::MachineInfo| {
-                state.policies[&machine.machine_id].machine.placement
-                    == crate::config_engine::MachinePlacement::LastResort
-            };
-            last_resort(right)
-                .cmp(&last_resort(left))
-                .then_with(|| left_verdict.score.total_cmp(&right_verdict.score))
-                .then_with(|| right.machine_id.cmp(&left.machine_id))
-        });
+        .max_by(
+            |(left, left_shell, left_verdict), (right, right_shell, right_verdict)| {
+                let last = |machine: &crate::commands::network::MachineInfo, shell: &str| {
+                    (
+                        request.yields_to_quiet(machine.load.as_ref(), Some(shell)),
+                        state.policies[&machine.machine_id].machine.placement
+                            == crate::config_engine::MachinePlacement::LastResort,
+                    )
+                };
+                last(right, right_shell)
+                    .cmp(&last(left, left_shell))
+                    .then_with(|| left_verdict.score.total_cmp(&right_verdict.score))
+                    .then_with(|| right.machine_id.cmp(&left.machine_id))
+            },
+        );
     let (_, shell, verdict) = best.with_context(|| {
         refusal.unwrap_or_else(|| "no machine has a launch verdict for this series".into())
     })?;

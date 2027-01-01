@@ -1,14 +1,15 @@
-import { useContext, useMemo } from 'react'
+import { useContext, useMemo, useState } from 'react'
 import { ChevronDown } from '~/interface/icons/lucide'
 import { SettingMenu, type RecipeMenuOption } from '~/interface/tm/RecipeMenu'
 import { IS_MACOS } from '~/features/tm/platform'
 import { useModelSetting, useModelSettings } from '~/features/tm/modelSettings'
 import { style } from 'one'
+import { copyText } from '~/interface/platform/siteActions'
 import { row } from '~/interface/layout'
 import { DecisionModelRow } from './DecisionModelSettings'
 import { SettingsScreenChrome } from './SettingsScreenChrome'
-import { compactSettings, MenuChoice, NavRow, Row, Section, settingsNote, settingsRowTitle, settingsRowValue, SwitchRow } from './SettingsScreenRows'
-import { SettingsPaneContext, useOpenSettingsPage } from './settingsPanes'
+import { compactSettings, InfoRow, MenuChoice, NavRow, Row, Section, settingsNote, settingsRowTitle, settingsRowValue, SwitchRow } from './SettingsScreenRows'
+import { SettingsPaneContext, useLeaveSettings, useOpenSettingsPage } from './settingsPanes'
 
 const menuRowLabel = style(settingsRowTitle, { flex: 1 })
 const menuRowValue = style(row, { alignItems: 'center', gap: 4 })
@@ -40,6 +41,26 @@ export function MenuRow({ testID, label, options, value, onChange }: {
   )
 }
 
+const ACCOUNT_COMMANDS = [
+  { id: 'add', label: 'Add account', command: 'tm account add claude work' },
+  { id: 'status', label: 'Sign-in and limits', command: 'tm account status' },
+]
+
+// accounts live in Fleet. people look for them beside the models they run.
+function AccountsSection() {
+  const leave = useLeaveSettings()
+  const [copied, setCopied] = useState<string>()
+  return (
+    <Section title="Accounts" footer="Choose a command to copy it.">
+      <NavRow testID="settings-accounts" title="Manage in Fleet" onPress={() => leave('/fleet')} />
+      {ACCOUNT_COMMANDS.map(({ id, label, command }) => (
+        <InfoRow key={id} testID={`settings-account-${id}`} label={label} value={copied === id ? 'Copied' : command}
+          onPress={() => void copyText(command).then((done) => setCopied(done ? id : undefined))} />
+      ))}
+    </Section>
+  )
+}
+
 function ModelsSections() {
   const { providers, startModel, setStartModel, loading, error } = useModelSettings()
   const open = useOpenSettingsPage()
@@ -48,7 +69,12 @@ function ModelsSections() {
     [providers],
   )
   if (!providers.length) {
-    return <Section><Row><span {...settingsNote}>{loading ? 'Loading models…' : 'Models unavailable on this machine.'}</span></Row></Section>
+    return (
+      <>
+        <Section><Row><span {...settingsNote}>{loading ? 'Loading models…' : 'Models unavailable on this machine.'}</span></Row></Section>
+        <AccountsSection />
+      </>
+    )
   }
   return (
     <>
@@ -57,6 +83,7 @@ function ModelsSections() {
         <DecisionModelRow />
         {error && <Row><span {...settingsNote}>{error}</span></Row>}
       </Section>
+      <AccountsSection />
       {providers.map(({ id, label, models }) => (
         <Section key={id} title={label}>
           {models.map((model) => (

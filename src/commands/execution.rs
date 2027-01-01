@@ -86,6 +86,8 @@ pub(crate) const NESTED_WAIT_ENV: &str = "TM_WINDOW_WAIT";
 pub(crate) const NAMED_MACHINE_ENV: &str = "TM_EXEC_MACHINE";
 pub(crate) const POOL_ENV: &str = "TM_POOL";
 pub(crate) const NARROW_START_ENV: &str = "TM_EXEC_NARROW_START";
+/// the command asks for its own quiet window, so it starts at once and waits in that queue, where the holder can see it.
+pub(crate) const QUIET_START_ENV: &str = "TM_EXEC_QUIET_START";
 
 /// argv, cwd, stdio and signals become the dispatcher's, as if run directly; the original argv is never reparsed through a shell.
 fn run_dispatcher(dispatcher: &std::path::Path, request: &ExecRequest) -> Result<i32> {
@@ -651,6 +653,14 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             || profile.is_some_and(|profile| profile.prepare.is_some()))
     {
         execution_env.insert(NARROW_START_ENV.into(), "1".into());
+    }
+    if exec_window == Some(WindowKind::Quiet)
+        || crate::windows::argv_window_kind(&command.join(" ")) == Some("quiet")
+        || command
+            .iter()
+            .any(|word| word.contains("tm run --window quiet"))
+    {
+        execution_env.insert(QUIET_START_ENV.into(), "1".into());
     }
     let spawn = crate::commands::spawn::SpawnRequest {
         launch: crate::commands::spawn::LaunchSpec {

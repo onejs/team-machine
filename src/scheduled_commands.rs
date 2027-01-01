@@ -334,6 +334,16 @@ pub(crate) fn last_run_path() -> Result<PathBuf> {
         .join("last-run.json"))
 }
 
+/// a schedule still running on this machine. a command inside a schedule sees none, so it never waits on itself.
+pub(crate) fn running_schedule() -> Option<String> {
+    if std::env::var_os(COMMAND_ID_ENV).is_some() {
+        return None;
+    }
+    LastRunStore::open(&last_run_path().ok()?)
+        .running()
+        .map(str::to_owned)
+}
+
 pub(crate) struct LastRunStore {
     path: PathBuf,
     runs: HashMap<String, u64>,
@@ -351,6 +361,20 @@ impl LastRunStore {
             path: path.to_path_buf(),
             runs,
         }
+    }
+
+    fn failure_path(&self, key: &str) -> PathBuf {
+        self.path
+            .with_file_name("failures")
+            .join(crate::federation::sha256_hex(key.as_bytes()))
+    }
+
+    /// a schedule whose run has not ended. its window covers only its launch, but it holds its fire lock throughout.
+    fn running(&self) -> Option<&str> {
+        self.runs.keys().map(String::as_str).find(|key| {
+            let lock = self.failure_path(key).with_extension("lock");
+            lock.exists() && matches!(crate::session_id::FileLock::try_acquire(&lock), Ok(None))
+        })
     }
 
     pub(crate) fn last(&self, id: &str) -> Option<u64> {
@@ -477,10 +501,7 @@ pub(crate) fn fire_entry(
     } else {
         None
     };
-    let failure_path = store
-        .path
-        .with_file_name("failures")
-        .join(crate::federation::sha256_hex(entry.key.as_bytes()));
+    let failure_path = store.failure_path(&entry.key);
     let Some(_fire_lock) =
         crate::session_id::FileLock::try_acquire(&failure_path.with_extension("lock"))?
     else {
@@ -771,6 +792,21 @@ mod tests {
             global: true,
             base: PathBuf::from("/"),
         }
+    }
+
+    #[test]
+    fn a_schedule_reads_as_running_until_its_fire_lock_is_released() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = LastRunStore::open(&home.path().join("last-run.json"));
+        store.record("idle", 1).unwrap();
+        store.record("busy", 1).unwrap();
+        let lock = store.failure_path("busy").with_extension("lock");
+        let held = crate::session_id::FileLock::try_acquire(&lock)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.running(), Some("busy"));
+        drop(held);
+        assert_eq!(store.running(), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef } from 'react'
 import { getStartupDefaultChatId, hideLaunchSplash } from '~/features/tm/macLaunchState'
 import { useZeroLiveRuntime } from '~/features/tm/zeroClient'
 import { readInitialRoute } from '~/macos/launchConnection'
+import { bindMainWindow } from './mainWindow.macos'
 import { MacWorkspaceShortcutBindings } from '~/macos/MacWorkspaceCommands'
 
 export function MacShellLifecycle() {
@@ -24,6 +25,9 @@ export function MacShellLifecycle() {
   }, [pathname, router])
 
   const { ref } = useWindow()
+  useEffect(() => {
+    if (ref.kind === 'main') return bindMainWindow((href) => router.navigate(href))
+  }, [ref.kind, router])
   const zero = useZeroLiveRuntime()
   useLayoutEffect(() => {
     if (ref.kind !== 'main' || !zero) return

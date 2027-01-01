@@ -1,7 +1,8 @@
-import { style, useRouter } from 'one'
+import { style, useRouter, type Href } from 'one'
 import { createContext, useContext, useSyncExternalStore } from 'react'
 import { IS_MACOS } from '~/features/tm/platform'
 import { column } from '~/interface/layout'
+import { openInMainWindow } from '~/interface/platform/mainWindow'
 import type { SettingsPaneId, SettingsPaneProps } from './SettingsPresentationTypes'
 
 let activePane: SettingsPaneId = 'connection'
@@ -41,6 +42,17 @@ export function useOpenSettingsPage() {
   return (page: string) => {
     if (dialog) dialog.open(page)
     else router.push(`/settings/${page}` as never)
+  }
+}
+
+// opens a page outside settings, closing the dialog first where settings is one
+export function useLeaveSettings() {
+  const dialog = useContext(SettingsInDialog)
+  const router = useRouter()
+  return (href: Href) => {
+    if (openInMainWindow) openInMainWindow(href)
+    else if (dialog) dialog.close(() => router.navigate(href))
+    else router.navigate(href)
   }
 }
 

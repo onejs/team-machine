@@ -197,11 +197,22 @@ fn volume_mount(path: &Path) -> Option<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn volume_mount(path: &Path) -> Option<std::path::PathBuf> {
-    let identity = filesystem_identity(path)?;
-    mounted_filesystems()?
+    let path = std::fs::canonicalize(path).ok()?;
+    containing_mount(&path, &filesystem_identity(&path)?, mounted_filesystems()?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn containing_mount(
+    path: &Path,
+    identity: &str,
+    mounts: Vec<(String, String)>,
+) -> Option<std::path::PathBuf> {
+    mounts
         .into_iter()
-        .filter(|(_, id)| id == &identity)
+        .filter(|(_, id)| id == identity)
         .map(|(mount, _)| std::path::PathBuf::from(mount))
+        // one filesystem can also be bound elsewhere, at a longer path that does not hold this one.
+        .filter(|mount| path.starts_with(mount))
         .max_by_key(|mount| mount.as_os_str().len())
 }
 
@@ -357,4 +368,32 @@ fn filesystem_identity(_path: &Path) -> Option<String> {
 #[cfg(not(unix))]
 pub fn capacity_at(_path: &Path) -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_named_by_the_mount_that_holds_it() {
+        let mounts = || {
+            [
+                ("/", "root"),
+                ("/srv/cow", "cow"),
+                ("/home/ubuntu/runner-28/_work", "cow"),
+            ]
+            .map(|(mount, id)| (mount.to_string(), id.to_string()))
+            .to_vec()
+        };
+        let named = |path: &str| {
+            let mount = containing_mount(Path::new(path), "cow", mounts())?;
+            Some(mount.to_string_lossy().into_owned())
+        };
+        assert_eq!(named("/srv/cow/runner-work/5").as_deref(), Some("/srv/cow"));
+        assert_eq!(
+            named("/home/ubuntu/runner-28/_work/repo").as_deref(),
+            Some("/home/ubuntu/runner-28/_work")
+        );
+        assert_eq!(named("/srv/cow-other"), None);
+    }
 }
