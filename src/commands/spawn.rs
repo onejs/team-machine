@@ -9505,6 +9505,7 @@ enum StartupModal {
     AgyVerbosity,
     MuseTrust,
     MuseUpdate,
+    MuseColors,
 }
 
 impl StartupModal {
@@ -9529,6 +9530,12 @@ impl StartupModal {
             {
                 Some(Self::MuseUpdate)
             }
+            // asked once per home. it ignores keys until its key hints are drawn.
+            Harness::Muse
+                if screen.contains("colors for your terminal") && screen.contains("esc skip") =>
+            {
+                Some(Self::MuseColors)
+            }
             _ => None,
         }
     }
@@ -9536,7 +9543,7 @@ impl StartupModal {
     fn dismissal(self) -> &'static [u8] {
         match self {
             Self::MuseTrust => b"\r",
-            Self::AgyVerbosity | Self::MuseUpdate => b"\x1b",
+            Self::AgyVerbosity | Self::MuseUpdate | Self::MuseColors => b"\x1b",
         }
     }
 }
@@ -11254,6 +11261,19 @@ mod tests {
             let muse = "Update available\n❯ Dismiss\nesc to dismiss";
             assert!(!startup_composer_is_ready(Harness::Muse, muse));
             assert!(startup_composer_is_ready(Harness::Muse, "❯"));
+            // muse 1.5.5 on a new home draws no composer until this is answered, so the launch timed out.
+            let colors =
+                "Colors for your terminal's background\n⟩ Match my terminal\n  Dark\n  Light";
+            let waiting = format!("{colors}\nKeys active in a moment");
+            let active = format!("{colors}\n↑↓ choose · Enter save · Esc skip");
+            assert!(StartupModal::on_screen(Harness::Muse, &waiting).is_none());
+            assert!(!startup_composer_is_ready(Harness::Muse, &waiting));
+            assert!(!startup_composer_is_ready(Harness::Muse, &active));
+            assert!(StartupModal::on_screen(Harness::Claude, &active).is_none());
+            assert_eq!(
+                StartupModal::on_screen(Harness::Muse, &active).map(StartupModal::dismissal),
+                Some(b"\x1b".as_slice())
+            );
             assert!(startup_composer_is_ready(
                 Harness::Agy,
                 "? for shortcuts Gemini · high\n>"

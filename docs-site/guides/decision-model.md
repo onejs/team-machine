@@ -94,7 +94,7 @@ export default defineChannel({
 
 In Slack the chosen agent can be on any of your machines. It gets the message and its files (up to 1 GB each), and can reply only in that thread. Files need the `files:read` bot scope. In Telegram the agent must be on the machine that runs the messenger, messages are text only, and `recent` holds only what reached the bot.
 
-If the function fails, takes longer than 15 seconds, or names someone who is not running, `session` hears the message. A paused or stopped agent counts as not running, and an agent that starts on demand is started. Slack channels bound to their own agent do not use the function.
+If the function fails, takes longer than 15 seconds, or names someone who is not running, `session` hears the message. It gets no files when the function failed. A paused or stopped agent counts as not running, and an agent that starts on demand is started. Slack channels bound to their own agent do not use the function.
 
 ## Ask from a script
 

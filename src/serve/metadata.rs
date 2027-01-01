@@ -963,8 +963,8 @@ async fn deliver_chosen(
             &route,
             &actor,
             platform,
-            &reference,
-            note.as_deref(),
+            (&reference, note.as_deref()),
+            choice.note.is_none(),
         )
         .await
         {
@@ -1041,8 +1041,8 @@ async fn send_to_chosen(
     route: &crate::commands::messenger_ingress::MessengerRoute,
     actor: &crate::authorization::Actor,
     platform: &str,
-    reference: &str,
-    note: Option<&str>,
+    (reference, note): (&str, Option<&str>),
+    may_fetch_files: bool,
 ) -> Result<(String, crate::delivery::SendDelivery), ApiError> {
     use crate::commands::{messenger_ingress as ingress, messenger_route};
     use crate::delivery::SendDelivery;
@@ -1080,6 +1080,10 @@ async fn send_to_chosen(
     let deadline = tokio::time::Instant::now() + ingress::SLACK_FILES_TIMEOUT;
     for file in &route.files {
         let staged = tokio::time::timeout_at(deadline, async {
+            // the function may be keeping this file from everyone, so without its answer none is read
+            if !may_fetch_files {
+                anyhow::bail!("nobody was chosen to receive it");
+            }
             let response = ingress::open_slack_file(account, file).await?;
             let total = response
                 .content_length()

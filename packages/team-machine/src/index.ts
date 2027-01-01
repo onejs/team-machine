@@ -381,7 +381,8 @@ export interface ChannelSpec {
    *  picks one per message, and a message that fits none goes to `session` */
   routes?: Record<string, string>
   /** your own choice, in place of `routes`: the session, slug or agent that hears a message, or
-   *  null for nobody. `session` hears it when this fails or the one it names is not running */
+   *  null for nobody. `session` hears it when this fails or the one it names is not running, but
+   *  gets no files when this fails */
   route?(ctx: Ctx, message: ChannelMessage): MaybePromise<string | null>
   /** a secret name from `tm secret`, never the token itself */
   token?: { secret: string }
