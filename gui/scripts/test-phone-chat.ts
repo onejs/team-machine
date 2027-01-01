@@ -36,7 +36,7 @@ const fixture = {
   VITE_TM_FIXED_NOW: String(FIXTURE_OPENED_MS),
 }
 // the row fixture records Honolulu time, while the formatter uses the local timezone.
-run(['interface/tm/mobile/phoneChatRows.test.ts'], { ONE_PLATFORM: 'ios', TZ: 'Pacific/Honolulu' })
+run(['interface/tm/mobile/phoneChatRows.test.ts'], { ONE_PLATFORM: 'ios', TZ: 'Pacific/Honolulu', VITE_TM_FIXED_NOW: fixture.VITE_TM_FIXED_NOW })
 run([...tests, '--platform', 'ios', '--runtime', runtime], {
   ...fixture,
   TM_ONE_STANDALONE_IOS: '1',

@@ -1,3 +1,4 @@
+import { nowMs } from '~/features/tm/now'
 import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 import type { ActivityGroupSummaryCounts, ActivityItem, DiffLine, PlanStep } from '~/features/tm/types'
 import {
@@ -2212,7 +2213,7 @@ export function formatTimeSeparator(tsMs: number) {
   const month = SHORT_MONTHS[date.getMonth()]
   const day = date.getDate()
   const year = date.getFullYear()
-  const sameYear = year === new Date().getFullYear()
+  const sameYear = year === new Date(nowMs()).getFullYear()
   const hours24 = date.getHours()
   const hours12 = hours24 % 12 || 12
   const minutes = String(date.getMinutes()).padStart(2, '0')

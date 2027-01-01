@@ -1614,7 +1614,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // a wide window tiles both columns until the sidebar toggle hides the list.
   // upright, automatic shows the chat with the list behind the toggle; a pick
   // closes the list over the chat, and the overlay closing returns to automatic.
-  const restingVisibility: SplitVisibility = wide ? 'all' : 'automatic'
+  // doubleColumn tiles the list. all keeps it over the chat when a swipe slid it in.
+  const restingVisibility: SplitVisibility = wide ? 'doubleColumn' : 'automatic'
   const [columnVisibility, setColumnVisibility] = useState<SplitVisibility>(restingVisibility)
   // the chat and what is beside it take the whole window.
   const { open: paneOpen, controls: paneControls } = useSidePane()
@@ -1631,7 +1632,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       return
     }
     if (next === 'detailOnly') listHiddenAt.current = Date.now()
-    setColumnVisibility(next === 'detailOnly' && !wide ? 'automatic' : next)
+    setColumnVisibility((next === 'detailOnly') === wide ? next : restingVisibility)
   })
   // folding the Duo hides the list too. leaving as the Duo closes, that report reads
   // as a tap on the toggle, so coming back undoes it.
