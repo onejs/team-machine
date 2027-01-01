@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 const CHECKPOINT: &str = "worktree-prune-v2";
 const CLEANUP_RESERVE: Duration = Duration::from_millis(250);
+/// what a unit's supervisor keeps back from its budget to end and report the unit.
+const STEP_RESERVE: Duration = Duration::from_millis(200);
 const MIN_SCHEDULED_DRAIN_BUDGET: Duration = Duration::from_secs(25);
 const DRAIN_DELETE_HEADROOM_SECS: u64 = 10;
 
@@ -460,7 +462,8 @@ fn run_mode(
         let Some(remaining) = remaining.checked_sub(CLEANUP_RESERVE) else {
             break;
         };
-        if remaining.is_zero() {
+        // a unit with only its supervisor's reserve left fails at once and backs off for nothing.
+        if remaining <= STEP_RESERVE {
             break;
         }
         // git status and fetch under a unit cost cores a measurement must not share.
@@ -684,7 +687,7 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             unsafe { libc::getsid(0) == libc::getpid() },
             "prune supervisor must lead its own session"
         );
-        let budget = Duration::from_millis(request.budget_ms.saturating_sub(200));
+        let budget = Duration::from_millis(request.budget_ms).saturating_sub(STEP_RESERVE);
         let response = execute(
             input.parent().context("prune request directory missing")?,
             &request,
@@ -830,6 +833,27 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
                 return write_response(output, &response);
             }
             let service = open_for_path(&path)?;
+            // perf: a person's lock keeps the tree whatever a scan finds. the scan reads its files and
+            // asks the remote, 2 to 9 s a tree, which left no time for the trees behind it. an
+            // interrupted retirement holds a lock of its own and resumes through the full check below.
+            if let Some(service) = &service
+                && super::human_lock(&path)?
+            {
+                let managed = service
+                    .find_managed_by_path(&path)?
+                    .filter(|managed| managed.lifecycle != ManagedLifecycle::Archived);
+                if managed
+                    .as_ref()
+                    .is_none_or(|managed| managed.lifecycle != ManagedLifecycle::ArchivePending)
+                {
+                    response.rows.push(kept_report(
+                        &path,
+                        managed.as_ref(),
+                        super::HUMAN_LOCK_HOLD,
+                    ));
+                    return write_response(output, &response);
+                }
+            }
             let snapshot = drift::scan_one(&path)?;
             if request.apply && request.manual {
                 let plan = sweep_with_snapshot_scoped(

@@ -61,6 +61,7 @@ pub enum ReleaseAction {
 
 /// the explicit release succeeded and the checkout stays until session exit.
 pub(crate) const OWN_PROCESSES_HOLD: &str = "scheduled for release when this session exits";
+const HUMAN_LOCK_HOLD: &str = "human git worktree lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseReport {
@@ -5690,7 +5691,7 @@ fn release_hold_with_idle(
             .is_some_and(|m| m.lifecycle == ManagedLifecycle::ArchivePending)
             && lock.as_deref() == Some("archive pending");
         if !own_pending_mark {
-            return Ok(Hold::Held("human git worktree lock".into()));
+            return Ok(Hold::Held(HUMAN_LOCK_HOLD.into()));
         }
     }
     if idle_expired {
@@ -10978,6 +10979,71 @@ mod tests {
         sweep_with_snapshot(&snapshot, true, false).unwrap();
         let finished = service.inspect_worktree(&old.managed_worktree_id).unwrap();
         assert_eq!(finished.lifecycle, ManagedLifecycle::Archived);
+    }
+
+    #[test]
+    fn prune_keeps_a_human_locked_tree_without_asking_the_remote() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, root, repo) = pending_repo();
+        let created =
+            crate::commands::worktree::ensure(&repo, "pinned", None, Some("HEAD"), false, true)
+                .unwrap();
+        let path = PathBuf::from(&created.managed.canonical_path);
+        git_ok(
+            &path,
+            &["commit", "-q", "--allow-empty", "-m", "unpublished"],
+        );
+        let asked = root.path().join("asked");
+        let ssh = root.path().join("ssh");
+        fs::write(
+            &ssh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", asked.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        git_ok(
+            &repo,
+            &["config", "core.sshCommand", &ssh.to_string_lossy()],
+        );
+        git_ok(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://git@remote.invalid/repo",
+            ],
+        );
+        let tree = path.to_string_lossy().into_owned();
+        let prune = || {
+            let (input, output) = (root.path().join("in.json"), root.path().join("out.json"));
+            let request = serde_json::json!({
+                "unit": {"Tree": tree}, "apply": false, "all": false, "manual": true,
+                "parallel": false, "budget_ms": 30_000, "remote_refs_cache": null,
+            });
+            fs::write(&input, request.to_string()).unwrap();
+            prune::step(&input, &output, true).unwrap();
+            let response: serde_json::Value =
+                serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+            response["rows"][0]["detail"].as_str().unwrap().to_owned()
+        };
+
+        git_ok(&repo, &["worktree", "lock", "--reason", "mine", &tree]);
+        assert_eq!(prune(), HUMAN_LOCK_HOLD);
+        assert!(!asked.exists(), "a kept tree needs no remote lookup");
+
+        // an interrupted retirement's own lock is not a person's.
+        let service = open_for_path(&path).unwrap().unwrap();
+        let mut managed = service.find_managed_by_path(&path).unwrap().unwrap();
+        managed.lifecycle = ManagedLifecycle::ArchivePending;
+        service.persist_managed(&managed).unwrap();
+        git_ok(&repo, &["worktree", "unlock", &tree]);
+        git_ok(
+            &repo,
+            &["worktree", "lock", "--reason", "archive pending", &tree],
+        );
+        assert_eq!(prune(), DRY_RUN_RESUME_DETAIL);
+        assert!(asked.exists(), "the full check still runs for it");
     }
 
     /// A tree whose git metadata was recreated has no index file. Retiring it

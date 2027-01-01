@@ -970,6 +970,24 @@ fn linux_proc_tree_cpu_cs(pid: u32, clk_tck: u64) -> Option<u64> {
     parse_linux_proc_stat_tree_cpu_cs(&stat, clk_tck)
 }
 
+/// containerd starts a container's processes, so none descend from the grant that ran `docker run`. the client's `--cidfile` names the container, whose cgroup holds its CPU.
+#[cfg(any(target_os = "linux", test))]
+fn docker_run_cpu_cs(cmdline: &[u8], cgroups: &std::path::Path) -> Option<u64> {
+    let mut args = cmdline.split(|&byte| byte == 0);
+    args.find(|arg| *arg == b"--cidfile")?;
+    let id = std::fs::read_to_string(std::str::from_utf8(args.next()?).ok()?).ok()?;
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let stat =
+        std::fs::read_to_string(cgroups.join(format!("system.slice/docker-{id}.scope/cpu.stat")))
+            .ok()?;
+    let usec = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))?;
+    Some(usec.parse::<u64>().ok()? / 10_000)
+}
+
 /// index the census once. a reparented job still counts through its process group, and one that left the group too through the grant's members. launchd starts a Mac job's XPC helpers, such as WebKit's page processes, so those count through the window macOS holds responsible.
 pub(crate) fn window_cpu_sampler(
     rows: &[PsRow],
@@ -1036,6 +1054,17 @@ pub(crate) fn window_cpu_sampler(
                 if let Some(cs) = cs {
                     total = total.saturating_add(cs);
                     read_any = true;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            for row in rows {
+                if row.comm == "docker"
+                    && members.contains(&row.pid)
+                    && let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", row.pid))
+                    && let Some(cs) =
+                        docker_run_cpu_cs(&cmdline, std::path::Path::new("/sys/fs/cgroup"))
+                {
+                    total = total.saturating_add(cs);
                 }
             }
             read_any.then_some(total)
@@ -2469,6 +2498,25 @@ mod tests {
             second.unwrap() >= first.unwrap() + 40,
             "{first:?} {second:?}"
         );
+    }
+
+    #[test]
+    fn docker_run_counts_the_container_its_cidfile_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0991a747acf21029bec943a21d7cbdb41bfcc9d9801b18c6acdeaebfc4f29e1a";
+        let cidfile = dir.path().join("trial.cid");
+        let scope = dir.path().join(format!("system.slice/docker-{id}.scope"));
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(
+            scope.join("cpu.stat"),
+            "usage_usec 274060451\nuser_usec 1\n",
+        )
+        .unwrap();
+        let cmdline = format!("docker\0run\0--cidfile\0{}\0image\0", cidfile.display());
+        let cpu = || docker_run_cpu_cs(cmdline.as_bytes(), dir.path());
+        assert_eq!(cpu(), None);
+        std::fs::write(&cidfile, id).unwrap();
+        assert_eq!(cpu(), Some(27_406));
     }
 
     #[test]
