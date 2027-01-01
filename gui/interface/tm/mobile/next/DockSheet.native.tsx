@@ -3,6 +3,7 @@ import { iOS } from 'one/ios'
 import * as UI from 'one/ui'
 import { useCallback, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { column, fill } from '~/interface/layout'
+import { useOpenInvite } from '~/features/tm/access/links.native'
 import { useWhatsNewOpen } from '~/interface/platform/ota-update-notification'
 import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
 import { useFloatingPip, usePipSheetAvoidance } from '~/interface/tm/FloatingPip'
@@ -107,11 +108,13 @@ export function DockSheet() {
   if (owned && shown !== front) setShown(front)
   // a screen hands the sheet to the next across a commit or two; stay presented
   // through the handover so the sheet itself never moves.
-  // a launch can open What's New first. presented over it, this sheet would shrink it to
-  // its own resting height, so it waits for that one to close.
+  // What's New or an invitation can open before Home does. presented over one, this sheet
+  // would shrink it to its own resting height, so it waits for that one to close.
   const whatsNewOpen = useWhatsNewOpen()
-  const [presented, setPresented] = useState(owned && !whatsNewOpen)
-  if (owned && !presented && !whatsNewOpen) setPresented(true)
+  const inviteOpen = !!useOpenInvite()
+  const waiting = whatsNewOpen || inviteOpen
+  const [presented, setPresented] = useState(owned && !waiting)
+  if (owned && !presented && !waiting) setPresented(true)
   useLayoutEffect(() => {
     if (owned || !presented) return
     let frame = requestAnimationFrame(() => {
@@ -130,7 +133,8 @@ export function DockSheet() {
   useLayoutEffect(() => {
     if (cardOpen) setDockSheetDetent(DOCK_SHEET_MIN)
   }, [cardOpen])
-  if (!presented) return null
+  // content whose host is missing would draw at the top of the window
+  if (!presented) return owned ? <div style={{ display: 'none' }}><PortalHost name={`${HOST}:${shown}`} /></div> : null
   return (
     <Swift.Sheet
       isPresented
