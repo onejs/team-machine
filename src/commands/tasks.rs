@@ -1760,28 +1760,15 @@ fn resolve_present_commits(
     cwd: &std::path::Path,
     commits: &[String],
 ) -> Option<Vec<Option<String>>> {
-    use std::io::Write as _;
-    let mut child = std::process::Command::new("git")
-        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
-        .current_dir(cwd)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for commit in commits {
-            if stdin.write_all(commit.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
-                return None;
-            }
-        }
-    }
-    let result = child.wait_with_output().ok()?;
-    if !result.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&result.stdout);
+    // perf: git starts writing before it reads the last commit. drain while writing
+    // so long release tasks cannot fill both pipes and stall task show.
+    let bytes = crate::source_identity::batch_git(
+        cwd,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        commits,
+    )
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
     if lines.len() != commits.len() {
         return None;
@@ -1805,7 +1792,6 @@ fn commits_on_origin_main(
     cwd: &std::path::Path,
     commits: &[String],
 ) -> std::collections::HashMap<String, Option<bool>> {
-    use std::io::Write as _;
     let mut out = std::collections::HashMap::new();
     if commits.is_empty() {
         return out;
@@ -1831,7 +1817,7 @@ fn commits_on_origin_main(
         let mut seen = std::collections::HashSet::new();
         for sha in resolved.iter().flatten() {
             if seen.insert(sha.as_str()) {
-                present.push(sha.as_str());
+                present.push(sha.clone());
             }
         }
         if present.is_empty() {
@@ -1840,42 +1826,18 @@ fn commits_on_origin_main(
             }
             return out;
         }
-        let child = std::process::Command::new("git")
-            .args(["rev-list", "--stdin", "--not", &tip])
-            .current_dir(cwd)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok();
-        if let Some(mut child) = child {
-            let mut wrote = true;
-            if let Some(mut stdin) = child.stdin.take() {
-                for sha in &present {
-                    if stdin.write_all(sha.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
-                        wrote = false;
-                        break;
-                    }
-                }
+        if let Ok(bytes) = crate::source_identity::batch_git(
+            cwd,
+            &["rev-list", "--stdin", "--not", &tip],
+            &present,
+        ) {
+            let stdout = String::from_utf8_lossy(&bytes);
+            let off_main: std::collections::HashSet<_> = stdout.lines().collect();
+            for (commit, sha) in commits.iter().zip(resolved) {
+                let on_main = sha.map(|sha| !off_main.contains(sha.as_str()));
+                out.insert(commit.clone(), on_main);
             }
-            if wrote
-                && let Ok(result) = child.wait_with_output()
-                && result.status.success()
-            {
-                let off_main: std::collections::HashSet<String> =
-                    String::from_utf8_lossy(&result.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                for (commit, sha) in commits.iter().zip(resolved) {
-                    let on_main = sha.map(|sha| !off_main.contains(&sha));
-                    out.insert(commit.clone(), on_main);
-                }
-                return out;
-            }
+            return out;
         }
     }
     for commit in commits {
@@ -3294,15 +3256,10 @@ mod tests {
         );
         let abbrev = primary_sha[..10].to_string();
         let missing = "0123456789abcdef0123456789abcdef01234567".to_string();
-        let membership = super::commits_on_origin_main(
-            &worktree,
-            &[
-                primary_sha.clone(),
-                abbrev.clone(),
-                first_sha.clone(),
-                missing.clone(),
-            ],
-        );
+        // exceed the pipe capacity in both directions before the final off-main commit.
+        let mut linked = vec![primary_sha.clone(); 4096];
+        linked.extend([abbrev.clone(), missing.clone(), first_sha.clone()]);
+        let membership = super::commits_on_origin_main(&worktree, &linked);
         assert_eq!(membership.get(&primary_sha), Some(&Some(true)));
         assert_eq!(membership.get(&abbrev), Some(&Some(true)));
         assert_eq!(membership.get(&first_sha), Some(&Some(false)));

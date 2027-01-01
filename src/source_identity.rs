@@ -383,7 +383,7 @@ fn rev_list_chunk(repo: &Path, next: &str, exclude: Option<&str>) -> Result<Vec<
         .collect())
 }
 
-fn batch_git(repo: &Path, args: &[&str], input: &[String]) -> Result<Vec<u8>> {
+pub(crate) fn batch_git(repo: &Path, args: &[&str], input: &[String]) -> Result<Vec<u8>> {
     let mut child = Command::new("git");
     git_env(&mut child);
     let mut child = child
