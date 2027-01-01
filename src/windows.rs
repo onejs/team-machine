@@ -2295,8 +2295,9 @@ pub(crate) const GATE_WAIT: Duration = Duration::from_secs(30);
 pub fn with_gate<T>(f: impl FnOnce(&mut WindowState) -> T) -> Result<T> {
     try_gate(GATE_WAIT, f)?.ok_or_else(|| {
         anyhow::anyhow!(
-            "the window admission gate stayed locked for {}s",
-            GATE_WAIT.as_secs()
+            "the window admission gate stayed locked for {}s, last by {}",
+            GATE_WAIT.as_secs(),
+            gate_holder().as_deref().unwrap_or("an unnamed process")
         )
     })
 }

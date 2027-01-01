@@ -288,7 +288,7 @@ fn sim_boot_times() -> HashMap<String, u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn bsd_comm_name(info: &libc::proc_bsdinfo) -> String {
+pub(crate) fn bsd_comm_name(info: &libc::proc_bsdinfo) -> String {
     info.pbi_name
         .iter()
         .take_while(|byte| **byte != 0)

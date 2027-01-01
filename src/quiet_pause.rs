@@ -72,33 +72,56 @@ fn stop_configured(names: &[String], stopped: &mut Vec<Stopped>) {
     if names.is_empty() {
         return;
     }
-    let Ok(rows) = crate::process_hygiene::scan_ps() else {
-        return;
-    };
-    // safety: getuid has no preconditions.
-    let own_uid = unsafe { libc::getuid() };
-    for row in rows
-        .iter()
-        .filter(|row| row.uid == own_uid && !row.zombie && !row.stopped)
-    {
-        let name = row.comm.rsplit('/').next().unwrap_or(&row.comm);
-        if !names.iter().any(|configured| configured == name) {
-            continue;
-        }
-        let Some(started_ms) = process_started_ms(row.pid) else {
+    for pid in running(names) {
+        let Some(started_ms) = process_started_ms(pid) else {
             continue;
         };
         let owned = stopped
             .iter()
-            .any(|entry| entry.pid == row.pid && entry.started_ms == started_ms);
+            .any(|entry| entry.pid == pid && entry.started_ms == started_ms);
         // safety: signalling a user-owned pid just read from the process table.
-        if unsafe { libc::kill(row.pid as i32, libc::SIGSTOP) } == 0 && !owned {
-            stopped.push(Stopped {
-                pid: row.pid,
-                started_ms,
-            });
+        if unsafe { libc::kill(pid as i32, libc::SIGSTOP) } == 0 && !owned {
+            stopped.push(Stopped { pid, started_ms });
         }
     }
+}
+
+/// this user's processes with one of `names`, not yet stopped.
+// perf: every gate call reads this while a quiet window is held or waiting. launching `ps` for it
+// took 60 to 160 ms of the gate each time and far longer on a starved host; this takes under 1 ms.
+#[cfg(target_os = "macos")]
+fn running(names: &[String]) -> Vec<u32> {
+    crate::process_env::same_user_pids()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&pid| {
+            crate::session::read_proc_bsdinfo_once(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|info| {
+                    info.pbi_status != libc::SSTOP
+                        && !crate::session::bsdinfo_is_defunct(&info)
+                        && names.contains(&crate::session_resources::bsd_comm_name(&info))
+                })
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn running(names: &[String]) -> Vec<u32> {
+    // safety: getuid has no preconditions.
+    let own_uid = unsafe { libc::getuid() };
+    crate::process_hygiene::scan_ps()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.uid == own_uid && !row.zombie && !row.stopped)
+        .filter(|row| {
+            names
+                .iter()
+                .any(|name| row.comm.rsplit('/').next() == Some(name))
+        })
+        .map(|row| row.pid)
+        .collect()
 }
 
 #[cfg(test)]
@@ -141,7 +164,8 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join(format!("qp-{:x}", std::process::id()));
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &executable).unwrap();
+        // a copy: the kernel names a process after the file a symlink resolves to.
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let thread = std::thread::current();
         let test_name = thread.name().unwrap();
         let spawn = || {
