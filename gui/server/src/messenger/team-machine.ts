@@ -89,7 +89,7 @@ export class TeamMachineClient {
         method: "POST",
         headers: { ...this.headers(), "content-type": "application/json" },
         body: JSON.stringify({ route }),
-        signal: AbortSignal.timeout(route.files?.length ? 90_000 : 10_000),
+        signal: AbortSignal.timeout(route.files?.length ? 300_000 : 10_000),
       },
     );
     if (!response.ok) throw await daemonError(response, "Team Machine rejected the message");

@@ -2105,6 +2105,60 @@ pub(super) async fn stage_attachment(
     Ok(staged)
 }
 
+/// stages a download of a known size, in parts when one request cannot carry it
+pub(super) async fn stage_attachment_stream<E: std::error::Error + Send + Sync + 'static>(
+    state: &AppState,
+    actor: &crate::authorization::Actor,
+    session_id: &str,
+    name: &str,
+    total: u64,
+    body: impl futures::Stream<Item = Result<Bytes, E>>,
+) -> Result<AttachmentUploadResponse> {
+    if total == 0 {
+        bail!("it is empty");
+    }
+    if total > MAX_ATTACHMENT_BYTES {
+        bail!("it is over 1 GB");
+    }
+    let mime = crate::commands::attachments::content_type_for(std::path::Path::new(name));
+    let whole = total <= MAX_IMAGE_ATTACHMENT_BYTES as u64;
+    let part_bytes = if whole {
+        total as usize
+    } else {
+        MAX_ATTACHMENT_CHUNK_BYTES
+    };
+    let id = crate::federation::random_hex(16);
+    let mut offset = 0;
+    let mut pending = Vec::new();
+    let mut body = std::pin::pin!(body);
+    while let Some(bytes) = futures::StreamExt::next(&mut body).await {
+        pending.extend_from_slice(&bytes.context("read the file")?);
+        while pending.len() >= part_bytes
+            || (!pending.is_empty() && offset + pending.len() as u64 == total)
+        {
+            let rest = pending.split_off(pending.len().min(part_bytes));
+            let part = Bytes::from(std::mem::replace(&mut pending, rest));
+            let chunk = (!whole).then(|| format!("{id}:{offset}:{total}"));
+            offset += part.len() as u64;
+            let staged = stage_attachment(
+                state,
+                actor,
+                session_id,
+                Some(name.to_string()),
+                part,
+                Some(mime.to_string()),
+                chunk,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+            if let Some(staged) = staged {
+                return Ok(staged);
+            }
+        }
+    }
+    bail!("only part of it was sent")
+}
+
 struct PartialAttachment {
     file: tempfile::NamedTempFile,
     hash: HashContext,

@@ -870,16 +870,23 @@ pub(crate) fn prepare_chosen_post(
     })
 }
 
-/// a channel account's file for one message, read with the account's own token
-pub(crate) async fn read_slack_file(account_id: &str, file: &MessengerFile) -> Result<Vec<u8>> {
+/// for all of one message's files. the bridge waits a little longer before it gives up
+pub(crate) const SLACK_FILES_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// a channel account's file for one message, opened with the account's own token
+pub(crate) async fn open_slack_file(
+    account_id: &str,
+    file: &MessengerFile,
+) -> Result<reqwest::Response> {
     let url = reqwest::Url::parse(&file.url).context("invalid file address")?;
     if url.scheme() != "https" || url.host_str() != Some("files.slack.com") {
         bail!("the file is not on Slack");
     }
     let token = slack_account(account_id)?.bot_token().to_owned();
-    let response = crate::http::asynchronous(Duration::from_secs(30))?
+    let response = crate::http::asynchronous(SLACK_FILES_TIMEOUT)?
         .get(url)
         .bearer_auth(token)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await?
         .error_for_status()?;
@@ -891,7 +898,7 @@ pub(crate) async fn read_slack_file(account_id: &str, file: &MessengerFile) -> R
     if page && !file.name.ends_with(".html") {
         bail!("the Slack app needs the files:read scope");
     }
-    Ok(response.bytes().await?.to_vec())
+    Ok(response)
 }
 
 pub(crate) fn prepare_scheduled_post(

@@ -1044,9 +1044,7 @@ async fn send_to_chosen(
     reference: &str,
     note: Option<&str>,
 ) -> Result<(String, crate::delivery::SendDelivery), ApiError> {
-    use crate::commands::{
-        attachments::content_type_for, messenger_ingress as ingress, messenger_route,
-    };
+    use crate::commands::{messenger_ingress as ingress, messenger_route};
     use crate::delivery::SendDelivery;
 
     let session_id = resolve_operational_ref(state, reference).await?;
@@ -1079,31 +1077,26 @@ async fn send_to_chosen(
     {
         text = format!("This came to you because {note}.\n\n{text}");
     }
+    let deadline = tokio::time::Instant::now() + ingress::SLACK_FILES_TIMEOUT;
     for file in &route.files {
-        let staged = match ingress::read_slack_file(account, file).await {
-            Ok(bytes) if bytes.is_empty() => Err("it is empty".to_string()),
-            Ok(bytes) if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES => {
-                Err("it is over 10 MB".to_string())
-            }
-            Ok(bytes) => stage_attachment(
-                state,
-                &actor,
-                &session_id,
-                Some(file.name.clone()),
-                bytes.into(),
-                Some(content_type_for(std::path::Path::new(&file.name)).to_string()),
-                None,
-            )
-            .await
-            .map_err(|error| error.message),
-            Err(error) => Err(format!("{error:#}")),
-        };
+        let staged = tokio::time::timeout_at(deadline, async {
+            let response = ingress::open_slack_file(account, file).await?;
+            let total = response
+                .content_length()
+                .context("Slack did not give its size")?;
+            let body = response.bytes_stream();
+            stage_attachment_stream(state, &actor, &session_id, &file.name, total, body).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long to copy")));
         // the sender chose the name: quoted, it stays on its own line
         text.push_str(&match staged {
-            Ok(Some(staged)) => format!("\n\nAttached file {:?}: {}", file.name, staged.path),
-            Ok(None) => String::new(),
-            Err(reason) => {
-                format!("\n\nAttached file {:?} did not arrive: {reason}", file.name)
+            Ok(staged) => format!("\n\nAttached file {:?}: {}", file.name, staged.path),
+            Err(error) => {
+                format!(
+                    "\n\nAttached file {:?} did not arrive: {error:#}",
+                    file.name
+                )
             }
         });
     }

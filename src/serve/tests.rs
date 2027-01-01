@@ -7872,6 +7872,47 @@ fn token_from_sync_subprotocol_decodes_zero_and_orez_bearers() {
     }
 }
 
+#[tokio::test]
+async fn a_download_over_the_single_request_limit_arrives_whole() {
+    // slack files over 10 MB were dropped, so a partner's app never reached an agent.
+    let _home = IsolatedHome::new();
+    let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
+    let state = test_app_state(machine, false);
+    let mut record = session_record();
+    record.machine_id = Some(state.machine_id.to_string());
+    record.socket_path = crate::paths::socket_path(&record.id).expect("socket path");
+    crate::session::write_record(&record).expect("session record");
+
+    let file: Vec<u8> = (0..MAX_IMAGE_ATTACHMENT_BYTES + 12_345)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let body = |bytes: &[u8]| {
+        let parts: Vec<_> = bytes
+            .chunks(700_001)
+            .map(|part| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(part)))
+            .collect();
+        futures::stream::iter(parts)
+    };
+    let stage = |bytes: &[u8]| {
+        let (body, state, id) = (body(bytes), state.clone(), record.id.clone());
+        let total = file.len() as u64;
+        async move {
+            super::session_control::stage_attachment_stream(
+                &state,
+                &test_actor(),
+                &id,
+                "app.ipa",
+                total,
+                body,
+            )
+            .await
+        }
+    };
+    let staged = stage(&file).await.expect("staged file");
+    assert!(std::fs::read(staged.path).expect("stored file") == file);
+    assert!(stage(&file[..file.len() - 1]).await.is_err());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn persisted_content_and_attachments_keep_owner_and_redaction() {
     // session-content responses are redacted by this daemon, and the export carries its own content type; the envelope around items and the remote export lanes were once left unredacted.
