@@ -246,17 +246,26 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
       const count = index.readUInt32BE(start - 4)
       return Array.from({ length: count }, (_, i) => index.toString('hex', start + i * 20, start + i * 20 + 20))
     }
-    const keepOnlyUnpromised = (indexes: string[], names: Set<string>) => {
-      const replaced = indexes.filter(name => ['.keep', '.mtimes'].every(suffix => !names.has(name.slice(0, -4) + suffix)))
-      const unpromised = new Set(replaced.flatMap(objectNames))
-      const total = unpromised.size
-      for (const name of names) {
-        if (name.endsWith('.promisor') && names.has(name.slice(0, -9) + '.idx')) for (const id of objectNames(name.slice(0, -9) + '.idx')) unpromised.delete(id)
-      }
-      if (unpromised.size === total) return
-      const written = run(['-c', 'pack.threads=2', '-c', 'pack.windowMemory=256m', 'pack-objects', '-q', '--non-empty', '--delta-base-offset', join(packDir, 'pack')],
-        [...unpromised].join('\n') + '\n').split('\n').filter(Boolean).map(name => `pack-${name}.idx`)
-      const dropped = new Set(replaced.filter(name => !written.includes(name)))
+    // perf: a pack of promised objects alone is dropped unread, and only packs at least a tenth promised are
+    // rewritten, up to one batch. rewriting everything copied 10 GB of needed objects and never fit the window.
+    const keepOnlyUnpromised = () => {
+      const names = new Set(readdirSync(packDir))
+      const indexes = [...names].filter(name => name.endsWith('.idx'))
+      const promised = new Set<string>()
+      for (const name of indexes) if (['.promisor', '.pack'].every(suffix => names.has(name.slice(0, -4) + suffix))) for (const id of objectNames(name)) promised.add(id)
+      const mixed = indexes.filter(name => ['.promisor', '.keep', '.mtimes'].every(suffix => !names.has(name.slice(0, -4) + suffix))).flatMap(name => {
+        const ids = objectNames(name)
+        const kept = ids.filter(id => !promised.has(id))
+        if (!ids.length || kept.length > ids.length * 0.9) return []
+        return [{ name, kept, bytes: statSync(join(packDir, name.slice(0, -4) + '.pack')).size * kept.length / ids.length }]
+      }).sort((a, b) => a.bytes - b.bytes)
+      let room = batch
+      const replaced = mixed.filter(({ bytes }) => (room -= bytes) >= 0)
+      if (!replaced.length) return
+      const unpromised = new Set(replaced.flatMap(({ kept }) => kept))
+      const written = unpromised.size ? run(['-c', 'pack.threads=2', '-c', 'pack.windowMemory=256m', 'pack-objects', '-q', '--non-empty', '--delta-base-offset', join(packDir, 'pack')],
+        [...unpromised].join('\n') + '\n').split('\n').filter(Boolean).map(name => `pack-${name}.idx`) : []
+      const dropped = new Set(replaced.map(({ name }) => name).filter(name => !written.includes(name)))
       run(['multi-pack-index', 'write', '--no-bitmap', '--stdin-packs'], readdirSync(packDir).filter(name => name.endsWith('.idx') && !dropped.has(name)).join('\n') + '\n')
       for (const name of dropped) for (const suffix of ['.idx', '.rev', '.pack']) rmSync(join(packDir, name.slice(0, -4) + suffix), { force: true })
     }
@@ -278,26 +287,32 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
         stamp(stampPrefix + 'compactYield')
         return true
       }
+      const setDeduped = (at: number) => run(['config', '--local', stampPrefix + 'dedupe', String(at)])
       try {
+        // the fold can use up the window, so a due dedupe takes this pass and the fold the next one.
+        if (partial && now - last('dedupe') >= 24 * hour) {
+          if (giveWay()) return
+          keepOnlyUnpromised()
+          setDeduped(now)
+          result.operations.push('dedupe')
+          return
+        }
         for (const promisor of [true, false]) {
           const before = new Set(readdirSync(packDir))
           const indexes = [...before].filter(name => name.endsWith('.idx') && existsSync(sidecar(name)) === promisor)
-          if (!promisor && partial && now - last('dedupe') >= 24 * hour) {
-            if (giveWay()) return
-            keepOnlyUnpromised(indexes, before)
-            stamp(stampPrefix + 'dedupe')
-            continue
-          }
           if (indexes.length < 2) continue
           if (giveWay()) return
           index(indexes)
           run(['multi-pack-index', 'verify'])
           if (giveWay()) return
+          // a fold cut short leaves an unmarked copy of promised objects, which every fetch then packs again.
+          if (promisor) setDeduped(0)
           run(['-c', 'pack.threads=2', '-c', 'pack.windowMemory=256m', 'multi-pack-index', 'repack', `--batch-size=${batch}`])
           const folded = readdirSync(packDir).filter(name => name.endsWith('.idx') && !before.has(name) && !existsSync(sidecar(name)))
           if (promisor) {
             if (folded.length > 1) throw new Error('another pack arrived while promisor packs were folded')
             for (const name of folded) writeFileSync(sidecar(name), '')
+            setDeduped(last('dedupe'))
           }
           // the fold reindexed every pack; expire against this kind alone.
           index([...indexes, ...folded])
