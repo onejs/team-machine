@@ -629,7 +629,10 @@ pub(crate) fn start_agent(qualified_id: &str, cwd: &Path) -> Result<Option<Strin
         &machine,
         crate::agent_desired_state::DesiredRuntimeState::Running,
     )?;
-    if !crate::agent_holder::live_holder_sessions(qualified_id)?.is_empty() {
+    if !crate::agent_holder::live_holder_sessions(qualified_id)?.is_empty()
+        || (is_network_identity(qualified_id, cwd)?
+            && crate::agent_holder::peer_holders()?.contains_key(qualified_id))
+    {
         return Ok(None);
     }
     // a destroyed login bootstrap cannot fork a working child (`pty::run` refuses), so a global agent starts through the local daemon.

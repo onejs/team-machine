@@ -154,6 +154,8 @@ fn default_heavy_priority(cores: u32, policy: &crate::config_engine::MachinePoli
 const POLICY_RETRIES: u32 = 120;
 /// how often an unchanged admission blocker is repeated to the caller.
 const WAIT_HEARTBEAT: Duration = Duration::from_secs(60);
+// a long wait on one blocker looks again for room on another machine this often.
+const ELSEWHERE_INTERVAL: Duration = Duration::from_secs(300);
 
 fn live_local_agent(machine_id: &str) -> bool {
     let Some(id) = crate::authorization::current_session() else {
@@ -1088,6 +1090,7 @@ fn run_in_window_terms(
     let started = Instant::now();
     let mut last_reason = String::new();
     let mut last_wait_line = Instant::now();
+    let mut last_elsewhere = Instant::now();
     let can_compare = kind == WindowKind::Heavy
         && !service
         && !independent
@@ -1825,7 +1828,7 @@ fn run_in_window_terms(
             }
             report_window_timing(kind, started.elapsed(), None);
             if can_compare {
-                suggest_capacity(machine.id(), placement.target, &me, priority);
+                suggest_capacity(machine.id(), placement.target, &me, priority, false);
             }
         };
         match decision {
@@ -1877,6 +1880,10 @@ fn run_in_window_terms(
                         started.elapsed().as_secs()
                     );
                     last_wait_line = Instant::now();
+                }
+                if can_compare && last_elsewhere.elapsed() >= ELSEWHERE_INTERVAL {
+                    suggest_capacity(machine.id(), placement.target, &me, priority, true);
+                    last_elsewhere = Instant::now();
                 }
                 if answer.is_some() && !confirming {
                     std::thread::sleep(poll_wait());
@@ -3784,17 +3791,20 @@ fn rank_windows<'a>(
     verdicts
 }
 
-// only after the request has left the queue. a capacity sample cannot tell us
-// whether another checkout has the caller's inputs or warm caches.
+// a capacity sample cannot tell us whether another checkout has the caller's
+// inputs or warm caches, so this names the machines and leaves the move to the
+// caller. a request that still waits only hears about machines with room.
 fn suggest_capacity(
     local_id: &str,
     placement: tm_policy::WindowCommandPlacement,
     me: &WindowEntry,
     priority: Option<i32>,
+    waiting: bool,
 ) {
     let mac = match placement {
         tm_policy::WindowCommandPlacement::Portable => false,
         tm_policy::WindowCommandPlacement::Mac => true,
+        tm_policy::WindowCommandPlacement::Local => cfg!(target_os = "macos"),
         _ => return,
     };
     let need = PlaceNeed {
@@ -3813,7 +3823,9 @@ fn suggest_capacity(
         },
     );
     let Ok((snapshot, verdicts)) = ranked else {
-        eprintln!("[tm window] could not verify capacity on other hosts");
+        if !waiting {
+            eprintln!("[tm window] could not verify capacity on other hosts");
+        }
         return;
     };
     // another builder may have no memory history for this job.
@@ -3846,6 +3858,9 @@ fn suggest_capacity(
         .take(3)
         .collect::<Vec<_>>();
     if hosts.is_empty() {
+        if waiting {
+            return;
+        }
         eprintln!("[tm window] no other host reports enough unqueued capacity for this request");
     } else {
         eprintln!(
