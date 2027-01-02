@@ -18,7 +18,7 @@ import { sessionModel } from '~/interface/tm/modelLogoData'
 import { NewSessionDialog } from '~/interface/tm/NewSessionDialog'
 import type { WorkspaceMenuItem } from '~/interface/tm/WorkspaceMenu'
 import type { LaunchCheckout } from '~/features/launch/launchCheckout'
-import { defaultLaunchMachineId, machineLaunchNotice, machinePickerOptions } from '~/features/launch/machinePicker'
+import { autoLaunchMachineId, defaultLaunchMachineId, machineLaunchNotice, machinePickerOptions } from '~/features/launch/machinePicker'
 import { showFeedback } from '~/interface/platform/toastFeedback'
 import { suggestedBranchName, type HandoffMode, type SiblingSheetMode, type SpawnTarget } from '~/interface/tm/mobile/overview/constants'
 import { getLaunchRecipesPref, writeLaunchRecipePref, writeNewChatProjectPref } from '~/interface/tm/mobile/launchRecipePref'
@@ -179,6 +179,7 @@ export function useLaunchForm({
   const restore = request.restore
   const [workspaceId, setWorkspaceId] = useState(restore?.workspaceId)
   const [machineId, setMachineId] = useState(restore?.machineId)
+  const [autoMachineId, setAutoMachineId] = useState<string>()
   const [context, setContext] = useState(restore?.context ?? defaultContext)
   const [mode, setMode] = useState(restore?.mode ?? defaultMode)
   const [name, setName] = useState(restore?.name ?? '')
@@ -196,6 +197,7 @@ export function useLaunchForm({
     setApplied(requestKey)
     setWorkspaceId(restore?.workspaceId)
     setMachineId(restore?.machineId)
+    setAutoMachineId(undefined)
     setContext(restore?.context ?? defaultContext)
     setMode(restore?.mode ?? defaultMode)
     setName(restore?.name ?? '')
@@ -228,8 +230,14 @@ export function useLaunchForm({
     () => machinePickerOptions(baseProjectId, projectRows, worktreeRows, machineRows, sessionRows, currentMachineId),
     [baseProjectId, projectRows, worktreeRows, machineRows, sessionRows, currentMachineId],
   ))
-  const selectedMachineId = inFolder ? selfMachineId
-    : machineId ?? defaultLaunchMachineId(machineOptions, baseMachineId)
+  // a new chat in a project's main checkout can start on any machine; a named worktree or a source chat stays put.
+  const baseTree = worktreeRows.find((row) => row.worktree_id === baseTreeId)
+  const placed = request.mode === 'new' && !!baseTarget && baseTree?.kind === 'primary' && !checkoutTreeId
+  const autoId = placed
+    ? autoLaunchMachineId(machineOptions, baseMachineId, autoMachineId)
+    : defaultLaunchMachineId(machineOptions, baseMachineId)
+  if (placed && autoId !== autoMachineId) setAutoMachineId(autoId)
+  const selectedMachineId = inFolder ? selfMachineId : machineId ?? autoId
   const selectedMachine = machineOptions.find((machine) => machine.id === selectedMachineId)
   const noticeMachine = selectedMachine ?? (!selectedMachineId
     ? machineOptions.find((machine) => machine.id === baseMachineId)
@@ -270,8 +278,9 @@ export function useLaunchForm({
     ? fallbacks[0].effort
     : undefined
   const executionTarget = spawn.executionTarget ?? sourceShell
+  const treesAnywhere = !!request.checkout && cloudConnectionMode() === 'edge'
   const canCreateTree = !!projectId && !!selectedMachine && !selectedMachine.disabled
-    && (selectedMachine.isSelf || (!!request.checkout && cloudConnectionMode() === 'edge'))
+    && (selectedMachine.isSelf || treesAnywhere || (machineId === undefined && baseMachineId === selfMachineId))
   const checkoutTrees = request.checkout ? worktreeRows.filter((row) => row.project_id === projectId
     && row.machine_id === selectedMachineId && !row.worktree_deleted && !row.hidden
     && row.kind !== 'plain' && row.worktree_id !== defaultTreeId) : []
@@ -521,6 +530,8 @@ export function useLaunchForm({
     else if (machine && !machine.isSelf) spawn.setCreateTree(false)
   }
   const onCreateTreeChange = (next: boolean) => {
+    // only this machine can make the worktree, so Auto settles on it
+    if (next && !selectedMachine?.isSelf && !treesAnywhere) setMachineId(selfMachineId)
     spawn.setCreateTree(next)
     if (next && !spawn.branch.trim()) spawn.setBranch(suggestedBranchName(workspaceName || 'chat'))
   }

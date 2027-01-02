@@ -28,7 +28,7 @@ pub(crate) struct MachineInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) context_status: Option<crate::global_context::ContextStatus>,
     #[serde(skip)]
-    pub(crate) launch_admission: Option<crate::sync::machine_resources::LaunchAdmission>,
+    pub(crate) launch_admission: Option<crate::sync::machine_resources::MachineAdmission>,
 }
 
 #[derive(Deserialize)]

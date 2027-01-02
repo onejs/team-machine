@@ -15,7 +15,33 @@ pub(crate) enum LaunchAdmission {
     Deny(String),
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct MachineAdmission {
+    #[serde(flatten)]
+    pub(crate) verdict: LaunchAdmission,
+    // what the app's automatic machine choice may use; absent on rows from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placement: Option<crate::config_engine::MachinePlacement>,
+}
+
 pub(crate) fn launch_admission(
+    machine: &MachineInfo,
+    engine: Option<&crate::config_engine::EngineFile>,
+    now_ms: u64,
+) -> Option<MachineAdmission> {
+    Some(MachineAdmission {
+        verdict: launch_verdict(machine, engine, now_ms)?,
+        placement: engine
+            .map(|engine| {
+                engine
+                    .machine_policy(&machine.machine_id, &machine.label)
+                    .placement
+            })
+            .or_else(|| machine.launch_admission.as_ref()?.placement),
+    })
+}
+
+fn launch_verdict(
     machine: &MachineInfo,
     engine: Option<&crate::config_engine::EngineFile>,
     now_ms: u64,
@@ -30,7 +56,7 @@ pub(crate) fn launch_admission(
     if machine.online
         && let Some(admission) = &machine.launch_admission
     {
-        return Some(admission.clone());
+        return Some(admission.verdict.clone());
     }
     let policy = policy?;
     // the clear machine row carries resource reasons without checkout or volume paths.
@@ -165,5 +191,23 @@ impl FleetResourceHistory {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_engine::MachinePlacement;
+
+    #[test]
+    fn admission_row_carries_placement_and_reads_older_rows() {
+        let row =
+            serde_json::json!({"status": "warn", "reason": "low disk", "placement": "last_resort"});
+        let admission: MachineAdmission = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(admission.placement, Some(MachinePlacement::LastResort));
+        assert_eq!(serde_json::to_value(&admission).unwrap(), row);
+        let older: MachineAdmission =
+            serde_json::from_value(serde_json::json!({"status": "allow"})).unwrap();
+        assert!(matches!(older.verdict, LaunchAdmission::Allow) && older.placement.is_none());
     }
 }

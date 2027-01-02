@@ -1,6 +1,6 @@
 import { fakeMachine, fakeProject, fakeSession, fakeWorktree } from '~/features/tm/testRows'
 import { buildOverview, overviewMachines } from '~/interface/tm/overviewModel'
-import { defaultLaunchMachineId, dedupeProjectsAcrossMachines, machineLaunchNotice, machinePickerOptions, orderMachineCards } from './machinePicker'
+import { autoLaunchMachineId, defaultLaunchMachineId, dedupeProjectsAcrossMachines, machineLaunchNotice, machinePickerOptions, orderMachineCards } from './machinePicker'
 
 // three machines share the "team-machine" repo (same root_commit) with their own project
 // rows + primary trees; "air" is online but has no checkout; "old-laptop" is offline.
@@ -107,6 +107,23 @@ if (machinePickerOptions('missing', projects, worktrees, machines).length !== 0)
     cards.find((card) => card.id === 'mini')?.detail !== 'offline') {
     throw new Error('blocked machines should show their reason and stay out of the default selection')
   }
+}
+
+// auto starts on the freest machine that takes automatic work, not the project's own one.
+{
+  const row = (id: string, idle: number, cores: number, placement: 'pool' | 'last_resort' | 'explicit') =>
+    fakeMachine(id, { role: id === 'personal' ? 'self' : 'peer', online: true, cpu_idle_percent: idle, cores, launch_admission: { status: 'allow', placement } })
+  const pick = (rows: ReturnType<typeof row>[], current?: string) =>
+    autoLaunchMachineId(machinePickerOptions('proj-personal', projects, worktrees, rows), 'personal', current)
+  const busy = [row('personal', 90, 16, 'last_resort'), row('porter64', 60, 18, 'pool'), row('mini', 95, 10, 'explicit')]
+  const picks = [
+    pick(busy),
+    pick([row('personal', 20, 16, 'last_resort'), row('porter64', 60, 18, 'explicit')]),
+    pick([row('personal', 50, 16, 'pool'), row('porter64', 60, 16, 'pool')], 'personal'),
+    pick([row('personal', 10, 16, 'pool'), row('porter64', 60, 16, 'pool')], 'personal'),
+    pick([fakeMachine('personal', { role: 'self', online: true })]),
+  ]
+  if (picks.join(',') !== 'porter64,personal,personal,porter64,personal') throw new Error(`auto machine wrong: ${picks.join(',')}`)
 }
 
 // menu dedupe: the same repo on three machines collapses to ONE row, preferring the

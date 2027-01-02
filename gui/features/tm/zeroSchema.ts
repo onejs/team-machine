@@ -271,9 +271,10 @@ const project_git_overview = table('project_git_overview')
 // active task totals each daemon publishes for its task view.
 export type TaskCounts = { open: number; in_progress: number; blocked: number; waiting_on_owner: number }
 
-export type MachineLaunchAdmission =
+export type MachineLaunchAdmission = (
   | { status: 'allow' }
   | { status: 'warn' | 'deny'; reason: string }
+) & { placement?: 'pool' | 'last_resort' | 'explicit' | 'excluded' }
 
 const machine = table('machine')
   .columns({

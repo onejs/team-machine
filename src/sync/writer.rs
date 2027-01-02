@@ -5468,7 +5468,7 @@ pub struct MachineUpsert<'a> {
     pub speech_config: Option<&'a crate::config::SpeechConfig>,
     pub messenger_overview: Option<&'a crate::commands::messenger::MessengerOverview>,
     pub task_counts: Option<TaskCounts>,
-    pub(crate) launch_admission: Option<super::machine_resources::LaunchAdmission>,
+    pub(crate) launch_admission: Option<super::machine_resources::MachineAdmission>,
 }
 
 /// active tasks by status across this machine's task view, so a board and its

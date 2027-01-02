@@ -23,6 +23,8 @@ export type MachineCardOption = {
   warning?: string
   isSelf: boolean
   cpuIdlePercent: number | null
+  cores?: number | null
+  placement?: MachineLaunchAdmission['placement']
   batteryPercent?: number | null
   memoryAvailableBytes?: number | null
   diskFreeBytes?: number | null
@@ -30,7 +32,7 @@ export type MachineCardOption = {
   treeId?: string
 }
 
-export type MachineLaunchNotice = Exclude<MachineLaunchAdmission, { status: 'allow' }>
+export type MachineLaunchNotice = { status: 'warn' | 'deny'; reason: string }
 
 export function machineLaunchNotice(machine?: MachineCardOption): MachineLaunchNotice | undefined {
   if (machine?.disabled) return { status: 'deny', reason: machine.detail }
@@ -44,6 +46,30 @@ export function defaultLaunchMachineId(
   return machines.find((machine) => machine.id === preferredId)?.disabled
     ? machines.find((machine) => !machine.disabled)?.id
     : preferredId
+}
+
+// one reading differs from the next by about 20 points, so a sheet keeps its machine until another is clearly freer.
+const SWITCH_CORES = 4
+
+// the machine Auto starts a new chat on: the most free cores among the machines that take automatic work, a
+// last-resort machine only when no other can. agents mostly wait, so each costs a quarter core.
+export function autoLaunchMachineId(
+  machines: readonly MachineCardOption[],
+  preferredId?: string,
+  currentId?: string,
+): string | undefined {
+  const free = (machine: MachineCardOption) =>
+    (machine.cores ?? 0) * (machine.cpuIdlePercent ?? 0) / 100 - machine.agentCount / 4
+  const tier = (machine: MachineCardOption) =>
+    Number(machine.placement === 'last_resort') * 2 + Number(!!machine.warning)
+  const open = machines
+    .filter((machine) => !machine.disabled && machine.cores && machine.cpuIdlePercent != null
+      && machine.placement !== 'explicit' && machine.placement !== 'excluded')
+    .sort((a, b) => tier(a) - tier(b) || free(b) - free(a))
+  const best = open[0]
+  if (!best) return defaultLaunchMachineId(machines, preferredId)
+  const current = open.find((machine) => machine.id === currentId)
+  return current && tier(current) === tier(best) && free(best) - free(current) < SWITCH_CORES ? current.id : best.id
 }
 
 // find the same project's checkout on a given machine: the row already on that machine
@@ -117,6 +143,8 @@ export function machinePickerOptions(
       label: machine.label,
       isSelf: machine.role === 'self',
       cpuIdlePercent: machineCpuIdle(machine),
+      cores: machine.cores,
+      placement: admission?.placement,
       batteryPercent: machine.battery_percent,
       memoryAvailableBytes: machineMemoryAvailableBytes(machine),
       diskFreeBytes: machineDiskFreeBytes(machine),
