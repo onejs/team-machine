@@ -247,6 +247,7 @@ pub(crate) fn remote_owner(qualified_id: &str, cwd: &Path) -> Result<Option<Stri
 /// a joined participant addresses the network host named by its signed membership through its local daemon. with no named host or acknowledgement it records nothing: the host would keep launching the agent.
 fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
     let Some(host) = remote_owner(qualified_id, cwd)? else {
+        crate::agent_holder::forget_peer_holder(qualified_id)?;
         return stop_agent(qualified_id);
     };
     let response: serde_json::Value = crate::commands::federated::DaemonClient::load()?
@@ -275,6 +276,7 @@ pub(crate) fn stop_result_from_response(mut response: serde_json::Value) -> Resu
 /// also the owner side of [`stop_on_owner`].
 pub(crate) fn stop_agent_here(name: &str, participant: bool) -> Result<AgentStopResult> {
     let agent = global_agent_here(name, participant)?;
+    crate::agent_holder::forget_peer_holder(&agent)?;
     Ok(AgentStopResult {
         stopped: stop_agent(&agent)?,
         agent,
@@ -452,14 +454,7 @@ pub fn run_command(request: AgentRequest) -> Result<i32> {
             match start_agent(&qualified, &cwd)? {
                 Some(id) => crate::tm_println!("started {id}"),
                 None => {
-                    let live = crate::agent_holder::live_holder_sessions(&qualified)?;
-                    println!(
-                        "{name} is already running ({})",
-                        live.iter()
-                            .map(|record| record.id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                    println!("{name} is already running ({})", holders(&qualified)?);
                 }
             }
         }
@@ -481,7 +476,7 @@ pub fn run_command(request: AgentRequest) -> Result<i32> {
             }
             match start_agent(&qualified, &cwd)? {
                 Some(id) => crate::tm_println!("restarted {name} as {id}"),
-                None => println!("{name} is already running after stop"),
+                None => println!("{name} is already running ({})", holders(&qualified)?),
             }
         }
         AgentRequest::Status { cwd, name, json } => {
@@ -522,6 +517,17 @@ pub fn run_command(request: AgentRequest) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn holders(qualified: &str) -> Result<String> {
+    let local = crate::agent_holder::live_holder_sessions(qualified)?;
+    let peer = crate::agent_holder::peer_holders()?.remove(qualified);
+    Ok(local
+        .into_iter()
+        .map(|record| record.id)
+        .chain(peer.map(|peer| format!("{} on {}", peer.session, peer.machine)))
+        .collect::<Vec<_>>()
+        .join(", "))
 }
 
 pub(crate) fn resolve_control_target(cwd: &Path, name: &str) -> Result<String> {

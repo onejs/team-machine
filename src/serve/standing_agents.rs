@@ -304,6 +304,54 @@ fn hold_agent_without_usable_account(key: &str, agent: &str, runners_fingerprint
     }
 }
 
+/// roles held on other machines, including one whose machine has not reported since it connected.
+async fn peer_role_holders(
+    state: &AppState,
+    local: std::collections::HashSet<String>,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let peers = state
+        .peers
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut live = std::collections::BTreeMap::new();
+    let mut reported = std::collections::HashSet::new();
+    for peer in peers {
+        // asked before its sessions are read: a report landing in between must not count as an empty one.
+        if peer.is_synced() {
+            reported.insert(peer.machine_id.clone());
+        }
+        for record in peer.sessions.read().await.values() {
+            if let Some(agent) = record.agent.as_deref()
+                && session::is_mirror_record_live(record)
+                && !local.contains(agent)
+            {
+                live.insert(
+                    agent.to_owned(),
+                    crate::agent_holder::PeerHolder {
+                        session: record.id.clone(),
+                        machine: peer.machine_id.clone(),
+                    },
+                );
+            }
+        }
+    }
+    let held = tokio::task::spawn_blocking(move || {
+        let unreported = crate::federation::PeerRecord::load_all()?
+            .into_iter()
+            .map(|peer| peer.machine_id)
+            .filter(|machine| !reported.contains(machine))
+            .collect::<std::collections::HashSet<_>>();
+        crate::agent_holder::update_peer_holders(live, |agent, holder| {
+            unreported.contains(&holder.machine) && !local.contains(agent)
+        })
+    })
+    .await??;
+    Ok(held.into_keys().collect())
+}
+
 pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[SessionRecord]) {
     const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
     {
@@ -607,39 +655,37 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 .any(|key| key.split_once('\n').is_some_and(|(live, _)| live == agent))
     });
 
-    // read peer owners only when a network identity is missing locally; consult both the fleet
-    // projection and the live mirrors.
-    let peer_agents = if desired_by_key
-        .iter()
-        .any(|(key, desired)| desired.network_identity && !live_by_key.contains_key(key))
-    {
-        let peers = state
-            .peers
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut mirrors = std::collections::HashSet::new();
-        for peer in peers {
-            for record in peer.sessions.read().await.values() {
-                if let Some(agent) = record.agent.as_deref()
-                    && session::is_mirror_record_live(record)
-                {
-                    mirrors.insert(agent.to_owned());
-                }
+    let held = if network_host {
+        let local = live_by_key
+            .keys()
+            .filter_map(|key| key.split_once('\n').map(|(agent, _)| agent.to_owned()))
+            .collect::<std::collections::HashSet<_>>();
+        match peer_role_holders(state, local).await {
+            Ok(held) => Some(held),
+            Err(error) => {
+                tracing::warn!("network agent activation deferred: {error:#}");
+                None
             }
         }
+    } else {
+        Some(Default::default())
+    };
+    // the fleet projection is read only when a network identity is missing locally.
+    let peer_agents = if let Some(mut held) = held
+        && desired_by_key
+            .iter()
+            .any(|(key, desired)| desired.network_identity && !live_by_key.contains_key(key))
+    {
         match network_owner_snapshot(state, false).await {
             Ok(snapshot) => {
                 if let Some(snapshot) = snapshot {
-                    mirrors.extend(
+                    held.extend(
                         projected_agent_sessions(&snapshot)
                             .into_iter()
                             .map(|entry| entry.agent.to_owned()),
                     );
                 }
-                Some(mirrors)
+                Some(held)
             }
             Err(_) => {
                 tracing::warn!("network agent activation deferred: fleet projection unreadable");
@@ -647,7 +693,7 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             }
         }
     } else {
-        Some(Default::default())
+        None
     };
 
     let now_ms = crate::session::now_ms();

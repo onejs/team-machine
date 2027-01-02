@@ -5,10 +5,12 @@
 //! reclaim a role a replacement took. A launch reserves the identity under a per-identity file lock,
 //! rechecks live holders, and keeps the lock until the new session has announced its id.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::commands::spawn::SpawnRequest;
 use crate::config_engine::{AgentActivation, EffectiveConfigSnapshot, Placement};
@@ -80,6 +82,64 @@ pub(crate) fn live_holder_sessions(
         .collect())
 }
 
+/// another machine's live holder of a role, kept on the network host's disk: after a restart or a
+/// dropped link its sessions are missing, which does not mean the role is free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PeerHolder {
+    pub session: String,
+    pub machine: String,
+}
+
+fn peer_holders_path() -> Result<PathBuf> {
+    Ok(AGENT_HOLDERS.prepare()?.join("peers.json"))
+}
+
+pub(crate) fn peer_holders() -> Result<BTreeMap<String, PeerHolder>> {
+    let path = peer_holders_path()?;
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// record the holders peers report now. a known holder stays until its machine has reported without
+/// it, which `unproven` decides.
+pub(crate) fn update_peer_holders(
+    mut live: BTreeMap<String, PeerHolder>,
+    unproven: impl Fn(&str, &PeerHolder) -> bool,
+) -> Result<BTreeMap<String, PeerHolder>> {
+    let known = peer_holders()?;
+    // between a respawn's stop and its launch, a peer's helper must not take the role.
+    live.retain(|agent, _| {
+        known.contains_key(agent) || !crate::commands::respawn::agent_respawn_in_flight(agent)
+    });
+    for (agent, holder) in &known {
+        if unproven(agent, holder) {
+            live.entry(agent.clone()).or_insert_with(|| holder.clone());
+        }
+    }
+    if live != known {
+        save_peer_holders(&live)?;
+    }
+    Ok(live)
+}
+
+/// a stop a person asked for also frees the role from a machine that never came back.
+pub(crate) fn forget_peer_holder(qualified_id: &str) -> Result<()> {
+    let mut holders = peer_holders()?;
+    if holders.remove(qualified_id).is_some() {
+        save_peer_holders(&holders)?;
+    }
+    Ok(())
+}
+
+fn save_peer_holders(holders: &BTreeMap<String, PeerHolder>) -> Result<()> {
+    crate::paths::atomic_write_private(&peer_holders_path()?, &serde_json::to_vec_pretty(holders)?)
+}
+
 /// reserve the holder identity for `request`, or `None` for a manual agent (any number of instances).
 pub(crate) fn reserve(
     request: &SpawnRequest,
@@ -126,6 +186,17 @@ pub(crate) fn reserve(
         }
         std::thread::sleep(Duration::from_millis(200));
     };
+
+    if request.lifecycle_managed
+        && lifecycle.placement == Placement::Network
+        && let Some(peer) = peer_holders()?.remove(qualified)
+    {
+        return Err(HolderExists {
+            agent: qualified.to_owned(),
+            holder: peer.session,
+        }
+        .into());
+    }
 
     let holder = live_holder_sessions(qualified)?.into_iter().find(|record| {
         Some(record.id.as_str()) != continued
@@ -187,4 +258,34 @@ pub(crate) fn reserve(
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_keeps_its_role_until_it_reports_without_it() {
+        let _home = crate::machine::TempStateHome::new();
+        let role = "global:owner".to_string();
+        let held = BTreeMap::from([(
+            role.clone(),
+            PeerHolder {
+                session: "s100".into(),
+                machine: "mc-peer".into(),
+            },
+        )]);
+        update_peer_holders(held.clone(), |_, _| false).unwrap();
+        // the host restarted and the peer has not reported yet: launching here made a second owner.
+        assert_eq!(
+            update_peer_holders(BTreeMap::new(), |_, holder| holder.machine == "mc-peer").unwrap(),
+            held
+        );
+        assert_eq!(peer_holders().unwrap(), held);
+        assert!(
+            update_peer_holders(BTreeMap::new(), |_, _| false)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
