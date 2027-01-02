@@ -4,8 +4,8 @@ import { HarnessLogo } from './modelLogos'
 import { NativeFormSheet } from './NativeFormSheet.native'
 
 const Swift = iOS
-const CENTERED = { multilineTextAlignmentWithTextAlignment: 'center' } as const
-const FILL = {
+export const CENTERED = { multilineTextAlignmentWithTextAlignment: 'center' } as const
+export const FILL = {
   padding: 24,
   frameWithMinWidthAndIdealWidthAndMaxWidthAndMinHeightAndIdealHeightAndMaxHeightAndAlignment: {
     minWidth: null, idealWidth: null, maxWidth: Infinity, minHeight: null, idealHeight: null, maxHeight: Infinity, alignment: 'center',

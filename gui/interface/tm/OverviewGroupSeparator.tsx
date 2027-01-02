@@ -151,6 +151,7 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
   const expandLabel = count ? `Expand ${name}, ${count} hidden` : `Expand ${name}`
   const project = projectId && 'project:' + projectId
   const access = useAccess()
+  const title = owner && name !== `From ${owner}` ? `${name} from ${owner}` : name
   const badge = owner || (project && grantsFor(access, project).length)
     ? <Users size={14} color="color9" aria-label={owner ? `Shared by ${owner}` : 'Shared project'} /> : null
   if (!OVERVIEW_TOUCH_ROWS) {
@@ -165,7 +166,7 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
           aria-label={collapsed ? expandLabel : `Collapse ${name}`}
           aria-expanded={!collapsed}
         >
-          {name}
+          {title}
         </UI.Button>
         {badge}
         {collapsed ? (
@@ -212,7 +213,7 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
           <iOS.Text text={name} swiftStyle={{
             fontSize: 13, fontWeight: 'semibold', foregroundStyle: systemColor.secondaryLabel, lineLimitWithOptionalInt: 1,
           }} />
-        ) : <Skinned as="span" skin={groupTitleSkin} {...groupLabel}>{owner && name !== `From ${owner}` ? `${name} from ${owner}` : name}</Skinned>}
+        ) : <Skinned as="span" skin={groupTitleSkin} {...groupLabel}>{title}</Skinned>}
       </div>
       {collapsed ? (
         <div {...groupExpandButton} data-testid={`overview-group-expand:${id}`}>

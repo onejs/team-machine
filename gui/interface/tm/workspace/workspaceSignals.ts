@@ -1,6 +1,6 @@
 import { routerStore } from 'one'
 import { Values, useCurrent, useDerive, type Value } from 'one/values'
-import { NEW_CHAT_HREF, chatIdFromPath } from './chats/chatUrl'
+import { NEW_CHAT_HREF, chatIdFromPath, sharedChatFromPath, sharedChatKey } from './chats/chatUrl'
 
 export type ShellTabId = 'chats' | 'feed' | 'dashboard' | 'tasks' | 'code' | 'fleet'
 
@@ -19,7 +19,7 @@ function matchedSectionForPathname(pathname: string): ShellTabId | undefined {
   if (pathname === '/fleet' || pathname.startsWith('/machine/') || pathname.startsWith('/account/')) return 'fleet'
   if (pathname === '/tasks' || pathname.startsWith('/tasks/') || pathname.startsWith('/task/')) return 'tasks'
   if (pathname === '/code' || pathname.startsWith('/code/') || pathname.startsWith('/commit/')) return 'code'
-  if (pathname === '/' || pathname === NEW_CHAT_HREF || pathname.startsWith('/chat/') || pathname.startsWith('/session/')) {
+  if (pathname === '/' || pathname === NEW_CHAT_HREF || pathname.startsWith('/chat/') || pathname.startsWith('/session/') || pathname.startsWith('/shared/')) {
     return 'chats'
   }
   return undefined
@@ -67,6 +67,12 @@ export const activeTaskRouteId: Value<string | undefined> = Values.value<string 
 export const activeFleetRouteId: Value<string | undefined> = Values.value<string | undefined>(
   fleetIdForRoute(initialPathname, initialInfo?.params),
 )
+
+const sharedKeyForRoute = (pathname: string) => {
+  const shared = sharedChatFromPath(pathname)
+  return shared ? sharedChatKey(shared.device, shared.target) : ''
+}
+export const activeSharedRoute: Value<string> = Values.value<string>(sharedKeyForRoute(initialPathname))
 
 const lastHrefByTab = new Map<ShellTabId, string>()
 let lastPathname: string | undefined = initialInfo ? initialPathname : undefined
@@ -124,6 +130,7 @@ export function syncWorkspaceSignals() {
     }
     isChatsRootRoute.set(pathname === '/')
     isNewChatRoute.set(pathname === NEW_CHAT_HREF)
+    activeSharedRoute.set(sharedKeyForRoute(pathname))
     activeTaskRouteId.set(taskIdForRoute(pathname, params))
     activeFleetRouteId.set(fleetIdForRoute(pathname, params))
   })

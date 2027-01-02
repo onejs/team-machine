@@ -2,14 +2,16 @@ import { One, router, style, useKeyboardValues, useParams, useSafeAreaInsets } f
 import { iOS } from 'one/ios'
 import * as UI from 'one/ui'
 import { Values } from 'one/values'
-import { useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, type ComponentRef, type ReactNode } from 'react'
 import { ArrowUp, ChevronLeft, Users } from '~/interface/icons/lucide'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 import { ACCESS_LEVELS } from '~/features/tm/access/levels'
-import { connectLink, useSharedLinks } from '~/features/tm/access/links.native'
-import { sendMember, subscribeMember, type Member, type SharedChat, type Transcript } from '~/features/tm/access/member'
+import { connectLink, useSharedLinks } from '~/features/tm/access/links'
+import type { Member, SharedChat } from '~/features/tm/access/member'
+import { sharedAuthor, useSharedFeed } from '~/features/tm/access/useSharedFeed'
 import { SharingDivider } from './SharingDivider'
 import { GlassIconButton } from '../GlassIconButton'
+import { AssistantMarkdown } from '../mobile/ChatMarkdown'
 
 const Swift = iOS
 const RETRY_BUTTON = { buttonStyle: 'bordered', controlSize: 'regular' } as const
@@ -70,51 +72,33 @@ function Notice({ text, children }: { text: string; children?: ReactNode }) {
 }
 
 function SharedFeed({ member, chat, owner }: { member: Member; chat: SharedChat; owner: string }) {
-  const [feed, setFeed] = useState<Transcript>({ messages: [], question: null })
-  const [draft, setDraft] = useState('')
-  const [sending, setSending] = useState(false)
-  const [error, setError] = useState('')
-  const [closed, setClosed] = useState(false)
+  const { messages, question, draft, setDraft, sending, error, closed, submit } = useSharedFeed(member, chat)
   const scroll = useRef<ComponentRef<typeof UI.Scroll>>(null)
   const { height } = useKeyboardValues()
   const { bottom } = useSafeAreaInsets()
   const motion = useMemo(() => ({ paddingBottom: Values.max(bottom, height) }), [bottom, height])
-  useEffect(() => subscribeMember<Transcript>(member, chat, row => {
-    setFeed(previous => ({ ...row, messages: previous.messages.concat(row.messages) }))
-    requestAnimationFrame(() => scroll.current?.scrollToEnd({ animated: false }))
-  }, () => setClosed(true)), [member, chat.target, chat.generation])
-  async function submit() {
-    if (!draft.trim() || sending) return
-    setSending(true)
-    setError('')
-    try {
-      await sendMember(member, chat, draft, feed.question?.id)
-      setDraft('')
-      One.Keyboard.dismiss()
-    } catch {
-      setError('Couldn’t send this message.')
-    } finally {
-      setSending(false)
-    }
-  }
+  useEffect(() => {
+    if (messages.length) requestAnimationFrame(() => scroll.current?.scrollToEnd({ animated: false }))
+  }, [messages.length])
+  const send = async () => { if (await submit()) One.Keyboard.dismiss() }
   if (closed) return <Notice text="This chat is unavailable." />
   return <div {...screen} motion={motion}>
     <UI.Scroll ref={scroll} style={{ flex: 1 }}>
       <div {...section}>
         <SharingDivider text={owner + ' shared from here'} />
-        {feed.messages.map(message => <div {...turn} key={message.seq}>
-          <span {...author}>{message.author === 'assistant' ? chat.title : message.author === 'Owner' ? owner : message.author}</span>
-          <span {...body}>{message.text}</span>
+        {messages.map(message => <div {...turn} key={message.seq}>
+          <span {...author}>{sharedAuthor(message.author, chat, owner)}</span>
+          {message.author === 'assistant' ? <AssistantMarkdown text={message.text} /> : <span {...body}>{message.text}</span>}
         </div>)}
-        {feed.question && <span {...body}>{feed.question.prompt}</span>}
+        {question && <span {...body}>{question.prompt}</span>}
         {error && <span {...muted}>{error}</span>}
       </div>
     </UI.Scroll>
     <div {...bar}>
       {chat.level === 'read' ? <span {...description}>View only</span> : <>
-        <input {...input} value={draft} placeholder={feed.question ? 'Answer' : 'Message'} aria-label="Message"
-          onChange={event => setDraft(event.currentTarget.value)} onKeyDown={event => { if (event.key === 'Enter') void submit() }} />
-        <UI.Button {...action} aria-label="Send" disabled={sending || !draft.trim()} onClick={() => void submit()}>
+        <input {...input} value={draft} placeholder={question ? 'Answer' : 'Message'} aria-label="Message"
+          onChange={event => setDraft(event.currentTarget.value)} onKeyDown={event => { if (event.key === 'Enter') void send() }} />
+        <UI.Button {...action} aria-label="Send" disabled={sending || !draft.trim()} onClick={() => void send()}>
           <ArrowUp size={20} color={draft.trim() ? 'color12' : 'color8'} />
         </UI.Button>
       </>}

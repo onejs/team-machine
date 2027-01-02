@@ -112,8 +112,10 @@ export function NativeFormSheet({
       presentationDetents={DETENTS[size]}
       selectedDetent={selected}
       onSelectedDetentChange={setDetent}
-      // glass sets the cards off until the sheet is full height, where the system turns it white
-      presentationBackground={grouped && selected === 'large' ? systemColor.systemGroupedBackground : undefined}
+      // glass sets the cards off until the sheet is full height, where the system turns it white.
+      // a compact sheet is only text, which glass leaves unreadable over a dark screen
+      presentationBackground={size === 'compact' ? systemColor.systemBackground
+        : grouped && selected === 'large' ? systemColor.systemGroupedBackground : undefined}
       presentationDragIndicator="visible"
       presentationContentInteraction="scrolls"
     >

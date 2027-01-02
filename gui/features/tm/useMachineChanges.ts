@@ -6,6 +6,8 @@ import { IS_MOBILE } from './platform'
 import { TeamMachineClient } from './api'
 import { activeCloudBootstrapMachineID, cloudConnectionMode, machineRequest } from './cloud/cloudConnectionRuntime'
 import { useTeamMachineConnectionValue } from './store'
+import { openInvite } from './access/links'
+import { joinLink } from './access/member'
 
 type Action = 'invite' | 'invite/status' | 'join' | 'rename' | 'update'
 type Invitation = { token: string; link: string; expires_at_ms: number }
@@ -75,7 +77,13 @@ function confirmJoin(value: string, join: (link: string) => Promise<unknown>) {
 export function promptToJoin(join: (link: string) => Promise<unknown>) {
   Alert.prompt('Join a fleet', 'Paste the invitation from the other computer.', [
     { text: 'Cancel', style: 'cancel' },
-    { text: 'Continue', onPress: value => { if (value) confirmJoin(value.trim(), join) } },
+    { text: 'Continue', onPress: value => {
+      const link = value?.trim()
+      if (!link) return
+      // a person's invitation shares their chats, and never joins this Mac to their fleet
+      if (joinLink.test(link)) void openInvite(link)
+      else confirmJoin(link, join)
+    } },
   ], 'plain-text')
 }
 
@@ -88,7 +96,7 @@ export function MachineInvitationListener() {
     if (!local) return
     let active = true
     const open = (url: string | null) => {
-      if (active && url?.startsWith(prefix)) confirmJoin(url, join)
+      if (active && url?.startsWith(prefix) && !joinLink.test(url)) confirmJoin(url, join)
     }
     void Linking.initialURL().then(open).catch(() => {})
     const unsubscribe = Linking.subscribe(open)

@@ -6,6 +6,7 @@ import { IS_MACOS } from '~/features/tm/platform'
 import { TeamMachineProvider } from '~/features/tm/store'
 import { BotSettingsSheet } from '~/interface/tm/BotSettingsSheet'
 import { FloatingPipProvider } from '~/interface/tm/FloatingPip'
+import { SharedLinksHost } from '~/interface/tm/access/SharedLinksHost'
 import { SessionMetaHintHost } from '~/interface/tm/SessionMetaHint'
 import { MacShellLifecycle } from './MacShellLifecycle'
 
@@ -54,6 +55,7 @@ export function DesktopAppRoutes() {
           <NamedSlot name="modal" />
           <SessionMetaHintHost />
           <BotSettingsSheet />
+          {IS_MACOS ? <SharedLinksHost /> : null}
         </FloatingPipProvider>
       </FeedProvider>
     </TeamMachineProvider>

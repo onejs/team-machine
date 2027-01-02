@@ -3,7 +3,7 @@ import {
   WORKFLOW_ROW_HEIGHT,
   GROUP_SEPARATOR_HEIGHT,
 } from './overviewGridNativeConstants'
-import type { OverviewRowSizes } from './overviewRowMetrics'
+import { OVERVIEW_TOUCH_ROWS, type OverviewRowSizes } from './overviewRowMetrics'
 import type {
   OverviewListCardItem,
   OverviewListChildItem,
@@ -757,7 +757,7 @@ export function overviewListItemSize(item: OverviewListItem, sizes: OverviewRowS
   if (item.type === 'group') return GROUP_SEPARATOR_HEIGHT + (item.topPadding ?? 0)
   // a nested agent (not straight under a folder) is one line
   if (item.type === 'child') return item.depth > 0 ? sizes.nested : sizes.child
-  if (item.type === 'shared') return SHARED_ROW_HEIGHT
+  if (item.type === 'shared') return OVERVIEW_TOUCH_ROWS ? SHARED_ROW_HEIGHT : sizes.child
   if (item.type === 'workflow') return WORKFLOW_ROW_HEIGHT
   return sizes.card
 }

@@ -2,10 +2,10 @@ import { router, style } from 'one'
 import * as UI from 'one/ui'
 import { ChevronRight } from '~/interface/icons/lucide'
 import { fill, row, singleLine, textSize } from '~/interface/layout'
-import { Alert } from '~/interface/platform/alert'
-import { connectLink, leaveLink, sharedLink } from '~/features/tm/access/links.native'
+import { connectLink } from '~/features/tm/access/links'
 import { SHARED_ROW_HEIGHT } from '../overviewGridNativeConstants'
 import type { OverviewListSharedItem } from '../overviewGridNativeTypes'
+import { confirmLeave } from './leaveSharedChats'
 
 const line = style(row, {
   height: SHARED_ROW_HEIGHT, alignSelf: 'stretch', alignItems: 'center', gap: 8,
@@ -15,14 +15,6 @@ const line = style(row, {
 const title = style(textSize[4], fill, singleLine, { fontSize: 15, color: 'var(--color12)' })
 const quiet = style(title, { color: 'var(--color10)' })
 const detail = style(textSize[3], { fontSize: 13, color: 'var(--color9)' })
-
-function confirmLeave(device: string) {
-  const owner = sharedLink(device)?.owner
-  Alert.alert(owner ? `Leave ${owner}’s chats?` : 'Leave these chats?', 'You’ll need a new invitation to see them again.', [
-    { text: 'Cancel', style: 'cancel' },
-    { text: 'Leave', style: 'destructive', onPress: () => void leaveLink(device) },
-  ])
-}
 
 export function SharedChatRow({ item, testID }: { item: OverviewListSharedItem; testID: string }) {
   const { device, target } = item
