@@ -277,7 +277,7 @@ async function navigate(label: string) {
 
 async function key(key: string, window = main, ...modifiers: string[]) {
   await state(window)
-  await action(window, 'hotkey', { keys: ['cmd', ...modifiers, key] })
+  await action(window, 'press_key', { key, modifiers: ['cmd', ...modifiers] })
 }
 
 async function resize(width: number) {
