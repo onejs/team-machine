@@ -92,9 +92,9 @@ seen and logged as `Skipped phone build ...`; a build logs `Phone build for ...`
 with the paths that caused it. Anything the rules do not recognize builds. To force
 a build, put `[phone-build]` in a commit subject or a `Phone-Build: now` trailer line.
 
-Installs are at least an hour apart, because each one restarts the app on the phone.
-Pushes inside that window are logged as `Holding phone build ...` and ride the next
-install. A forced build installs at once.
+Installs are at least 20 minutes apart, because each one restarts the app on the phone.
+Each slot gets one build, started eight minutes before it opens. Later pushes ride the
+next one.
 
 The state directory contains the source pair and latest build log. The updater log lives in
 `~/Library/Application Support/Team Machine/iphone-v3-updater/updates.log`.

@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs, promisify } from 'node:util'
 import { checkoutPhoneSource, iosBundleId, placePhoneJob, plistValue, pruneBuildSymbols, readPhoneBuild } from './ios-v3-build.ts'
-import { AppAdvanced, fetchPhoneCommits, isGitAncestor, macDeviceServiceExitCode, phoneDecision, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, syncPhoneFramework, unavailableExitCode } from './ios-v3-phone-paths.ts'
+import { AppAdvanced, deviceCooldownMs, fetchPhoneCommits, isGitAncestor, macDeviceServiceExitCode, phoneDecision, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, syncPhoneFramework, unavailableExitCode } from './ios-v3-phone-paths.ts'
 import { readJournal } from './one-diagnostics-journal.ts'
 
 const args = process.argv.slice(2)
@@ -48,6 +48,7 @@ const label = 'dev.tamagui.agentbus.v3.updater'
 const retryDelayMs = 3 * 60_000
 const deliveryStallMs = 35 * 60_000
 const skiaHoldMaxMs = 60 * 60_000
+const slotBuildMs = 8 * 60_000
 const out = join(dir, 'build')
 const prepared = join(dir, 'prepared')
 const stateFile = join(dir, 'state.json')
@@ -983,12 +984,15 @@ if (viablePrepared && preparedPair && !state.prepared) {
   delete state.retryAfter
   save()
 }
-// prepare newer sources during the cooldown and keep the last finished build for the install slot.
+// perf: one build per install slot, started late enough to hold the newest sources. building every push in the
+// cooldown compiled twice as many builds as the phone could take (Jan 2027: every other one was replaced).
+const nextSlot = launchProfile ? 0 : (state.installedAt ?? 0) + deviceCooldownMs
+const builtForSlot = Date.now() < nextSlot && (state.observedAt ?? 0) > (state.installedAt ?? 0)
 // a locked phone takes no install, so keep retrying the finished build and refresh it once an hour.
 const waitingToInstall = Date.now() < (state.installAfter ?? 0)
 const heldByLock = state.unreachable?.native && preparedPair === state.observed &&
   Date.now() - Math.max(state.unreachable.since, state.observedAt ?? 0) < 60 * 60_000
-const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall || heldByLock)
+const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall || heldByLock || builtForSlot)
 const frameworkSHA = canReusePrepared ? preparedFramework : targetFramework
 const appSHA = canReusePrepared ? preparedApp : advertisedApp
 const sources = `${frameworkSHA} ${appSHA}`
@@ -999,6 +1003,7 @@ if (!launchProfile && (sources === state.deployed ||
   process.exit(0)
 }
 if ((canReusePrepared && waitingToInstall) ||
+  (!canReusePrepared && Date.now() < nextSlot - slotBuildMs) ||
   (state.observed === pair && Date.now() < (state.retryAfter ?? 0))) {
   await collectDiagnostics()
   process.exit(0)

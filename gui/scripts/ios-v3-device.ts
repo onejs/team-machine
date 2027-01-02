@@ -3,10 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { iosDirectBundleId } from '../app.config'
-import { fetchPhoneCommits, isGitAncestor, macDeviceServiceExitCode, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, unavailableExitCode } from './ios-v3-phone-paths'
+import { deviceCooldownMs, fetchPhoneCommits, isGitAncestor, macDeviceServiceExitCode, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, unavailableExitCode } from './ios-v3-phone-paths'
 
 export { iosDirectBundleId }
-const deviceCooldownMs = 20 * 60_000
 const scope = 'iphone-physical'
 const staleExitCode = 76
 const cooldownExitCode = 77

@@ -9,6 +9,7 @@ const frameworkPinFile = '.github/one-v3-sha'
 const gitRemote = (repo: string, args: string[]) =>
   exec('git', args, { cwd: repo, encoding: 'utf8', env: gitEnv, timeout: 45_000 })
 
+export const deviceCooldownMs = 20 * 60_000
 export async function remoteHeads(repo: string, ...branches: string[]) {
   const refs = branches.map((branch) => `refs/heads/${branch}`)
   const { stdout } = await gitRemote(repo, ['ls-remote', '--exit-code', 'origin', ...refs])
